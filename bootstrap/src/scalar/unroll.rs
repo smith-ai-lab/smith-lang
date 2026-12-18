@@ -75,6 +75,9 @@ fn unroll_with_allocs(f: &Function, alloc_fns: &[usize]) -> Option<Function> {
     if f.name == "<gemm_f32_rows>" {
         return Some(super::parallel::build_gemm_f32_rows_simd());
     }
+    if f.name == "<gemm_f64_rows>" {
+        return Some(super::parallel::build_gemm_f64_rows_simd());
+    }
     if f.blocks.len() <= 1 {
         return None;
     }

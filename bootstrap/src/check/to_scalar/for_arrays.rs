@@ -385,10 +385,13 @@ impl<'a> Lowering<'a> {
     }
 
     /// Lowers a `for` comprehension on CPU, recognizing:
-    /// 1. 2D float GEMM contractions (`for i, j { sum(for k { a[i, k] * b[k, j] }) }`)
-    ///    into cache-tiled `<gemm_f32_rows>` (upgraded to a 4×8 SIMD micro-kernel on
-    ///    x86-64/arm64, and dispatched across worker threads via `System::ParallelFor`
-    ///    for large matrices), and cache-friendly `ikj` loops for `f64`.
+    /// 1. 2D and 3D batched float (`f32` and `f64`) GEMM contractions
+    ///    (`for i, j { sum(for k { a[i, k] * b[k, j] }) }` and batched
+    ///    `for b, i, j { sum(for k { ... }) }`, including transposed `a_trans`
+    ///    and `b_trans` and broadcast 2D operands) into cache-tiled
+    ///    `<gemm_f32_rows>` / `<gemm_f64_rows>` (lowered directly to AVX2+FMA
+    ///    on x86-64 and NEON+FMLA on arm64, and dispatched across worker
+    ///    threads via `System::ParallelFor` for large workloads).
     /// 2. 1D/2D `f32` elementwise `for` comprehensions into flat stride-4 loops
     ///    (vectorized to 4-wide SIMD by `scalar::unroll`, and partitioned across
     ///    worker threads via `System::ParallelFor` for large tensors).
@@ -420,17 +423,29 @@ impl<'a> Lowering<'a> {
         home: &Home,
         element: &Ty,
         indices: &[(&str, u64)],
-        boxed: bool,
+        _boxed: bool,
         env: &[Ty],
     ) -> bool {
         let Ty::Float(fsize) = *element else {
             return false;
         };
-        if !boxed && fsize != Float::F32 {
+        let fbits = float_bits(fsize);
+        let elem_bytes: u64 = match fbits {
+            form::FloatBits::F32 => 4,
+            form::FloatBits::F64 => 8,
+        };
+        if home.stride != elem_bytes {
             return false;
         }
-        let [(i_name, m), (j_name, n)] = *indices else {
-            return false;
+        let (batch_info, i_name, m, j_name, n) = match *indices {
+            [(i_name, m), (j_name, n)] => (None, i_name, m, j_name, n),
+            [(b_name, batch), (i_name, m), (j_name, n)] => {
+                if batch == 0 || b_name == i_name || b_name == j_name {
+                    return false;
+                }
+                (Some((b_name, batch)), i_name, m, j_name, n)
+            }
+            _ => return false,
         };
         if m == 0 || n == 0 || i_name == j_name || f.round.body.len() != 1 {
             return false;
@@ -451,7 +466,10 @@ impl<'a> Lowering<'a> {
             return false;
         }
         let k_name = inner_f.indices[0].0.as_str();
-        if k_name == i_name || k_name == j_name {
+        if k_name == i_name
+            || k_name == j_name
+            || batch_info.is_some_and(|(b_name, _)| k_name == b_name)
+        {
             return false;
         }
         let Some((_, k)) = self.typed.type_of(arg_expr, env).elements() else {
@@ -470,7 +488,7 @@ impl<'a> Lowering<'a> {
             return false;
         };
 
-        let lookup_mat = |name: &str, want_shape: [u64; 2]| -> Option<form::Value> {
+        let lookup_mat = |name: &str, want_shape: &[u64]| -> Option<form::Value> {
             if out.gpu_handles.contains_key(name) {
                 return None;
             }
@@ -491,46 +509,99 @@ impl<'a> Lowering<'a> {
             }
         };
 
-        let match_a = |expr: &Expr| -> Option<(form::Value, bool)> {
+        // Returns (ptr, transposed, batch_stride_bytes)
+        let match_a = |expr: &Expr| -> Option<(form::Value, bool, u64)> {
             let (name, idxs) = Self::extract_indexed_names(expr)?;
-            match idxs.as_slice() {
-                [x0, x1] if *x0 == i_name && *x1 == k_name => {
-                    Some((lookup_mat(&name, [m, k])?, false))
+            match (batch_info, idxs.as_slice()) {
+                (None, [x0, x1]) if *x0 == i_name && *x1 == k_name => {
+                    Some((lookup_mat(&name, &[m, k])?, false, 0))
                 }
-                [x0, x1] if *x0 == k_name && *x1 == i_name => {
-                    Some((lookup_mat(&name, [k, m])?, true))
+                (None, [x0, x1]) if *x0 == k_name && *x1 == i_name => {
+                    Some((lookup_mat(&name, &[k, m])?, true, 0))
+                }
+                (Some((b_name, batch)), [xb, x0, x1])
+                    if *xb == b_name && *x0 == i_name && *x1 == k_name =>
+                {
+                    Some((
+                        lookup_mat(&name, &[batch, m, k])?,
+                        false,
+                        m * k * elem_bytes,
+                    ))
+                }
+                (Some((b_name, batch)), [xb, x0, x1])
+                    if *xb == b_name && *x0 == k_name && *x1 == i_name =>
+                {
+                    Some((lookup_mat(&name, &[batch, k, m])?, true, k * m * elem_bytes))
+                }
+                (Some(_), [x0, x1]) if *x0 == i_name && *x1 == k_name => {
+                    Some((lookup_mat(&name, &[m, k])?, false, 0))
+                }
+                (Some(_), [x0, x1]) if *x0 == k_name && *x1 == i_name => {
+                    Some((lookup_mat(&name, &[k, m])?, true, 0))
                 }
                 _ => None,
             }
         };
 
-        let match_b = |expr: &Expr| -> Option<form::Value> {
+        // Returns (ptr, transposed, batch_stride_bytes)
+        let match_b = |expr: &Expr| -> Option<(form::Value, bool, u64)> {
             let (name, idxs) = Self::extract_indexed_names(expr)?;
-            match idxs.as_slice() {
-                [x0, x1] if *x0 == k_name && *x1 == j_name => lookup_mat(&name, [k, n]),
+            match (batch_info, idxs.as_slice()) {
+                (None, [x0, x1]) if *x0 == k_name && *x1 == j_name => {
+                    Some((lookup_mat(&name, &[k, n])?, false, 0))
+                }
+                (None, [x0, x1]) if *x0 == j_name && *x1 == k_name => {
+                    Some((lookup_mat(&name, &[n, k])?, true, 0))
+                }
+                (Some((b_name, batch)), [xb, x0, x1])
+                    if *xb == b_name && *x0 == k_name && *x1 == j_name =>
+                {
+                    Some((
+                        lookup_mat(&name, &[batch, k, n])?,
+                        false,
+                        k * n * elem_bytes,
+                    ))
+                }
+                (Some((b_name, batch)), [xb, x0, x1])
+                    if *xb == b_name && *x0 == j_name && *x1 == k_name =>
+                {
+                    Some((lookup_mat(&name, &[batch, n, k])?, true, n * k * elem_bytes))
+                }
+                (Some(_), [x0, x1]) if *x0 == k_name && *x1 == j_name => {
+                    Some((lookup_mat(&name, &[k, n])?, false, 0))
+                }
+                (Some(_), [x0, x1]) if *x0 == j_name && *x1 == k_name => {
+                    Some((lookup_mat(&name, &[n, k])?, true, 0))
+                }
                 _ => None,
             }
         };
 
-        let ((a_ptr, a_trans), b_ptr) = if let (Some(a), Some(b)) = (match_a(left), match_b(right))
-        {
-            (a, b)
-        } else if let (Some(a), Some(b)) = (match_a(right), match_b(left)) {
-            (a, b)
-        } else {
-            return false;
-        };
+        let ((a_ptr, a_trans, a_bstride), (b_ptr, b_trans, b_bstride)) =
+            if let (Some(a), Some(b)) = (match_a(left), match_b(right)) {
+                (a, b)
+            } else if let (Some(a), Some(b)) = (match_a(right), match_b(left)) {
+                (a, b)
+            } else {
+                return false;
+            };
 
-        let fbits = float_bits(fsize);
         let c_ptr = home.frame;
+        let gemm_fn = self.place(Body::Runtime(match fbits {
+            form::FloatBits::F32 => Runtime::GemmF32Rows,
+            form::FloatBits::F64 => Runtime::GemmF64Rows,
+        }));
+        let m_val = out.int(form::Bits::B64, i128::from(m));
+        let n_val = out.int(form::Bits::B64, i128::from(n));
+        let k_val = out.int(form::Bits::B64, i128::from(k));
+        let at_val = out.int(form::Bits::B64, i128::from(u64::from(a_trans)));
+        let bt_val = out.int(form::Bits::B64, i128::from(u64::from(b_trans)));
+        let slice_work = m.saturating_mul(n).saturating_mul(k);
 
-        if fbits == form::FloatBits::F32 && home.stride == 4 {
-            // Pack 56-byte context: [c_ptr, a_ptr, b_ptr, m, n, k, a_trans].
-            let ctx = out.emit(form::Op::Frame { bytes: 56 }, vec![form::Type::Address])[0];
-            let m_val = out.int(form::Bits::B64, i128::from(m));
-            let n_val = out.int(form::Bits::B64, i128::from(n));
-            let k_val = out.int(form::Bits::B64, i128::from(k));
-            let t_val = out.int(form::Bits::B64, i128::from(u64::from(a_trans)));
+        let batch = batch_info.map_or(1, |(_, b)| b);
+        if batch == 1 {
+            // Pack 64-byte context: [c_ptr, a_ptr, b_ptr, m, n, k, a_trans, b_trans].
+            let ctx = out.emit(form::Op::Frame { bytes: 64 }, vec![form::Type::Address])[0];
             let fields = [
                 (0u64, form::Type::Address, c_ptr),
                 (8, form::Type::Address, a_ptr),
@@ -538,7 +609,8 @@ impl<'a> Lowering<'a> {
                 (24, form::Type::Int(form::Bits::B64), m_val),
                 (32, form::Type::Int(form::Bits::B64), n_val),
                 (40, form::Type::Int(form::Bits::B64), k_val),
-                (48, form::Type::Int(form::Bits::B64), t_val),
+                (48, form::Type::Int(form::Bits::B64), at_val),
+                (56, form::Type::Int(form::Bits::B64), bt_val),
             ];
             for (off, ty, val) in fields {
                 let slot = out.moved(ctx, off);
@@ -551,9 +623,7 @@ impl<'a> Lowering<'a> {
                     Vec::new(),
                 );
             }
-            let gemm_fn = self.place(Body::Runtime(Runtime::GemmF32Rows));
-            let work = m.saturating_mul(n).saturating_mul(k);
-            if self.allow_boxed_arrays && !self.in_comptime && m >= 64 && work >= 262_144 {
+            if self.allow_boxed_arrays && !self.in_comptime && m >= 64 && slice_work >= 262_144 {
                 let runner = self.place(Body::Runtime(Runtime::ParallelFor));
                 out.emit(
                     form::Op::System {
@@ -578,236 +648,193 @@ impl<'a> Lowering<'a> {
             return true;
         }
 
-        let fty = form::Type::Float(fbits);
-        let stride = home.stride;
-        let zero_f = match fbits {
-            form::FloatBits::F32 => {
-                out.constant(form::Constant::Float(0.0f32.to_bits() as u64), fty)
+        // Batched 3D GEMM (batch > 1).
+        let c_bstride = m * n * elem_bytes;
+        let total_work = batch.saturating_mul(slice_work);
+        if self.allow_boxed_arrays && !self.in_comptime && total_work >= 262_144 {
+            // Pack 24-byte batch context: [c_ptr, a_ptr, b_ptr].
+            let bctx = out.emit(form::Op::Frame { bytes: 24 }, vec![form::Type::Address])[0];
+            for (off, val) in [(0u64, c_ptr), (8, a_ptr), (16, b_ptr)] {
+                let slot = out.moved(bctx, off);
+                out.emit(
+                    form::Op::Store {
+                        ty: form::Type::Address,
+                        address: slot,
+                        value: val,
+                    },
+                    Vec::new(),
+                );
             }
-            form::FloatBits::F64 => out.constant(form::Constant::Float(0.0f64.to_bits()), fty),
-        };
+            let u64_ty = form::Type::Int(form::Bits::B64);
+            let addr_ty = form::Type::Address;
+            let mut wb = form::Builder::new();
+            let wp = wb.params(&[u64_ty, u64_ty, addr_ty]);
+            let (b_start, b_end, w_bctx) = (wp[0], wp[1], wp[2]);
+            let wc_base = wb.load(addr_ty, w_bctx);
+            let wa_off = wb.int(form::Bits::B64, 8);
+            let wa_slot = wb.binary(form::Binary::Add, w_bctx, wa_off);
+            let wa_base = wb.load(addr_ty, wa_slot);
+            let wb_off = wb.int(form::Bits::B64, 16);
+            let wb_slot = wb.binary(form::Binary::Add, w_bctx, wb_off);
+            let wb_base = wb.load(addr_ty, wb_slot);
 
-        // Outer loop: i in 0..m
+            let sub_ctx = wb.emit(form::Op::Frame { bytes: 64 }, &[addr_ty])[0];
+            let wm = wb.int(form::Bits::B64, m);
+            let wn = wb.int(form::Bits::B64, n);
+            let wk = wb.int(form::Bits::B64, k);
+            let wat = wb.int(form::Bits::B64, u64::from(a_trans));
+            let wbt = wb.int(form::Bits::B64, u64::from(b_trans));
+            for (off, val) in [(24u64, wm), (32, wn), (40, wk), (48, wat), (56, wbt)] {
+                let o = wb.int(form::Bits::B64, off);
+                let s = wb.binary(form::Binary::Add, sub_ctx, o);
+                wb.store(s, val);
+            }
+            let w_cb = wb.int(form::Bits::B64, c_bstride);
+            let w_ab = wb.int(form::Bits::B64, a_bstride);
+            let w_bb = wb.int(form::Bits::B64, b_bstride);
+            let zero64 = wb.int(form::Bits::B64, 0);
+            let one64 = wb.int(form::Bits::B64, 1);
+            let o8 = wb.int(form::Bits::B64, 8);
+            let o16 = wb.int(form::Bits::B64, 16);
+            let s_a = wb.binary(form::Binary::Add, sub_ctx, o8);
+            let s_b = wb.binary(form::Binary::Add, sub_ctx, o16);
+
+            let (head, hp) = wb.block(&[u64_ty]);
+            let (body, _) = wb.block(&[]);
+            let (done, _) = wb.block(&[]);
+            wb.jump(head, vec![b_start]);
+
+            wb.at(head);
+            let bi = hp[0];
+            let cond = wb.compare(form::Compare::LessU, bi, b_end);
+            wb.switch(cond, vec![(done, vec![]), (body, vec![])]);
+
+            wb.at(body);
+            let c_off = wb.binary(form::Binary::Mul, bi, w_cb);
+            let c_cur = wb.binary(form::Binary::Add, wc_base, c_off);
+            let a_off = wb.binary(form::Binary::Mul, bi, w_ab);
+            let a_cur = wb.binary(form::Binary::Add, wa_base, a_off);
+            let b_off = wb.binary(form::Binary::Mul, bi, w_bb);
+            let b_cur = wb.binary(form::Binary::Add, wb_base, b_off);
+            wb.store(sub_ctx, c_cur);
+            wb.store(s_a, a_cur);
+            wb.store(s_b, b_cur);
+            wb.emit(
+                form::Op::Call {
+                    function: gemm_fn,
+                    args: vec![zero64, wm, sub_ctx],
+                },
+                &[],
+            );
+            let bi_next = wb.binary(form::Binary::Add, bi, one64);
+            wb.jump(head, vec![bi_next]);
+
+            wb.at(done);
+            wb.ret(vec![]);
+
+            let mut worker_fn = wb.finish(&[]);
+            worker_fn.name = match fbits {
+                form::FloatBits::F32 => "<gemm_f32_batch_worker>",
+                form::FloatBits::F64 => "<gemm_f64_batch_worker>",
+            }
+            .to_string();
+            let worker = self.place(Body::Prebuilt(worker_fn));
+            let runner = self.place(Body::Runtime(Runtime::ParallelFor));
+            let batch_val = out.int(form::Bits::B64, i128::from(batch));
+            out.emit(
+                form::Op::System {
+                    call: form::System::ParallelFor { worker, runner },
+                    args: vec![batch_val, bctx],
+                },
+                Vec::new(),
+            );
+            return true;
+        }
+
+        // Small batched GEMM: inline loop over 0..batch calling gemm_fn(0, m, ctx).
+        let ctx = out.emit(form::Op::Frame { bytes: 64 }, vec![form::Type::Address])[0];
+        for (off, val) in [
+            (24u64, m_val),
+            (32, n_val),
+            (40, k_val),
+            (48, at_val),
+            (56, bt_val),
+        ] {
+            let slot = out.moved(ctx, off);
+            out.emit(
+                form::Op::Store {
+                    ty: form::Type::Int(form::Bits::B64),
+                    address: slot,
+                    value: val,
+                },
+                Vec::new(),
+            );
+        }
         let zero64 = out.int(form::Bits::B64, 0);
-        let m_lim = out.int(form::Bits::B64, i128::from(m));
-        let i_head = out.new_block();
-        let i_var = out.fresh(form::Type::Int(form::Bits::B64));
-        out.blocks[i_head].params = vec![i_var];
+        let one64 = out.int(form::Bits::B64, 1);
+        let batch_lim = out.int(form::Bits::B64, i128::from(batch));
+        let cb_val = out.int(form::Bits::B64, i128::from(c_bstride));
+        let ab_val = out.int(form::Bits::B64, i128::from(a_bstride));
+        let bb_val = out.int(form::Bits::B64, i128::from(b_bstride));
+
+        let b_head = out.new_block();
+        let b_var = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[b_head].params = vec![b_var];
         out.blocks[out.current].end = form::End::Jump(form::Jump {
-            block: i_head,
+            block: b_head,
             args: vec![zero64],
         });
 
-        out.current = i_head;
-        let i_cond = out.compare(form::Compare::LessU, i_var, m_lim);
-        let i_exit = out.new_block();
-        let i_body = out.new_block();
-        out.blocks[i_head].end = form::End::Switch {
-            on: i_cond,
+        out.current = b_head;
+        let b_cond = out.compare(form::Compare::LessU, b_var, batch_lim);
+        let b_exit = out.new_block();
+        let b_body = out.new_block();
+        out.blocks[b_head].end = form::End::Switch {
+            on: b_cond,
             jumps: vec![
                 form::Jump {
-                    block: i_exit,
+                    block: b_exit,
                     args: Vec::new(),
                 },
                 form::Jump {
-                    block: i_body,
+                    block: b_body,
                     args: Vec::new(),
                 },
             ],
         };
 
-        out.current = i_body;
-        let row_bytes = out.int(form::Bits::B64, i128::from(n * stride));
-        let c_row_off = out.binary(form::Binary::Mul, i_var, row_bytes);
-        let c_row = out.binary(form::Binary::Add, c_ptr, c_row_off);
-
-        // Zero-initialize c[i, 0..n]
-        let z_head = out.new_block();
-        let z_j = out.fresh(form::Type::Int(form::Bits::B64));
-        out.blocks[z_head].params = vec![z_j];
-        let z_start = out.int(form::Bits::B64, 0);
-        out.blocks[out.current].end = form::End::Jump(form::Jump {
-            block: z_head,
-            args: vec![z_start],
-        });
-
-        out.current = z_head;
-        let n_lim = out.int(form::Bits::B64, i128::from(n));
-        let z_cond = out.compare(form::Compare::LessU, z_j, n_lim);
-        let z_exit = out.new_block();
-        let z_body = out.new_block();
-        out.blocks[z_head].end = form::End::Switch {
-            on: z_cond,
-            jumps: vec![
-                form::Jump {
-                    block: z_exit,
-                    args: Vec::new(),
+        out.current = b_body;
+        let c_off = out.binary(form::Binary::Mul, b_var, cb_val);
+        let c_cur = out.binary(form::Binary::Add, c_ptr, c_off);
+        let a_off = out.binary(form::Binary::Mul, b_var, ab_val);
+        let a_cur = out.binary(form::Binary::Add, a_ptr, a_off);
+        let b_off = out.binary(form::Binary::Mul, b_var, bb_val);
+        let b_cur = out.binary(form::Binary::Add, b_ptr, b_off);
+        for (off, val) in [(0u64, c_cur), (8, a_cur), (16, b_cur)] {
+            let slot = out.moved(ctx, off);
+            out.emit(
+                form::Op::Store {
+                    ty: form::Type::Address,
+                    address: slot,
+                    value: val,
                 },
-                form::Jump {
-                    block: z_body,
-                    args: Vec::new(),
-                },
-            ],
-        };
-
-        out.current = z_body;
-        let stride_val = out.int(form::Bits::B64, i128::from(stride));
-        let z_off = out.binary(form::Binary::Mul, z_j, stride_val);
-        let z_addr = out.binary(form::Binary::Add, c_row, z_off);
+                Vec::new(),
+            );
+        }
         out.emit(
-            form::Op::Store {
-                ty: fty,
-                address: z_addr,
-                value: zero_f,
+            form::Op::Call {
+                function: gemm_fn,
+                args: vec![zero64, m_val, ctx],
             },
             Vec::new(),
         );
-        let one64 = out.int(form::Bits::B64, 1);
-        let z_next = out.binary(form::Binary::Add, z_j, one64);
+        let b_next = out.binary(form::Binary::Add, b_var, one64);
         out.blocks[out.current].end = form::End::Jump(form::Jump {
-            block: z_head,
-            args: vec![z_next],
+            block: b_head,
+            args: vec![b_next],
         });
 
-        // Middle loop: k in 0..K
-        out.current = z_exit;
-        let k_head = out.new_block();
-        let k_var = out.fresh(form::Type::Int(form::Bits::B64));
-        out.blocks[k_head].params = vec![k_var];
-        let k_start = out.int(form::Bits::B64, 0);
-        out.blocks[out.current].end = form::End::Jump(form::Jump {
-            block: k_head,
-            args: vec![k_start],
-        });
-
-        out.current = k_head;
-        let k_lim = out.int(form::Bits::B64, i128::from(k));
-        let k_cond = out.compare(form::Compare::LessU, k_var, k_lim);
-        let k_exit = out.new_block();
-        let k_body = out.new_block();
-        out.blocks[k_head].end = form::End::Switch {
-            on: k_cond,
-            jumps: vec![
-                form::Jump {
-                    block: k_exit,
-                    args: Vec::new(),
-                },
-                form::Jump {
-                    block: k_body,
-                    args: Vec::new(),
-                },
-            ],
-        };
-
-        out.current = k_body;
-        let a_idx = if a_trans {
-            let m_c = out.int(form::Bits::B64, i128::from(m));
-            let km = out.binary(form::Binary::Mul, k_var, m_c);
-            out.binary(form::Binary::Add, km, i_var)
-        } else {
-            let k_c = out.int(form::Bits::B64, i128::from(k));
-            let ik = out.binary(form::Binary::Mul, i_var, k_c);
-            out.binary(form::Binary::Add, ik, k_var)
-        };
-        let a_stride = out.int(form::Bits::B64, i128::from(stride));
-        let a_off = out.binary(form::Binary::Mul, a_idx, a_stride);
-        let a_addr = out.binary(form::Binary::Add, a_ptr, a_off);
-        let a_ik = out.emit(
-            form::Op::Load {
-                ty: fty,
-                address: a_addr,
-            },
-            vec![fty],
-        )[0];
-
-        let b_row_bytes = out.int(form::Bits::B64, i128::from(n * stride));
-        let b_row_off = out.binary(form::Binary::Mul, k_var, b_row_bytes);
-        let b_row = out.binary(form::Binary::Add, b_ptr, b_row_off);
-
-        // Inner loop: j in 0..n (contiguous SAXPY: c_row[j] += a_ik * b_row[j])
-        let j_head = out.new_block();
-        let j_var = out.fresh(form::Type::Int(form::Bits::B64));
-        out.blocks[j_head].params = vec![j_var];
-        let j_start = out.int(form::Bits::B64, 0);
-        out.blocks[out.current].end = form::End::Jump(form::Jump {
-            block: j_head,
-            args: vec![j_start],
-        });
-
-        out.current = j_head;
-        let j_lim = out.int(form::Bits::B64, i128::from(n));
-        let j_cond = out.compare(form::Compare::LessU, j_var, j_lim);
-        let j_exit = out.new_block();
-        let j_body = out.new_block();
-        out.blocks[j_head].end = form::End::Switch {
-            on: j_cond,
-            jumps: vec![
-                form::Jump {
-                    block: j_exit,
-                    args: Vec::new(),
-                },
-                form::Jump {
-                    block: j_body,
-                    args: Vec::new(),
-                },
-            ],
-        };
-
-        out.current = j_body;
-        let j_stride = out.int(form::Bits::B64, i128::from(stride));
-        let j_off = out.binary(form::Binary::Mul, j_var, j_stride);
-        let b_addr = out.binary(form::Binary::Add, b_row, j_off);
-        let b_kj = out.emit(
-            form::Op::Load {
-                ty: fty,
-                address: b_addr,
-            },
-            vec![fty],
-        )[0];
-        let c_addr = out.binary(form::Binary::Add, c_row, j_off);
-        let c_ij = out.emit(
-            form::Op::Load {
-                ty: fty,
-                address: c_addr,
-            },
-            vec![fty],
-        )[0];
-        let prod = out.float_binary(form::FloatBinary::Mul, a_ik, b_kj);
-        let sum = out.float_binary(form::FloatBinary::Add, c_ij, prod);
-        out.emit(
-            form::Op::Store {
-                ty: fty,
-                address: c_addr,
-                value: sum,
-            },
-            Vec::new(),
-        );
-        let j_one = out.int(form::Bits::B64, 1);
-        let j_next = out.binary(form::Binary::Add, j_var, j_one);
-        out.blocks[out.current].end = form::End::Jump(form::Jump {
-            block: j_head,
-            args: vec![j_next],
-        });
-
-        // Next k
-        out.current = j_exit;
-        let k_one = out.int(form::Bits::B64, 1);
-        let k_next = out.binary(form::Binary::Add, k_var, k_one);
-        out.blocks[out.current].end = form::End::Jump(form::Jump {
-            block: k_head,
-            args: vec![k_next],
-        });
-
-        // Next i
-        out.current = k_exit;
-        let i_one = out.int(form::Bits::B64, 1);
-        let i_next = out.binary(form::Binary::Add, i_var, i_one);
-        out.blocks[out.current].end = form::End::Jump(form::Jump {
-            block: i_head,
-            args: vec![i_next],
-        });
-
-        out.current = i_exit;
+        out.current = b_exit;
         true
     }
 
