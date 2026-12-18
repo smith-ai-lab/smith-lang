@@ -153,8 +153,7 @@ fn main() <Console, Alloc> {
 }
 
 /// Verifies that large 2D `f64` GEMM and large 3D batched GEMM emit
-/// `System::ParallelFor` and compile cleanly across all targets (including
-/// Wasm and freestanding `aarch64-none`).
+/// `System::ParallelFor` and compile cleanly across all targets.
 fn cpu_gemm_large_f64_and_batched_emit_parallel_for_and_compile_all_targets() {
     let source = r#"use std.console (Console, print)
 
@@ -202,8 +201,8 @@ fn main() <Console, Alloc> {
     }
 }
 
-/// Runs native executables (and `linux_arm64` under `qemu-aarch64` when
-/// installed) across aligned, unaligned/edge (`1×1`, `3×5×7`, `17×19×23`,
+/// Runs native executables (and the Linux ARM64 binary under `qemu-aarch64`
+/// when installed) across aligned, unaligned/edge (`1×1`, `3×5×7`, `17×19×23`,
 /// `65×65×65`, `127×129×65`), transposed (`NN`, `TN`, `NT`, `TT`), batched 3D,
 /// and `f32`/`f64` GEMM contractions, checking exact numerical agreement with
 /// Rust `f64` reference computations and determinism across repeated runs.
@@ -317,8 +316,18 @@ fn main() <Console, Alloc> {
         let actual = parse_f64s(stdout);
         assert_close(&actual, &expected, 1e-4, label);
         // f64 outputs must be accurate to f64 precision.
-        assert_close(&actual[6..8], &expected[6..8], 1e-12, &format!("{label} f64 17x19"));
-        assert_close(&actual[14..17], &expected[14..17], 1e-12, &format!("{label} f64 65x65"));
+        assert_close(
+            &actual[6..8],
+            &expected[6..8],
+            1e-12,
+            &format!("{label} f64 17x19"),
+        );
+        assert_close(
+            &actual[14..17],
+            &expected[14..17],
+            1e-12,
+            &format!("{label} f64 65x65"),
+        );
         // Repeated multi-threaded runs must be bit-for-bit identical.
         assert_eq!(actual[8], actual[11], "{label}: repeat 127x129 (0,0)");
         assert_eq!(actual[9], actual[12], "{label}: repeat 127x129 (63,64)");
@@ -347,10 +356,10 @@ fn main() <Console, Alloc> {
         && let Some(arm64_target) = Target::ALL
             .iter()
             .copied()
-            .find(|t| t.name() == "linux_arm64")
+            .find(|t| t.name().starts_with("linux") && t.name().ends_with("arm64"))
     {
         let bytes = build(source.as_bytes(), arm64_target)
-            .unwrap_or_else(|e| panic!("compile failed for linux_arm64: {e:?}"));
+            .unwrap_or_else(|e| panic!("compile failed for {arm64_target:?}: {e:?}"));
         let dir = crate::scratch::path("cpu_gemm_arm64");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("program");
@@ -369,6 +378,6 @@ fn main() <Console, Alloc> {
             String::from_utf8_lossy(&output.stderr)
         );
         let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-        check_output(&stdout, "qemu-aarch64 linux_arm64");
+        check_output(&stdout, "qemu-aarch64 arm64");
     }
 }
