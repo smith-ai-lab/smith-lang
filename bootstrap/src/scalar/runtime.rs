@@ -76,8 +76,15 @@ pub enum Runtime {
     LnReciprocal,
     /// Takes the eight words of `z` below 0.18, and gives `z + z^3 / 3 + ...`.
     LnSeries,
+    /// Takes a float and the table of `(inv_j, log_hi, log_lo)`, and gives its
+    /// natural logarithm and whether that is the float nearest the exact one.
+    LnFast { double: bool },
     /// Takes a float, and gives its natural logarithm, the float nearest the
-    /// exact one.
+    /// exact one, by the way that is right for every float.
+    LnExact { double: bool },
+    /// Takes a float and the table of `(inv_j, log_hi, log_lo)`, and gives its
+    /// natural logarithm, the float nearest the exact one: the fast function's
+    /// when it is sure, and the exact function's when it is not.
     Ln { double: bool },
     /// Takes the eight words of an `r` between 0 and 0.8, and gives `sin r` and
     /// then `cos r` as sixteen words.
@@ -86,8 +93,15 @@ pub enum Runtime {
     /// below 2^-27, and gives the quarter of the circle it is in, whether the
     /// rest is below 0, and the eight words of its magnitude.
     TrigReduce,
+    /// Takes a float, and gives its sine or cosine and whether that is the
+    /// float nearest the exact one.
+    TrigFast { double: bool, cosine: bool },
+    /// Takes a float, and gives its sine or cosine, the float nearest the exact
+    /// one, by the way that is right for every float.
+    TrigExact { double: bool, cosine: bool },
     /// Takes a float, and gives its sine, or its cosine, the float nearest the
-    /// exact one.
+    /// exact one: the fast function's when it is sure, and the exact function's
+    /// when it is not.
     Trig { double: bool, cosine: bool },
     /// Takes the bits of a float that is finite and not 0, as 64 bits, and the
     /// two tables of Ryu, and gives the shortest digits that read back as the
@@ -247,9 +261,15 @@ impl Runtime {
             Runtime::Exp { .. } => "<exp>",
             Runtime::LnReciprocal => "<ln_reciprocal>",
             Runtime::LnSeries => "<ln_series>",
+            Runtime::LnFast { .. } => "<ln_fast>",
+            Runtime::LnExact { .. } => "<ln_exact>",
             Runtime::Ln { .. } => "<ln>",
             Runtime::TrigSeries => "<trig_series>",
             Runtime::TrigReduce => "<trig_reduce>",
+            Runtime::TrigFast { cosine: false, .. } => "<sin_fast>",
+            Runtime::TrigFast { cosine: true, .. } => "<cos_fast>",
+            Runtime::TrigExact { cosine: false, .. } => "<sin_exact>",
+            Runtime::TrigExact { cosine: true, .. } => "<cos_exact>",
             Runtime::Trig { cosine: false, .. } => "<sin>",
             Runtime::Trig { cosine: true, .. } => "<cos>",
             Runtime::Shortest { .. } => "<shortest>",
@@ -331,19 +351,32 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
         ),
         Runtime::LnReciprocal => super::ln::reciprocal(place(Runtime::ExpMultiply)),
         Runtime::LnSeries => super::ln::series(place(Runtime::ExpMultiply)),
+        Runtime::LnFast { double } => super::ln_fast::fast(double),
+        Runtime::LnExact { double } => super::ln::ln(
+            double,
+            place(Runtime::ExpMultiply),
+            place(Runtime::LnReciprocal),
+            place(Runtime::LnSeries),
+        ),
+        Runtime::Ln { double } => super::ln_fast::ln(
+            double,
+            place(Runtime::LnFast { double }),
+            place(Runtime::LnExact { double }),
+        ),
         Runtime::TrigSeries => super::trig::series(place(Runtime::ExpMultiply)),
         Runtime::TrigReduce => super::trig::reduce(place(Runtime::ExpMultiply)),
-        Runtime::Trig { double, cosine } => super::trig::trig(
+        Runtime::TrigFast { double, cosine } => super::trig_fast::fast(double, cosine),
+        Runtime::TrigExact { double, cosine } => super::trig::trig(
             double,
             cosine,
             place(Runtime::TrigReduce),
             place(Runtime::TrigSeries),
         ),
-        Runtime::Ln { double } => super::ln::ln(
+        Runtime::Trig { double, cosine } => super::trig_fast::trig(
             double,
-            place(Runtime::ExpMultiply),
-            place(Runtime::LnReciprocal),
-            place(Runtime::LnSeries),
+            cosine,
+            place(Runtime::TrigFast { double, cosine }),
+            place(Runtime::TrigExact { double, cosine }),
         ),
         Runtime::Shortest { double } => super::ryu::shortest(double),
         Runtime::FloatText { double } => {

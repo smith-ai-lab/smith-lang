@@ -34,22 +34,12 @@ pub fn init[d: Pos, h: Pos, kvh: Pos](
   )
 }
 
-// Cosine frequency term `cos(pos / base^(2 * pair_idx / dh))` for RoPE.
-fn rope_cos(pos: Nat, pair_idx: Nat, dh: Nat, base: f32) -> f32 {
+// Frequency angle `pos / base^(2 * pair_idx / dh)` for RoPE.
+fn rope_theta(pos: Nat, pair_idx: Nat, dh: Nat, base: f32) -> f32 {
   p: f32 = float(pos)
   kf: f32 = float(pair_idx)
   fdh: f32 = float(dh)
-  theta = p * exp(-(2.0 * kf / fdh) * ln(base))
-  cos(theta)
-}
-
-// Sine frequency term `sin(pos / base^(2 * pair_idx / dh))` for RoPE.
-fn rope_sin(pos: Nat, pair_idx: Nat, dh: Nat, base: f32) -> f32 {
-  p: f32 = float(pos)
-  kf: f32 = float(pair_idx)
-  fdh: f32 = float(dh)
-  theta = p * exp(-(2.0 * kf / fdh) * ln(base))
-  sin(theta)
+  p * exp(-(2.0 * kf / fdh) * ln(base))
 }
 
 // Rotates a single element `c` of a RoPE pair `(x_even, x_odd)` at sequence
@@ -63,8 +53,9 @@ fn rope_rotate_elem(
   x_odd: f32,
 ) -> f32 {
   pair = c / 2
-  cs = rope_cos(pos, pair, dh, base)
-  sn = rope_sin(pos, pair, dh, base)
+  theta = rope_theta(pos, pair, dh, base)
+  cs = cos(theta)
+  sn = sin(theta)
   if c % 2 == 0 {
     x_even * cs - x_odd * sn
   } else {
@@ -75,8 +66,9 @@ fn rope_rotate_elem(
 impl Differentiable[rope_rotate_elem] {
   fn backward(args: Args, d: f32) -> Args {
     pair = args.c / 2
-    cs = rope_cos(args.pos, pair, args.dh, args.base)
-    sn = rope_sin(args.pos, pair, args.dh, args.base)
+    theta = rope_theta(args.pos, pair, args.dh, args.base)
+    cs = cos(theta)
+    sn = sin(theta)
     if args.c % 2 == 0 {
       Args(
         pos: args.pos,

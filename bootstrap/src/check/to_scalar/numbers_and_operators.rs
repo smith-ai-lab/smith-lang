@@ -285,7 +285,18 @@ impl<'a> Lowering<'a> {
                 return (ty, vec![result]);
             }
             let double = fbits == form::FloatBits::F64;
-            let ln_a = self.call_runtime(out, Runtime::Ln { double }, vec![a], vec![fty])[0];
+            let ln_at = match self.ln_table {
+                Some(at) => at,
+                None => {
+                    self.data.push(form::ln_table().into());
+                    let at = self.data.len() - 1;
+                    self.ln_table = Some(at);
+                    at
+                }
+            };
+            let ln_table = out.constant(form::Constant::Data(ln_at), form::Type::Address);
+            let ln_a =
+                self.call_runtime(out, Runtime::Ln { double }, vec![a, ln_table], vec![fty])[0];
             let prod = out.float_binary(form::FloatBinary::Mul, b, ln_a);
             let at = match self.exp_table {
                 Some(at) => at,
@@ -1133,10 +1144,20 @@ impl<'a> Lowering<'a> {
                 unreachable!("checked")
             };
             let double = float_bits(size) == form::FloatBits::F64;
+            let at = match self.ln_table {
+                Some(at) => at,
+                None => {
+                    self.data.push(form::ln_table().into());
+                    let at = self.data.len() - 1;
+                    self.ln_table = Some(at);
+                    at
+                }
+            };
+            let table = out.constant(form::Constant::Data(at), form::Type::Address);
             let values = self.call_runtime(
                 out,
                 Runtime::Ln { double },
-                vec![args[0]],
+                vec![args[0], table],
                 vec![form::Type::Float(float_bits(size))],
             );
             return (ty, values);
