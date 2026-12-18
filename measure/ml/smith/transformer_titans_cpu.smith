@@ -70,6 +70,7 @@ fn main() <Console, Time, Alloc> {
   mut acc: f32 = s0
 
   steps: Nat = 200
+  print("BENCH_START")
   t0 = now()
   loop _ in 0..steps {
     (nb, no, nm, s) = train_step(blk, opt, mem, x, target)
@@ -79,6 +80,7 @@ fn main() <Console, Time, Alloc> {
     acc = acc + s
   }
   t1 = now()
+  print("BENCH_END")
 
   elapsed_ms = match between(t0, t1) {
     .some(d) { milliseconds(d) }

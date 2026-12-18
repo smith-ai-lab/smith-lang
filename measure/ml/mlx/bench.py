@@ -11,8 +11,8 @@ import mlx.core as mx
 GEMM_F32_SPECS = {
     "gemm_f32_64": (64, 200),
     "gemm_f32_256": (256, 20),
-    "gemm_f32_1024": (1024, 3),
-    "gemm_f32_2048": (2048, 1),
+    "gemm_f32_1024": (1024, 10),
+    "gemm_f32_2048": (2048, 5),
 }
 
 
@@ -22,18 +22,18 @@ def bench_gemm_f32(name: str, n: int, steps: int) -> None:
     b = (((idx[:, None] * 23 + idx[None, :] * 13) % 89).astype(mx.float32) - 44.0) * 0.01
     c = a @ b
     mx.eval(c)
-    acc = float(c[0, 0].item())
 
     t0 = time.perf_counter()
     for _ in range(steps):
         c = a @ b
-        mx.eval(c)
-        acc += float(c[0, 0].item())
+        mx.async_eval(c)
+    mx.eval(c)
     t1 = time.perf_counter()
+    checksum = float(c[0, 0].item())
     flops_per_step = 2 * n * n * n
     print(
         f"RESULT benchmark={name} backend=mlx steps={steps} "
-        f"elapsed_ms={(t1 - t0) * 1000.0:.3f} flops_per_step={flops_per_step} checksum={acc:.6f}"
+        f"elapsed_ms={(t1 - t0) * 1000.0:.3f} flops_per_step={flops_per_step} checksum={checksum:.6f}"
     )
 
 

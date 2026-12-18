@@ -44,6 +44,7 @@ fn main() <Console, Time, Alloc> {
 
   steps: Nat = 50
   mut total_settle_iters: Nat = 0
+  print("BENCH_START")
   t0 = now()
   loop s in 0..steps {
     (nm, e, iters) = pc_step(model, make_input(s + 1), make_target(s + 1))
@@ -54,6 +55,7 @@ fn main() <Console, Time, Alloc> {
     }
   }
   t1 = now()
+  print("BENCH_END")
 
   elapsed_ms = match between(t0, t1) {
     .some(d) { milliseconds(d) }

@@ -18,19 +18,21 @@ fn main() <Console, Time, Alloc> {
 
   // Warmup
   warm = gemm_f32(a, b)
-  mut acc: f32 = warm[0, 0]
+  mut last: f32 = warm[0, 0]
 
   steps: Nat = 200
+  print("BENCH_START")
   t0 = now()
   loop _ in 0..steps {
     c = gemm_f32(a, b)
-    acc = acc + c[0, 0]
+    last = c[0, 0]
   }
   t1 = now()
+  print("BENCH_END")
 
   elapsed_ms = match between(t0, t1) {
     .some(d) { milliseconds(d) }
     .none { 0 }
   }
-  print("RESULT benchmark=gemm_f32_64 backend=smith_cpu steps={steps} elapsed_ms={elapsed_ms} flops_per_step=524288 checksum={acc}")
+  print("RESULT benchmark=gemm_f32_64 backend=smith_cpu steps={steps} elapsed_ms={elapsed_ms} flops_per_step=524288 checksum={last}")
 }

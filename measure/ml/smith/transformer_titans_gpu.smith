@@ -49,7 +49,7 @@ fn train_step_gpu(
   (next_blk, next_opt, next_mem, loss + mem_out[0])
 }
 
-fn run_bench() -> (Nat, f32) <Gpu, Time> {
+fn run_bench() -> (Nat, f32) <Gpu, Console, Time> {
   (k1, k_rest) = split(seeded(42))
   (k2, k3) = split(take k_rest)
   mut blk = Block(
@@ -72,6 +72,7 @@ fn run_bench() -> (Nat, f32) <Gpu, Time> {
   mut acc: f32 = s0
 
   steps: Nat = 200
+  print("BENCH_START")
   t0 = now()
   loop _ in 0..steps {
     (nb, no, nm, s) = train_step_gpu(blk, opt, mem, x, target)
@@ -81,6 +82,7 @@ fn run_bench() -> (Nat, f32) <Gpu, Time> {
     acc = acc + s
   }
   t1 = now()
+  print("BENCH_END")
 
   elapsed_ms = match between(t0, t1) {
     .some(d) { milliseconds(d) }

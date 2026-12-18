@@ -162,7 +162,13 @@ run_and_record() {
       elapsed_ms = get_field(res, "elapsed_ms") + 0.0
       flops = get_field(res, "flops_per_step") + 0.0
       wall_ms = get_field(run, "wall_ms") + 0.0
+      mark_ms_str = get_field(run, "mark_ms")
       rss_kb = get_field(run, "rss_kb") + 0
+
+      # Prefer sub-ms BENCH_START/BENCH_END timing from rss_runner when emitted.
+      if (mark_ms_str != "") {
+        elapsed_ms = mark_ms_str + 0.0
+      }
 
       # Fall back to external wall_ms if internal millisecond timer rounded to 0.
       if (elapsed_ms <= 0.0 && wall_ms > 0.0) {
