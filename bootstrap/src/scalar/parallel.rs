@@ -14,7 +14,7 @@ const F64: Type = Type::Float(FloatBits::F64);
 const V4F32: Type = Type::Vector(Lane::Float(FloatBits::F32));
 const V2F64: Type = Type::Vector(Lane::Float(FloatBits::F64));
 
-const MAX_THREADS: u64 = 8;
+const MAX_THREADS: u64 = 64;
 const WORKER_STACK_BYTES: u64 = 65_536;
 const GEMM_NC: u64 = 64;
 const GEMM_KC: u64 = 64;
@@ -90,11 +90,12 @@ pub(super) fn parallel_for() -> Function {
     b.at(empty_ret);
     b.ret(vec![]);
 
-    // Query online CPU count directly.
+    // Query online CPU count directly; any value < 1 (including negative error
+    // codes such as -38 on freestanding targets) falls back to 1 thread.
     b.at(check_cpus);
     let raw_cpus = raw(&mut b, Raw::CpuCount, vec![]);
-    let zero_cpus = b.compare(Compare::Equal, raw_cpus, zero64);
-    let cpus_ge1 = b.choose(zero_cpus, one64, raw_cpus);
+    let lt_one = b.compare(Compare::LessS, raw_cpus, one64);
+    let cpus_ge1 = b.choose(lt_one, one64, raw_cpus);
     let cpus_clamped = min_u64(&mut b, cpus_ge1, max_t);
     let threads = min_u64(&mut b, cpus_clamped, total);
 
@@ -113,23 +114,32 @@ pub(super) fn parallel_for() -> Function {
     b.ret(vec![]);
 
     // Multi-threaded path: partition [0, total) across `threads` workers.
+    // For large work items (chunk >= 32), align chunk size up to a multiple of
+    // 16 so interior worker boundaries stay aligned to SIMD/SME tile widths.
     b.at(multi_blk);
     let t_minus_1 = b.binary(Binary::Sub, threads, one64);
     let num = b.binary(Binary::Add, total, t_minus_1);
-    let chunk = b.binary(Binary::DivU, num, threads);
+    let raw_chunk = b.binary(Binary::DivU, num, threads);
+    let thirty_two64 = b.int(Bits::B64, 32);
+    let fifteen64 = b.int(Bits::B64, 15);
+    let mask16 = b.int(Bits::B64, !15u64);
+    let raw_plus15 = b.binary(Binary::Add, raw_chunk, fifteen64);
+    let aligned_chunk = b.binary(Binary::And, raw_plus15, mask16);
+    let lt32 = b.compare(Compare::LessU, raw_chunk, thirty_two64);
+    let chunk = b.choose(lt32, raw_chunk, aligned_chunk);
 
-    // Per-thread metadata on the main thread's stack frame (max 8 threads):
-    //   slices:  8 * 24 = 192 bytes ([start: u64, end: u64, ctx: Address])
-    //   ctids:   8 * 8  = 64 bytes  (u32 futex word per thread)
-    //   stacks:  8 * 8  = 64 bytes  (stack base pointer per thread)
-    //   spawned: 8 * 8  = 64 bytes  (1 if spawned, 0 otherwise)
-    let slices_buf = b.emit(Op::Frame { bytes: 192 }, &[ADDR])[0];
-    let ctids_buf = b.emit(Op::Frame { bytes: 64 }, &[ADDR])[0];
-    let stacks_buf = b.emit(Op::Frame { bytes: 64 }, &[ADDR])[0];
-    let spawned_buf = b.emit(Op::Frame { bytes: 64 }, &[ADDR])[0];
+    // Per-thread metadata on the main thread's stack frame (max 64 threads,
+    // 3,584 bytes total):
+    //   slices:  64 * 32 = 2048 bytes ([start: u64, end: u64, ctx: Address, worker_addr: Address])
+    //   ctids:   64 * 8  = 512 bytes  (u32 futex word on Linux, pthread_t on macOS)
+    //   stacks:  64 * 8  = 512 bytes  (stack base pointer per thread)
+    //   spawned: 64 * 8  = 512 bytes  (1 if spawned, 0 otherwise)
+    let slices_buf = b.emit(Op::Frame { bytes: 2048 }, &[ADDR])[0];
+    let ctids_buf = b.emit(Op::Frame { bytes: 512 }, &[ADDR])[0];
+    let stacks_buf = b.emit(Op::Frame { bytes: 512 }, &[ADDR])[0];
+    let spawned_buf = b.emit(Op::Frame { bytes: 512 }, &[ADDR])[0];
 
     let stack_sz = b.int(Bits::B64, WORKER_STACK_BYTES);
-    let twenty_four = b.int(Bits::B64, 24);
     let eight64 = b.int(Bits::B64, 8);
     let one32 = b.int(Bits::B32, 1);
 
@@ -165,11 +175,12 @@ pub(super) fn parallel_for() -> Function {
     b.at(sp_work);
     let s_plus_c = b.binary(Binary::Add, s_t, chunk);
     let e_t = min_u64(&mut b, s_plus_c, total);
-    let slice_off = b.binary(Binary::Mul, t_idx, twenty_four);
+    let slice_off = b.binary(Binary::Mul, t_idx, thirty_two64);
     let slice_ptr = b.binary(Binary::Add, slices_buf, slice_off);
     store_off(&mut b, slice_ptr, 0, s_t);
     store_off(&mut b, slice_ptr, 8, e_t);
     store_off(&mut b, slice_ptr, 16, ctx);
+    store_off(&mut b, slice_ptr, 24, worker_addr);
     b.store(ctid_slot, one32);
 
     let stack_base = raw(&mut b, Raw::ThreadAlloc, vec![stack_sz]);

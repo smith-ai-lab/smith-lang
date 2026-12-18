@@ -1772,6 +1772,11 @@ impl Program {
             .any(|f| f.name == "<gemm_f32_rows>" || f.name == "<gemm_f64_rows>")
     }
 
+    /// Whether the program contains the multithreaded `<parallel_for>` runtime.
+    pub fn uses_parallel(&self) -> bool {
+        self.functions.iter().any(|f| f.name == "<parallel_for>")
+    }
+
     /// Whether the program dispatches GPU compute operations (`with device(gpu)`
     /// or `std.gpu` device buffers) or queries `gpu.available()`.
     pub fn uses_gpu(&self) -> bool {

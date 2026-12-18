@@ -47,7 +47,7 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
         process,
         program.uses_gpu_syscalls(),
         program.uses_gpu_native(),
-        program.uses_gemm(),
+        program.uses_gemm() || program.uses_parallel(),
     );
     let mut at = 0;
     let writable = apart.size;
@@ -289,14 +289,91 @@ impl<const FILES: bool, const PROCESS: bool> System for Macos<FILES, PROCESS> {
             return;
         }
         if call == Raw::CpuCount {
+            // Query active CPU core count via sysctlbyname("hw.activecpu", &val, &len, NULL, 0).
+            const X9: u32 = 9;
+            let done = asm.label();
+            asm.reserve_stack(48);
+            let w0 = u64::from_le_bytes(*b"hw.activ");
+            let w1 = u64::from_le_bytes(*b"ecpu\0\0\0\0");
+            asm.mov64(X9, w0);
+            asm.store(Place::Frame(0), X9, 8);
+            asm.mov64(X9, w1);
+            asm.store(Place::Frame(8), X9, 8);
+            asm.mov_w(X9, 1);
+            asm.store(Place::Frame(16), X9, 4); // default val = 1
+            asm.mov_w(X9, 4);
+            asm.store(Place::Frame(24), X9, 8); // len = 4
+            asm.stack_address(X0, 0); // name
+            asm.stack_address(X1, 16); // &val
+            asm.stack_address(X2, 24); // &len
+            asm.mov_w(X3, 0); // newp = NULL
+            asm.mov_w(X4, 0); // newlen = 0
+            asm.call(macho::SYSCTLBYNAME);
+            asm.mov_w(X9, 1);
+            asm.cbnz_w(X0, done);
+            asm.load(X9, 4, false, Place::Frame(16));
+            asm.bind(done);
+            asm.mov(X0, X9);
+            asm.release_stack(48);
+            return;
+        }
+        if call == Raw::ThreadAlloc {
+            // pthread_create manages its own thread stack on macOS; return a
+            // positive sentinel so <parallel_for> proceeds without extra mmap.
             asm.mov_w(X0, 1);
             return;
         }
-        if matches!(
-            call,
-            Raw::ThreadSpawn | Raw::ThreadJoin | Raw::ThreadAlloc | Raw::ThreadFree
-        ) {
-            asm.mov64(X0, -38i64 as u64);
+        if call == Raw::ThreadFree {
+            asm.mov_w(X0, 0);
+            return;
+        }
+        if call == Raw::ThreadSpawn {
+            // X0 = worker_addr, X1 = slice_ptr ([start, end, ctx, worker_addr]),
+            // X2 = stack_top (unused), X3 = ctid_slot (pthread_t*).
+            const X9: u32 = 9;
+            let trampoline = asm.label();
+            let after_trampoline = asm.label();
+            let spawn_ok = asm.label();
+            let spawn_done = asm.label();
+
+            asm.branch(after_trampoline);
+
+            // void *trampoline(void *slice_ptr /* X0 */)
+            asm.bind(trampoline);
+            // stp x29, x30, [sp, #-16]!
+            asm.word(0xa9bf_7bfd);
+            asm.mov(X9, X0);
+            asm.load(X0, 8, false, Place::At(X9)); // start
+            asm.load(X1, 8, false, Place::Displaced { base: X9, disp: 8 }); // end
+            asm.load(X2, 8, false, Place::Displaced { base: X9, disp: 16 }); // ctx
+            asm.load(X9, 8, false, Place::Displaced { base: X9, disp: 24 }); // worker_addr
+            asm.call_reg(X9);
+            asm.mov_w(X0, 0); // return NULL
+            // ldp x29, x30, [sp], #16
+            asm.word(0xa8c1_7bfd);
+            asm.ret();
+
+            asm.bind(after_trampoline);
+            // pthread_create(ctid_slot, NULL, trampoline, slice_ptr)
+            asm.mov(X0, X3);
+            asm.mov(X3, X1);
+            asm.mov_w(X1, 0);
+            asm.address(X2, trampoline);
+            asm.call(macho::PTHREAD_CREATE);
+            asm.cbz_w(X0, spawn_ok);
+            asm.mov_w(X0, 0);
+            asm.branch(spawn_done);
+            asm.bind(spawn_ok);
+            asm.mov_w(X0, 1);
+            asm.bind(spawn_done);
+            return;
+        }
+        if call == Raw::ThreadJoin {
+            // X0 = ctid_slot (pthread_t*) -> pthread_join(*ctid_slot, NULL)
+            asm.load(X0, 8, false, Place::At(X0));
+            asm.mov_w(X1, 0);
+            asm.call(macho::PTHREAD_JOIN);
+            asm.mov_w(X0, 0);
             return;
         }
         if call == Raw::GpuMtlDispatch {
