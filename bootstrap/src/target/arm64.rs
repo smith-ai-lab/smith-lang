@@ -11,6 +11,7 @@ use crate::scalar::{
     Place as Written, Program, Raw, Rounding, Stream, System as Call, Type, Value,
 };
 
+mod gemm;
 mod vector;
 
 pub const X0: u32 = 0;
@@ -1255,6 +1256,12 @@ fn function<S: System>(
     fail: usize,
     unwinding: Option<Unwinding>,
 ) -> (u32, Vec<(usize, usize)>) {
+    if f.name == "<gemm_f32_rows>" {
+        return (gemm::emit_gemm_rows::<S>(asm, false), Vec::new());
+    }
+    if f.name == "<gemm_f64_rows>" {
+        return (gemm::emit_gemm_rows::<S>(asm, true), Vec::new());
+    }
     let unrolled = crate::scalar::unroll_in_program(f, program);
     let orig_f = unrolled.as_ref().unwrap_or(f);
     let allow_caller_save = unwinding.is_none()

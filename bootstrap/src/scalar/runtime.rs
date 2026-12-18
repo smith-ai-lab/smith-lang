@@ -218,6 +218,8 @@ pub enum Runtime {
     ParallelFor,
     /// Cache-tiled `f32` GEMM row-slice kernel `(start, end, ctx) -> ()`.
     GemmF32Rows,
+    /// Cache-tiled `f64` GEMM row-slice kernel `(start, end, ctx) -> ()`.
+    GemmF64Rows,
 }
 
 impl Runtime {
@@ -289,6 +291,7 @@ impl Runtime {
             Runtime::WindowDraw => "<window_draw>",
             Runtime::ParallelFor => "<parallel_for>",
             Runtime::GemmF32Rows => "<gemm_f32_rows>",
+            Runtime::GemmF64Rows => "<gemm_f64_rows>",
         }
     }
 }
@@ -460,6 +463,7 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
         ),
         Runtime::ParallelFor => super::parallel::parallel_for(),
         Runtime::GemmF32Rows => super::parallel::gemm_f32_rows(),
+        Runtime::GemmF64Rows => super::parallel::gemm_f64_rows(),
     }
 }
 

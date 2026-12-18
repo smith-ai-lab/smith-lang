@@ -3,14 +3,16 @@
 //! 4×8 register-blocked SIMD micro-kernel for x86-64 SSE and arm64 NEON).
 
 use super::{
-    Binary, Bits, Builder, Compare, Constant, FloatBinary, FloatBits, Function, Lane, Op, Raw,
-    System, Type, Value,
+    Binary, Bits, Builder, Compare, Constant, FloatBinary, FloatBits, Function, Fused, Lane, Op,
+    Raw, System, Type, Value,
 };
 
 const ADDR: Type = Type::Address;
 const U64: Type = Type::Int(Bits::B64);
 const F32: Type = Type::Float(FloatBits::F32);
+const F64: Type = Type::Float(FloatBits::F64);
 const V4F32: Type = Type::Vector(Lane::Float(FloatBits::F32));
+const V2F64: Type = Type::Vector(Lane::Float(FloatBits::F64));
 
 const MAX_THREADS: u64 = 8;
 const WORKER_STACK_BYTES: u64 = 65_536;
@@ -255,7 +257,7 @@ pub(super) fn parallel_for() -> Function {
 /// kernel:
 /// `<gemm_f32_rows>(start: u64, end: u64, ctx: Address) -> ()`
 ///
-/// `ctx` layout (56 bytes):
+/// `ctx` layout (64 bytes):
 /// - `+0`:  `c_ptr: Address`
 /// - `+8`:  `a_ptr: Address`
 /// - `+16`: `b_ptr: Address`
@@ -263,10 +265,31 @@ pub(super) fn parallel_for() -> Function {
 /// - `+32`: `n: u64`
 /// - `+40`: `k: u64`
 /// - `+48`: `a_trans: u64` (0 = A[i, k], 1 = A[k, i])
+/// - `+56`: `b_trans: u64` (0 = B[k, j], 1 = B[j, k])
 pub(super) fn gemm_f32_rows() -> Function {
+    gemm_rows_scalar(FloatBits::F32)
+}
+
+/// Portable scalar cache-tiled (`NC = 64`, `KC = 64`) `f64` GEMM row-slice
+/// kernel:
+/// `<gemm_f64_rows>(start: u64, end: u64, ctx: Address) -> ()`
+pub(super) fn gemm_f64_rows() -> Function {
+    gemm_rows_scalar(FloatBits::F64)
+}
+
+fn gemm_rows_scalar(fbits: FloatBits) -> Function {
     let mut b = Builder::new();
     let p = b.params(&[U64, U64, ADDR]);
     let (start, end, ctx) = (p[0], p[1], p[2]);
+
+    let fty = match fbits {
+        FloatBits::F32 => F32,
+        FloatBits::F64 => F64,
+    };
+    let elem_bytes: u64 = match fbits {
+        FloatBits::F32 => 4,
+        FloatBits::F64 => 8,
+    };
 
     let c_ptr = load_off(&mut b, ADDR, ctx, 0);
     let a_ptr = load_off(&mut b, ADDR, ctx, 8);
@@ -275,20 +298,29 @@ pub(super) fn gemm_f32_rows() -> Function {
     let n = load_off(&mut b, U64, ctx, 32);
     let k = load_off(&mut b, U64, ctx, 40);
     let a_trans = load_off(&mut b, U64, ctx, 48);
+    let b_trans = load_off(&mut b, U64, ctx, 56);
 
     let zero64 = b.int(Bits::B64, 0);
     let one64 = b.int(Bits::B64, 1);
-    let four64 = b.int(Bits::B64, 4);
+    let elem64 = b.int(Bits::B64, elem_bytes);
     let nc64 = b.int(Bits::B64, GEMM_NC);
     let kc64 = b.int(Bits::B64, GEMM_KC);
-    let zero_f = b.float(FloatBits::F32, 0.0f32.to_bits() as u64);
+    let zero_f = match fbits {
+        FloatBits::F32 => b.float(FloatBits::F32, 0.0f32.to_bits() as u64),
+        FloatBits::F64 => b.float(FloatBits::F64, 0.0f64.to_bits()),
+    };
 
-    let row_bytes = b.binary(Binary::Mul, n, four64);
-    let is_trans = b.compare(Compare::LessU, zero64, a_trans);
-    let k_bytes = b.binary(Binary::Mul, k, four64);
-    let m_bytes = b.binary(Binary::Mul, m, four64);
-    let a_row_stride = b.choose(is_trans, four64, k_bytes);
-    let a_k_stride = b.choose(is_trans, m_bytes, four64);
+    let row_bytes = b.binary(Binary::Mul, n, elem64);
+    let k_bytes = b.binary(Binary::Mul, k, elem64);
+    let m_bytes = b.binary(Binary::Mul, m, elem64);
+
+    let is_a_trans = b.compare(Compare::LessU, zero64, a_trans);
+    let a_row_stride = b.choose(is_a_trans, elem64, k_bytes);
+    let a_k_stride = b.choose(is_a_trans, m_bytes, elem64);
+
+    let is_b_trans = b.compare(Compare::LessU, zero64, b_trans);
+    let b_k_stride = b.choose(is_b_trans, elem64, row_bytes);
+    let b_j_stride = b.choose(is_b_trans, k_bytes, elem64);
 
     // 1. Zero-initialize C[start..end, 0..n].
     let (zi_head, zi_p) = b.block(&[U64]);
@@ -315,7 +347,7 @@ pub(super) fn gemm_f32_rows() -> Function {
     branch(&mut b, zj_cond, zj_body, vec![], zi_next, vec![]);
 
     b.at(zj_body);
-    let zj_off = b.binary(Binary::Mul, zj, four64);
+    let zj_off = b.binary(Binary::Mul, zj, elem64);
     let z_addr = b.binary(Binary::Add, zc_row, zj_off);
     b.store(z_addr, zero_f);
     let zj_n = b.binary(Binary::Add, zj, one64);
@@ -384,9 +416,9 @@ pub(super) fn gemm_f32_rows() -> Function {
     b.at(kk_body);
     let a_k_off = b.binary(Binary::Mul, kk, a_k_stride);
     let a_addr = b.binary(Binary::Add, a_row, a_k_off);
-    let a_ik = b.load(F32, a_addr);
-    let b_row_off = b.binary(Binary::Mul, kk, row_bytes);
-    let b_row = b.binary(Binary::Add, b_ptr, b_row_off);
+    let a_ik = b.load(fty, a_addr);
+    let b_k_off = b.binary(Binary::Mul, kk, b_k_stride);
+    let b_row = b.binary(Binary::Add, b_ptr, b_k_off);
     b.jump(j_head, vec![jc]);
 
     b.at(j_head);
@@ -395,11 +427,12 @@ pub(super) fn gemm_f32_rows() -> Function {
     branch(&mut b, j_cond, j_body, vec![], kk_next_blk, vec![]);
 
     b.at(j_body);
-    let j_off = b.binary(Binary::Mul, jv, four64);
-    let b_addr = b.binary(Binary::Add, b_row, j_off);
-    let c_addr = b.binary(Binary::Add, c_row, j_off);
-    let b_kj = b.load(F32, b_addr);
-    let c_ij = b.load(F32, c_addr);
+    let c_j_off = b.binary(Binary::Mul, jv, elem64);
+    let b_j_off = b.binary(Binary::Mul, jv, b_j_stride);
+    let b_addr = b.binary(Binary::Add, b_row, b_j_off);
+    let c_addr = b.binary(Binary::Add, c_row, c_j_off);
+    let b_kj = b.load(fty, b_addr);
+    let c_ij = b.load(fty, c_addr);
     let prod = b.float_binary(FloatBinary::Mul, a_ik, b_kj);
     let sum = b.float_binary(FloatBinary::Add, c_ij, prod);
     b.store(c_addr, sum);
@@ -426,22 +459,38 @@ pub(super) fn gemm_f32_rows() -> Function {
     b.ret(vec![]);
 
     let mut f = b.finish(&[]);
-    f.name = "<gemm_f32_rows>".to_string();
+    f.name = match fbits {
+        FloatBits::F32 => "<gemm_f32_rows>",
+        FloatBits::F64 => "<gemm_f64_rows>",
+    }
+    .to_string();
     f
 }
 
-/// Cache-tiled (`NC = 64`, `KC = 64`) 4×8 register-blocked SIMD micro-kernel
-/// for `<gemm_f32_rows>` used on x86-64 (SSE) and arm64 (NEON).
-///
-/// Keeps 4 rows × 8 columns (8 × `v4f32` = 32 `f32` accumulators) live in SIMD
-/// registers across the entire `KC` reduction loop with zero `C` loads/stores
-/// in the inner loop, with 4×4, 4×1, 1×4, and 1×1 tails so every matrix shape
-/// (including odd/non-SIMD-multiple sizes like 3, 7, 17, 65) produces exact
-/// results.
+/// Cache-tiled (`NC = 64`, `KC = 64`) 4×(2*lanes) register-blocked SIMD FMA
+/// micro-kernel for `<gemm_f32_rows>` (4×8 `v4f32`) used by `scalar::unroll`.
+/// Native x86-64 and arm64 backends emit dedicated AVX2/NEON FMA microkernels
+/// directly in machine code.
 pub(crate) fn build_gemm_f32_rows_simd() -> Function {
+    build_gemm_rows_simd(FloatBits::F32)
+}
+
+/// Cache-tiled (`NC = 64`, `KC = 64`) 4×4 register-blocked SIMD FMA
+/// micro-kernel for `<gemm_f64_rows>` (`v2f64`) used by `scalar::unroll`.
+pub(crate) fn build_gemm_f64_rows_simd() -> Function {
+    build_gemm_rows_simd(FloatBits::F64)
+}
+
+fn build_gemm_rows_simd(fbits: FloatBits) -> Function {
     let mut b = Builder::new();
     let p = b.params(&[U64, U64, ADDR]);
     let (start, end, ctx) = (p[0], p[1], p[2]);
+
+    let (fty, vty, elem_bytes, lanes) = match fbits {
+        FloatBits::F32 => (F32, V4F32, 4u64, 4u64),
+        FloatBits::F64 => (F64, V2F64, 8u64, 2u64),
+    };
+    let two_lanes = lanes * 2;
 
     let c_ptr = load_off(&mut b, ADDR, ctx, 0);
     let a_ptr = load_off(&mut b, ADDR, ctx, 8);
@@ -450,28 +499,35 @@ pub(crate) fn build_gemm_f32_rows_simd() -> Function {
     let n = load_off(&mut b, U64, ctx, 32);
     let k = load_off(&mut b, U64, ctx, 40);
     let a_trans = load_off(&mut b, U64, ctx, 48);
+    let b_trans = load_off(&mut b, U64, ctx, 56);
 
     let zero64 = b.int(Bits::B64, 0);
     let one64 = b.int(Bits::B64, 1);
     let four64 = b.int(Bits::B64, 4);
-    let eight64 = b.int(Bits::B64, 8);
+    let elem64 = b.int(Bits::B64, elem_bytes);
+    let lanes64 = b.int(Bits::B64, lanes);
+    let two_lanes64 = b.int(Bits::B64, two_lanes);
     let sixteen64 = b.int(Bits::B64, 16);
     let nc64 = b.int(Bits::B64, GEMM_NC);
     let kc64 = b.int(Bits::B64, GEMM_KC);
-    let zero_f = b.float(FloatBits::F32, 0.0f32.to_bits() as u64);
-    let zero_v = b.emit(Op::Constant(Constant::Vector(0, 0)), &[V4F32])[0];
+    let zero_f = match fbits {
+        FloatBits::F32 => b.float(FloatBits::F32, 0.0f32.to_bits() as u64),
+        FloatBits::F64 => b.float(FloatBits::F64, 0.0f64.to_bits()),
+    };
+    let zero_v = b.emit(Op::Constant(Constant::Vector(0, 0)), &[vty])[0];
 
-    let row_bytes = b.binary(Binary::Mul, n, four64);
+    let row_bytes = b.binary(Binary::Mul, n, elem64);
     let row_bytes_2 = b.binary(Binary::Add, row_bytes, row_bytes);
     let row_bytes_3 = b.binary(Binary::Add, row_bytes_2, row_bytes);
 
     let is_trans = b.compare(Compare::LessU, zero64, a_trans);
-    let k_bytes = b.binary(Binary::Mul, k, four64);
-    let m_bytes = b.binary(Binary::Mul, m, four64);
-    let a_row_stride = b.choose(is_trans, four64, k_bytes);
+    let k_bytes = b.binary(Binary::Mul, k, elem64);
+    let m_bytes = b.binary(Binary::Mul, m, elem64);
+    let a_row_stride = b.choose(is_trans, elem64, k_bytes);
     let a_row_stride_2 = b.binary(Binary::Add, a_row_stride, a_row_stride);
     let a_row_stride_3 = b.binary(Binary::Add, a_row_stride_2, a_row_stride);
-    let a_k_stride = b.choose(is_trans, m_bytes, four64);
+    let a_k_stride = b.choose(is_trans, m_bytes, elem64);
+    let is_b_trans = b.compare(Compare::LessU, zero64, b_trans);
 
     // 1. SIMD zero-initialize C[start..end, 0..n].
     let (zi_head, zi_p) = b.block(&[U64]);
@@ -481,13 +537,15 @@ pub(crate) fn build_gemm_f32_rows_simd() -> Function {
     let (zj_rem_head, zj_rem_p) = b.block(&[U64]);
     let (zj_rem_body, _) = b.block(&[]);
     let (zi_next, _) = b.block(&[]);
+    let (dispatch_b, _) = b.block(&[]);
     let (tiles_start, _) = b.block(&[]);
+    let (bt_start, _) = b.block(&[]);
     b.jump(zi_head, vec![start]);
 
     b.at(zi_head);
     let zi = zi_p[0];
     let zi_cond = b.compare(Compare::LessU, zi, end);
-    branch(&mut b, zi_cond, zi_body, vec![], tiles_start, vec![]);
+    branch(&mut b, zi_cond, zi_body, vec![], dispatch_b, vec![]);
 
     b.at(zi_body);
     let zc_off = b.binary(Binary::Mul, zi, row_bytes);
@@ -496,11 +554,11 @@ pub(crate) fn build_gemm_f32_rows_simd() -> Function {
 
     b.at(zj_vec_head);
     let zj = zj_vec_p[0];
-    let zj_plus4 = b.binary(Binary::Add, zj, four64);
-    let zj_can_vec = b.compare(Compare::LessU, n, zj_plus4);
+    let zj_plus_v = b.binary(Binary::Add, zj, lanes64);
+    let zj_no_vec = b.compare(Compare::LessU, n, zj_plus_v);
     branch(
         &mut b,
-        zj_can_vec,
+        zj_no_vec,
         zj_rem_head,
         vec![zj],
         zj_vec_body,
@@ -508,10 +566,10 @@ pub(crate) fn build_gemm_f32_rows_simd() -> Function {
     );
 
     b.at(zj_vec_body);
-    let zj_off = b.binary(Binary::Mul, zj, four64);
+    let zj_off = b.binary(Binary::Mul, zj, elem64);
     let z_addr = b.binary(Binary::Add, zc_row, zj_off);
     b.store(z_addr, zero_v);
-    b.jump(zj_vec_head, vec![zj_plus4]);
+    b.jump(zj_vec_head, vec![zj_plus_v]);
 
     b.at(zj_rem_head);
     let zjr = zj_rem_p[0];
@@ -519,7 +577,7 @@ pub(crate) fn build_gemm_f32_rows_simd() -> Function {
     branch(&mut b, zjr_cond, zj_rem_body, vec![], zi_next, vec![]);
 
     b.at(zj_rem_body);
-    let zjr_off = b.binary(Binary::Mul, zjr, four64);
+    let zjr_off = b.binary(Binary::Mul, zjr, elem64);
     let zjr_addr = b.binary(Binary::Add, zc_row, zjr_off);
     b.store(zjr_addr, zero_f);
     let zjr_n = b.binary(Binary::Add, zjr, one64);
@@ -529,7 +587,11 @@ pub(crate) fn build_gemm_f32_rows_simd() -> Function {
     let zi_n = b.binary(Binary::Add, zi, one64);
     b.jump(zi_head, vec![zi_n]);
 
-    // 2. Cache-tiled loops: jc (NC=64) -> kc (KC=64) -> i4 (4 rows) + i1 (1-row tail)
+    // Dispatch b_trans != 0 to strided B-transposed loop (native backends pack B).
+    b.at(dispatch_b);
+    branch(&mut b, is_b_trans, bt_start, vec![], tiles_start, vec![]);
+
+    // 2a. Cache-tiled SIMD FMA loops for B[k, j] (b_trans == 0)
     b.at(tiles_start);
     let (jc_head, jc_p) = b.block(&[U64]);
     let (jc_body, _) = b.block(&[]);
@@ -540,20 +602,18 @@ pub(crate) fn build_gemm_f32_rows_simd() -> Function {
     let (j8_head, j8_p) = b.block(&[U64]);
     let (j8_body, _) = b.block(&[]);
     let (k48_head, k48_p) = b.block(&[
-        U64, ADDR, ADDR, ADDR, ADDR, ADDR, V4F32, V4F32, V4F32, V4F32, V4F32, V4F32, V4F32, V4F32,
+        U64, ADDR, ADDR, ADDR, ADDR, ADDR, vty, vty, vty, vty, vty, vty, vty, vty,
     ]);
     let (k48_body, _) = b.block(&[]);
     let (k48_done, _) = b.block(&[]);
     let (j4_head, j4_p) = b.block(&[U64]);
     let (j4_body, _) = b.block(&[]);
-    let (k44_head, k44_p) = b.block(&[
-        U64, ADDR, ADDR, ADDR, ADDR, ADDR, V4F32, V4F32, V4F32, V4F32,
-    ]);
+    let (k44_head, k44_p) = b.block(&[U64, ADDR, ADDR, ADDR, ADDR, ADDR, vty, vty, vty, vty]);
     let (k44_body, _) = b.block(&[]);
     let (k44_done, _) = b.block(&[]);
     let (j1_head, j1_p) = b.block(&[U64]);
     let (j1_body, _) = b.block(&[]);
-    let (k41_head, k41_p) = b.block(&[U64, ADDR, ADDR, ADDR, ADDR, ADDR, F32, F32, F32, F32]);
+    let (k41_head, k41_p) = b.block(&[U64, ADDR, ADDR, ADDR, ADDR, ADDR, fty, fty, fty, fty]);
     let (k41_body, _) = b.block(&[]);
     let (k41_done, _) = b.block(&[]);
     let (i4_next, _) = b.block(&[]);
@@ -563,12 +623,12 @@ pub(crate) fn build_gemm_f32_rows_simd() -> Function {
     let (i1_body, _) = b.block(&[]);
     let (j14_head, j14_p) = b.block(&[U64]);
     let (j14_body, _) = b.block(&[]);
-    let (k14_head, k14_p) = b.block(&[U64, ADDR, ADDR, V4F32]);
+    let (k14_head, k14_p) = b.block(&[U64, ADDR, ADDR, vty]);
     let (k14_body, _) = b.block(&[]);
     let (k14_done, _) = b.block(&[]);
     let (j11_head, j11_p) = b.block(&[U64]);
     let (j11_body, _) = b.block(&[]);
-    let (k11_head, k11_p) = b.block(&[U64, ADDR, ADDR, F32]);
+    let (k11_head, k11_p) = b.block(&[U64, ADDR, ADDR, fty]);
     let (k11_body, _) = b.block(&[]);
     let (k11_done, _) = b.block(&[]);
     let (i1_next, _) = b.block(&[]);
@@ -624,15 +684,15 @@ pub(crate) fn build_gemm_f32_rows_simd() -> Function {
     let a3_kc = b.binary(Binary::Add, a0_kc, a_row_stride_3);
     b.jump(j8_head, vec![jc]);
 
-    // --- 4×8 micro-kernel: while j + 8 <= j_end ---
+    // --- 4×(2*lanes) micro-kernel ---
     b.at(j8_head);
     let j8 = j8_p[0];
-    let j8_plus8 = b.binary(Binary::Add, j8, eight64);
-    let no_j8 = b.compare(Compare::LessU, j_end, j8_plus8);
+    let j8_plus = b.binary(Binary::Add, j8, two_lanes64);
+    let no_j8 = b.compare(Compare::LessU, j_end, j8_plus);
     branch(&mut b, no_j8, j4_head, vec![j8], j8_body, vec![]);
 
     b.at(j8_body);
-    let j8_off = b.binary(Binary::Mul, j8, four64);
+    let j8_off = b.binary(Binary::Mul, j8, elem64);
     let c00_a = b.binary(Binary::Add, c0_row, j8_off);
     let c01_a = b.binary(Binary::Add, c00_a, sixteen64);
     let c10_a = b.binary(Binary::Add, c1_row, j8_off);
@@ -642,14 +702,14 @@ pub(crate) fn build_gemm_f32_rows_simd() -> Function {
     let c30_a = b.binary(Binary::Add, c3_row, j8_off);
     let c31_a = b.binary(Binary::Add, c30_a, sixteen64);
 
-    let init_c00 = b.load(V4F32, c00_a);
-    let init_c01 = b.load(V4F32, c01_a);
-    let init_c10 = b.load(V4F32, c10_a);
-    let init_c11 = b.load(V4F32, c11_a);
-    let init_c20 = b.load(V4F32, c20_a);
-    let init_c21 = b.load(V4F32, c21_a);
-    let init_c30 = b.load(V4F32, c30_a);
-    let init_c31 = b.load(V4F32, c31_a);
+    let init_c00 = b.load(vty, c00_a);
+    let init_c01 = b.load(vty, c01_a);
+    let init_c10 = b.load(vty, c10_a);
+    let init_c11 = b.load(vty, c11_a);
+    let init_c20 = b.load(vty, c20_a);
+    let init_c21 = b.load(vty, c21_a);
+    let init_c30 = b.load(vty, c30_a);
+    let init_c31 = b.load(vty, c31_a);
     let b_init_48 = b.binary(Binary::Add, b_kc_base, j8_off);
     b.jump(
         k48_head,
@@ -669,37 +729,29 @@ pub(crate) fn build_gemm_f32_rows_simd() -> Function {
     branch(&mut b, k48_cond, k48_body, vec![], k48_done, vec![]);
 
     b.at(k48_body);
-    let vb0 = b.load(V4F32, pb48);
+    let vb0 = b.load(vty, pb48);
     let pb48_hi = b.binary(Binary::Add, pb48, sixteen64);
-    let vb1 = b.load(V4F32, pb48_hi);
+    let vb1 = b.load(vty, pb48_hi);
 
-    let sa0 = b.load(F32, pa0);
+    let sa0 = b.load(fty, pa0);
     let va0 = b.vector_splat(sa0);
-    let p00 = b.vector_float_binary(FloatBinary::Mul, va0, vb0);
-    let p01 = b.vector_float_binary(FloatBinary::Mul, va0, vb1);
-    let nc00 = b.vector_float_binary(FloatBinary::Add, vc00, p00);
-    let nc01 = b.vector_float_binary(FloatBinary::Add, vc01, p01);
+    let nc00 = b.vector_float_fused(Fused::MulAdd, va0, vb0, vc00);
+    let nc01 = b.vector_float_fused(Fused::MulAdd, va0, vb1, vc01);
 
-    let sa1 = b.load(F32, pa1);
+    let sa1 = b.load(fty, pa1);
     let va1 = b.vector_splat(sa1);
-    let p10 = b.vector_float_binary(FloatBinary::Mul, va1, vb0);
-    let p11 = b.vector_float_binary(FloatBinary::Mul, va1, vb1);
-    let nc10 = b.vector_float_binary(FloatBinary::Add, vc10, p10);
-    let nc11 = b.vector_float_binary(FloatBinary::Add, vc11, p11);
+    let nc10 = b.vector_float_fused(Fused::MulAdd, va1, vb0, vc10);
+    let nc11 = b.vector_float_fused(Fused::MulAdd, va1, vb1, vc11);
 
-    let sa2 = b.load(F32, pa2);
+    let sa2 = b.load(fty, pa2);
     let va2 = b.vector_splat(sa2);
-    let p20 = b.vector_float_binary(FloatBinary::Mul, va2, vb0);
-    let p21 = b.vector_float_binary(FloatBinary::Mul, va2, vb1);
-    let nc20 = b.vector_float_binary(FloatBinary::Add, vc20, p20);
-    let nc21 = b.vector_float_binary(FloatBinary::Add, vc21, p21);
+    let nc20 = b.vector_float_fused(Fused::MulAdd, va2, vb0, vc20);
+    let nc21 = b.vector_float_fused(Fused::MulAdd, va2, vb1, vc21);
 
-    let sa3 = b.load(F32, pa3);
+    let sa3 = b.load(fty, pa3);
     let va3 = b.vector_splat(sa3);
-    let p30 = b.vector_float_binary(FloatBinary::Mul, va3, vb0);
-    let p31 = b.vector_float_binary(FloatBinary::Mul, va3, vb1);
-    let nc30 = b.vector_float_binary(FloatBinary::Add, vc30, p30);
-    let nc31 = b.vector_float_binary(FloatBinary::Add, vc31, p31);
+    let nc30 = b.vector_float_fused(Fused::MulAdd, va3, vb0, vc30);
+    let nc31 = b.vector_float_fused(Fused::MulAdd, va3, vb1, vc31);
 
     let kk48_n = b.binary(Binary::Add, kk48, one64);
     let pa0_n = b.binary(Binary::Add, pa0, a_k_stride);
@@ -724,25 +776,25 @@ pub(crate) fn build_gemm_f32_rows_simd() -> Function {
     b.store(c21_a, vc21);
     b.store(c30_a, vc30);
     b.store(c31_a, vc31);
-    b.jump(j8_head, vec![j8_plus8]);
+    b.jump(j8_head, vec![j8_plus]);
 
-    // --- 4×4 tail: while j + 4 <= j_end ---
+    // --- 4×lanes tail ---
     b.at(j4_head);
     let j4 = j4_p[0];
-    let j4_plus4 = b.binary(Binary::Add, j4, four64);
-    let no_j4 = b.compare(Compare::LessU, j_end, j4_plus4);
+    let j4_plus = b.binary(Binary::Add, j4, lanes64);
+    let no_j4 = b.compare(Compare::LessU, j_end, j4_plus);
     branch(&mut b, no_j4, j1_head, vec![j4], j4_body, vec![]);
 
     b.at(j4_body);
-    let j4_off = b.binary(Binary::Mul, j4, four64);
+    let j4_off = b.binary(Binary::Mul, j4, elem64);
     let c40_a = b.binary(Binary::Add, c0_row, j4_off);
     let c41_a = b.binary(Binary::Add, c1_row, j4_off);
     let c42_a = b.binary(Binary::Add, c2_row, j4_off);
     let c43_a = b.binary(Binary::Add, c3_row, j4_off);
-    let i40 = b.load(V4F32, c40_a);
-    let i41 = b.load(V4F32, c41_a);
-    let i42 = b.load(V4F32, c42_a);
-    let i43 = b.load(V4F32, c43_a);
+    let i40 = b.load(vty, c40_a);
+    let i41 = b.load(vty, c41_a);
+    let i42 = b.load(vty, c42_a);
+    let i43 = b.load(vty, c43_a);
     let b_init_44 = b.binary(Binary::Add, b_kc_base, j4_off);
     b.jump(
         k44_head,
@@ -759,26 +811,22 @@ pub(crate) fn build_gemm_f32_rows_simd() -> Function {
     branch(&mut b, k44_cond, k44_body, vec![], k44_done, vec![]);
 
     b.at(k44_body);
-    let vbb = b.load(V4F32, pb44);
-    let ta0 = b.load(F32, qa0);
+    let vbb = b.load(vty, pb44);
+    let ta0 = b.load(fty, qa0);
     let vta0 = b.vector_splat(ta0);
-    let tp0 = b.vector_float_binary(FloatBinary::Mul, vta0, vbb);
-    let nwc0 = b.vector_float_binary(FloatBinary::Add, wc0, tp0);
+    let nwc0 = b.vector_float_fused(Fused::MulAdd, vta0, vbb, wc0);
 
-    let ta1 = b.load(F32, qa1);
+    let ta1 = b.load(fty, qa1);
     let vta1 = b.vector_splat(ta1);
-    let tp1 = b.vector_float_binary(FloatBinary::Mul, vta1, vbb);
-    let nwc1 = b.vector_float_binary(FloatBinary::Add, wc1, tp1);
+    let nwc1 = b.vector_float_fused(Fused::MulAdd, vta1, vbb, wc1);
 
-    let ta2 = b.load(F32, qa2);
+    let ta2 = b.load(fty, qa2);
     let vta2 = b.vector_splat(ta2);
-    let tp2 = b.vector_float_binary(FloatBinary::Mul, vta2, vbb);
-    let nwc2 = b.vector_float_binary(FloatBinary::Add, wc2, tp2);
+    let nwc2 = b.vector_float_fused(Fused::MulAdd, vta2, vbb, wc2);
 
-    let ta3 = b.load(F32, qa3);
+    let ta3 = b.load(fty, qa3);
     let vta3 = b.vector_splat(ta3);
-    let tp3 = b.vector_float_binary(FloatBinary::Mul, vta3, vbb);
-    let nwc3 = b.vector_float_binary(FloatBinary::Add, wc3, tp3);
+    let nwc3 = b.vector_float_fused(Fused::MulAdd, vta3, vbb, wc3);
 
     let kk44_n = b.binary(Binary::Add, kk44, one64);
     let qa0_n = b.binary(Binary::Add, qa0, a_k_stride);
@@ -798,24 +846,24 @@ pub(crate) fn build_gemm_f32_rows_simd() -> Function {
     b.store(c41_a, wc1);
     b.store(c42_a, wc2);
     b.store(c43_a, wc3);
-    b.jump(j4_head, vec![j4_plus4]);
+    b.jump(j4_head, vec![j4_plus]);
 
-    // --- 4×1 scalar tail: while j < j_end ---
+    // --- 4×1 scalar tail ---
     b.at(j1_head);
     let j1 = j1_p[0];
     let j1_cond = b.compare(Compare::LessU, j1, j_end);
     branch(&mut b, j1_cond, j1_body, vec![], i4_next, vec![]);
 
     b.at(j1_body);
-    let j1_off = b.binary(Binary::Mul, j1, four64);
+    let j1_off = b.binary(Binary::Mul, j1, elem64);
     let s40_a = b.binary(Binary::Add, c0_row, j1_off);
     let s41_a = b.binary(Binary::Add, c1_row, j1_off);
     let s42_a = b.binary(Binary::Add, c2_row, j1_off);
     let s43_a = b.binary(Binary::Add, c3_row, j1_off);
-    let si0 = b.load(F32, s40_a);
-    let si1 = b.load(F32, s41_a);
-    let si2 = b.load(F32, s42_a);
-    let si3 = b.load(F32, s43_a);
+    let si0 = b.load(fty, s40_a);
+    let si1 = b.load(fty, s41_a);
+    let si2 = b.load(fty, s42_a);
+    let si3 = b.load(fty, s43_a);
     let b_init_41 = b.binary(Binary::Add, b_kc_base, j1_off);
     b.jump(
         k41_head,
@@ -832,19 +880,15 @@ pub(crate) fn build_gemm_f32_rows_simd() -> Function {
     branch(&mut b, k41_cond, k41_body, vec![], k41_done, vec![]);
 
     b.at(k41_body);
-    let sb = b.load(F32, pb41);
-    let fa0 = b.load(F32, ra0);
-    let fp0 = b.float_binary(FloatBinary::Mul, fa0, sb);
-    let nsc0 = b.float_binary(FloatBinary::Add, sc0, fp0);
-    let fa1 = b.load(F32, ra1);
-    let fp1 = b.float_binary(FloatBinary::Mul, fa1, sb);
-    let nsc1 = b.float_binary(FloatBinary::Add, sc1, fp1);
-    let fa2 = b.load(F32, ra2);
-    let fp2 = b.float_binary(FloatBinary::Mul, fa2, sb);
-    let nsc2 = b.float_binary(FloatBinary::Add, sc2, fp2);
-    let fa3 = b.load(F32, ra3);
-    let fp3 = b.float_binary(FloatBinary::Mul, fa3, sb);
-    let nsc3 = b.float_binary(FloatBinary::Add, sc3, fp3);
+    let sb = b.load(fty, pb41);
+    let fa0 = b.load(fty, ra0);
+    let nsc0 = b.float_fused(Fused::MulAdd, fa0, sb, sc0);
+    let fa1 = b.load(fty, ra1);
+    let nsc1 = b.float_fused(Fused::MulAdd, fa1, sb, sc1);
+    let fa2 = b.load(fty, ra2);
+    let nsc2 = b.float_fused(Fused::MulAdd, fa2, sb, sc2);
+    let fa3 = b.load(fty, ra3);
+    let nsc3 = b.float_fused(Fused::MulAdd, fa3, sb, sc3);
 
     let kk41_n = b.binary(Binary::Add, kk41, one64);
     let ra0_n = b.binary(Binary::Add, ra0, a_k_stride);
@@ -884,17 +928,17 @@ pub(crate) fn build_gemm_f32_rows_simd() -> Function {
     let a1r_kc = b.binary(Binary::Add, a1r_base, kc_a_off);
     b.jump(j14_head, vec![jc]);
 
-    // 1×4 SIMD tail
+    // 1×lanes SIMD tail
     b.at(j14_head);
     let j14 = j14_p[0];
-    let j14_plus4 = b.binary(Binary::Add, j14, four64);
-    let no_j14 = b.compare(Compare::LessU, j_end, j14_plus4);
+    let j14_plus = b.binary(Binary::Add, j14, lanes64);
+    let no_j14 = b.compare(Compare::LessU, j_end, j14_plus);
     branch(&mut b, no_j14, j11_head, vec![j14], j14_body, vec![]);
 
     b.at(j14_body);
-    let j14_off = b.binary(Binary::Mul, j14, four64);
+    let j14_off = b.binary(Binary::Mul, j14, elem64);
     let c14_a = b.binary(Binary::Add, c1r_row, j14_off);
-    let ic14 = b.load(V4F32, c14_a);
+    let ic14 = b.load(vty, c14_a);
     let b_init_14 = b.binary(Binary::Add, b_kc_base, j14_off);
     b.jump(k14_head, vec![kc, a1r_kc, b_init_14, ic14]);
 
@@ -904,11 +948,10 @@ pub(crate) fn build_gemm_f32_rows_simd() -> Function {
     branch(&mut b, k14_cond, k14_body, vec![], k14_done, vec![]);
 
     b.at(k14_body);
-    let vb14 = b.load(V4F32, pb14);
-    let sa14 = b.load(F32, pa14);
+    let vb14 = b.load(vty, pb14);
+    let sa14 = b.load(fty, pa14);
     let va14 = b.vector_splat(sa14);
-    let vp14 = b.vector_float_binary(FloatBinary::Mul, va14, vb14);
-    let nvc14 = b.vector_float_binary(FloatBinary::Add, vc14, vp14);
+    let nvc14 = b.vector_float_fused(Fused::MulAdd, va14, vb14, vc14);
     let kk14_n = b.binary(Binary::Add, kk14, one64);
     let pa14_n = b.binary(Binary::Add, pa14, a_k_stride);
     let pb14_n = b.binary(Binary::Add, pb14, row_bytes);
@@ -916,7 +959,7 @@ pub(crate) fn build_gemm_f32_rows_simd() -> Function {
 
     b.at(k14_done);
     b.store(c14_a, vc14);
-    b.jump(j14_head, vec![j14_plus4]);
+    b.jump(j14_head, vec![j14_plus]);
 
     // 1×1 scalar tail
     b.at(j11_head);
@@ -925,9 +968,9 @@ pub(crate) fn build_gemm_f32_rows_simd() -> Function {
     branch(&mut b, j11_cond, j11_body, vec![], i1_next, vec![]);
 
     b.at(j11_body);
-    let j11_off = b.binary(Binary::Mul, j11, four64);
+    let j11_off = b.binary(Binary::Mul, j11, elem64);
     let c11_a = b.binary(Binary::Add, c1r_row, j11_off);
-    let ic11 = b.load(F32, c11_a);
+    let ic11 = b.load(fty, c11_a);
     let b_init_11 = b.binary(Binary::Add, b_kc_base, j11_off);
     b.jump(k11_head, vec![kc, a1r_kc, b_init_11, ic11]);
 
@@ -937,10 +980,9 @@ pub(crate) fn build_gemm_f32_rows_simd() -> Function {
     branch(&mut b, k11_cond, k11_body, vec![], k11_done, vec![]);
 
     b.at(k11_body);
-    let sb11 = b.load(F32, pb11);
-    let sa11 = b.load(F32, pa11);
-    let sp11 = b.float_binary(FloatBinary::Mul, sa11, sb11);
-    let nsc11 = b.float_binary(FloatBinary::Add, sc11, sp11);
+    let sb11 = b.load(fty, pb11);
+    let sa11 = b.load(fty, pa11);
+    let nsc11 = b.float_fused(Fused::MulAdd, sa11, sb11, sc11);
     let kk11_n = b.binary(Binary::Add, kk11, one64);
     let pa11_n = b.binary(Binary::Add, pa11, a_k_stride);
     let pb11_n = b.binary(Binary::Add, pb11, row_bytes);
@@ -963,10 +1005,73 @@ pub(crate) fn build_gemm_f32_rows_simd() -> Function {
     let jc_n = b.binary(Binary::Add, jc, nc64);
     b.jump(jc_head, vec![jc_n]);
 
+    // 2b. Scalar FMA path for B[j, k] (b_trans != 0) when run in scalar evaluator
+    b.at(bt_start);
+    let (bti_head, bti_p) = b.block(&[U64]);
+    let (bti_body, _) = b.block(&[]);
+    let (btj_head, btj_p) = b.block(&[U64]);
+    let (btj_body, _) = b.block(&[]);
+    let (btk_head, btk_p) = b.block(&[U64, ADDR, ADDR, fty]);
+    let (btk_body, _) = b.block(&[]);
+    let (btk_done, _) = b.block(&[]);
+    let (bti_next, _) = b.block(&[]);
+    b.jump(bti_head, vec![start]);
+
+    b.at(bti_head);
+    let bti = bti_p[0];
+    let bti_cond = b.compare(Compare::LessU, bti, end);
+    branch(&mut b, bti_cond, bti_body, vec![], done, vec![]);
+
+    b.at(bti_body);
+    let btc_row_off = b.binary(Binary::Mul, bti, row_bytes);
+    let btc_row = b.binary(Binary::Add, c_ptr, btc_row_off);
+    let bta_row_off = b.binary(Binary::Mul, bti, a_row_stride);
+    let bta_row = b.binary(Binary::Add, a_ptr, bta_row_off);
+    b.jump(btj_head, vec![zero64]);
+
+    b.at(btj_head);
+    let btj = btj_p[0];
+    let btj_cond = b.compare(Compare::LessU, btj, n);
+    branch(&mut b, btj_cond, btj_body, vec![], bti_next, vec![]);
+
+    b.at(btj_body);
+    let btj_c_off = b.binary(Binary::Mul, btj, elem64);
+    let btc_addr = b.binary(Binary::Add, btc_row, btj_c_off);
+    let btj_b_off = b.binary(Binary::Mul, btj, k_bytes);
+    let btb_row = b.binary(Binary::Add, b_ptr, btj_b_off);
+    b.jump(btk_head, vec![zero64, bta_row, btb_row, zero_f]);
+
+    b.at(btk_head);
+    let (btk, bpa, bpb, bacc) = (btk_p[0], btk_p[1], btk_p[2], btk_p[3]);
+    let btk_cond = b.compare(Compare::LessU, btk, k);
+    branch(&mut b, btk_cond, btk_body, vec![], btk_done, vec![]);
+
+    b.at(btk_body);
+    let ba_v = b.load(fty, bpa);
+    let bb_v = b.load(fty, bpb);
+    let bacc_n = b.float_fused(Fused::MulAdd, ba_v, bb_v, bacc);
+    let btk_n = b.binary(Binary::Add, btk, one64);
+    let bpa_n = b.binary(Binary::Add, bpa, a_k_stride);
+    let bpb_n = b.binary(Binary::Add, bpb, elem64);
+    b.jump(btk_head, vec![btk_n, bpa_n, bpb_n, bacc_n]);
+
+    b.at(btk_done);
+    b.store(btc_addr, bacc);
+    let btj_n = b.binary(Binary::Add, btj, one64);
+    b.jump(btj_head, vec![btj_n]);
+
+    b.at(bti_next);
+    let bti_n = b.binary(Binary::Add, bti, one64);
+    b.jump(bti_head, vec![bti_n]);
+
     b.at(done);
     b.ret(vec![]);
 
     let mut f = b.finish(&[]);
-    f.name = "<gemm_f32_rows>".to_string();
+    f.name = match fbits {
+        FloatBits::F32 => "<gemm_f32_rows>",
+        FloatBits::F64 => "<gemm_f64_rows>",
+    }
+    .to_string();
     f
 }
