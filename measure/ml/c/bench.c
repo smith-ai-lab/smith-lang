@@ -1,6 +1,9 @@
 /* Baseline C11 implementation of the measure/ml/ benchmarks.
  * Compile one binary per benchmark for apples-to-apples binary size:
- *   cc -O3 -DBENCH_GEMM_F32 bench.c -lm -o bench_gemm_f32
+ *   cc -O3 -DBENCH_GEMM_F32_64 bench.c -lm -o bench_gemm_f32_64
+ *   cc -O3 -DBENCH_GEMM_F32_256 bench.c -lm -o bench_gemm_f32_256
+ *   cc -O3 -DBENCH_GEMM_F32_1024 bench.c -lm -o bench_gemm_f32_1024
+ *   cc -O3 -DBENCH_GEMM_F32_2048 bench.c -lm -o bench_gemm_f32_2048
  *   cc -O3 -DBENCH_GEMM_F16 bench.c -lm -o bench_gemm_f16
  *   cc -O3 -DBENCH_TRANSFORMER_TITANS bench.c -lm -o bench_transformer_titans
  *   cc -O3 -DBENCH_PC_SETTLE bench.c -lm -o bench_pc_settle
@@ -20,17 +23,38 @@ static double now_ms(void) {
 }
 
 /* ========================================================================= */
-/* Benchmark 1a: f32 GEMM [128, 128] @ [128, 128]                            */
+/* Benchmark 1a: f32 GEMM [N, N] @ [N, N] across 64, 256, 1024, 2048         */
 /* ========================================================================= */
-#ifdef BENCH_GEMM_F32
-#define N 128
+#if defined(BENCH_GEMM_F32_64)
+#define BENCH_GEMM_F32
+#define GEMM_N 64
+#define GEMM_STEPS 200
+#define GEMM_NAME "gemm_f32_64"
+#elif defined(BENCH_GEMM_F32_256)
+#define BENCH_GEMM_F32
+#define GEMM_N 256
+#define GEMM_STEPS 20
+#define GEMM_NAME "gemm_f32_256"
+#elif defined(BENCH_GEMM_F32_1024)
+#define BENCH_GEMM_F32
+#define GEMM_N 1024
+#define GEMM_STEPS 3
+#define GEMM_NAME "gemm_f32_1024"
+#elif defined(BENCH_GEMM_F32_2048)
+#define BENCH_GEMM_F32
+#define GEMM_N 2048
+#define GEMM_STEPS 1
+#define GEMM_NAME "gemm_f32_2048"
+#endif
 
-static void gemm_f32(const float a[N][N], const float b[N][N], float c[N][N]) {
-  for (int i = 0; i < N; i++) {
-    for (int j = 0; j < N; j++) c[i][j] = 0.0f;
-    for (int k = 0; k < N; k++) {
+#ifdef BENCH_GEMM_F32
+static void gemm_f32(const float a[GEMM_N][GEMM_N], const float b[GEMM_N][GEMM_N],
+                     float c[GEMM_N][GEMM_N]) {
+  for (int i = 0; i < GEMM_N; i++) {
+    for (int j = 0; j < GEMM_N; j++) c[i][j] = 0.0f;
+    for (int k = 0; k < GEMM_N; k++) {
       float aik = a[i][k];
-      for (int j = 0; j < N; j++) {
+      for (int j = 0; j < GEMM_N; j++) {
         c[i][j] += aik * b[k][j];
       }
     }
@@ -38,9 +62,9 @@ static void gemm_f32(const float a[N][N], const float b[N][N], float c[N][N]) {
 }
 
 int main(void) {
-  static float a[N][N], b[N][N], c[N][N];
-  for (int i = 0; i < N; i++) {
-    for (int j = 0; j < N; j++) {
+  static float a[GEMM_N][GEMM_N], b[GEMM_N][GEMM_N], c[GEMM_N][GEMM_N];
+  for (int i = 0; i < GEMM_N; i++) {
+    for (int j = 0; j < GEMM_N; j++) {
       a[i][j] = ((float)((i * 17 + j * 31) % 97) - 48.0f) * 0.01f;
       b[i][j] = ((float)((i * 23 + j * 13) % 89) - 44.0f) * 0.01f;
     }
@@ -50,17 +74,19 @@ int main(void) {
   volatile float sink = c[0][0];
   float acc = sink;
 
-  const int steps = 200;
+  const int steps = GEMM_STEPS;
+  volatile float zero = 0.0f;
   double t0 = now_ms();
   for (int s = 0; s < steps; s++) {
+    a[0][0] += zero;
     gemm_f32(a, b, c);
-    int idx = s % N;
-    acc += c[idx][idx];
+    acc += c[0][0];
   }
   double t1 = now_ms();
 
-  printf("RESULT benchmark=gemm_f32 backend=c_o3 steps=%d elapsed_ms=%.3f flops_per_step=4194304 checksum=%.6f\n",
-         steps, t1 - t0, (double)acc);
+  long long flops_per_step = 2LL * GEMM_N * GEMM_N * GEMM_N;
+  printf("RESULT benchmark=%s backend=c_o3 steps=%d elapsed_ms=%.3f flops_per_step=%lld checksum=%.6f\n",
+         GEMM_NAME, steps, t1 - t0, flops_per_step, (double)acc);
   return 0;
 }
 #endif

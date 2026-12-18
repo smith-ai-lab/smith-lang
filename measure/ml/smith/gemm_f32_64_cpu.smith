@@ -1,0 +1,36 @@
+// Benchmark 1a (CPU): f32 GEMM [64, 64] @ [64, 64] (524,288 FLOPs/step).
+use std.console (Console, print)
+use std.time (Time, between, milliseconds, now)
+
+fn gemm_f32(a: [64, 64]f32, b: [64, 64]f32) -> [64, 64]f32 {
+  for i, j { sum(for k { a[i, k] * b[k, j] }) }
+}
+
+fn main() <Console, Time, Alloc> {
+  a: [64, 64]f32 = for i, j {
+    v: f32 = float((i * 17 + j * 31) % 97)
+    (v - 48.0) * 0.01
+  }
+  b: [64, 64]f32 = for i, j {
+    v: f32 = float((i * 23 + j * 13) % 89)
+    (v - 44.0) * 0.01
+  }
+
+  // Warmup
+  warm = gemm_f32(a, b)
+  mut acc: f32 = warm[0, 0]
+
+  steps: Nat = 200
+  t0 = now()
+  loop _ in 0..steps {
+    c = gemm_f32(a, b)
+    acc = acc + c[0, 0]
+  }
+  t1 = now()
+
+  elapsed_ms = match between(t0, t1) {
+    .some(d) { milliseconds(d) }
+    .none { 0 }
+  }
+  print("RESULT benchmark=gemm_f32_64 backend=smith_cpu steps={steps} elapsed_ms={elapsed_ms} flops_per_step=524288 checksum={acc}")
+}
