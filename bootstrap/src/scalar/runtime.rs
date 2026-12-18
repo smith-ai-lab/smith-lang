@@ -173,6 +173,8 @@ pub enum Runtime {
     /// Prints a clear Metal shader/pipeline/dispatch error (with optional NSError
     /// description) to stderr and exits with status 1.
     GpuFailMetal,
+    /// Flushes any pending batched Metal compute command buffer.
+    GpuFlushMetal,
     /// Checks whether `SMITH_GPU_DISABLE=1` / `true` is set in the environment.
     GpuIsDisabled,
     /// Initializes native Metal compute context on macOS.
@@ -271,6 +273,7 @@ impl Runtime {
             Runtime::GpuCpuExit => "<gpu_cpu_exit>",
             Runtime::GpuFailNoDevice => "<gpu_fail_no_device>",
             Runtime::GpuFailMetal => "<gpu_fail_metal>",
+            Runtime::GpuFlushMetal => "<gpu_flush_metal>",
             Runtime::GpuIsDisabled => "<gpu_is_disabled>",
             Runtime::GpuInitMetal => "<gpu_init_metal>",
             Runtime::GpuInitVulkan => "<gpu_init_vulkan>",
@@ -386,6 +389,7 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
         Runtime::GpuCpuExit => super::gpu::cpu_exit(),
         Runtime::GpuFailNoDevice => super::gpu::fail_no_device(),
         Runtime::GpuFailMetal => super::gpu::fail_metal(),
+        Runtime::GpuFlushMetal => super::gpu::flush_metal(place(Runtime::GpuFailMetal)),
         Runtime::GpuIsDisabled => super::gpu::is_disabled(),
         Runtime::GpuInitMetal => super::gpu::init_metal(),
         Runtime::GpuInitVulkan => super::gpu::init_vulkan(),
@@ -405,6 +409,7 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
             place(Runtime::GpuInit),
             place(Runtime::GpuFailNoDevice),
             place(Runtime::GpuFailMetal),
+            place(Runtime::GpuFlushMetal),
             place(Runtime::Copy),
         ),
         Runtime::GpuFree => super::gpu::free(place(Runtime::GpuInit)),
@@ -412,6 +417,7 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
             place(Runtime::GpuInit),
             place(Runtime::GpuFailNoDevice),
             place(Runtime::GpuFailMetal),
+            place(Runtime::GpuFlushMetal),
             place(Runtime::GpuUpload),
             place(Runtime::GpuDownload),
             place(Runtime::GpuFree),

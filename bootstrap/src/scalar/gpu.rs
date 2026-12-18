@@ -110,6 +110,13 @@ const OFF_VK_CMD_DISPATCH: u64 = 624;
 const OFF_VK_QUEUE_SUBMIT: u64 = 632;
 const OFF_VK_QUEUE_WAIT_IDLE: u64 = 640;
 
+// Metal command-buffer batching fields in GpuCtx (648..680, before OFF_PIPE_TABLE = 1024).
+const OFF_SEL_RETAIN: u64 = 648;
+const OFF_MTL_BATCH_CMD: u64 = 656;
+const OFF_MTL_BATCH_ENC: u64 = 664;
+const OFF_MTL_BATCH_COUNT: u64 = 672;
+const MTL_BATCH_MAX: u64 = 32;
+
 // Pipeline cache table: 256 entries * 80 bytes = 20480 bytes (1024..21504).
 const OFF_PIPE_TABLE: u64 = 1024;
 const PIPE_CAP: u64 = 256;
@@ -758,6 +765,7 @@ pub(super) fn init_metal() -> Function {
         (OFF_SEL_STATUS, b"status\0"),
         (OFF_SEL_ERROR, b"error\0"),
         (OFF_SEL_LENGTH, b"length\0"),
+        (OFF_SEL_RETAIN, b"retain\0"),
     ];
     for &(off, name) in sels {
         let sel = reg_sel(&mut b, arg_buf, sel_reg, str_buf, name);
@@ -768,6 +776,10 @@ pub(super) fn init_metal() -> Function {
     let ns_cls = call_c(&mut b, arg_buf, objc_get_class, &[str_buf]);
     let addr = at_off(&mut b, ctx, OFF_CLS_NSSTRING);
     b.store(addr, ns_cls);
+
+    store_off(&mut b, ctx, OFF_MTL_BATCH_CMD, zero64);
+    store_off(&mut b, ctx, OFF_MTL_BATCH_ENC, zero64);
+    store_off(&mut b, ctx, OFF_MTL_BATCH_COUNT, zero64);
 
     // `MTLGPUFamilyApple7` (1007) = Apple Silicon M1+ with native hardware
     // `simdgroup_matrix` (`simdgroup_float8x8`) support.
@@ -795,6 +807,65 @@ pub(super) fn init_metal() -> Function {
     b.ret(vec![zero8]);
 
     b.finish(&[U8])
+}
+
+/// Flushes any pending batched Metal compute command buffer in `ctx`:
+/// ends encoding, commits, waits for completion, checks `status`, and releases
+/// the retained encoder and command buffer.
+pub(super) fn flush_metal(fail_metal_fn: usize) -> Function {
+    let mut b = Builder::new();
+    let [ctx] = b.params(&[ADDR])[..] else {
+        unreachable!()
+    };
+    let zero64 = b.int(Bits::B64, 0);
+    let cmd = load_off(&mut b, U64, ctx, OFF_MTL_BATCH_CMD);
+    let is_empty = b.compare(Compare::Equal, cmd, zero64);
+    let (done_blk, _) = b.block(&[]);
+    let (flush_blk, _) = b.block(&[]);
+    branch(&mut b, is_empty, done_blk, vec![], flush_blk, vec![]);
+
+    b.at(flush_blk);
+    let enc = load_off(&mut b, U64, ctx, OFF_MTL_BATCH_ENC);
+    store_off(&mut b, ctx, OFF_MTL_BATCH_CMD, zero64);
+    store_off(&mut b, ctx, OFF_MTL_BATCH_ENC, zero64);
+    store_off(&mut b, ctx, OFF_MTL_BATCH_COUNT, zero64);
+
+    let arg_buf = frame(&mut b, 64);
+    let msg_send = load_off(&mut b, U64, ctx, OFF_OBJC_MSG_SEND);
+    let sel_end = load_off(&mut b, U64, ctx, OFF_SEL_END_ENC);
+    let sel_rel = load_off(&mut b, U64, ctx, OFF_SEL_RELEASE);
+    let sel_com = load_off(&mut b, U64, ctx, OFF_SEL_COMMIT);
+    let sel_wait = load_off(&mut b, U64, ctx, OFF_SEL_WAIT);
+    let sel_status = load_off(&mut b, U64, ctx, OFF_SEL_STATUS);
+    let sel_error = load_off(&mut b, U64, ctx, OFF_SEL_ERROR);
+
+    let _ = call_c(&mut b, arg_buf, msg_send, &[enc, sel_end]);
+    let _ = call_c(&mut b, arg_buf, msg_send, &[enc, sel_rel]);
+    let _ = call_c(&mut b, arg_buf, msg_send, &[cmd, sel_com]);
+    let _ = call_c(&mut b, arg_buf, msg_send, &[cmd, sel_wait]);
+
+    let cmd_status = call_c(&mut b, arg_buf, msg_send, &[cmd, sel_status]);
+    let err_status = b.int(Bits::B64, MTL_CMD_BUF_STATUS_ERROR);
+    let is_cmd_err = b.compare(Compare::Equal, cmd_status, err_status);
+    let (err_blk, _) = b.block(&[]);
+    let (rel_cmd_blk, _) = b.block(&[]);
+    branch(&mut b, is_cmd_err, err_blk, vec![], rel_cmd_blk, vec![]);
+
+    b.at(err_blk);
+    let ar_push = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_PUSH);
+    let _ = call_c(&mut b, arg_buf, ar_push, &[]);
+    let cmd_err_obj = call_c(&mut b, arg_buf, msg_send, &[cmd, sel_error]);
+    let err_exec = b.int(Bits::B64, MTL_ERR_CMD_EXEC);
+    let _ = b.call(fail_metal_fn, vec![ctx, err_exec, cmd_err_obj], &[]);
+    b.jump(rel_cmd_blk, vec![]);
+
+    b.at(rel_cmd_blk);
+    let _ = call_c(&mut b, arg_buf, msg_send, &[cmd, sel_rel]);
+    b.jump(done_blk, vec![]);
+
+    b.at(done_blk);
+    b.ret(vec![]);
+    b.finish(&[])
 }
 
 /// Initializes Vulkan 1.1 compute in `ctx`. Returns `1` on success, `0` on failure.
@@ -1601,6 +1672,7 @@ pub(super) fn download(
     init_fn: usize,
     fail_fn: usize,
     fail_metal_fn: usize,
+    flush_metal_fn: usize,
     copy_fn: usize,
 ) -> Function {
     let mut b = Builder::new();
@@ -1644,6 +1716,7 @@ pub(super) fn download(
 
     // === Metal download ===
     b.at(mtl_blk);
+    let _ = b.call(flush_metal_fn, vec![ctx], &[]);
     let arg_buf = frame(&mut b, 64);
     let msg_send = load_off(&mut b, U64, ctx, OFF_OBJC_MSG_SEND);
     let sel_length = load_off(&mut b, U64, ctx, OFF_SEL_LENGTH);
@@ -1820,10 +1893,12 @@ pub(super) fn free(init_fn: usize) -> Function {
 /// - `out_bytes: u64`
 ///
 /// Returns `(ok: u8, out_handle: u64)`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch(
     init_fn: usize,
     fail_fn: usize,
     fail_metal_fn: usize,
+    flush_metal_fn: usize,
     upload_fn: usize,
     download_fn: usize,
     free_fn: usize,
@@ -2305,30 +2380,32 @@ pub(super) fn dispatch(
     let [cl_ok] = cl_ok_p[..] else { unreachable!() };
     branch(&mut b, is_mtl2, disp_mtl, vec![], disp_vk, vec![]);
 
-    // === 4a. Metal dispatch ===
+    // === 4a. Metal dispatch (batched command buffer + compute encoder) ===
     b.at(disp_mtl);
     let arg_buf_m = frame(&mut b, 64);
-    let queue_m = load_off(&mut b, U64, ctx, OFF_MTL_QUEUE);
     let msg_send_m = load_off(&mut b, U64, ctx, OFF_OBJC_MSG_SEND);
-    let ar_push = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_PUSH);
-    let ar_pop = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_POP);
-    let pool = call_c(&mut b, arg_buf_m, ar_push, &[]);
-
-    let sel_cb = load_off(&mut b, U64, ctx, OFF_SEL_CMD_BUF);
-    let sel_ce = load_off(&mut b, U64, ctx, OFF_SEL_COMP_ENC);
     let sel_spso = load_off(&mut b, U64, ctx, OFF_SEL_SET_PSO);
     let sel_sbuf = load_off(&mut b, U64, ctx, OFF_SEL_SET_BUF);
     let sel_disp = load_off(&mut b, U64, ctx, OFF_SEL_DISPATCH);
-    let sel_end = load_off(&mut b, U64, ctx, OFF_SEL_END_ENC);
-    let sel_com = load_off(&mut b, U64, ctx, OFF_SEL_COMMIT);
-    let sel_wait = load_off(&mut b, U64, ctx, OFF_SEL_WAIT);
-    let sel_status = load_off(&mut b, U64, ctx, OFF_SEL_STATUS);
-    let sel_error = load_off(&mut b, U64, ctx, OFF_SEL_ERROR);
 
     let out_null = b.compare(Compare::Equal, out_handle, zero64);
     let (dm_out_err, _) = b.block(&[]);
-    let (dm_cmd_blk, _) = b.block(&[]);
-    branch(&mut b, out_null, dm_out_err, vec![], dm_cmd_blk, vec![]);
+    let (dm_check_batch, _) = b.block(&[]);
+    let (dm_open_batch, _) = b.block(&[]);
+    let (dm_cmd_err, _) = b.block(&[]);
+    let (dm_enc_blk, dm_enc_p) = b.block(&[U64, U64]);
+    let [dm_pool, dm_cmd] = dm_enc_p[..] else {
+        unreachable!()
+    };
+    let (dm_enc_err, _) = b.block(&[]);
+    let (dm_save_batch, dm_save_p) = b.block(&[U64]);
+    let [dm_new_enc] = dm_save_p[..] else {
+        unreachable!()
+    };
+    let (dm_reuse_batch, _) = b.block(&[]);
+    let (dm_bind_blk, dm_bind_p) = b.block(&[U64]);
+    let [enc] = dm_bind_p[..] else { unreachable!() };
+    branch(&mut b, out_null, dm_out_err, vec![], dm_check_batch, vec![]);
 
     b.at(dm_out_err);
     let err_out = b.int(Bits::B64, MTL_ERR_BUFFER_ALLOC);
@@ -2336,12 +2413,36 @@ pub(super) fn dispatch(
     let zero8_m0 = b.int(Bits::B8, 0);
     b.jump(cleanup_blk, vec![zero8_m0]);
 
-    b.at(dm_cmd_blk);
+    b.at(dm_check_batch);
+    let cur_cmd = load_off(&mut b, U64, ctx, OFF_MTL_BATCH_CMD);
+    let no_batch = b.compare(Compare::Equal, cur_cmd, zero64);
+    branch(
+        &mut b,
+        no_batch,
+        dm_open_batch,
+        vec![],
+        dm_reuse_batch,
+        vec![],
+    );
+
+    b.at(dm_open_batch);
+    let queue_m = load_off(&mut b, U64, ctx, OFF_MTL_QUEUE);
+    let ar_push = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_PUSH);
+    let ar_pop = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_POP);
+    let sel_cb = load_off(&mut b, U64, ctx, OFF_SEL_CMD_BUF);
+    let sel_ce = load_off(&mut b, U64, ctx, OFF_SEL_COMP_ENC);
+    let sel_ret = load_off(&mut b, U64, ctx, OFF_SEL_RETAIN);
+    let pool = call_c(&mut b, arg_buf_m, ar_push, &[]);
     let cmd = call_c(&mut b, arg_buf_m, msg_send_m, &[queue_m, sel_cb]);
     let cmd_null = b.compare(Compare::Equal, cmd, zero64);
-    let (dm_cmd_err, _) = b.block(&[]);
-    let (dm_enc_blk, _) = b.block(&[]);
-    branch(&mut b, cmd_null, dm_cmd_err, vec![], dm_enc_blk, vec![]);
+    branch(
+        &mut b,
+        cmd_null,
+        dm_cmd_err,
+        vec![],
+        dm_enc_blk,
+        vec![pool, cmd],
+    );
 
     b.at(dm_cmd_err);
     let err_cb = b.int(Bits::B64, MTL_ERR_CMD_BUF);
@@ -2350,17 +2451,35 @@ pub(super) fn dispatch(
     b.jump(cleanup_blk, vec![zero8_m1]);
 
     b.at(dm_enc_blk);
-    let enc = call_c(&mut b, arg_buf_m, msg_send_m, &[cmd, sel_ce]);
-    let enc_null = b.compare(Compare::Equal, enc, zero64);
-    let (dm_enc_err, _) = b.block(&[]);
-    let (dm_bind_blk, _) = b.block(&[]);
-    branch(&mut b, enc_null, dm_enc_err, vec![], dm_bind_blk, vec![]);
+    let _ = call_c(&mut b, arg_buf_m, msg_send_m, &[dm_cmd, sel_ret]);
+    let new_enc = call_c(&mut b, arg_buf_m, msg_send_m, &[dm_cmd, sel_ce]);
+    let enc_null = b.compare(Compare::Equal, new_enc, zero64);
+    branch(
+        &mut b,
+        enc_null,
+        dm_enc_err,
+        vec![],
+        dm_save_batch,
+        vec![new_enc],
+    );
 
     b.at(dm_enc_err);
     let err_ce = b.int(Bits::B64, MTL_ERR_ENCODER);
     let _ = b.call(fail_metal_fn, vec![ctx, err_ce, zero64], &[]);
     let zero8_m2 = b.int(Bits::B8, 0);
     b.jump(cleanup_blk, vec![zero8_m2]);
+
+    b.at(dm_save_batch);
+    let _ = call_c(&mut b, arg_buf_m, msg_send_m, &[dm_new_enc, sel_ret]);
+    let _ = call_c(&mut b, arg_buf_m, ar_pop, &[dm_pool]);
+    store_off(&mut b, ctx, OFF_MTL_BATCH_CMD, dm_cmd);
+    store_off(&mut b, ctx, OFF_MTL_BATCH_ENC, dm_new_enc);
+    store_off(&mut b, ctx, OFF_MTL_BATCH_COUNT, zero64);
+    b.jump(dm_bind_blk, vec![dm_new_enc]);
+
+    b.at(dm_reuse_batch);
+    let prev_enc = load_off(&mut b, U64, ctx, OFF_MTL_BATCH_ENC);
+    b.jump(dm_bind_blk, vec![prev_enc]);
 
     b.at(dm_bind_blk);
     let pso_m = load_off(&mut b, U64, pipe_entry, 16);
@@ -2451,26 +2570,22 @@ pub(super) fn dispatch(
         vec![msg_send_m, enc, sel_disp, sizes],
     );
 
-    let _ = call_c(&mut b, arg_buf_m, msg_send_m, &[enc, sel_end]);
-    let _ = call_c(&mut b, arg_buf_m, msg_send_m, &[cmd, sel_com]);
-    let _ = call_c(&mut b, arg_buf_m, msg_send_m, &[cmd, sel_wait]);
+    // Flush automatically once the batch reaches `MTL_BATCH_MAX` so retained
+    // temporary buffers do not accumulate across long resident loops.
+    let prev_cnt = load_off(&mut b, U64, ctx, OFF_MTL_BATCH_COUNT);
+    let next_cnt = b.binary(Binary::Add, prev_cnt, one64);
+    store_off(&mut b, ctx, OFF_MTL_BATCH_COUNT, next_cnt);
+    let batch_cap = b.int(Bits::B64, MTL_BATCH_MAX);
+    let under_cap = b.compare(Compare::LessU, next_cnt, batch_cap);
+    let (dm_flush_cap, _) = b.block(&[]);
+    let (dm_done_ok, _) = b.block(&[]);
+    branch(&mut b, under_cap, dm_done_ok, vec![], dm_flush_cap, vec![]);
 
-    let cmd_status = call_c(&mut b, arg_buf_m, msg_send_m, &[cmd, sel_status]);
-    let err_status = b.int(Bits::B64, MTL_CMD_BUF_STATUS_ERROR);
-    let is_cmd_err = b.compare(Compare::Equal, cmd_status, err_status);
-    let (dm_exec_err, _) = b.block(&[]);
-    let (dm_exec_ok, _) = b.block(&[]);
-    branch(&mut b, is_cmd_err, dm_exec_err, vec![], dm_exec_ok, vec![]);
+    b.at(dm_flush_cap);
+    let _ = b.call(flush_metal_fn, vec![ctx], &[]);
+    b.jump(dm_done_ok, vec![]);
 
-    b.at(dm_exec_err);
-    let cmd_err_obj = call_c(&mut b, arg_buf_m, msg_send_m, &[cmd, sel_error]);
-    let err_exec = b.int(Bits::B64, MTL_ERR_CMD_EXEC);
-    let _ = b.call(fail_metal_fn, vec![ctx, err_exec, cmd_err_obj], &[]);
-    let zero8_m4 = b.int(Bits::B8, 0);
-    b.jump(cleanup_blk, vec![zero8_m4]);
-
-    b.at(dm_exec_ok);
-    let _ = call_c(&mut b, arg_buf_m, ar_pop, &[pool]);
+    b.at(dm_done_ok);
     let one8_m = b.int(Bits::B8, 1);
     b.jump(cleanup_blk, vec![one8_m]);
 

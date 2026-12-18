@@ -77,9 +77,10 @@ impl CompiledMslKernel {
     /// `dispatchThreadgroups:threadsPerThreadgroup:`.
     pub fn dispatch_groups(&self) -> (u32, u32, u32) {
         if let Some(ref gemm) = self.spec.gemm {
+            let (bm, bn) = msl_gemm_tile_dims(gemm);
             return (
-                gemm.n.max(1).div_ceil(GEMM_TILE),
-                gemm.m.max(1).div_ceil(GEMM_TILE),
+                gemm.n.max(1).div_ceil(bn),
+                gemm.m.max(1).div_ceil(bm),
                 gemm.batch.max(1),
             );
         }
@@ -97,8 +98,9 @@ impl CompiledMslKernel {
     /// `dispatchThreadgroups:threadsPerThreadgroup:`.
     pub fn threads_per_threadgroup(&self) -> (u32, u32, u32) {
         if self.spec.gemm.is_some() {
-            // 4 simdgroups x 32 threads = 128 threads covering a 16x16 output tile
-            // with four 8x8 `simdgroup_float8x8` matrix accumulators.
+            // 4 simdgroups x 32 threads = 128 threads covering a 16x16, 32x32,
+            // or 64x64 output tile with 1x1, 2x2, or 4x4 `simdgroup_float8x8`
+            // matrix accumulators per simdgroup.
             return (128, 1, 1);
         }
         match self.spec.reduction {
@@ -215,12 +217,29 @@ fn sanitize_ident(name: &str) -> String {
     out
 }
 
+/// Selects the Metal threadgroup output tile `(BM, BN)` for a tiled GEMM kernel:
+/// - `64x64` (`4x4` `simdgroup_float8x8` accumulators per simdgroup) for `M >= 128 && N >= 128`
+/// - `32x32` (`2x2` `simdgroup_float8x8` accumulators per simdgroup) for `M >= 64 && N >= 64`
+/// - `16x16` (`1x1` `simdgroup_float8x8` accumulator per simdgroup) for smaller matrices
+pub(crate) fn msl_gemm_tile_dims(gemm: &GemmSpec) -> (u32, u32) {
+    if gemm.m >= 128 && gemm.n >= 128 {
+        (64, 64)
+    } else if gemm.m >= 64 && gemm.n >= 64 {
+        (32, 32)
+    } else {
+        (GEMM_TILE, GEMM_TILE)
+    }
+}
+
 /// Emits a 2D/batched tiled Metal `simdgroup_matrix` GEMM compute kernel:
 /// `C[b, row, col] = sum_{k=0..K} A[b, row, k] * B[b, k, col] (+ bias[col])`
-/// using 16x16 `threadgroup float` shared tiles and 4 simdgroups (128 threads)
-/// each computing an 8x8 `simdgroup_float8x8` output sub-tile, with zero-padded
-/// bounds-checked loads/stores for arbitrary non-tile-multiple shapes and `f32`
-/// accumulation for `half` (`f16`) and `float` (`f32`) buffers.
+/// using `16x16`, `32x32`, or `64x64` output tiles across 4 simdgroups (128
+/// threads) with `BK = 16`, padded bank-conflict-free `threadgroup float` tiles,
+/// `1x1` / `2x2` / `4x4` `simdgroup_float8x8` accumulators per simdgroup,
+/// direct `simdgroup_store` for interior `f32` tiles, zero-padded bounds checks
+/// for arbitrary non-tile-multiple shapes, `f32` accumulation for `half` (`f16`)
+/// and `float` (`f32`) buffers, and a `#else` scalar fallback for non-Apple7
+/// Metal GPUs (`SMITH_NO_SIMDGROUP_MATRIX`).
 fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<CompiledMslKernel, String> {
     let entry_point = sanitize_ident(&spec.name);
     let out_elem = spec.output.element;
@@ -240,15 +259,82 @@ fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<Compiled
 
     let a_buf = &buf_names[gemm.a_input];
     let b_buf = &buf_names[gemm.b_input];
-    let tile = GEMM_TILE;
-    let tile_elems = tile * tile;
+    let (bm, bn) = msl_gemm_tile_dims(gemm);
+    let bk: u32 = GEMM_TILE; // 16
+    // Pad larger tiles by 4 floats per row to eliminate shared-memory bank
+    // conflicts during `simdgroup_load`, while keeping `16x16` compact (`256`).
+    let a_stride = if bm == GEMM_TILE { bk } else { bk + 4 };
+    let b_stride = if bn == GEMM_TILE { bn } else { bn + 4 };
+    let tile_a_elems = bm * a_stride;
+    let tile_b_elems = bk * b_stride;
+    let a_load_elems = bm * bk;
+    let b_load_elems = bk * bn;
+    let bn_shift = bn.trailing_zeros();
+    let bn_mask = bn - 1;
+    let sg_m = bm / 2;
+    let sg_n = bn / 2;
+    let sg_m_tiles = sg_m / 8;
+    let sg_n_tiles = sg_n / 8;
+    let elems_per_thread = (bm * bn) / 128;
 
-    let mut src = String::with_capacity(2048);
+    let store_expr = if out_elem == ElementType::F16 {
+        "half(val)".to_string()
+    } else {
+        format!("{out_elem_msl}(val)")
+    };
+    let can_direct_store = out_elem == ElementType::F32 && gemm.bias_input.is_none();
+    let bias_info: Option<(&str, &str)> = match gemm.bias_input {
+        Some(idx) => Some((
+            buf_names[idx].as_str(),
+            elem_msl_type(all_buffers[idx].element)?,
+        )),
+        None => None,
+    };
+
+    let mut src = String::with_capacity(4096);
     src.push_str("#include <metal_stdlib>\n");
     src.push_str("#ifndef SMITH_NO_SIMDGROUP_MATRIX\n");
     src.push_str("#include <metal_simdgroup_matrix>\n");
     src.push_str("#endif\n");
     src.push_str("using namespace metal;\n\n");
+
+    // Staged 8x8 sub-tile store helper (reuses `tile_a + sg_id * 64u`, 0 extra
+    // threadgroup memory) for edge tiles, `f16` output, or fused bias epilogues.
+    src.push_str("#ifndef SMITH_NO_SIMDGROUP_MATRIX\n");
+    let _ = writeln!(src, "static inline void {entry_point}_store_subtile(");
+    src.push_str("    simdgroup_float8x8 frag,\n");
+    src.push_str("    threadgroup float* sg_buf,\n");
+    let _ = writeln!(src, "    device {out_elem_msl}* out_buf,");
+    if let Some((_, bias_msl)) = bias_info {
+        let _ = writeln!(src, "    device const {bias_msl}* bias_buf,");
+    }
+    src.push_str("    uint c_base,\n");
+    src.push_str("    uint r0,\n");
+    src.push_str("    uint c0,\n");
+    src.push_str("    uint lane_id\n");
+    src.push_str(") {\n");
+    src.push_str("    simdgroup_store(frag, sg_buf, 8u);\n");
+    src.push_str("    simdgroup_barrier(mem_flags::mem_threadgroup);\n");
+    src.push_str("    for (uint e = lane_id; e < 64u; e += 32u) {\n");
+    src.push_str("        const uint lr = e >> 3u;\n");
+    src.push_str("        const uint lc = e & 7u;\n");
+    src.push_str("        const uint r = r0 + lr;\n");
+    src.push_str("        const uint c = c0 + lc;\n");
+    let _ = writeln!(src, "        if (r < {}u && c < {}u) {{", gemm.m, gemm.n);
+    src.push_str("            float val = sg_buf[e];\n");
+    if bias_info.is_some() {
+        src.push_str("            val = val + float(bias_buf[c]);\n");
+    }
+    let _ = writeln!(
+        src,
+        "            out_buf[c_base + r * {}u + c] = {store_expr};",
+        gemm.n
+    );
+    src.push_str("        }\n");
+    src.push_str("    }\n");
+    src.push_str("    simdgroup_barrier(mem_flags::mem_threadgroup);\n");
+    src.push_str("}\n");
+    src.push_str("#endif\n\n");
 
     let _ = writeln!(src, "kernel void {entry_point}(");
     for (i, buf) in all_buffers.iter().enumerate() {
@@ -266,14 +352,19 @@ fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<Compiled
     }
     src.push_str("    uint3 tg_id [[threadgroup_position_in_grid]],\n");
     src.push_str("    uint tid [[thread_index_in_threadgroup]],\n");
-    src.push_str("    uint sg_id [[simdgroup_index_in_threadgroup]]\n");
+    src.push_str("    uint sg_id [[simdgroup_index_in_threadgroup]],\n");
+    src.push_str("    uint lane_id [[thread_index_in_simdgroup]]\n");
     src.push_str(") {\n");
 
-    let _ = writeln!(src, "    threadgroup float tile_a[{tile_elems}];");
-    let _ = writeln!(src, "    threadgroup float tile_b[{tile_elems}];");
-    let _ = writeln!(src, "    threadgroup float tile_c[{tile_elems}];");
-    let _ = writeln!(src, "    const uint tile_row = tg_id.y * {tile}u;");
-    let _ = writeln!(src, "    const uint tile_col = tg_id.x * {tile}u;");
+    let _ = writeln!(src, "    threadgroup float tile_a[{tile_a_elems}];");
+    let _ = writeln!(src, "    threadgroup float tile_b[{tile_b_elems}];");
+    let _ = writeln!(src, "    const uint tile_row = tg_id.y * {bm}u;");
+    let _ = writeln!(src, "    const uint tile_col = tg_id.x * {bn}u;");
+    let _ = writeln!(
+        src,
+        "    const bool full_tile = (tile_row + {bm}u <= {}u) && (tile_col + {bn}u <= {}u);",
+        gemm.m, gemm.n
+    );
 
     if gemm.a_batch_stride > 0 {
         let _ = writeln!(
@@ -314,137 +405,218 @@ fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<Compiled
         format!("b_base + k_b * {}u + c", gemm.n)
     };
 
+    let emit_tile_loads = |out: &mut String| {
+        let _ = writeln!(
+            out,
+            "        if (full_tile && k0 + {bk}u <= {}u) {{",
+            gemm.k
+        );
+        let _ = writeln!(
+            out,
+            "            for (uint e = tid; e < {a_load_elems}u; e += 128u) {{"
+        );
+        out.push_str("                const uint lr = e >> 4u;\n");
+        out.push_str("                const uint lc = e & 15u;\n");
+        out.push_str("                const uint r = tile_row + lr;\n");
+        out.push_str("                const uint k_a = k0 + lc;\n");
+        let _ = writeln!(
+            out,
+            "                tile_a[lr * {a_stride}u + lc] = float({a_buf}[{a_idx}]);"
+        );
+        out.push_str("            }\n");
+        let _ = writeln!(
+            out,
+            "            for (uint e = tid; e < {b_load_elems}u; e += 128u) {{"
+        );
+        let _ = writeln!(out, "                const uint lr = e >> {bn_shift}u;");
+        let _ = writeln!(out, "                const uint lc = e & {bn_mask}u;");
+        out.push_str("                const uint k_b = k0 + lr;\n");
+        out.push_str("                const uint c = tile_col + lc;\n");
+        let _ = writeln!(
+            out,
+            "                tile_b[lr * {b_stride}u + lc] = float({b_buf}[{b_idx}]);"
+        );
+        out.push_str("            }\n");
+        out.push_str("        } else {\n");
+        let _ = writeln!(
+            out,
+            "            for (uint e = tid; e < {a_load_elems}u; e += 128u) {{"
+        );
+        out.push_str("                const uint lr = e >> 4u;\n");
+        out.push_str("                const uint lc = e & 15u;\n");
+        out.push_str("                const uint r = tile_row + lr;\n");
+        out.push_str("                const uint k_a = k0 + lc;\n");
+        let _ = writeln!(
+            out,
+            "                tile_a[lr * {a_stride}u + lc] = (r < {}u && k_a < {}u) ? float({a_buf}[{a_idx}]) : 0.0f;",
+            gemm.m, gemm.k
+        );
+        out.push_str("            }\n");
+        let _ = writeln!(
+            out,
+            "            for (uint e = tid; e < {b_load_elems}u; e += 128u) {{"
+        );
+        let _ = writeln!(out, "                const uint lr = e >> {bn_shift}u;");
+        let _ = writeln!(out, "                const uint lc = e & {bn_mask}u;");
+        out.push_str("                const uint k_b = k0 + lr;\n");
+        out.push_str("                const uint c = tile_col + lc;\n");
+        let _ = writeln!(
+            out,
+            "                tile_b[lr * {b_stride}u + lc] = (k_b < {}u && c < {}u) ? float({b_buf}[{b_idx}]) : 0.0f;",
+            gemm.k, gemm.n
+        );
+        out.push_str("            }\n");
+        out.push_str("        }\n");
+    };
+
     src.push_str("#ifndef SMITH_NO_SIMDGROUP_MATRIX\n");
-    src.push_str("    const uint sg_row = (sg_id >> 1u) * 8u;\n");
-    src.push_str("    const uint sg_col = (sg_id & 1u) * 8u;\n");
-    src.push_str("    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n");
+    let _ = writeln!(src, "    const uint sg_row = (sg_id >> 1u) * {sg_m}u;");
+    let _ = writeln!(src, "    const uint sg_col = (sg_id & 1u) * {sg_n}u;");
+    for mi in 0..sg_m_tiles {
+        for ni in 0..sg_n_tiles {
+            let _ = writeln!(
+                src,
+                "    simdgroup_float8x8 acc_{mi}_{ni} = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);"
+            );
+        }
+    }
     let _ = writeln!(
         src,
-        "    for (uint k0 = 0u; k0 < {}u; k0 += {tile}u) {{",
+        "    for (uint k0 = 0u; k0 < {}u; k0 += {bk}u) {{",
         gemm.k
     );
-    let _ = writeln!(
-        src,
-        "        for (uint e = tid; e < {tile_elems}u; e += 128u) {{"
-    );
-    src.push_str("            const uint lr = e >> 4u;\n");
-    src.push_str("            const uint lc = e & 15u;\n");
-    src.push_str("            const uint r = tile_row + lr;\n");
-    src.push_str("            const uint k_a = k0 + lc;\n");
-    let _ = writeln!(
-        src,
-        "            tile_a[e] = (r < {}u && k_a < {}u) ? float({a_buf}[{a_idx}]) : 0.0f;",
-        gemm.m, gemm.k
-    );
-    src.push_str("            const uint k_b = k0 + lr;\n");
-    src.push_str("            const uint c = tile_col + lc;\n");
-    let _ = writeln!(
-        src,
-        "            tile_b[e] = (k_b < {}u && c < {}u) ? float({b_buf}[{b_idx}]) : 0.0f;",
-        gemm.k, gemm.n
-    );
-    src.push_str("        }\n");
+    emit_tile_loads(&mut src);
     src.push_str("        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     src.push_str("        if (sg_id < 4u) {\n");
-    src.push_str("            simdgroup_float8x8 a_frag;\n");
-    src.push_str("            simdgroup_float8x8 b_frag;\n");
-    let _ = writeln!(
-        src,
-        "            simdgroup_load(a_frag, tile_a + sg_row * {tile}u, {tile}u);"
-    );
-    let _ = writeln!(
-        src,
-        "            simdgroup_load(b_frag, tile_b + sg_col, {tile}u);"
-    );
-    src.push_str("            simdgroup_multiply_accumulate(acc, a_frag, b_frag, acc);\n");
-    let _ = writeln!(
-        src,
-        "            simdgroup_load(a_frag, tile_a + sg_row * {tile}u + 8u, {tile}u);"
-    );
-    let _ = writeln!(
-        src,
-        "            simdgroup_load(b_frag, tile_b + 8u * {tile}u + sg_col, {tile}u);"
-    );
-    src.push_str("            simdgroup_multiply_accumulate(acc, a_frag, b_frag, acc);\n");
+    for mi in 0..sg_m_tiles {
+        let _ = writeln!(src, "            simdgroup_float8x8 a_{mi};");
+    }
+    for ni in 0..sg_n_tiles {
+        let _ = writeln!(src, "            simdgroup_float8x8 b_{ni};");
+    }
+    for k_sub in [0u32, 8u32] {
+        for mi in 0..sg_m_tiles {
+            let row_off = mi * 8;
+            let _ = writeln!(
+                src,
+                "            simdgroup_load(a_{mi}, tile_a + (sg_row + {row_off}u) * {a_stride}u + {k_sub}u, {a_stride}u);"
+            );
+        }
+        for ni in 0..sg_n_tiles {
+            let col_off = ni * 8;
+            let _ = writeln!(
+                src,
+                "            simdgroup_load(b_{ni}, tile_b + {k_sub}u * {b_stride}u + sg_col + {col_off}u, {b_stride}u);"
+            );
+        }
+        for mi in 0..sg_m_tiles {
+            for ni in 0..sg_n_tiles {
+                let _ = writeln!(
+                    src,
+                    "            simdgroup_multiply_accumulate(acc_{mi}_{ni}, a_{mi}, b_{ni}, acc_{mi}_{ni});"
+                );
+            }
+        }
+    }
     src.push_str("        }\n");
     src.push_str("        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     src.push_str("    }\n");
+
     src.push_str("    if (sg_id < 4u) {\n");
-    let _ = writeln!(
-        src,
-        "        simdgroup_store(acc, tile_c + sg_row * {tile}u + sg_col, {tile}u);"
-    );
+    if can_direct_store {
+        src.push_str("        if (full_tile) {\n");
+        for mi in 0..sg_m_tiles {
+            let row_off = mi * 8;
+            for ni in 0..sg_n_tiles {
+                let col_off = ni * 8;
+                let _ = writeln!(
+                    src,
+                    "            simdgroup_store(acc_{mi}_{ni}, out_buf + c_base + (tile_row + sg_row + {row_off}u) * {}u + (tile_col + sg_col + {col_off}u), {}u);",
+                    gemm.n, gemm.n
+                );
+            }
+        }
+        src.push_str("        } else {\n");
+        src.push_str("            threadgroup float* sg_buf = tile_a + sg_id * 64u;\n");
+        for mi in 0..sg_m_tiles {
+            let row_off = mi * 8;
+            for ni in 0..sg_n_tiles {
+                let col_off = ni * 8;
+                let _ = writeln!(
+                    src,
+                    "            {entry_point}_store_subtile(acc_{mi}_{ni}, sg_buf, out_buf, c_base, tile_row + sg_row + {row_off}u, tile_col + sg_col + {col_off}u, lane_id);"
+                );
+            }
+        }
+        src.push_str("        }\n");
+    } else {
+        src.push_str("        threadgroup float* sg_buf = tile_a + sg_id * 64u;\n");
+        let bias_arg = match bias_info {
+            Some((bname, _)) => format!("{bname}, "),
+            None => String::new(),
+        };
+        for mi in 0..sg_m_tiles {
+            let row_off = mi * 8;
+            for ni in 0..sg_n_tiles {
+                let col_off = ni * 8;
+                let _ = writeln!(
+                    src,
+                    "        {entry_point}_store_subtile(acc_{mi}_{ni}, sg_buf, out_buf, {bias_arg}c_base, tile_row + sg_row + {row_off}u, tile_col + sg_col + {col_off}u, lane_id);"
+                );
+            }
+        }
+    }
     src.push_str("    }\n");
+
     src.push_str("#else\n");
     src.push_str("    (void)sg_id;\n");
-    src.push_str("    float s_acc0 = 0.0f;\n");
-    src.push_str("    float s_acc1 = 0.0f;\n");
-    src.push_str("    const uint lr0 = tid >> 4u;\n");
-    src.push_str("    const uint lc0 = tid & 15u;\n");
-    src.push_str("    const uint lr1 = (tid + 128u) >> 4u;\n");
-    src.push_str("    const uint lc1 = (tid + 128u) & 15u;\n");
+    src.push_str("    (void)lane_id;\n");
+    let _ = writeln!(src, "    float s_acc[{elems_per_thread}];");
     let _ = writeln!(
         src,
-        "    for (uint k0 = 0u; k0 < {}u; k0 += {tile}u) {{",
+        "    for (uint p = 0u; p < {elems_per_thread}u; ++p) {{"
+    );
+    src.push_str("        s_acc[p] = 0.0f;\n");
+    src.push_str("    }\n");
+    let _ = writeln!(
+        src,
+        "    for (uint k0 = 0u; k0 < {}u; k0 += {bk}u) {{",
         gemm.k
     );
-    let _ = writeln!(
-        src,
-        "        for (uint e = tid; e < {tile_elems}u; e += 128u) {{"
-    );
-    src.push_str("            const uint lr = e >> 4u;\n");
-    src.push_str("            const uint lc = e & 15u;\n");
-    src.push_str("            const uint r = tile_row + lr;\n");
-    src.push_str("            const uint k_a = k0 + lc;\n");
-    let _ = writeln!(
-        src,
-        "            tile_a[e] = (r < {}u && k_a < {}u) ? float({a_buf}[{a_idx}]) : 0.0f;",
-        gemm.m, gemm.k
-    );
-    src.push_str("            const uint k_b = k0 + lr;\n");
-    src.push_str("            const uint c = tile_col + lc;\n");
-    let _ = writeln!(
-        src,
-        "            tile_b[e] = (k_b < {}u && c < {}u) ? float({b_buf}[{b_idx}]) : 0.0f;",
-        gemm.k, gemm.n
-    );
-    src.push_str("        }\n");
+    emit_tile_loads(&mut src);
     src.push_str("        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
-    let _ = writeln!(src, "        for (uint kk = 0u; kk < {tile}u; ++kk) {{");
     let _ = writeln!(
         src,
-        "            s_acc0 += tile_a[lr0 * {tile}u + kk] * tile_b[kk * {tile}u + lc0];"
+        "        for (uint p = 0u; p < {elems_per_thread}u; ++p) {{"
     );
+    src.push_str("            const uint e = tid + p * 128u;\n");
+    let _ = writeln!(src, "            const uint lr = e >> {bn_shift}u;");
+    let _ = writeln!(src, "            const uint lc = e & {bn_mask}u;");
+    src.push_str("            float acc_p = s_acc[p];\n");
+    let _ = writeln!(src, "            for (uint kk = 0u; kk < {bk}u; ++kk) {{");
     let _ = writeln!(
         src,
-        "            s_acc1 += tile_a[lr1 * {tile}u + kk] * tile_b[kk * {tile}u + lc1];"
+        "                acc_p += tile_a[lr * {a_stride}u + kk] * tile_b[kk * {b_stride}u + lc];"
     );
+    src.push_str("            }\n");
+    src.push_str("            s_acc[p] = acc_p;\n");
     src.push_str("        }\n");
     src.push_str("        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     src.push_str("    }\n");
-    src.push_str("    tile_c[tid] = s_acc0;\n");
-    src.push_str("    tile_c[tid + 128u] = s_acc1;\n");
-    src.push_str("#endif\n");
-    src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     let _ = writeln!(
         src,
-        "    for (uint e = tid; e < {tile_elems}u; e += 128u) {{"
+        "    for (uint p = 0u; p < {elems_per_thread}u; ++p) {{"
     );
-    src.push_str("        const uint lr = e >> 4u;\n");
-    src.push_str("        const uint lc = e & 15u;\n");
+    src.push_str("        const uint e = tid + p * 128u;\n");
+    let _ = writeln!(src, "        const uint lr = e >> {bn_shift}u;");
+    let _ = writeln!(src, "        const uint lc = e & {bn_mask}u;");
     src.push_str("        const uint r = tile_row + lr;\n");
     src.push_str("        const uint c = tile_col + lc;\n");
     let _ = writeln!(src, "        if (r < {}u && c < {}u) {{", gemm.m, gemm.n);
-    src.push_str("            float val = tile_c[e];\n");
-    if let Some(bias_idx) = gemm.bias_input {
-        let bias_buf = &buf_names[bias_idx];
+    src.push_str("            float val = s_acc[p];\n");
+    if let Some((bias_buf, _)) = bias_info {
         let _ = writeln!(src, "            val = val + float({bias_buf}[c]);");
     }
-    let store_expr = if out_elem == ElementType::F16 {
-        "half(val)".to_string()
-    } else {
-        format!("{out_elem_msl}(val)")
-    };
     let _ = writeln!(
         src,
         "            out_buf[c_base + r * {}u + c] = {store_expr};",
@@ -452,6 +624,7 @@ fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<Compiled
     );
     src.push_str("        }\n");
     src.push_str("    }\n");
+    src.push_str("#endif\n");
     src.push_str("}\n");
 
     Ok(CompiledMslKernel {

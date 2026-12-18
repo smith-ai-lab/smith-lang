@@ -263,13 +263,23 @@ mod backend_impl {
                         RefKind::Temp(idx) => in_refs.push(&temps[*idx]),
                     }
                 }
-                self.ctx.dispatch(
-                    &cached.pipeline,
-                    &in_refs,
-                    out_buf.as_mut().expect("allocated"),
-                    cached.dispatch,
-                    cached.local,
-                )?;
+                if keep_resident {
+                    self.ctx.dispatch_batched(
+                        &cached.pipeline,
+                        &in_refs,
+                        out_buf.as_mut().expect("allocated"),
+                        cached.dispatch,
+                        cached.local,
+                    )?;
+                } else {
+                    self.ctx.dispatch(
+                        &cached.pipeline,
+                        &in_refs,
+                        out_buf.as_mut().expect("allocated"),
+                        cached.dispatch,
+                        cached.local,
+                    )?;
+                }
 
                 if keep_resident {
                     let id = self.next_id;
