@@ -3239,12 +3239,18 @@ impl<'a> Lowering<'a> {
         ty: &Ty,
         host_vals: &[form::Value],
         free_after: bool,
+        is_f16: bool,
     ) -> Vec<form::Value> {
         if let Some((elem_ty, total)) = ty.elements()
             && total > 0
             && let Some(et) = element_type_of(elem_ty)
         {
-            let stride = u64::from(et.byte_stride());
+            let f16_packed = is_f16 && matches!(elem_ty, Ty::Float(Float::F32));
+            let stride = if f16_packed {
+                2
+            } else {
+                u64::from(et.byte_stride())
+            };
             let byte_len = total * stride;
             if self.is_boxed_array(ty) && host_vals.len() == 1 {
                 let bytes = out.int(form::Bits::B64, i128::from(byte_len.max(8)));
@@ -3272,24 +3278,30 @@ impl<'a> Lowering<'a> {
                 out.switch_to(ok, vec![cpu_blk, gpu_blk]);
 
                 out.current = gpu_blk;
-                let elem_scalars = self.scalars(elem_ty);
-                let (_, native_stride) = form::element(&elem_scalars);
-                let gpu_out_ptr = if native_stride == stride {
-                    dst_ptr
+                let gpu_out_ptr = if f16_packed {
+                    self.unpack_f16_ptr_to_f32_array(out, dst_ptr, ty, total)
+                        .and_then(|v| v.into_iter().next())
+                        .unwrap_or(host_vals[0])
                 } else {
-                    let (narrow_ptr, _, _) = self.alloc_boxed_array(out, elem_ty, total);
-                    Self::copy_gpu_narrow_loop(
-                        out,
-                        dst_ptr,
-                        narrow_ptr,
-                        total,
-                        stride,
-                        et.scalar_type(),
-                        elem_scalars[0],
-                        native_stride,
-                        0,
-                    );
-                    narrow_ptr
+                    let elem_scalars = self.scalars(elem_ty);
+                    let (_, native_stride) = form::element(&elem_scalars);
+                    if native_stride == stride {
+                        dst_ptr
+                    } else {
+                        let (narrow_ptr, _, _) = self.alloc_boxed_array(out, elem_ty, total);
+                        Self::copy_gpu_narrow_loop(
+                            out,
+                            dst_ptr,
+                            narrow_ptr,
+                            total,
+                            stride,
+                            et.scalar_type(),
+                            elem_scalars[0],
+                            native_stride,
+                            0,
+                        );
+                        narrow_ptr
+                    }
                 };
                 out.blocks[out.current].end = form::End::Jump(form::Jump {
                     block: done_blk,
@@ -3332,25 +3344,31 @@ impl<'a> Lowering<'a> {
                 out.switch_to(ok, vec![cpu_blk, gpu_blk]);
 
                 out.current = gpu_blk;
-                let want_ty = et.scalar_type();
-                let mut gpu_vals = Vec::with_capacity(host_vals.len());
-                for (i, &hv) in host_vals.iter().enumerate() {
-                    let addr = out.moved(dst_frame, (i as u64) * stride);
-                    let mut loaded = out.emit(
-                        form::Op::Load {
-                            ty: want_ty,
-                            address: addr,
-                        },
-                        vec![want_ty],
-                    )[0];
-                    if let form::Type::Int(want_b) = out.types[hv.0]
-                        && want_b.count() < 32
-                    {
-                        loaded =
-                            out.emit(form::Op::Narrow(loaded), vec![form::Type::Int(want_b)])[0];
+                let gpu_vals = if f16_packed {
+                    self.unpack_f16_ptr_to_f32_array(out, dst_frame, ty, total)
+                        .unwrap_or_else(|| host_vals.to_vec())
+                } else {
+                    let want_ty = et.scalar_type();
+                    let mut vals = Vec::with_capacity(host_vals.len());
+                    for (i, &hv) in host_vals.iter().enumerate() {
+                        let addr = out.moved(dst_frame, (i as u64) * stride);
+                        let mut loaded = out.emit(
+                            form::Op::Load {
+                                ty: want_ty,
+                                address: addr,
+                            },
+                            vec![want_ty],
+                        )[0];
+                        if let form::Type::Int(want_b) = out.types[hv.0]
+                            && want_b.count() < 32
+                        {
+                            loaded = out
+                                .emit(form::Op::Narrow(loaded), vec![form::Type::Int(want_b)])[0];
+                        }
+                        vals.push(loaded);
                     }
-                    gpu_vals.push(loaded);
-                }
+                    vals
+                };
                 out.blocks[out.current].end = form::End::Jump(form::Jump {
                     block: done_blk,
                     args: gpu_vals,
@@ -3390,7 +3408,7 @@ impl<'a> Lowering<'a> {
         }
         let handle = buf_scalars[0];
         let host_vals = &buf_scalars[1..];
-        let vals = self.download_gpu_values(out, handle, gives, host_vals, true);
+        let vals = self.download_gpu_values(out, handle, gives, host_vals, true, false);
         Some((gives.clone(), vals))
     }
 

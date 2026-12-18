@@ -55,6 +55,23 @@ const OFF_SEL_END_ENC: u64 = 184;
 const OFF_SEL_COMMIT: u64 = 192;
 const OFF_SEL_WAIT: u64 = 200;
 const OFF_CLS_NSSTRING: u64 = 208;
+const OFF_SEL_LOC_DESC: u64 = 216;
+const OFF_SEL_UTF8_STR: u64 = 224;
+const OFF_SEL_STATUS: u64 = 232;
+const OFF_SEL_ERROR: u64 = 240;
+const OFF_SEL_LENGTH: u64 = 248;
+
+// Metal runtime diagnostic error codes passed to `fail_metal`.
+const MTL_ERR_SHADER_COMPILE: u64 = 1;
+const MTL_ERR_ENTRY_NOT_FOUND: u64 = 2;
+const MTL_ERR_PIPELINE_CREATE: u64 = 3;
+const MTL_ERR_BUFFER_ALLOC: u64 = 4;
+const MTL_ERR_BUFFER_CONTENTS: u64 = 5;
+const MTL_ERR_BUFFER_BOUNDS: u64 = 6;
+const MTL_ERR_CMD_BUF: u64 = 7;
+const MTL_ERR_ENCODER: u64 = 8;
+const MTL_ERR_CMD_EXEC: u64 = 9;
+const MTL_CMD_BUF_STATUS_ERROR: u64 = 5;
 
 // Vulkan fields in GpuCtx.
 const OFF_VK_INSTANCE: u64 = 256;
@@ -292,6 +309,176 @@ pub(super) fn fail_no_device() -> Function {
         Op::System {
             call: System::Write(Stream::Stderr),
             args: vec![buf, len],
+        },
+        &[],
+    );
+    let one = b.int(Bits::B8, 1);
+    b.exit(one);
+    b.ret(vec![]);
+    b.finish(&[])
+}
+
+/// Prints a clear Metal runtime error diagnostic (plus `NSError.localizedDescription`
+/// when `err_obj != 0`) to stderr and exits with status 1 so Metal shader, pipeline,
+/// buffer, or dispatch failures are never swallowed silently.
+pub(super) fn fail_metal() -> Function {
+    let mut b = Builder::new();
+    let [ctx, code, err_obj] = b.params(&[ADDR, U64, U64])[..] else {
+        unreachable!()
+    };
+
+    let messages: &[(u64, &[u8])] = &[
+        (
+            MTL_ERR_SHADER_COMPILE,
+            b"smith: Metal MSL shader compilation failed",
+        ),
+        (
+            MTL_ERR_ENTRY_NOT_FOUND,
+            b"smith: Metal entry point not found in compiled library",
+        ),
+        (
+            MTL_ERR_PIPELINE_CREATE,
+            b"smith: Metal compute pipeline creation failed",
+        ),
+        (
+            MTL_ERR_BUFFER_ALLOC,
+            b"smith: Metal buffer allocation failed",
+        ),
+        (
+            MTL_ERR_BUFFER_CONTENTS,
+            b"smith: Metal buffer contents returned null",
+        ),
+        (
+            MTL_ERR_BUFFER_BOUNDS,
+            b"smith: Metal download size exceeds buffer length",
+        ),
+        (MTL_ERR_CMD_BUF, b"smith: Metal commandBuffer returned nil"),
+        (
+            MTL_ERR_ENCODER,
+            b"smith: Metal computeCommandEncoder returned nil",
+        ),
+        (
+            MTL_ERR_CMD_EXEC,
+            b"smith: Metal command buffer execution failed",
+        ),
+    ];
+
+    let msg_buf = frame(&mut b, 64);
+    let (after_msg, _) = b.block(&[]);
+
+    for &(err_code, text) in messages {
+        let c = b.int(Bits::B64, err_code);
+        let is_match = b.compare(Compare::Equal, code, c);
+        let (hit_blk, _) = b.block(&[]);
+        let (next_blk, _) = b.block(&[]);
+        branch(&mut b, is_match, hit_blk, vec![], next_blk, vec![]);
+
+        b.at(hit_blk);
+        store_bytes(&mut b, msg_buf, text);
+        let len = b.int(Bits::B64, text.len() as u64);
+        b.emit(
+            Op::System {
+                call: System::Write(Stream::Stderr),
+                args: vec![msg_buf, len],
+            },
+            &[],
+        );
+        b.jump(after_msg, vec![]);
+
+        b.at(next_blk);
+    }
+
+    // Fallback prefix for unknown error code.
+    const FALLBACK: &[u8] = b"smith: Metal runtime error";
+    store_bytes(&mut b, msg_buf, FALLBACK);
+    let fb_len = b.int(Bits::B64, FALLBACK.len() as u64);
+    b.emit(
+        Op::System {
+            call: System::Write(Stream::Stderr),
+            args: vec![msg_buf, fb_len],
+        },
+        &[],
+    );
+    b.jump(after_msg, vec![]);
+
+    b.at(after_msg);
+    let zero64 = b.int(Bits::B64, 0);
+    let has_err = b.compare(Compare::LessU, zero64, err_obj);
+    let (print_err, _) = b.block(&[]);
+    let (finish_blk, _) = b.block(&[]);
+    branch(&mut b, has_err, print_err, vec![], finish_blk, vec![]);
+
+    b.at(print_err);
+    let arg_buf = frame(&mut b, 64);
+    let scratch = frame(&mut b, 8);
+    let msg_send = load_off(&mut b, U64, ctx, OFF_OBJC_MSG_SEND);
+    let sel_loc = load_off(&mut b, U64, ctx, OFF_SEL_LOC_DESC);
+    let sel_utf8 = load_off(&mut b, U64, ctx, OFF_SEL_UTF8_STR);
+    let desc = call_c(&mut b, arg_buf, msg_send, &[err_obj, sel_loc]);
+    let has_desc = b.compare(Compare::LessU, zero64, desc);
+    let (get_utf8, _) = b.block(&[]);
+    branch(&mut b, has_desc, get_utf8, vec![], finish_blk, vec![]);
+
+    b.at(get_utf8);
+    let cstr_u64 = call_c(&mut b, arg_buf, msg_send, &[desc, sel_utf8]);
+    let has_cstr = b.compare(Compare::LessU, zero64, cstr_u64);
+    let (write_sep, _) = b.block(&[]);
+    branch(&mut b, has_cstr, write_sep, vec![], finish_blk, vec![]);
+
+    b.at(write_sep);
+    let sep = frame(&mut b, 8);
+    store_bytes(&mut b, sep, b": ");
+    let two64 = b.int(Bits::B64, 2);
+    b.emit(
+        Op::System {
+            call: System::Write(Stream::Stderr),
+            args: vec![sep, two64],
+        },
+        &[],
+    );
+    let cstr = u64_to_addr(&mut b, scratch, cstr_u64);
+    let max_len = b.int(Bits::B64, 4096);
+    let one64 = b.int(Bits::B64, 1);
+    let nul8 = b.int(Bits::B8, 0);
+    let (len_loop, lp) = b.block(&[U64]);
+    let [cur_len] = lp[..] else { unreachable!() };
+    let (len_check, _) = b.block(&[]);
+    let (len_step, _) = b.block(&[]);
+    let (write_cstr, _) = b.block(&[]);
+    b.jump(len_loop, vec![zero64]);
+
+    b.at(len_loop);
+    let under_max = b.compare(Compare::LessU, cur_len, max_len);
+    branch(&mut b, under_max, len_check, vec![], write_cstr, vec![]);
+
+    b.at(len_check);
+    let ch_addr = b.binary(Binary::Add, cstr, cur_len);
+    let ch = b.load(U8, ch_addr);
+    let is_nul = b.compare(Compare::Equal, ch, nul8);
+    branch(&mut b, is_nul, write_cstr, vec![], len_step, vec![]);
+
+    b.at(len_step);
+    let next_len = b.binary(Binary::Add, cur_len, one64);
+    b.jump(len_loop, vec![next_len]);
+
+    b.at(write_cstr);
+    b.emit(
+        Op::System {
+            call: System::Write(Stream::Stderr),
+            args: vec![cstr, cur_len],
+        },
+        &[],
+    );
+    b.jump(finish_blk, vec![]);
+
+    b.at(finish_blk);
+    let nl = frame(&mut b, 8);
+    store_bytes(&mut b, nl, b"\n");
+    let one_b = b.int(Bits::B64, 1);
+    b.emit(
+        Op::System {
+            call: System::Write(Stream::Stderr),
+            args: vec![nl, one_b],
         },
         &[],
     );
@@ -602,6 +789,11 @@ pub(super) fn init_metal() -> Function {
         (OFF_SEL_END_ENC, b"endEncoding\0"),
         (OFF_SEL_COMMIT, b"commit\0"),
         (OFF_SEL_WAIT, b"waitUntilCompleted\0"),
+        (OFF_SEL_LOC_DESC, b"localizedDescription\0"),
+        (OFF_SEL_UTF8_STR, b"UTF8String\0"),
+        (OFF_SEL_STATUS, b"status\0"),
+        (OFF_SEL_ERROR, b"error\0"),
+        (OFF_SEL_LENGTH, b"length\0"),
     ];
     for &(off, name) in sels {
         let sel = reg_sel(&mut b, arg_buf, sel_reg, str_buf, name);
@@ -1138,7 +1330,12 @@ pub(super) fn available(init_fn: usize) -> Function {
 /// `data_ptr == NULL`) into a persistent GPU buffer.
 /// Returns non-zero `handle: u64` on success, or `0` in explicit `gpu.cpu()` mode.
 /// Fails loudly if `gpu_cpu_depth == 0` and no GPU device is available.
-pub(super) fn upload(init_fn: usize, fail_fn: usize, copy_fn: usize) -> Function {
+pub(super) fn upload(
+    init_fn: usize,
+    fail_fn: usize,
+    fail_metal_fn: usize,
+    copy_fn: usize,
+) -> Function {
     let mut b = Builder::new();
     let [data_ptr, byte_len] = b.params(&[ADDR, U64])[..] else {
         unreachable!()
@@ -1186,6 +1383,10 @@ pub(super) fn upload(init_fn: usize, fail_fn: usize, copy_fn: usize) -> Function
     let use_len_only = b.binary(Binary::Or, is_null_data, is_zero_len);
     let (mtl_len_blk, _) = b.block(&[]);
     let (mtl_bytes_blk, _) = b.block(&[]);
+    let (mtl_check_h, mhp) = b.block(&[U64]);
+    let [mtl_h] = mhp[..] else { unreachable!() };
+    let (mtl_alloc_err, _) = b.block(&[]);
+    let (mtl_ret_ok, _) = b.block(&[]);
     branch(
         &mut b,
         use_len_only,
@@ -1206,7 +1407,7 @@ pub(super) fn upload(init_fn: usize, fail_fn: usize, copy_fn: usize) -> Function
         msg_send,
         &[device, sel_len, alloc_len, zero64],
     );
-    b.ret(vec![h_len]);
+    b.jump(mtl_check_h, vec![h_len]);
 
     b.at(mtl_bytes_blk);
     let sel_bytes = load_off(&mut b, U64, ctx, OFF_SEL_NEW_BUF_BYTES);
@@ -1216,7 +1417,19 @@ pub(super) fn upload(init_fn: usize, fail_fn: usize, copy_fn: usize) -> Function
         msg_send,
         &[device, sel_bytes, data_u64, byte_len, zero64],
     );
-    b.ret(vec![h_bytes]);
+    b.jump(mtl_check_h, vec![h_bytes]);
+
+    b.at(mtl_check_h);
+    let is_null_h = b.compare(Compare::Equal, mtl_h, zero64);
+    branch(&mut b, is_null_h, mtl_alloc_err, vec![], mtl_ret_ok, vec![]);
+
+    b.at(mtl_alloc_err);
+    let err_c = b.int(Bits::B64, MTL_ERR_BUFFER_ALLOC);
+    let _ = b.call(fail_metal_fn, vec![ctx, err_c, zero64], &[]);
+    b.ret(vec![zero64]);
+
+    b.at(mtl_ret_ok);
+    b.ret(vec![mtl_h]);
 
     // === Vulkan upload ===
     b.at(vk_blk);
@@ -1402,7 +1615,12 @@ pub(super) fn upload(init_fn: usize, fail_fn: usize, copy_fn: usize) -> Function
 /// Downloads `byte_len` bytes from persistent GPU buffer `handle` into `dst_ptr`.
 /// If `free_after != 0`, destroys the GPU buffer after reading.
 /// Returns `1` on success, `0` if `handle == 0` or in explicit `gpu.cpu()` mode.
-pub(super) fn download(init_fn: usize, fail_fn: usize, copy_fn: usize) -> Function {
+pub(super) fn download(
+    init_fn: usize,
+    fail_fn: usize,
+    fail_metal_fn: usize,
+    copy_fn: usize,
+) -> Function {
     let mut b = Builder::new();
     let [handle, dst_ptr, byte_len, free_after] = b.params(&[U64, ADDR, U64, U8])[..] else {
         unreachable!()
@@ -1446,8 +1664,32 @@ pub(super) fn download(init_fn: usize, fail_fn: usize, copy_fn: usize) -> Functi
     b.at(mtl_blk);
     let arg_buf = frame(&mut b, 64);
     let msg_send = load_off(&mut b, U64, ctx, OFF_OBJC_MSG_SEND);
+    let sel_length = load_off(&mut b, U64, ctx, OFF_SEL_LENGTH);
+    let buf_len = call_c(&mut b, arg_buf, msg_send, &[handle, sel_length]);
+    let oob = b.compare(Compare::LessU, buf_len, byte_len);
+    let (mtl_oob, _) = b.block(&[]);
+    let (mtl_in_bounds, _) = b.block(&[]);
+    branch(&mut b, oob, mtl_oob, vec![], mtl_in_bounds, vec![]);
+
+    b.at(mtl_oob);
+    let err_oob = b.int(Bits::B64, MTL_ERR_BUFFER_BOUNDS);
+    let _ = b.call(fail_metal_fn, vec![ctx, err_oob, zero64], &[]);
+    b.jump(fail_blk, vec![]);
+
+    b.at(mtl_in_bounds);
     let sel_contents = load_off(&mut b, U64, ctx, OFF_SEL_CONTENTS);
     let ptr_u64 = call_c(&mut b, arg_buf, msg_send, &[handle, sel_contents]);
+    let null_ptr = b.compare(Compare::Equal, ptr_u64, zero64);
+    let (mtl_null_ptr, _) = b.block(&[]);
+    let (mtl_copy_ok, _) = b.block(&[]);
+    branch(&mut b, null_ptr, mtl_null_ptr, vec![], mtl_copy_ok, vec![]);
+
+    b.at(mtl_null_ptr);
+    let err_null = b.int(Bits::B64, MTL_ERR_BUFFER_CONTENTS);
+    let _ = b.call(fail_metal_fn, vec![ctx, err_null, zero64], &[]);
+    b.jump(fail_blk, vec![]);
+
+    b.at(mtl_copy_ok);
     let src_addr = u64_to_addr(&mut b, scratch, ptr_u64);
     let _ = b.call(copy_fn, vec![dst_ptr, src_addr, byte_len], &[]);
     let (mtl_free, _) = b.block(&[]);
@@ -1599,6 +1841,7 @@ pub(super) fn free(init_fn: usize) -> Function {
 pub(super) fn dispatch(
     init_fn: usize,
     fail_fn: usize,
+    fail_metal_fn: usize,
     upload_fn: usize,
     download_fn: usize,
     free_fn: usize,
@@ -1728,6 +1971,9 @@ pub(super) fn dispatch(
     let arg_buf_rm = frame(&mut b, 64);
     let device = load_off(&mut b, U64, ctx, OFF_MTL_DEVICE);
     let msg_send = load_off(&mut b, U64, ctx, OFF_OBJC_MSG_SEND);
+    let ar_push_rm = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_PUSH);
+    let ar_pop_rm = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_POP);
+    let pool_rm = call_c(&mut b, arg_buf_rm, ar_push_rm, &[]);
     let ns_cls = load_off(&mut b, U64, ctx, OFF_CLS_NSSTRING);
     let sel_alloc = load_off(&mut b, U64, ctx, OFF_SEL_ALLOC);
     let sel_init_b = load_off(&mut b, U64, ctx, OFF_SEL_INIT_BYTES);
@@ -1754,8 +2000,15 @@ pub(super) fn dispatch(
     );
     let _ = call_c(&mut b, arg_buf_rm, msg_send, &[src_ns, sel_rel]);
     let no_lib = b.compare(Compare::Equal, lib, zero64);
+    let (rm_lib_err, _) = b.block(&[]);
     let (rm_fn, _) = b.block(&[]);
-    branch(&mut b, no_lib, cpu_blk, vec![], rm_fn, vec![]);
+    branch(&mut b, no_lib, rm_lib_err, vec![], rm_fn, vec![]);
+
+    b.at(rm_lib_err);
+    let lib_err_obj = b.load(U64, err_slot);
+    let err_c_lib = b.int(Bits::B64, MTL_ERR_SHADER_COMPILE);
+    let _ = b.call(fail_metal_fn, vec![ctx, err_c_lib, lib_err_obj], &[]);
+    b.jump(cpu_blk, vec![]);
 
     b.at(rm_fn);
     let ent_alloc = call_c(&mut b, arg_buf_rm, msg_send, &[ns_cls, sel_alloc]);
@@ -1769,8 +2022,14 @@ pub(super) fn dispatch(
     let _ = call_c(&mut b, arg_buf_rm, msg_send, &[ent_ns, sel_rel]);
     let _ = call_c(&mut b, arg_buf_rm, msg_send, &[lib, sel_rel]);
     let no_fn = b.compare(Compare::Equal, fn_obj, zero64);
+    let (rm_fn_err, _) = b.block(&[]);
     let (rm_pso, _) = b.block(&[]);
-    branch(&mut b, no_fn, cpu_blk, vec![], rm_pso, vec![]);
+    branch(&mut b, no_fn, rm_fn_err, vec![], rm_pso, vec![]);
+
+    b.at(rm_fn_err);
+    let err_c_fn = b.int(Bits::B64, MTL_ERR_ENTRY_NOT_FOUND);
+    let _ = b.call(fail_metal_fn, vec![ctx, err_c_fn, zero64], &[]);
+    b.jump(cpu_blk, vec![]);
 
     b.at(rm_pso);
     b.store(err_slot, zero64);
@@ -1782,10 +2041,18 @@ pub(super) fn dispatch(
     );
     let _ = call_c(&mut b, arg_buf_rm, msg_send, &[fn_obj, sel_rel]);
     let no_pso = b.compare(Compare::Equal, pso, zero64);
+    let (rm_pso_err, _) = b.block(&[]);
     let (rm_save, _) = b.block(&[]);
-    branch(&mut b, no_pso, cpu_blk, vec![], rm_save, vec![]);
+    branch(&mut b, no_pso, rm_pso_err, vec![], rm_save, vec![]);
+
+    b.at(rm_pso_err);
+    let pso_err_obj = b.load(U64, err_slot);
+    let err_c_pso = b.int(Bits::B64, MTL_ERR_PIPELINE_CREATE);
+    let _ = b.call(fail_metal_fn, vec![ctx, err_c_pso, pso_err_obj], &[]);
+    b.jump(cpu_blk, vec![]);
 
     b.at(rm_save);
+    let _ = call_c(&mut b, arg_buf_rm, ar_pop_rm, &[pool_rm]);
     b.store(reg_entry, one64);
     store_off(&mut b, reg_entry, 8, kid64);
     store_off(&mut b, reg_entry, 16, pso);
@@ -2036,9 +2303,47 @@ pub(super) fn dispatch(
     let sel_end = load_off(&mut b, U64, ctx, OFF_SEL_END_ENC);
     let sel_com = load_off(&mut b, U64, ctx, OFF_SEL_COMMIT);
     let sel_wait = load_off(&mut b, U64, ctx, OFF_SEL_WAIT);
+    let sel_status = load_off(&mut b, U64, ctx, OFF_SEL_STATUS);
+    let sel_error = load_off(&mut b, U64, ctx, OFF_SEL_ERROR);
 
+    let out_null = b.compare(Compare::Equal, out_handle, zero64);
+    let (dm_out_err, _) = b.block(&[]);
+    let (dm_cmd_blk, _) = b.block(&[]);
+    branch(&mut b, out_null, dm_out_err, vec![], dm_cmd_blk, vec![]);
+
+    b.at(dm_out_err);
+    let err_out = b.int(Bits::B64, MTL_ERR_BUFFER_ALLOC);
+    let _ = b.call(fail_metal_fn, vec![ctx, err_out, zero64], &[]);
+    let zero8_m0 = b.int(Bits::B8, 0);
+    b.jump(cleanup_blk, vec![zero8_m0]);
+
+    b.at(dm_cmd_blk);
     let cmd = call_c(&mut b, arg_buf_m, msg_send_m, &[queue_m, sel_cb]);
+    let cmd_null = b.compare(Compare::Equal, cmd, zero64);
+    let (dm_cmd_err, _) = b.block(&[]);
+    let (dm_enc_blk, _) = b.block(&[]);
+    branch(&mut b, cmd_null, dm_cmd_err, vec![], dm_enc_blk, vec![]);
+
+    b.at(dm_cmd_err);
+    let err_cb = b.int(Bits::B64, MTL_ERR_CMD_BUF);
+    let _ = b.call(fail_metal_fn, vec![ctx, err_cb, zero64], &[]);
+    let zero8_m1 = b.int(Bits::B8, 0);
+    b.jump(cleanup_blk, vec![zero8_m1]);
+
+    b.at(dm_enc_blk);
     let enc = call_c(&mut b, arg_buf_m, msg_send_m, &[cmd, sel_ce]);
+    let enc_null = b.compare(Compare::Equal, enc, zero64);
+    let (dm_enc_err, _) = b.block(&[]);
+    let (dm_bind_blk, _) = b.block(&[]);
+    branch(&mut b, enc_null, dm_enc_err, vec![], dm_bind_blk, vec![]);
+
+    b.at(dm_enc_err);
+    let err_ce = b.int(Bits::B64, MTL_ERR_ENCODER);
+    let _ = b.call(fail_metal_fn, vec![ctx, err_ce, zero64], &[]);
+    let zero8_m2 = b.int(Bits::B8, 0);
+    b.jump(cleanup_blk, vec![zero8_m2]);
+
+    b.at(dm_bind_blk);
     let pso_m = load_off(&mut b, U64, pipe_entry, 16);
     let _ = call_c(&mut b, arg_buf_m, msg_send_m, &[enc, sel_spso, pso_m]);
 
@@ -2046,6 +2351,8 @@ pub(super) fn dispatch(
     let (mb_loop, mbp) = b.block(&[U64]);
     let [mbi] = mbp[..] else { unreachable!() };
     let (mb_body, _) = b.block(&[]);
+    let (mb_bh_err, _) = b.block(&[]);
+    let (mb_bh_ok, _) = b.block(&[]);
     let (mb_done, _) = b.block(&[]);
     b.jump(mb_loop, vec![zero64]);
 
@@ -2058,6 +2365,16 @@ pub(super) fn dispatch(
         let _a = idx_addr(&mut b, in_handles, mbi, c8);
         b.load(U64, _a)
     };
+    let bh_null = b.compare(Compare::Equal, bh, zero64);
+    branch(&mut b, bh_null, mb_bh_err, vec![], mb_bh_ok, vec![]);
+
+    b.at(mb_bh_err);
+    let err_in = b.int(Bits::B64, MTL_ERR_BUFFER_ALLOC);
+    let _ = b.call(fail_metal_fn, vec![ctx, err_in, zero64], &[]);
+    let zero8_m3 = b.int(Bits::B8, 0);
+    b.jump(cleanup_blk, vec![zero8_m3]);
+
+    b.at(mb_bh_ok);
     let _ = call_c(
         &mut b,
         arg_buf_m,
@@ -2118,6 +2435,22 @@ pub(super) fn dispatch(
     let _ = call_c(&mut b, arg_buf_m, msg_send_m, &[enc, sel_end]);
     let _ = call_c(&mut b, arg_buf_m, msg_send_m, &[cmd, sel_com]);
     let _ = call_c(&mut b, arg_buf_m, msg_send_m, &[cmd, sel_wait]);
+
+    let cmd_status = call_c(&mut b, arg_buf_m, msg_send_m, &[cmd, sel_status]);
+    let err_status = b.int(Bits::B64, MTL_CMD_BUF_STATUS_ERROR);
+    let is_cmd_err = b.compare(Compare::Equal, cmd_status, err_status);
+    let (dm_exec_err, _) = b.block(&[]);
+    let (dm_exec_ok, _) = b.block(&[]);
+    branch(&mut b, is_cmd_err, dm_exec_err, vec![], dm_exec_ok, vec![]);
+
+    b.at(dm_exec_err);
+    let cmd_err_obj = call_c(&mut b, arg_buf_m, msg_send_m, &[cmd, sel_error]);
+    let err_exec = b.int(Bits::B64, MTL_ERR_CMD_EXEC);
+    let _ = b.call(fail_metal_fn, vec![ctx, err_exec, cmd_err_obj], &[]);
+    let zero8_m4 = b.int(Bits::B8, 0);
+    b.jump(cleanup_blk, vec![zero8_m4]);
+
+    b.at(dm_exec_ok);
     let _ = call_c(&mut b, arg_buf_m, ar_pop, &[pool]);
     let one8_m = b.int(Bits::B8, 1);
     b.jump(cleanup_blk, vec![one8_m]);
