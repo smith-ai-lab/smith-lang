@@ -46,7 +46,10 @@ impl Trimmed {
 pub fn trim(program: Program) -> Program {
     let mut pinned = vec![false; program.functions.len()];
     for (idx, func) in program.functions.iter().enumerate() {
-        if func.name == "<gemm_f32_rows>" || func.name == "<parallel_for>" {
+        if func.name == "<gemm_f32_rows>"
+            || func.name == "<gemm_f64_rows>"
+            || func.name == "<parallel_for>"
+        {
             pinned[idx] = true;
         }
         for b in &func.blocks {

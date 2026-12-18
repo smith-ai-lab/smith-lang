@@ -12,6 +12,7 @@ use crate::scalar::{
 };
 
 mod gemm;
+mod sme;
 mod vector;
 
 pub const X0: u32 = 0;
@@ -84,11 +85,11 @@ const KINDS: Kinds = Kinds {
 };
 
 /// The link register, which a call puts its return address in.
-const X30: u32 = 30;
+pub const X30: u32 = 30;
 /// The stack pointer, where an instruction takes it in place of a register.
-const SP: u32 = 31;
+pub const SP: u32 = 31;
 /// The register number that reads as 0 and, as what a store writes, is 0.
-const XZR: u32 = 31;
+pub const XZR: u32 = 31;
 pub const LE: u32 = 0xd;
 pub const EQ: u32 = 0x0;
 pub const NE: u32 = 0x1;
@@ -238,9 +239,40 @@ impl Asm {
         self.conditional(0xb400_0000 | reg, 0xb500_0000 | reg, label);
     }
 
+    pub fn cbnz(&mut self, reg: u32, label: usize) {
+        self.conditional(0xb500_0000 | reg, 0xb400_0000 | reg, label);
+    }
+
     /// `cbz wt, label`, which looks at the low 32 bits only.
     pub fn cbz_w(&mut self, reg: u32, label: usize) {
         self.conditional(0x3400_0000 | reg, 0x3500_0000 | reg, label);
+    }
+
+    /// `cbnz wt, label`, which looks at the low 32 bits only.
+    pub fn cbnz_w(&mut self, reg: u32, label: usize) {
+        self.conditional(0x3500_0000 | reg, 0x3400_0000 | reg, label);
+    }
+
+    /// `ubfx xd, xn, #bit, #1`: extracts a single bit into `rd` (0 or 1).
+    pub fn extract_bit(&mut self, rd: u32, rn: u32, bit: u32) {
+        debug_assert!(bit < 64);
+        self.word(0xd340_0000 | (bit << 16) | (bit << 10) | (rn << 5) | rd);
+    }
+
+    /// `udiv xd, xn, xm` (unsigned 64-bit integer divide).
+    pub fn udiv(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.three(0x9ac0_0800, rd, rn, rm);
+    }
+
+    /// `orr xd, xn, xm` (64-bit bitwise OR).
+    pub fn orr_reg(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.three(0xaa00_0000, rd, rn, rm);
+    }
+
+    /// `lsr xd, xn, #shift` (`ubfm xd, xn, #shift, #63`).
+    pub fn lsr_imm(&mut self, rd: u32, rn: u32, shift: u32) {
+        debug_assert!(shift < 64);
+        self.word(0xd340_fc00 | (shift << 16) | (rn << 5) | rd);
     }
 
     /// An instruction on three registers, `xd`, `xn`, and `xm`, from the
@@ -340,6 +372,11 @@ impl Asm {
     pub fn stack_address(&mut self, rd: u32, offset: u32) {
         assert!(offset < 1 << 12);
         self.word(0x9100_0000 | offset << 10 | SP << 5 | rd);
+    }
+
+    /// `add xd, sp, #offset`, for any stack offset below 2^24 (in 1 or 2 instructions).
+    pub fn stack_address_large(&mut self, rd: u32, offset: u32) {
+        self.add_immediate(0x9100_0000, rd, SP, offset);
     }
 
     /// `mov xd, xn`.
@@ -924,6 +961,20 @@ pub trait System {
     /// sockets of Windows ask for `WSAStartup`. The stack is ready for a call.
     /// It may change what `write` may.
     fn start(_: &mut Asm) {}
+    /// Whether this target emits runtime-dispatched ARMv9 SME `fmopa` GEMM
+    /// microkernels alongside the NEON fallback.
+    const HAS_SME: bool = false;
+    /// Probes ARMv9 SME availability (cached once per process) and leaves a
+    /// capability bitmask in `X0`:
+    /// - bit 0 (1): probed
+    /// - bit 1 (2): `FEAT_SME` (`fmopa za.s`) available
+    /// - bit 2 (4): `FEAT_SME_F64F64` (`fmopa za.d`) available
+    ///
+    /// May clobber `X0..X17`, and must preserve `X19..X28`, `X30`, `SP`, and
+    /// `D8..D15`.
+    fn sme_caps(asm: &mut Asm) {
+        asm.mov_w(X0, 0);
+    }
 }
 
 /// The machine code of the program, and the data it reads, each piece

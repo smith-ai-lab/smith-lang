@@ -4,7 +4,7 @@
 
 use super::Part;
 use super::arm64::{
-    self, Asm, EQ, GE, LE, LO, LT, NE, Place, System, X0, X1, X2, X3, X4, X5, X19, X20,
+    self, Asm, EQ, GE, LE, LO, LT, NE, Place, System, X0, X1, X2, X3, X4, X5, X19, X20, X30,
 };
 use super::macho::{
     self, EINTR, ERROR, EXIT, GETENTROPY, GETENV, MMAP, MMAP_REQUEST, Machine, NS_GET_ENVIRON,
@@ -47,6 +47,7 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
         process,
         program.uses_gpu_syscalls(),
         program.uses_gpu_native(),
+        program.uses_gemm(),
     );
     let mut at = 0;
     let writable = apart.size;
@@ -479,6 +480,72 @@ impl<const FILES: bool, const PROCESS: bool> System for Macos<FILES, PROCESS> {
     }
 
     fn arguments_by_call(_: &mut Asm) {}
+
+    const HAS_SME: bool = true;
+
+    /// Probes `hw.optional.arm.FEAT_SME` and `hw.optional.arm.FEAT_SME_F64F64`
+    /// via `libSystem`'s `sysctlbyname` (cached once per process in
+    /// `macho::SME_CAPS_SLOT`).
+    fn sme_caps(asm: &mut Asm) {
+        const X9: u32 = 9;
+        const X10: u32 = 10;
+
+        let done = asm.label();
+        let store_caps = asm.label();
+
+        // Hot path: return cached capability bitmask if already probed.
+        asm.slot_address(X9, macho::SME_CAPS_SLOT);
+        asm.load(X0, 8, false, Place::At(X9));
+        asm.cbnz(X0, done);
+
+        // Slow path: call sysctlbyname once per process, preserving X19, X20, X30.
+        asm.reserve_stack(80);
+        asm.store(Place::Frame(0), X19, 8);
+        asm.store(Place::Frame(8), X20, 8);
+        asm.store(Place::Frame(16), X30, 8);
+        asm.mov(X19, X9); // cache slot address
+        asm.mov_w(X20, 1); // bit 0 = probed
+
+        let emit_sysctl_probe = |asm: &mut Asm, name: &[u8; 32], on_miss: usize| {
+            for (i, chunk) in name.chunks_exact(8).enumerate() {
+                let word = u64::from_le_bytes(chunk.try_into().unwrap());
+                asm.mov64(X10, word);
+                asm.store(Place::Frame(48 + (i as u32) * 8), X10, 8);
+            }
+            asm.mov_w(X10, 0);
+            asm.store(Place::Frame(24), X10, 4); // val: u32 = 0
+            asm.mov_w(X10, 4);
+            asm.store(Place::Frame(32), X10, 8); // len: usize = 4
+            asm.stack_address(X0, 48); // name
+            asm.stack_address(X1, 24); // &val
+            asm.stack_address(X2, 32); // &len
+            asm.mov_w(X3, 0); // newp = NULL
+            asm.mov_w(X4, 0); // newlen = 0
+            asm.call(macho::SYSCTLBYNAME);
+            asm.cbnz_w(X0, on_miss);
+            asm.load(X10, 4, false, Place::Frame(24));
+            asm.cbz_w(X10, on_miss);
+        };
+
+        // Probe 1: "hw.optional.arm.FEAT_SME\0" (25 bytes, zero-padded to 32).
+        emit_sysctl_probe(asm, b"hw.optional.arm.FEAT_SME\0\0\0\0\0\0\0\0", store_caps);
+        asm.mov_w(X10, 2); // bit 1 = FEAT_SME
+        asm.orr_reg(X20, X20, X10);
+
+        // Probe 2: "hw.optional.arm.FEAT_SME_F64F64\0" (32 bytes).
+        emit_sysctl_probe(asm, b"hw.optional.arm.FEAT_SME_F64F64\0", store_caps);
+        asm.mov_w(X10, 4); // bit 2 = FEAT_SME_F64F64
+        asm.orr_reg(X20, X20, X10);
+
+        asm.bind(store_caps);
+        asm.store(Place::At(X19), X20, 8);
+        asm.mov(X0, X20);
+        asm.load(X19, 8, false, Place::Frame(0));
+        asm.load(X20, 8, false, Place::Frame(8));
+        asm.load(X30, 8, false, Place::Frame(16));
+        asm.release_stack(80);
+        asm.bind(done);
+    }
 }
 
 /// Puts in x1 the most that is filled at a time: the count left, or 64.

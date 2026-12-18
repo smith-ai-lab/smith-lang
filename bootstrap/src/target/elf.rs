@@ -81,12 +81,72 @@ fn program_header(out: &mut Vec<u8>, machine: Machine, base: u64, size: u64) {
     out.extend_from_slice(&machine.alignment().to_le_bytes());
 }
 
+/// Writes a static ELF executable with a read-execute code segment and a
+/// zero-initialized read-write BSS segment (`p_filesz = 0`, `p_memsz = bss_bytes`)
+/// for process-wide writable slots (such as cached CPU feature flags).
+///
+/// `build_code` receives `(code_vaddr, bss_vaddr)` and returns the finalized
+/// machine code + read-only data bytes (whose length must equal `code_len`).
+pub fn executable_with_bss<F>(
+    machine: Machine,
+    code_len: usize,
+    bss_bytes: u64,
+    build_code: F,
+) -> (Vec<u8>, u64)
+where
+    F: FnOnce(u64, u64) -> Vec<u8>,
+{
+    const PHDR_COUNT: u16 = 2;
+    let headers_size = ELF_HEADER_SIZE + usize::from(PHDR_COUNT) * PROGRAM_HEADER_SIZE;
+    let code_vaddr = BASE + headers_size as u64;
+    let rx_size = (headers_size + code_len) as u64;
+    let align = machine.alignment();
+    let bss_vaddr = (BASE + rx_size).next_multiple_of(align);
+    let code = build_code(code_vaddr, bss_vaddr);
+    assert_eq!(code.len(), code_len);
+
+    let mut out = Vec::with_capacity(headers_size + code.len());
+    // ELF header
+    out.extend_from_slice(&[0x7f, b'E', b'L', b'F']);
+    out.extend_from_slice(&[2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    out.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    out.extend_from_slice(&machine.number().to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    out.extend_from_slice(&code_vaddr.to_le_bytes()); // e_entry
+    out.extend_from_slice(&(ELF_HEADER_SIZE as u64).to_le_bytes()); // e_phoff
+    out.extend_from_slice(&0u64.to_le_bytes()); // e_shoff
+    out.extend_from_slice(&0u32.to_le_bytes()); // e_flags
+    out.extend_from_slice(&(ELF_HEADER_SIZE as u16).to_le_bytes());
+    out.extend_from_slice(&(PROGRAM_HEADER_SIZE as u16).to_le_bytes());
+    out.extend_from_slice(&PHDR_COUNT.to_le_bytes());
+    out.extend_from_slice(&64u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+
+    // 1. PT_LOAD RX
+    program_header(&mut out, machine, BASE, rx_size);
+    // 2. PT_LOAD RW (pure BSS: p_offset = 0, p_filesz = 0, p_memsz = bss_bytes)
+    out.extend_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    out.extend_from_slice(&6u32.to_le_bytes()); // PF_R | PF_W
+    out.extend_from_slice(&0u64.to_le_bytes()); // p_offset (0 % align == bss_vaddr % align)
+    out.extend_from_slice(&bss_vaddr.to_le_bytes()); // p_vaddr
+    out.extend_from_slice(&bss_vaddr.to_le_bytes()); // p_paddr
+    out.extend_from_slice(&0u64.to_le_bytes()); // p_filesz
+    out.extend_from_slice(&bss_bytes.to_le_bytes()); // p_memsz
+    out.extend_from_slice(&align.to_le_bytes()); // p_align
+
+    out.extend_from_slice(&code);
+    (out, code_vaddr)
+}
+
 /// GOT slot index for `dlopen` in a dynamic ELF executable.
 pub const DLOPEN_SLOT: usize = 0;
 /// GOT slot index for `dlsym` in a dynamic ELF executable.
 pub const DLSYM_SLOT: usize = 1;
 /// GOT slot index for the 16-byte writable `gpu_state` cell (slots 2 and 3).
 pub const GPU_STATE_SLOT: usize = 2;
+/// Writable slot index for cached ARMv9 SME capability flags (slot 4).
+pub const SME_CAPS_SLOT: usize = 4;
 
 /// Writes a dynamic ELF executable that loads `libdl.so.2` and `libc.so.6`
 /// through the platform dynamic linker so standalone GPU programs can call
@@ -144,7 +204,7 @@ where
     let dynamic_size = (dynamic_entries * 16) as u64;
     let got_off_in_rw = dynamic_size;
     let got_vaddr = rw_vaddr + got_off_in_rw;
-    let got_size: u64 = 4 * 8; // dlopen, dlsym, gpu_state[0..16]
+    let got_size: u64 = 5 * 8; // dlopen, dlsym, gpu_state[0..16], sme_caps
     let rw_size = dynamic_size + got_size;
 
     let code_vaddr = BASE + code_off as u64;
@@ -296,8 +356,8 @@ where
     push_dyn(&mut out, 9, 24); // DT_RELAENT
     push_dyn(&mut out, 0, 0); // DT_NULL
 
-    // .got (4 zero-initialized 8-byte slots: dlopen, dlsym, gpu_state[0..16])
-    out.extend_from_slice(&[0u8; 32]);
+    // .got (5 zero-initialized 8-byte slots: dlopen, dlsym, gpu_state[0..16], sme_caps)
+    out.extend_from_slice(&[0u8; 40]);
     assert_eq!(out.len() as u64, rw_file_off + rw_size);
 
     (out, code_vaddr)

@@ -26,7 +26,7 @@ const SIGNATURE_PAGE: usize = 0x1000;
 /// The symbols a program may import from `libSystem`, in the order of their
 /// slots in `__got`. A program that never asks for memory imports only the
 /// first three.
-const IMPORTS: [&str; 33] = [
+const IMPORTS: [&str; 34] = [
     "_write",
     "___error",
     "__exit",
@@ -60,6 +60,7 @@ const IMPORTS: [&str; 33] = [
     "_getenv",
     "_dlopen",
     "_dlsym",
+    "_sysctlbyname",
 ];
 /// `write`, which writes bytes to a file.
 pub const WRITE: usize = 0;
@@ -87,8 +88,12 @@ pub const GETENV: usize = 30;
 pub const DLOPEN: usize = 31;
 /// `dlsym`, which resolves a symbol from a dynamically loaded library.
 pub const DLSYM: usize = 32;
-/// Slot index of the 16-byte writable `gpu_state` cell (slots 33 and 34).
-pub const GPU_STATE_SLOT: usize = 33;
+/// `sysctlbyname`, which queries kernel/CPU capability flags (such as `FEAT_SME`).
+pub const SYSCTLBYNAME: usize = 33;
+/// Slot index of the 16-byte writable `gpu_state` cell (slots 34 and 35).
+pub const GPU_STATE_SLOT: usize = 34;
+/// Slot index of the 8-byte writable `sme_caps` cache cell (slot 36).
+pub const SME_CAPS_SLOT: usize = 36;
 /// The slot of the wrapper of the call `Raw` names, which a program that uses
 /// the network or the clock imports with all the others.
 pub fn slot(call: Raw) -> usize {
@@ -191,8 +196,9 @@ pub fn imports(
     process: bool,
     gpu: bool,
     gpu_native: bool,
+    uses_gemm: bool,
 ) -> &'static [&'static str] {
-    if gpu_native {
+    if gpu_native || uses_gemm {
         &IMPORTS
     } else if gpu || process {
         &IMPORTS[..31]
@@ -307,10 +313,11 @@ impl Layout {
     }
 
     /// Where `__data` is, in the file and in memory from the start of
-    /// `__DATA`: just after `__got` (plus 16-byte `gpu_state` when native GPU is linked).
+    /// `__DATA`: just after `__got` (plus 16-byte `gpu_state` and 8-byte
+    /// `sme_caps` when native GPU or SME GEMM is linked).
     fn writable_offset(&self) -> u64 {
         let extra = if self.imports as usize == IMPORTS.len() {
-            16
+            24
         } else {
             0
         };
@@ -343,7 +350,7 @@ pub fn executable(
 ) -> Vec<u8> {
     let page = machine.page;
     let extra = if imports.len() == IMPORTS.len() {
-        16
+        24
     } else {
         0
     };

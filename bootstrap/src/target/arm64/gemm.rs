@@ -13,7 +13,7 @@
 //! - Preserves callee-saved GP registers (`X19..X28`) and never touches
 //!   `X18`, `X29`, `X30`, or callee-saved vector registers `V8..V15`.
 
-use super::{Asm, EQ, HI, HS, LO, NE, Place, System, X0, X1, X2, X3, X4, X5, X6, X7, X8};
+use super::{Asm, EQ, HI, HS, LO, NE, Place, System, X0, X1, X2, X3, X4, X5, X6, X7, X8, X30};
 use crate::scalar::Fused;
 
 const X9: u32 = 9;
@@ -66,22 +66,22 @@ const B_PACK_BYTES: u32 = 16_384; // 64*64*4 (f32) or 64*32*8 (f64)
 const FRAME_BYTES: u32 = B_PACK_OFF + B_PACK_BYTES;
 
 impl Asm {
-    fn mul_reg(&mut self, rd: u32, rn: u32, rm: u32) {
+    pub(super) fn mul_reg(&mut self, rd: u32, rn: u32, rm: u32) {
         self.three(0x9b00_7c00, rd, rn, rm);
     }
 
-    fn sub_reg(&mut self, rd: u32, rn: u32, rm: u32) {
+    pub(super) fn sub_reg(&mut self, rd: u32, rn: u32, rm: u32) {
         self.three(0xcb00_0000, rd, rn, rm);
     }
 
     /// `subs rd, rn, #imm12` (sets flags).
-    fn subs_imm(&mut self, rd: u32, rn: u32, imm: u32) {
+    pub(super) fn subs_imm(&mut self, rd: u32, rn: u32, imm: u32) {
         debug_assert!(imm < 4096);
         self.word(0xf100_0000 | (imm << 10) | (rn << 5) | rd);
     }
 
     /// `lsl rd, rn, #shift` (`ubfm rd, rn, #(64 - shift), #(63 - shift)`).
-    fn lsl_imm(&mut self, rd: u32, rn: u32, shift: u32) {
+    pub(super) fn lsl_imm(&mut self, rd: u32, rn: u32, shift: u32) {
         let immr = (64 - shift) & 63;
         let imms = 63 - shift;
         self.word(0xd340_0000 | (immr << 16) | (imms << 10) | (rn << 5) | rd);
@@ -101,9 +101,32 @@ impl Asm {
     }
 }
 
-/// Emits the complete ARM64 NEON + `fmla` cache-tiled GEMM row-slice function.
-/// Returns the stack frame size (`FRAME_BYTES`).
+/// Emits the complete ARM64 GEMM row-slice function: when the target supports
+/// runtime SME detection (`S::HAS_SME`), probes SME once per process and
+/// dispatches to the ARMv9 SME `fmopa` microkernel when available, falling back
+/// cleanly to the 128-bit NEON `fmla` microkernel otherwise.
 pub(super) fn emit_gemm_rows<S: System>(asm: &mut Asm, double: bool) -> u32 {
+    let sme_entry = if S::HAS_SME {
+        let entry = asm.label();
+        asm.reserve_stack(32);
+        asm.store(Place::Frame(0), X0, 8);
+        asm.store(Place::Frame(8), X1, 8);
+        asm.store(Place::Frame(16), X2, 8);
+        asm.store(Place::Frame(24), X30, 8);
+        S::sme_caps(asm);
+        // bit 1 = FEAT_SME (f32), bit 2 = FEAT_SME_F64F64 (f64)
+        asm.extract_bit(X9, X0, if double { 2 } else { 1 });
+        asm.load(X0, 8, false, Place::Frame(0));
+        asm.load(X1, 8, false, Place::Frame(8));
+        asm.load(X2, 8, false, Place::Frame(16));
+        asm.load(X30, 8, false, Place::Frame(24));
+        asm.release_stack(32);
+        asm.cbnz(X9, entry);
+        Some(entry)
+    } else {
+        None
+    };
+
     let elem: u32 = if double { 8 } else { 4 };
     let elem_shift: u32 = if double { 3 } else { 2 };
     let lanes: u32 = if double { 2 } else { 4 };
@@ -737,6 +760,12 @@ pub(super) fn emit_gemm_rows<S: System>(asm: &mut Asm, double: bool) -> u32 {
     }
     asm.release_stack(FRAME_BYTES);
     asm.ret();
+
+    if let Some(entry) = sme_entry {
+        asm.bind(entry);
+        super::sme::emit_sme_gemm_rows::<S>(asm, double);
+        return FRAME_BYTES.max(super::sme::SME_FRAME_BYTES);
+    }
 
     FRAME_BYTES
 }

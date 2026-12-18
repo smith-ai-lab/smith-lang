@@ -47,6 +47,7 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
         process,
         program.uses_gpu_syscalls(),
         program.uses_gpu_native(),
+        false,
     );
     let mut at = 0;
     let writable = apart.size;
