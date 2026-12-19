@@ -320,32 +320,65 @@ fn msl_tiled_gemm_simdgroup_matrix_and_f16_validate() {
     assert!(med_msl.source().contains("acc_1_1"));
     assert!(med_msl.source().contains("float s_acc[8];"));
 
-    // Large tier (>= 128): 64x64 threadgroup tile with 4x4 simdgroup_float8x8 accumulators.
+    // Large tier (>= 128): 64x64 threadgroup tile, BK=32, 8 simdgroups (256 threads),
+    // 2x4 = 8 simdgroup_float8x8 accumulators per simdgroup, and float4 vectorized loads.
     let big_spec = make_f32_gemm_spec(256, 256, 256, false, false);
     let big_msl = msl::emit_kernel(&big_spec).expect("emit 256x256x256 MSL");
     let big_summary = msl::validate_msl(big_msl.source()).expect("validate 256x256x256 MSL");
     assert!(big_summary.is_tiled_gemm);
     assert_eq!(big_msl.dispatch_groups(), (4, 4, 1));
-    assert_eq!(big_msl.threads_per_threadgroup(), (128, 1, 1));
-    assert!(big_msl.source().contains("threadgroup float tile_a[1280];"));
-    assert!(big_msl.source().contains("threadgroup float tile_b[1088];"));
-    assert!(big_msl.source().contains("acc_3_3"));
-    assert!(big_msl.source().contains("float s_acc[32];"));
+    assert_eq!(big_msl.threads_per_threadgroup(), (256, 1, 1));
+    assert!(big_msl.source().contains("threadgroup float tile_a[2304];"));
+    assert!(big_msl.source().contains("threadgroup float tile_b[2176];"));
+    assert!(big_msl.source().contains("if (sg_id < 8u) {"));
+    assert!(big_msl.source().contains("acc_1_3"));
+    assert!(!big_msl.source().contains("acc_2_0"));
+    assert!(big_msl.source().contains("float s_acc[16];"));
     assert!(big_msl.source().contains("if (full_tile) {"));
+    assert!(
+        big_msl
+            .source()
+            .contains("const float4 av = *(device const float4*)(in_buf_0")
+    );
+    assert!(
+        big_msl
+            .source()
+            .contains("const float4 bv = *(device const float4*)(in_buf_1")
+    );
+
+    // Transposed aligned 64x64 still uses float4 loads; unaligned strides stay scalar.
+    let big_tt = make_f32_gemm_spec(128, 128, 64, true, true);
+    let big_tt_msl = msl::emit_kernel(&big_tt).expect("emit 128x128x64 TT MSL");
+    assert!(msl::validate_msl(big_tt_msl.source()).is_ok());
+    assert!(
+        big_tt_msl
+            .source()
+            .contains("const float4 av = *(device const float4*)(in_buf_0")
+    );
+    assert!(
+        big_tt_msl
+            .source()
+            .contains("const float4 bv = *(device const float4*)(in_buf_1")
+    );
+    let unaligned_big = make_f32_gemm_spec(129, 129, 65, false, false);
+    let unaligned_msl = msl::emit_kernel(&unaligned_big).expect("emit 129x129x65 MSL");
+    assert!(msl::validate_msl(unaligned_msl.source()).is_ok());
+    assert!(!unaligned_msl.source().contains("float4"));
 
     // Native half-precision (`threadgroup half` + `simdgroup_half8x8` loads with
     // `simdgroup_float8x8` `f32` accumulation) across all 3 tile tiers (16x16,
     // 32x32, 64x64) and Intel `#else` scalar fallback.
-    for (m, n, k, tile_a_elems, tile_b_elems, acc_name) in [
-        (13u32, 17u32, 29u32, 256u32, 256u32, "acc_0_0"),
-        (65, 65, 65, 768, 640, "acc_1_1"),
-        (128, 128, 128, 1536, 1152, "acc_3_3"),
+    for (m, n, k, tile_a_elems, tile_b_elems, stage_elems, threads, acc_name, expect_half4) in [
+        (13u32, 17u32, 29u32, 256u32, 256u32, 256u32, 128u32, "acc_0_0", false),
+        (65, 65, 65, 768, 640, 256, 128, "acc_1_1", false),
+        (128, 128, 128, 2560, 2304, 512, 256, "acc_1_3", true),
     ] {
         let f16_spec = make_f16_gemm_spec(m, n, k, m == 13);
         let f16_msl = msl::emit_kernel(&f16_spec).expect("emit f16 tiled GEMM MSL");
         let f16_summary =
             msl::validate_msl(f16_msl.source()).expect("validate f16 tiled GEMM MSL");
         assert!(f16_summary.is_tiled_gemm);
+        assert_eq!(f16_msl.threads_per_threadgroup(), (threads, 1, 1));
         let src = f16_msl.source();
         assert!(src.contains("device const half* in_buf_0"));
         assert!(src.contains("device const half* in_buf_1"));
@@ -358,12 +391,17 @@ fn msl_tiled_gemm_simdgroup_matrix_and_f16_validate() {
             src.contains(&format!("threadgroup half tile_b[{tile_b_elems}];")),
             "expected threadgroup half tile_b[{tile_b_elems}] for {m}x{n}x{k}:\n{src}"
         );
-        assert!(src.contains("threadgroup float sg_stage[256];"));
+        assert!(src.contains(&format!("threadgroup float sg_stage[{stage_elems}];")));
         assert!(src.contains("simdgroup_half8x8 a_0;"));
         assert!(src.contains("simdgroup_half8x8 b_0;"));
         assert!(src.contains(&format!("simdgroup_float8x8 {acc_name}")));
         assert!(src.contains("half(0.0f)"));
         assert!(src.contains("half(val)"));
+        assert_eq!(
+            src.contains("const half4 av = *(device const half4*)("),
+            expect_half4,
+            "unexpected half4 load presence for {m}x{n}x{k}"
+        );
         assert!(
             src.contains("acc_p += float(tile_a["),
             "expected Intel #else scalar f32-widened fallback for {m}x{n}x{k}"
@@ -604,9 +642,13 @@ fn gemm_f16_run_f16_keeps_half_buffer_resident_without_mid_loop_download() {
         assert_eq!(k.spec.output.element, ElementType::F16);
         let summary = msl::validate_msl(k.source()).expect("validate gemm_f16 MSL");
         assert!(summary.is_tiled_gemm);
-        assert!(k.source().contains("threadgroup half tile_a[1536];"));
+        assert!(k.source().contains("threadgroup half tile_a[2560];"));
         assert!(k.source().contains("simdgroup_half8x8 a_0;"));
-        assert!(k.source().contains("simdgroup_float8x8 acc_3_3"));
+        assert!(k.source().contains("simdgroup_float8x8 acc_1_3"));
+        assert!(
+            k.source()
+                .contains("const half4 av = *(device const half4*)(")
+        );
     }
 
     // 2. Lowered scalar IR for `run_bench` must not emit `GpuUpload` or `GpuDownload`
@@ -1060,6 +1102,63 @@ fn metal_tiered_gemm_tiles_and_batched_dispatch_match_cpu() {
     .expect("batched dispatch 2");
     let got_chain_d = bytes_to_f32_vec(&mtl.download(&buf_d).expect("download chained d"));
     assert_close(&got_chain_d, &chain_d, 5e-2, "metal batched chained gemm");
+
+    // Verify hazard-free MTLBuffer recycling across back-to-back batched dispatches:
+    // freeing `buf_c` while a batched command buffer is open must defer recycling
+    // until `download`/`flush` completes, and subsequent allocations reuse pooled buffers.
+    let mut buf_e = mtl.alloc_buffer(128 * 128 * 4).expect("alloc e");
+    mtl.dispatch_batched(
+        &chain_pipe,
+        &[&buf_c, &buf_b],
+        &mut buf_e,
+        chain_msl.dispatch_groups(),
+        chain_msl.threads_per_threadgroup(),
+    )
+    .expect("batched dispatch 3");
+    let pooled_before_defer = mtl.pooled_buffer_count();
+    mtl.destroy_buffer(buf_c);
+    assert_eq!(
+        mtl.pooled_buffer_count(),
+        pooled_before_defer,
+        "buffer freed during an open Metal batch must not enter ready pool before flush"
+    );
+    let got_chain_e = bytes_to_f32_vec(&mtl.download(&buf_e).expect("download chained e"));
+    assert_close(
+        &got_chain_e,
+        &chain_d,
+        5e-2,
+        "metal batched dispatch with deferred buffer free",
+    );
+    let pooled_after_flush = mtl.pooled_buffer_count();
+    assert!(
+        pooled_after_flush > pooled_before_defer,
+        "flush must move deferred-free buffers into the ready pool"
+    );
+    // Reuse a recycled buffer for a fresh dispatch with different inputs.
+    let reused_a = mtl
+        .upload(&f32_slice_to_bytes(&chain_b))
+        .expect("upload into recycled buffer");
+    assert_eq!(
+        mtl.pooled_buffer_count(),
+        pooled_after_flush - 1,
+        "upload of matching byte size should reuse a buffer from the ready pool"
+    );
+    let exp_bb = cpu_gemm_t(128, 128, 128, &chain_b, &chain_b, false, false);
+    mtl.dispatch_batched(
+        &chain_pipe,
+        &[&reused_a, &buf_b],
+        &mut buf_e,
+        chain_msl.dispatch_groups(),
+        chain_msl.threads_per_threadgroup(),
+    )
+    .expect("batched dispatch on recycled buffer");
+    let got_bb = bytes_to_f32_vec(&mtl.download(&buf_e).expect("download recycled result"));
+    assert_close(&got_bb, &exp_bb, 5e-2, "metal recycled buffer gemm");
+    mtl.destroy_buffer(reused_a);
+    mtl.destroy_buffer(buf_a);
+    mtl.destroy_buffer(buf_b);
+    mtl.destroy_buffer(buf_d);
+    mtl.destroy_buffer(buf_e);
 }
 
 fn parse_result_checksum(stdout: &str) -> f32 {
