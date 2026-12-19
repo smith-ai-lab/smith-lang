@@ -641,11 +641,13 @@ fn function_of(program: &Program, f: &Function) -> Result<(), Why> {
                     call: System::ParallelFor { worker, runner },
                     args,
                 } => {
-                    let ([total, ctx], []) = (&args[..], &instruction.results[..]) else {
+                    let ([total, ctx, max_threads], []) = (&args[..], &instruction.results[..])
+                    else {
                         return Err(Why::WrongCount);
                     };
                     used(total, i, Type::Int(Bits::B64))?;
                     used(ctx, i, Type::Address)?;
+                    used(max_threads, i, Type::Int(Bits::B64))?;
                     let w = program.functions.get(*worker).ok_or(Why::Missing)?;
                     let r = program.functions.get(*runner).ok_or(Why::Missing)?;
                     let w_params: Vec<Type> =
@@ -654,7 +656,13 @@ fn function_of(program: &Program, f: &Function) -> Result<(), Why> {
                         r.blocks[0].params.iter().map(|p| r.types[p.0]).collect();
                     if w_params != [Type::Int(Bits::B64), Type::Int(Bits::B64), Type::Address]
                         || !w.results.is_empty()
-                        || r_params != [Type::Address, Type::Int(Bits::B64), Type::Address]
+                        || r_params
+                            != [
+                                Type::Address,
+                                Type::Int(Bits::B64),
+                                Type::Address,
+                                Type::Int(Bits::B64),
+                            ]
                         || !r.results.is_empty()
                     {
                         return Err(Why::WrongCount);

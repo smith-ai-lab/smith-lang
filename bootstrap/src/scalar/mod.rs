@@ -497,11 +497,12 @@ pub enum System {
     MmioReadU32,
     /// Halts or powers off the CPU/machine cleanly () -> ().
     Halt,
-    /// Runs `worker(start, end, ctx)` over `[0, total)` partitioned across
-    /// worker threads via `runner(worker_addr, total, ctx)` on multi-threaded
-    /// native targets, or synchronously as `worker(0, total, ctx)` on
-    /// single-threaded targets (Wasm, freestanding, evaluator). Takes
-    /// `(total: u64, ctx: Address)` and gives nothing.
+    /// Runs `worker(start, end, ctx)` over `[0, total)` partitioned across up
+    /// to `max_threads` worker threads via
+    /// `runner(worker_addr, total, ctx, max_threads)` on multi-threaded native
+    /// targets, or synchronously as `worker(0, total, ctx)` on single-threaded
+    /// targets (Wasm, freestanding, evaluator). Takes
+    /// `(total: u64, ctx: Address, max_threads: u64)` and gives nothing.
     ParallelFor { worker: usize, runner: usize },
 }
 

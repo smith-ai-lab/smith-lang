@@ -15,6 +15,18 @@ use crate::target::spirv::{
     BufferBinding, DEFAULT_LOCAL_SIZE, ElementType, GEMM_TILE, GemmSpec, KernelSpec, ReductionKind,
 };
 
+/// Upper bound on worker threads passed to `System::ParallelFor`.
+const MAX_PARALLEL_THREADS: u64 = 64;
+/// Minimum multiply-accumulate operations per worker thread before spawning OS
+/// threads for CPU GEMM (`8M` MACs ≈ `16.8M` FLOPs). Keeps small matrices such
+/// as `64×64×64` and `128×128×128` single-threaded, gives `256×256×256` 2
+/// threads, and scales `512×512` / `1024×1024` / `2048×2048` across all cores.
+const MIN_GEMM_MACS_PER_THREAD: u64 = 8_388_608;
+/// Minimum output rows per worker thread for 2D CPU GEMM row partitioning.
+const MIN_GEMM_ROWS_PER_THREAD: u64 = 32;
+/// Minimum `f32` elements per worker thread for parallel elementwise CPU loops.
+const MIN_ELEM_F32_PER_THREAD: u64 = 65_536;
+
 impl<'a> Lowering<'a> {
     pub(super) fn for_expr(
         &mut self,
@@ -678,15 +690,19 @@ impl<'a> Lowering<'a> {
                     Vec::new(),
                 );
             }
-            if self.allow_boxed_arrays && !self.in_comptime && m >= 64 && slice_work >= 262_144 {
+            let max_threads = (slice_work / MIN_GEMM_MACS_PER_THREAD)
+                .min(m / MIN_GEMM_ROWS_PER_THREAD)
+                .min(MAX_PARALLEL_THREADS);
+            if self.allow_boxed_arrays && !self.in_comptime && max_threads >= 2 {
                 let runner = self.place(Body::Runtime(Runtime::ParallelFor));
+                let max_threads_val = out.int(form::Bits::B64, i128::from(max_threads));
                 out.emit(
                     form::Op::System {
                         call: form::System::ParallelFor {
                             worker: gemm_fn,
                             runner,
                         },
-                        args: vec![m_val, ctx],
+                        args: vec![m_val, ctx, max_threads_val],
                     },
                     Vec::new(),
                 );
@@ -706,7 +722,10 @@ impl<'a> Lowering<'a> {
         // Batched 3D GEMM (batch > 1).
         let c_bstride = m * n * elem_bytes;
         let total_work = batch.saturating_mul(slice_work);
-        if self.allow_boxed_arrays && !self.in_comptime && total_work >= 262_144 {
+        let max_threads = (total_work / MIN_GEMM_MACS_PER_THREAD)
+            .min(batch)
+            .min(MAX_PARALLEL_THREADS);
+        if self.allow_boxed_arrays && !self.in_comptime && max_threads >= 2 {
             // Pack 24-byte batch context: [c_ptr, a_ptr, b_ptr].
             let bctx = out.emit(form::Op::Frame { bytes: 24 }, vec![form::Type::Address])[0];
             for (off, val) in [(0u64, c_ptr), (8, a_ptr), (16, b_ptr)] {
@@ -796,10 +815,11 @@ impl<'a> Lowering<'a> {
             let worker = self.place(Body::Prebuilt(worker_fn));
             let runner = self.place(Body::Runtime(Runtime::ParallelFor));
             let batch_val = out.int(form::Bits::B64, i128::from(batch));
+            let max_threads_val = out.int(form::Bits::B64, i128::from(max_threads));
             out.emit(
                 form::Op::System {
                     call: form::System::ParallelFor { worker, runner },
-                    args: vec![batch_val, bctx],
+                    args: vec![batch_val, bctx, max_threads_val],
                 },
                 Vec::new(),
             );
@@ -897,8 +917,9 @@ impl<'a> Lowering<'a> {
     /// (`for i { a[i] + b[i] }`, `for i, j { a[i, j] * k + b[i, j] }`, etc.)
     /// and lowers them to a flat stride-4 loop over `0..total` (avoiding 2D
     /// `DivU`/`RemU` index reconstruction so `scalar::unroll` vectorizes them
-    /// to 4-wide SIMD). For large tensors (`total >= 4096`), dispatches the
-    /// flat loop across worker threads via `System::ParallelFor`.
+    /// to 4-wide SIMD). For large tensors (`total >= 2 * MIN_ELEM_F32_PER_THREAD`),
+    /// dispatches the flat loop across work-proportional worker threads via
+    /// `System::ParallelFor`.
     fn try_lower_cpu_elementwise_f32(
         &mut self,
         out: &mut Out<'a>,
@@ -1070,8 +1091,9 @@ impl<'a> Lowering<'a> {
 
         let fty = form::Type::Float(form::FloatBits::F32);
 
-        // Parallel dispatch for large elementwise tensors (`total >= 4096`).
-        if self.allow_boxed_arrays && !self.in_comptime && home.size >= 4096 {
+        // Parallel dispatch for large elementwise tensors (`max_threads >= 2`).
+        let max_threads = (home.size / MIN_ELEM_F32_PER_THREAD).min(MAX_PARALLEL_THREADS);
+        if self.allow_boxed_arrays && !self.in_comptime && max_threads >= 2 {
             let n_arrays = array_ptrs.len();
             let n_scalars = scalar_vals.len();
             let ctx_bytes = ((1 + n_arrays) * 8 + n_scalars * 4).max(8) as u64;
@@ -1181,10 +1203,11 @@ impl<'a> Lowering<'a> {
             let worker = self.place(Body::Prebuilt(worker_fn));
             let runner = self.place(Body::Runtime(Runtime::ParallelFor));
             let total_v = out.int(form::Bits::B64, i128::from(home.size));
+            let max_threads_val = out.int(form::Bits::B64, i128::from(max_threads));
             out.emit(
                 form::Op::System {
                     call: form::System::ParallelFor { worker, runner },
-                    args: vec![total_v, ctx],
+                    args: vec![total_v, ctx, max_threads_val],
                 },
                 Vec::new(),
             );
