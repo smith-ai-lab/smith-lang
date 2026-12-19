@@ -516,6 +516,9 @@ struct Lowering<'a> {
     last_gpu_handle: Option<form::Value>,
     /// Whether `last_gpu_handle` stores `ElementType::F16` (2-byte half) elements.
     last_gpu_handle_is_f16: bool,
+    /// Whether `last_gpu_handle` is borrowed from a persistent `std.gpu.Buffer`
+    /// via `std.gpu.read` and must not be freed on block exit or `gpu.run` exit.
+    last_gpu_handle_borrowed: bool,
     /// Resident GPU buffer handles allocated inside the current `std.gpu.run`
     /// scope that should be freed on exit if not retained as the new buffer.
     gpu_run_temp_handles: Vec<form::Value>,
@@ -579,6 +582,7 @@ impl<'a> Lowering<'a> {
             resident_for_addr: None,
             last_gpu_handle: None,
             last_gpu_handle_is_f16: false,
+            last_gpu_handle_borrowed: false,
             gpu_run_temp_handles: Vec::new(),
             in_gpu_run: 0,
             inlining_gpu_helpers: HashSet::new(),
@@ -2732,6 +2736,7 @@ impl<'a> Lowering<'a> {
                     self.last_comptime_fixed = None;
                     self.last_gpu_handle = None;
                     self.last_gpu_handle_is_f16 = false;
+                    self.last_gpu_handle_borrowed = false;
                     let set_block_resident = track_gpu_scope
                         && !*var
                         && self.resident_for_addr.is_none()
@@ -2748,6 +2753,7 @@ impl<'a> Lowering<'a> {
                     let comptime_fixed = self.last_comptime_fixed.take();
                     let gpu_handle = self.last_gpu_handle.take();
                     let gpu_handle_is_f16 = std::mem::take(&mut self.last_gpu_handle_is_f16);
+                    let gpu_handle_borrowed = std::mem::take(&mut self.last_gpu_handle_borrowed);
                     // What gives a function with a name is that function, whatever
                     // the call that gives it is lowered to.
                     let ty = match self.typed.types.get(&addr(written)).map(|t| t.subst(env)) {
@@ -2781,7 +2787,10 @@ impl<'a> Lowering<'a> {
                         } else {
                             out.gpu_f16_handles.remove(key.as_ref());
                         }
-                        if track_gpu_scope && let Some(scope) = out.gpu_handle_scopes.last_mut() {
+                        if track_gpu_scope
+                            && !gpu_handle_borrowed
+                            && let Some(scope) = out.gpu_handle_scopes.last_mut()
+                        {
                             scope.push(h);
                         }
                     } else {
@@ -3441,6 +3450,12 @@ impl<'a> Lowering<'a> {
                                 pipelines.push(spec);
                             }
                         }
+                        if gpu_fn_name == Some("read")
+                            && !self.in_comptime
+                            && let Some(res) = self.gpu_read_call(out, call, &instance, &gives, env)
+                        {
+                            return res;
+                        }
                         if is_gpu_run
                             && !self.in_comptime
                             && let Some(res) = self.gpu_run_call(out, call, &instance, &gives, env)
@@ -3494,6 +3509,12 @@ impl<'a> Lowering<'a> {
                             if gpu_fn_name == Some("download")
                                 && let Some(res) =
                                     self.gpu_download_call(out, call, &instance, &gives, env)
+                            {
+                                return res;
+                            }
+                            if gpu_fn_name == Some("read")
+                                && let Some(res) =
+                                    self.gpu_read_call(out, call, &instance, &gives, env)
                             {
                                 return res;
                             }

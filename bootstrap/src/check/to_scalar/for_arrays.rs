@@ -3686,6 +3686,41 @@ impl<'a> Lowering<'a> {
         Some((gives.clone(), vals))
     }
 
+    /// Lowers `std.gpu.read(buf)`:
+    /// - Inside `gpu.run` or `with device(gpu)`, binds the buffer's persistent
+    ///   device handle as a borrowed resident GPU handle (zero host->GPU upload
+    ///   and zero GPU->host download).
+    /// - Outside device scopes, peeks the device buffer without freeing it,
+    ///   falling back to host values when `handle == 0`.
+    pub(super) fn gpu_read_call(
+        &mut self,
+        out: &mut Out<'a>,
+        call: &'a Call,
+        _instance: &Instance,
+        gives: &Ty,
+        env: &[Ty],
+    ) -> Option<(Ty, Vec<form::Value>)> {
+        if call.args.len() != 1 {
+            return None;
+        }
+        let (buf_ty, raw_buf_scalars) = self.expr(out, &call.args[0].value, env);
+        let buf_scalars = self.open(out, &buf_ty, &raw_buf_scalars);
+        if buf_scalars.is_empty() {
+            return None;
+        }
+        let handle = buf_scalars[0];
+        let host_vals = &buf_scalars[1..];
+        if self.in_device > 0 {
+            self.last_gpu_handle = Some(handle);
+            self.last_gpu_handle_is_f16 = false;
+            self.last_gpu_handle_borrowed = true;
+            Some((gives.clone(), host_vals.to_vec()))
+        } else {
+            let vals = self.download_gpu_values(out, handle, gives, host_vals, false, false);
+            Some((gives.clone(), vals))
+        }
+    }
+
     /// Lowers `std.gpu.run(mut buf) { w -> (next, result) }` keeping `buf`
     /// resident in device memory across iterations of host loops.
     pub(super) fn gpu_run_call(
@@ -3826,10 +3861,23 @@ impl<'a> Lowering<'a> {
         self.in_device -= 1;
         self.resident_for_addr = prev_resident;
         self.last_gpu_handle = None;
+        self.last_gpu_handle_borrowed = false;
 
         // Free any intermediate resident GPU buffers created during this step,
-        // and free `old_handle` if replaced by a new buffer.
+        // and free `old_handle` if replaced by a new buffer. Only `old_handle`
+        // or a freshly created handle in `temps` may be adopted as the new
+        // owned handle of `buf`; a borrowed handle from `std.gpu.read` must not
+        // be aliased or freed.
         let temps = std::mem::replace(&mut self.gpu_run_temp_handles, saved_temps);
+        let (next_vals, kept_handle) = match kept_handle {
+            Some(h) if h == old_handle || temps.contains(&h) => (next_vals, Some(h)),
+            Some(borrowed_h) => {
+                let materialized =
+                    self.download_gpu_values(out, borrowed_h, &inner_ty, &next_vals, false, false);
+                (materialized, None)
+            }
+            None => (next_vals, None),
+        };
         for h in temps {
             if Some(h) != kept_handle {
                 let _ = self.call_runtime(out, Runtime::GpuFree, vec![h], Vec::new());

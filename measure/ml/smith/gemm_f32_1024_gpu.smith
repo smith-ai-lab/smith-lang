@@ -11,15 +11,17 @@ fn run_bench(steps: Nat) -> (Nat, f32) <Gpu, Console, Time>
     v: f32 = float((i * 17 + j * 31) % 97)
     (v - 48.0) * 0.01
   }
-  b: [1024, 1024]f32 = for i, j {
+  b_init: [1024, 1024]f32 = for i, j {
     v: f32 = float((i * 23 + j * 13) % 89)
     (v - 44.0) * 0.01
   }
 
-  mut buf: gpu.Buffer[[1024, 1024]f32] = gpu.upload(a_init)
+  mut a_buf: gpu.Buffer[[1024, 1024]f32] = gpu.upload(a_init)
+  b_buf: gpu.Buffer[[1024, 1024]f32] = gpu.upload(b_init)
 
   // Warmup (flushes pipeline compilation before timing)
-  _ = gpu.run(mut buf) { a ->
+  _ = gpu.run(mut a_buf) { a ->
+    b = gpu.read(b_buf)
     c = for i, j { sum(for k { a[i, k] * b[k, j] }) }
     (a, c[0, 0])
   }
@@ -27,19 +29,22 @@ fn run_bench(steps: Nat) -> (Nat, f32) <Gpu, Console, Time>
   print("BENCH_START")
   t0 = now()
   loop _ in 0..(steps - 1) {
-    _ = gpu.run(mut buf) { a ->
+    _ = gpu.run(mut a_buf) { a ->
+      b = gpu.read(b_buf)
       c = for i, j { sum(for k { a[i, k] * b[k, j] }) }
       (a, ())
     }
   }
-  last = gpu.run(mut buf) { a ->
+  last = gpu.run(mut a_buf) { a ->
+    b = gpu.read(b_buf)
     c = for i, j { sum(for k { a[i, k] * b[k, j] }) }
     (a, c[0, 0])
   }
   t1 = now()
   print("BENCH_END")
 
-  _ = gpu.download(take buf)
+  _ = gpu.download(take a_buf)
+  _ = gpu.download(take b_buf)
   elapsed_ms = match between(t0, t1) {
     .some(d) { milliseconds(d) }
     .none { 0 }
