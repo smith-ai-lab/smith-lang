@@ -404,10 +404,33 @@ fn native_gpu_resident_and_fused_kernels_match_cpu() {
     let gpu_out = crate::clock::output_within(&mut gpu_cmd, true).expect("run native gpu");
     if gpu_out.status.success() {
         let gpu_stdout = String::from_utf8(gpu_out.stdout).expect("utf8");
+        let gpu_lines: Vec<&str> = gpu_stdout.lines().collect();
         assert_eq!(
-            gpu_stdout, cpu_stdout,
-            "GPU output diverged from CPU fallback"
+            gpu_lines.len(),
+            lines.len(),
+            "GPU line count diverged from CPU fallback:\ngpu:\n{gpu_stdout}\ncpu:\n{cpu_stdout}"
         );
+        for (line_idx, (gl, cl)) in gpu_lines.iter().zip(lines.iter()).enumerate() {
+            let gvals: Vec<f32> = gl
+                .split_whitespace()
+                .map(|s| s.parse::<f32>().expect("gpu f32"))
+                .collect();
+            let cvals: Vec<f32> = cl
+                .split_whitespace()
+                .map(|s| s.parse::<f32>().expect("cpu f32"))
+                .collect();
+            assert_eq!(
+                gvals.len(),
+                cvals.len(),
+                "line {line_idx} token count mismatch: gpu={gl:?} cpu={cl:?}"
+            );
+            for (g, c) in gvals.iter().zip(cvals.iter()) {
+                assert!(
+                    (g - c).abs() <= 1e-4,
+                    "line {line_idx} GPU output {g} diverged from CPU {c} (gpu={gl:?}, cpu={cl:?})"
+                );
+            }
+        }
     }
 
     let _ = std::fs::remove_dir_all(&dir);

@@ -2650,8 +2650,11 @@ impl<'a> Lowering<'a> {
     /// if it is an expression.
     fn block(&mut self, out: &mut Out<'a>, stmts: &'a [Stmt], env: &[Ty]) -> Vec<form::Value> {
         let regions = out.regions.len();
-        let track_gpu_scope =
-            self.in_device > 0 && self.in_gpu_run == 0 && !self.in_gpu_kernel && !self.in_comptime;
+        let track_gpu_scope = self.in_device > 0
+            && self.in_gpu_run == 0
+            && self.in_f16_device == 0
+            && !self.in_gpu_kernel
+            && !self.in_comptime;
         let saved_gpu_scope = if track_gpu_scope {
             let saved_handles = out.gpu_handles.clone();
             let saved_f16 = out.gpu_f16_handles.clone();
