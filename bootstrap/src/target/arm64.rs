@@ -506,6 +506,231 @@ impl Asm {
         self.word(0xd63f_0000 | rn << 5);
     }
 
+    /// `yield`, the spin-wait hint.
+    pub fn cpu_yield(&mut self) {
+        self.word(0xd503_203f);
+    }
+
+    /// `dmb ish`, full inner-shareable memory barrier.
+    pub fn dmb_ish(&mut self) {
+        self.word(0xd503_3bbf);
+    }
+
+    /// `clrex`, clears the local exclusive monitor.
+    pub fn clrex(&mut self) {
+        self.word(0xd503_3f5f);
+    }
+
+    /// `ldar wt, [xn]`, 32-bit load-acquire zero-extended to `xt`.
+    pub fn ldar_w(&mut self, rt: u32, rn: u32) {
+        self.word(0x88df_fc00 | (rn << 5) | rt);
+    }
+
+    /// `ldar xt, [xn]`, 64-bit load-acquire.
+    pub fn ldar_x(&mut self, rt: u32, rn: u32) {
+        self.word(0xc8df_fc00 | (rn << 5) | rt);
+    }
+
+    /// `stlr wt, [xn]`, 32-bit store-release.
+    pub fn stlr_w(&mut self, rt: u32, rn: u32) {
+        self.word(0x889f_fc00 | (rn << 5) | rt);
+    }
+
+    /// `stlr xt, [xn]`, 64-bit store-release.
+    pub fn stlr_x(&mut self, rt: u32, rn: u32) {
+        self.word(0xc89f_fc00 | (rn << 5) | rt);
+    }
+
+    /// `ldaxr wt, [xn]`, 32-bit load-acquire exclusive.
+    pub fn ldaxr_w(&mut self, rt: u32, rn: u32) {
+        self.word(0x885f_fc00 | (rn << 5) | rt);
+    }
+
+    /// `stlxr ws, wt, [xn]`, 32-bit store-release exclusive (`ws` = 0 on success).
+    pub fn stlxr_w(&mut self, rs: u32, rt: u32, rn: u32) {
+        self.word(0x8800_fc00 | (rs << 16) | (rn << 5) | rt);
+    }
+
+    /// 32-bit seq_cst fetch-add: `*(u32*)addr += delta`, returning old 32-bit value in `X0`.
+    /// Clobbers `X0`, `X9`, `X10`, `X11`.
+    pub fn atomic_add32(&mut self, addr: u32, delta: u32) {
+        const X9: u32 = 9;
+        const X10: u32 = 10;
+        const X11: u32 = 11;
+        let retry = self.label();
+        self.bind(retry);
+        self.ldaxr_w(X9, addr);
+        // add w10, w9, w_delta
+        self.word(0x0b00_0000 | (delta << 16) | (X9 << 5) | X10);
+        self.stlxr_w(X11, X10, addr);
+        self.cbnz_w(X11, retry);
+        self.dmb_ish();
+        // mov w0, w9 (zero-extends to x0)
+        self.word(0x2a00_03e0 | (X9 << 16) | X0);
+    }
+
+    /// 32-bit seq_cst CAS: if `*(u32*)addr == expected` then `*(u32*)addr = desired`.
+    /// Returns previous 32-bit value in `X0`. Clobbers `X0`, `X9`, `X11`.
+    pub fn atomic_cas32(&mut self, addr: u32, expected: u32, desired: u32) {
+        const X9: u32 = 9;
+        const X11: u32 = 11;
+        let retry = self.label();
+        let fail = self.label();
+        let done = self.label();
+        self.bind(retry);
+        self.ldaxr_w(X9, addr);
+        // cmp w9, w_expected
+        self.word(0x6b00_001f | (expected << 16) | (X9 << 5));
+        self.cond(NE, fail);
+        self.stlxr_w(X11, desired, addr);
+        self.cbnz_w(X11, retry);
+        self.dmb_ish();
+        self.word(0x2a00_03e0 | (X9 << 16) | X0);
+        self.branch(done);
+        self.bind(fail);
+        self.clrex();
+        self.word(0x2a00_03e0 | (X9 << 16) | X0);
+        self.bind(done);
+    }
+
+    /// Emits the persistent `<parallel_for>` worker thread loop.
+    ///
+    /// Expects `X0 = slot_ptr` (`[gen: u32, sleeping: u32, pool_ptr: u64, tid: u64]`)
+    /// and 16-byte aligned `SP`. `wait_fn` is called with `(X0 = addr, X1 = expected)`
+    /// and `wake_fn` with `(X0 = addr, X1 = count)`.
+    pub fn emit_pool_worker_loop(
+        &mut self,
+        wait_fn: impl FnOnce(&mut Self),
+        wake_fn: impl FnOnce(&mut Self),
+    ) {
+        const X9: u32 = 9;
+        const X10: u32 = 10;
+        const X11: u32 = 11;
+        const X22: u32 = 22;
+        const X23: u32 = 23;
+        const HS: u32 = 0x2;
+        const LS: u32 = 0x9;
+
+        let outer_loop = self.label();
+        let spin_loop = self.label();
+        let park = self.label();
+        let clear_sleep = self.label();
+        let have_work = self.label();
+        let end_ok = self.label();
+        let skip_call = self.label();
+
+        self.mov(X19, X0); // slot_ptr
+        self.load(X20, 8, false, Place::Displaced { base: X19, disp: 8 }); // pool_ptr
+        self.load(
+            X21,
+            8,
+            false,
+            Place::Displaced {
+                base: X19,
+                disp: 16,
+            },
+        ); // tid
+        self.mov_w(X22, 0); // last_gen = 0
+
+        self.bind(outer_loop);
+        self.mov_w(X23, 0); // spin = 0
+
+        self.bind(spin_loop);
+        self.ldar_w(X9, X19); // slot.gen
+        // cmp w9, w22
+        self.word(0x6b00_001f | (X22 << 16) | (X9 << 5));
+        self.cond(NE, have_work);
+        // cmp x23, #4095
+        self.word(0xf100_001f | (4095 << 10) | (X23 << 5));
+        self.cond(HS, park);
+        self.cpu_yield();
+        self.add_or_sub_imm(false, X23, X23, 1);
+        self.branch(spin_loop);
+
+        self.bind(park);
+        self.add_or_sub_imm(false, X9, X19, 4); // &slot.sleeping
+        self.mov_w(X10, 1);
+        self.stlr_w(X10, X9);
+        self.dmb_ish();
+        self.ldar_w(X9, X19);
+        self.word(0x6b00_001f | (X22 << 16) | (X9 << 5));
+        self.cond(NE, clear_sleep);
+        self.mov(X0, X19);
+        self.mov(X1, X22);
+        wait_fn(self);
+
+        self.bind(clear_sleep);
+        self.add_or_sub_imm(false, X9, X19, 4);
+        self.mov_w(X10, 0);
+        self.stlr_w(X10, X9);
+        self.branch(outer_loop);
+
+        self.bind(have_work);
+        self.mov(X22, X9); // last_gen = new_gen
+        self.load(
+            X9,
+            8,
+            false,
+            Place::Displaced {
+                base: X20,
+                disp: 64,
+            },
+        ); // worker_addr
+        self.load(
+            X2,
+            8,
+            false,
+            Place::Displaced {
+                base: X20,
+                disp: 72,
+            },
+        ); // ctx
+        self.load(
+            X10,
+            8,
+            false,
+            Place::Displaced {
+                base: X20,
+                disp: 80,
+            },
+        ); // total
+        self.load(
+            X11,
+            8,
+            false,
+            Place::Displaced {
+                base: X20,
+                disp: 88,
+            },
+        ); // chunk
+        // start = tid * chunk -> X0
+        self.word(0x9b00_7c00 | (X11 << 16) | (X21 << 5) | X0);
+        // end = min(start + chunk, total) -> X1
+        self.word(0x8b00_0000 | (X11 << 16) | (X0 << 5) | X1);
+        self.cmp(X1, X10);
+        self.cond(LS, end_ok);
+        self.mov(X1, X10);
+        self.bind(end_ok);
+        self.cmp(X0, X1);
+        self.cond(HS, skip_call);
+        self.call_reg(X9);
+
+        self.bind(skip_call);
+        self.add_or_sub_imm(false, X0, X20, 128); // &pool.remaining
+        self.mov64(X1, u64::MAX); // -1
+        self.atomic_add32(X0, X1);
+        // cmp w0, #1
+        self.word(0x7100_041f);
+        self.cond(NE, outer_loop);
+        self.add_or_sub_imm(false, X9, X20, 132); // &pool.main_sleeping
+        self.ldar_w(X9, X9);
+        self.cbz_w(X9, outer_loop);
+        self.add_or_sub_imm(false, X0, X20, 128);
+        self.mov_w(X1, 1);
+        wake_fn(self);
+        self.branch(outer_loop);
+    }
+
     fn patch(&mut self, at: usize, bits: u32) {
         let word = u32::from_le_bytes(self.code[at..at + 4].try_into().unwrap()) | bits;
         self.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
@@ -919,11 +1144,19 @@ pub trait System {
                     | Raw::GpuCallC
                     | Raw::GpuMtlDispatch
                     | Raw::CpuCount
+                    | Raw::PoolState
                     | Raw::ThreadSpawn
-                    | Raw::ThreadJoin
                     | Raw::ThreadCall
                     | Raw::ThreadAlloc
-                    | Raw::ThreadFree
+                    | Raw::AtomicLoad32
+                    | Raw::AtomicStore32
+                    | Raw::AtomicLoad64
+                    | Raw::AtomicStore64
+                    | Raw::AtomicCas32
+                    | Raw::AtomicAdd32
+                    | Raw::FutexWait
+                    | Raw::FutexWake
+                    | Raw::CpuPause
             ),
             "a target that has no such call refuses the program before it is built"
         );
@@ -2748,6 +2981,118 @@ impl<S: System> Writer<'_, S> {
                 ];
                 self.run(asm, &moves);
                 asm.call_reg(X16);
+                asm.mov_w(X0, 0);
+                self.finish(asm, results[0], X0, true);
+            }
+            Op::System {
+                call: Call::Raw(Raw::AtomicLoad32),
+                args,
+            } => {
+                self.read_into(asm, X0, args[0]);
+                asm.ldar_w(X0, X0);
+                self.finish(asm, results[0], X0, true);
+            }
+            Op::System {
+                call: Call::Raw(Raw::AtomicStore32),
+                args,
+            } => {
+                let moves = vec![
+                    Move {
+                        to: Loc::Register(X0),
+                        from: self.loc(args[0]),
+                        width: self.width(args[0]),
+                    },
+                    Move {
+                        to: Loc::Register(X1),
+                        from: self.loc(args[1]),
+                        width: self.width(args[1]),
+                    },
+                ];
+                self.run(asm, &moves);
+                asm.stlr_w(X1, X0);
+                asm.dmb_ish();
+                asm.mov_w(X0, 0);
+                self.finish(asm, results[0], X0, true);
+            }
+            Op::System {
+                call: Call::Raw(Raw::AtomicLoad64),
+                args,
+            } => {
+                self.read_into(asm, X0, args[0]);
+                asm.ldar_x(X0, X0);
+                self.finish(asm, results[0], X0, true);
+            }
+            Op::System {
+                call: Call::Raw(Raw::AtomicStore64),
+                args,
+            } => {
+                let moves = vec![
+                    Move {
+                        to: Loc::Register(X0),
+                        from: self.loc(args[0]),
+                        width: self.width(args[0]),
+                    },
+                    Move {
+                        to: Loc::Register(X1),
+                        from: self.loc(args[1]),
+                        width: self.width(args[1]),
+                    },
+                ];
+                self.run(asm, &moves);
+                asm.stlr_x(X1, X0);
+                asm.mov_w(X0, 0);
+                self.finish(asm, results[0], X0, true);
+            }
+            Op::System {
+                call: Call::Raw(Raw::AtomicCas32),
+                args,
+            } => {
+                let moves = vec![
+                    Move {
+                        to: Loc::Register(X0),
+                        from: self.loc(args[0]),
+                        width: self.width(args[0]),
+                    },
+                    Move {
+                        to: Loc::Register(X1),
+                        from: self.loc(args[1]),
+                        width: self.width(args[1]),
+                    },
+                    Move {
+                        to: Loc::Register(X2),
+                        from: self.loc(args[2]),
+                        width: self.width(args[2]),
+                    },
+                ];
+                self.run(asm, &moves);
+                asm.atomic_cas32(X0, X1, X2);
+                self.finish(asm, results[0], X0, true);
+            }
+            Op::System {
+                call: Call::Raw(Raw::AtomicAdd32),
+                args,
+            } => {
+                let moves = vec![
+                    Move {
+                        to: Loc::Register(X0),
+                        from: self.loc(args[0]),
+                        width: self.width(args[0]),
+                    },
+                    Move {
+                        to: Loc::Register(X1),
+                        from: self.loc(args[1]),
+                        width: self.width(args[1]),
+                    },
+                ];
+                self.run(asm, &moves);
+                asm.atomic_add32(X0, X1);
+                self.finish(asm, results[0], X0, true);
+            }
+            Op::System {
+                call: Call::Raw(Raw::CpuPause),
+                ..
+            } => {
+                asm.cpu_yield();
                 asm.mov_w(X0, 0);
                 self.finish(asm, results[0], X0, true);
             }

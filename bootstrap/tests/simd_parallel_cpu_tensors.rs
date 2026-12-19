@@ -26,10 +26,16 @@ pub const ONCE: &[Test] = &[
     ),
 ];
 
-pub const MACHINE: &[Test] = &[(
-    "simd_and_multithreaded_gpu_cpu_match_scalar_across_odd_shapes",
-    simd_and_multithreaded_gpu_cpu_match_scalar_across_odd_shapes,
-)];
+pub const MACHINE: &[Test] = &[
+    (
+        "simd_and_multithreaded_gpu_cpu_match_scalar_across_odd_shapes",
+        simd_and_multithreaded_gpu_cpu_match_scalar_across_odd_shapes,
+    ),
+    (
+        "parallel_for_pool_reentrancy_and_repeated_dispatch",
+        parallel_for_pool_reentrancy_and_repeated_dispatch,
+    ),
+];
 
 fn has_f32_vector_ops(prog: &scalar::Program) -> (bool, bool, bool) {
     let mut has_vec_type = false;
@@ -462,5 +468,298 @@ fn main() <Console, Alloc> {
         assert_eq!(actual[19], actual[22], "gemm 257 repeat 0,0 mismatch");
         assert_eq!(actual[20], actual[23], "gemm 257 repeat 128,129 mismatch");
         assert_eq!(actual[21], actual[24], "gemm 257 repeat 256,256 mismatch");
+    }
+}
+
+/// Verifies persistent worker thread pool correctness under:
+/// 1. Many consecutive `<parallel_for>` dispatches (`25` back-to-back `256×256`
+///    `f32` GEMMs) reusing the same worker threads with deterministic results
+///    and clean process exit.
+/// 2. Nested / re-entrant `<parallel_for>` (an outer parallel worker invoking
+///    an inner `System::ParallelFor`) falling back synchronously without
+///    deadlocking, verified on native x86-64 and Linux ARM64 under `qemu-aarch64`.
+fn parallel_for_pool_reentrancy_and_repeated_dispatch() {
+    // 1. 25 consecutive 256x256 f32 GEMMs exercising pool reuse across calls.
+    let gemm_source = r#"use std.console (Console, print)
+
+fn gemm_256(a: [256, 256]f32, b: [256, 256]f32) -> [256, 256]f32 {
+  for i, j { sum(for k { a[i, k] * b[k, j] }) }
+}
+
+fn main() <Console, Alloc> {
+  a: [256, 256]f32 = for i, j { float((i * 7 + j * 3) % 19) * 0.0625 }
+  b: [256, 256]f32 = for i, j { float((i * 5 + j * 11) % 17) * 0.0625 }
+  mut acc: f32 = 0.0
+  mut first: f32 = 0.0
+  mut last: f32 = 0.0
+  loop iter in 0..25 {
+    c = gemm_256(a, b)
+    v = c[0, 0] + c[128, 129] + c[255, 255]
+    if iter == 0 {
+      first = v
+    }
+    last = v
+    acc = acc + v
+  }
+  print("{first} {last} {acc}")
+}
+"#;
+    let a256 = |i: usize, j: usize| (((i * 7 + j * 3) % 19) as f64) * 0.0625;
+    let b256 = |i: usize, j: usize| (((i * 5 + j * 11) % 17) as f64) * 0.0625;
+    let cell = |i: usize, j: usize| -> f32 {
+        (0..256).map(|k| a256(i, k) * b256(k, j)).sum::<f64>() as f32
+    };
+    let expected_v = cell(0, 0) + cell(128, 129) + cell(255, 255);
+    let expected_gemm = vec![expected_v, expected_v, expected_v * 25.0];
+
+    for target in runnable() {
+        let bytes = build(gemm_source.as_bytes(), target)
+            .unwrap_or_else(|e| panic!("compile failed for {target:?}: {e:?}"));
+        record(target, &[&bytes]);
+        if fingerprinting() {
+            continue;
+        }
+        let out = run(&bytes);
+        assert_eq!(out.status, 0, "non-zero exit for {target:?}");
+        let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+        let actual = parse_f32s(&stdout);
+        assert_floats_close(
+            &actual,
+            &expected_gemm,
+            1e-4,
+            &format!("repeated 256x256 gemm on {target:?}"),
+        );
+        assert_eq!(
+            actual[0], actual[1],
+            "first and last iteration must be bit-identical"
+        );
+    }
+
+    // 2. Nested / re-entrant System::ParallelFor in scalar IR:
+    //    outer partitions i in 0..16 (max_threads = 8), each worker invokes
+    //    inner ParallelFor over j in 0..8 (max_threads = 4) writing
+    //    out[i * 8 + j] = (i + 1) * 100 + j.
+    let u64_ty = Type::Int(Bits::B64);
+    let addr_ty = Type::Address;
+
+    // Function 0: main
+    // Function 1: outer_worker(start, end, out_buf)
+    // Function 2: inner_worker(start, end, inner_ctx: [out_buf, i])
+    // Function 3: <parallel_for>
+    let parallel_fn = scalar::runtime::build(scalar::runtime::Runtime::ParallelFor, &mut |_| {
+        unreachable!("ParallelFor has no nested runtime dependencies")
+    });
+
+    // inner_worker(j_start, j_end, inner_ctx)
+    let mut ib = Builder::new();
+    let ip = ib.params(&[u64_ty, u64_ty, addr_ty]);
+    let (j_start, j_end, inner_ctx) = (ip[0], ip[1], ip[2]);
+    let out_base = ib.load(addr_ty, inner_ctx);
+    let eight = ib.int(Bits::B64, 8);
+    let i_slot = ib.binary(Binary::Add, inner_ctx, eight);
+    let i_val = ib.load(u64_ty, i_slot);
+    let one = ib.int(Bits::B64, 1);
+    let hundred = ib.int(Bits::B64, 100);
+    let i_p1 = ib.binary(Binary::Add, i_val, one);
+    let i_term = ib.binary(Binary::Mul, i_p1, hundred);
+    let i_row = ib.binary(Binary::Mul, i_val, eight);
+    let (ij_head, ij_p) = ib.block(&[u64_ty]);
+    let (ij_body, _) = ib.block(&[]);
+    let (ij_done, _) = ib.block(&[]);
+    ib.jump(ij_head, vec![j_start]);
+    ib.at(ij_head);
+    let jv = ij_p[0];
+    let j_cond = ib.compare(Compare::LessU, jv, j_end);
+    ib.switch(j_cond, vec![(ij_done, vec![]), (ij_body, vec![])]);
+    ib.at(ij_body);
+    let idx = ib.binary(Binary::Add, i_row, jv);
+    let off = ib.binary(Binary::Mul, idx, eight);
+    let cell_ptr = ib.binary(Binary::Add, out_base, off);
+    let val = ib.binary(Binary::Add, i_term, jv);
+    ib.store(cell_ptr, val);
+    let j_next = ib.binary(Binary::Add, jv, one);
+    ib.jump(ij_head, vec![j_next]);
+    ib.at(ij_done);
+    ib.ret(vec![]);
+    let inner_worker = ib.finish(&[]);
+
+    // outer_worker(i_start, i_end, out_buf)
+    let mut ob = Builder::new();
+    let op = ob.params(&[u64_ty, u64_ty, addr_ty]);
+    let (i_start, i_end, out_buf) = (op[0], op[1], op[2]);
+    let o_one = ob.int(Bits::B64, 1);
+    let o_four = ob.int(Bits::B64, 4);
+    let o_eight = ob.int(Bits::B64, 8);
+    let inner_ctx_frame = ob.emit(Op::Frame { bytes: 16 }, &[addr_ty])[0];
+    ob.store(inner_ctx_frame, out_buf);
+    let i_ctx_slot = ob.binary(Binary::Add, inner_ctx_frame, o_eight);
+    let (oi_head, oi_p) = ob.block(&[u64_ty]);
+    let (oi_body, _) = ob.block(&[]);
+    let (oi_done, _) = ob.block(&[]);
+    ob.jump(oi_head, vec![i_start]);
+    ob.at(oi_head);
+    let iv = oi_p[0];
+    let i_cond = ob.compare(Compare::LessU, iv, i_end);
+    ob.switch(i_cond, vec![(oi_done, vec![]), (oi_body, vec![])]);
+    ob.at(oi_body);
+    ob.store(i_ctx_slot, iv);
+    // Re-entrant nested System::ParallelFor while outer pool is busy.
+    ob.emit(
+        Op::System {
+            call: System::ParallelFor {
+                worker: 2,
+                runner: 3,
+            },
+            args: vec![o_eight, inner_ctx_frame, o_four],
+        },
+        &[],
+    );
+    let i_next = ob.binary(Binary::Add, iv, o_one);
+    ob.jump(oi_head, vec![i_next]);
+    ob.at(oi_done);
+    ob.ret(vec![]);
+    let outer_worker = ob.finish(&[]);
+
+    // main(): allocate 128 * 8 = 1024 bytes on frame, run outer ParallelFor 5 times,
+    // verify exact sum == 109248, exit 0 on match or 1 on mismatch.
+    let mut mb = Builder::new();
+    let m_zero = mb.int(Bits::B64, 0);
+    let m_one = mb.int(Bits::B64, 1);
+    let m_five = mb.int(Bits::B64, 5);
+    let m_eight = mb.int(Bits::B64, 8);
+    let m_sixteen = mb.int(Bits::B64, 16);
+    let m_128 = mb.int(Bits::B64, 128);
+    let expected_sum = mb.int(Bits::B64, 109_248);
+    let buf = mb.emit(Op::Frame { bytes: 1024 }, &[addr_ty])[0];
+    let (rep_head, rep_p) = mb.block(&[u64_ty]);
+    let (rep_body, _) = mb.block(&[]);
+    let (sum_head, sum_p) = mb.block(&[u64_ty, u64_ty]);
+    let (sum_body, _) = mb.block(&[]);
+    let (check_blk, _) = mb.block(&[]);
+    let (ok_blk, _) = mb.block(&[]);
+    let (bad_blk, _) = mb.block(&[]);
+    mb.jump(rep_head, vec![m_zero]);
+    mb.at(rep_head);
+    let r = rep_p[0];
+    let r_cond = mb.compare(Compare::LessU, r, m_five);
+    mb.switch(r_cond, vec![(sum_head, vec![m_zero, m_zero]), (rep_body, vec![])]);
+    mb.at(rep_body);
+    mb.emit(
+        Op::System {
+            call: System::ParallelFor {
+                worker: 1,
+                runner: 3,
+            },
+            args: vec![m_sixteen, buf, m_eight],
+        },
+        &[],
+    );
+    let r_next = mb.binary(Binary::Add, r, m_one);
+    mb.jump(rep_head, vec![r_next]);
+
+    mb.at(sum_head);
+    let (si, sacc) = (sum_p[0], sum_p[1]);
+    let s_cond = mb.compare(Compare::LessU, si, m_128);
+    mb.switch(s_cond, vec![(check_blk, vec![]), (sum_body, vec![])]);
+    mb.at(sum_body);
+    let soff = mb.binary(Binary::Mul, si, m_eight);
+    let sptr = mb.binary(Binary::Add, buf, soff);
+    let sval = mb.load(u64_ty, sptr);
+    let sacc_n = mb.binary(Binary::Add, sacc, sval);
+    let si_n = mb.binary(Binary::Add, si, m_one);
+    mb.jump(sum_head, vec![si_n, sacc_n]);
+
+    mb.at(check_blk);
+    let eq = mb.compare(Compare::Equal, sacc, expected_sum);
+    mb.switch(eq, vec![(bad_blk, vec![]), (ok_blk, vec![])]);
+    mb.at(bad_blk);
+    let exit_one = mb.int(Bits::B8, 1);
+    mb.emit(
+        Op::System {
+            call: System::Exit,
+            args: vec![exit_one],
+        },
+        &[],
+    );
+    mb.ret(vec![]);
+    mb.at(ok_blk);
+    mb.ret(vec![]);
+    let main_fn = mb.finish(&[]);
+
+    let nested_prog = scalar::Program {
+        data: Vec::new(),
+        functions: vec![main_fn, outer_worker, inner_worker, parallel_fn],
+        main: 0,
+    };
+    scalar::check(&nested_prog).expect("nested ParallelFor IR must be well-formed");
+    let eval_out = scalar::run(&nested_prog);
+    assert_eq!(eval_out.status, 0, "evaluator nested ParallelFor failed");
+
+    for target in runnable() {
+        let bytes = target.emit(&nested_prog);
+        record(target, &[&bytes]);
+        if fingerprinting() {
+            continue;
+        }
+        let out = run(&bytes);
+        assert_eq!(
+            out.status, 0,
+            "nested re-entrant ParallelFor failed on {target:?}"
+        );
+    }
+
+    // Also run both the repeated 256x256 GEMM and nested re-entrancy binaries
+    // under `qemu-aarch64` when installed.
+    if !fingerprinting()
+        && std::process::Command::new("qemu-aarch64")
+            .arg("--version")
+            .output()
+            .is_ok()
+        && let Some(arm64_target) = Target::ALL
+            .iter()
+            .copied()
+            .find(|t| t.name().starts_with("linux") && t.name().ends_with("arm64"))
+    {
+        let dir = crate::scratch::path("parallel_pool_arm64");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let nested_bytes = arm64_target.emit(&nested_prog);
+        let nested_path = dir.join("nested");
+        crate::executable::write(&nested_path, &nested_bytes);
+        let mut cmd = std::process::Command::new("qemu-aarch64");
+        cmd.arg("-cpu").arg("cortex-a53").arg(&nested_path);
+        let output = crate::clock::output_within(&mut cmd, true).unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "qemu-aarch64 nested re-entrant ParallelFor exited with {:?}",
+            output.status.code()
+        );
+
+        let qemu_gemm_source = gemm_source.replace("0..25", "0..4");
+        let expected_qemu_gemm = vec![expected_v, expected_v, expected_v * 4.0];
+        let gemm_bytes = build(qemu_gemm_source.as_bytes(), arm64_target)
+            .expect("compile repeated 256x256 GEMM for linux_arm64");
+        let gemm_path = dir.join("gemm256");
+        crate::executable::write(&gemm_path, &gemm_bytes);
+        let mut cmd = std::process::Command::new("qemu-aarch64");
+        cmd.arg("-cpu").arg("max").arg(&gemm_path);
+        let output = crate::clock::output_within(&mut cmd, true).unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "qemu-aarch64 repeated 256x256 GEMM exited with {:?}",
+            output.status.code()
+        );
+        let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+        let actual = parse_f32s(&stdout);
+        assert_floats_close(
+            &actual,
+            &expected_qemu_gemm,
+            1e-4,
+            "qemu-aarch64 repeated 256x256",
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -28,6 +28,20 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
             });
         return (executable, super::shifted(parts, code_addr));
     }
+    if program.uses_parallel() {
+        let code_len = asm.len() + data.iter().map(|(_, d)| d.len()).sum::<usize>();
+        let bss_bytes = ((elf::POOL_STATE_SLOT + 1) * 8) as u64;
+        let (executable, code_addr) = elf::executable_with_bss(
+            Machine::X86_64,
+            code_len,
+            bss_bytes,
+            |code_addr, bss_addr| {
+                super::write_addresses(program, &mut data, asm.code_len(), code_addr);
+                asm.finish(&data, code_addr, bss_addr)
+            },
+        );
+        return (executable, super::shifted(parts, code_addr));
+    }
     // The executable is loaded where it asks to be, so an address among the
     // data is written as the build knows it.
     super::write_addresses(program, &mut data, asm.code_len(), elf::CODE_ADDRESS);
@@ -313,67 +327,254 @@ impl System for Linux {
                 asm.release_stack(128);
                 return;
             }
+            Raw::PoolState => {
+                asm.slot_address(RAX, elf::POOL_STATE_SLOT);
+                return;
+            }
+            Raw::FutexWait => {
+                // RDI = addr, RSI = expected -> futex(addr, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0)
+                asm.mov(RDX, RSI);
+                asm.mov32(RSI, 128); // FUTEX_WAIT_PRIVATE
+                asm.mov32(R10, 0);
+                asm.mov32(R8, 0);
+                asm.mov32(R9, 0);
+                asm.mov32(RAX, 202); // SYS_futex
+                asm.syscall();
+                return;
+            }
+            Raw::FutexWake => {
+                // RDI = addr, RSI = count -> futex(addr, FUTEX_WAKE_PRIVATE, count, NULL, NULL, 0)
+                asm.mov(RDX, RSI);
+                asm.mov32(RSI, 129); // FUTEX_WAKE_PRIVATE
+                asm.mov32(R10, 0);
+                asm.mov32(R8, 0);
+                asm.mov32(R9, 0);
+                asm.mov32(RAX, 202); // SYS_futex
+                asm.syscall();
+                return;
+            }
             Raw::ThreadSpawn => {
-                // RDI = worker_addr, RSI = slice_ptr ([start, end, ctx]),
-                // RDX = stack_top (16-byte aligned), R10 = ctid_ptr (u32*).
-                // Save worker_addr and slice_ptr at [stack_top - 16..stack_top].
-                let parent_done = asm.label();
-                asm.mov32(RAX, 16);
-                asm.sub(RDX, RAX);
-                asm.store(Place::At(RDX), RDI, 8);
-                asm.store(Place::Displaced { base: RDX, disp: 8 }, RSI, 8);
-                asm.mov(RSI, RDX); // child_stack
-                // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_CHILD_CLEARTID
-                asm.mov32(RDI, 0x0021_0f00);
+                // RDI = slot_ptr ([gen: u32, sleeping: u32, pool_ptr: u64, tid: u64]).
+                // Allocates a 64 KB stack via mmap and spawns a detached persistent worker thread.
+                const WORKER_STACK: u32 = 65_536;
+                let mmap_fail = asm.label();
+                let parent_check = asm.label();
+                let clone_fail = asm.label();
+                let done = asm.label();
+
+                asm.reserve_stack(16);
+                asm.store(Place::Frame(0), RDI, 8); // save slot_ptr
+
+                // mmap(NULL, WORKER_STACK, PROT_RW, MAP_PRIVATE|MAP_ANON, -1, 0)
+                asm.mov32(RDI, 0);
+                asm.mov32(RSI, WORKER_STACK);
+                asm.mov32(RDX, PROT_READ_WRITE);
+                asm.mov32(R10, MAP_PRIVATE_ANONYMOUS);
+                asm.mov64(R8, u64::MAX);
+                asm.mov32(R9, 0);
+                asm.mov32(RAX, SYS_MMAP);
+                asm.syscall();
+                asm.test(RAX);
+                asm.jcc(LE, mmap_fail);
+
+                asm.store(Place::Frame(8), RAX, 8); // save stack_base
+                asm.mov(RSI, RAX);
+                asm.mov32(RDX, WORKER_STACK - 16);
+                asm.add(RSI, RDX); // child_stack = stack_base + WORKER_STACK - 16 (16-byte aligned)
+                asm.load(RDI, 8, false, Place::Frame(0)); // slot_ptr
+                asm.store(Place::At(RSI), RDI, 8);
+
+                // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
+                asm.mov32(RDI, 0x0001_0f00);
                 asm.mov32(RDX, 0); // ptid
-                // R10 already holds ctid_ptr
+                asm.mov32(R10, 0); // ctid
                 asm.mov32(R8, 0); // tls
                 asm.mov32(RAX, 56); // SYS_clone
                 asm.syscall();
                 asm.test(RAX);
-                asm.jcc(x86_64::NE, parent_done);
-                // Child thread: RSP == child_stack (16-byte aligned).
-                asm.load(x86_64::R11, 8, false, Place::Frame(0)); // worker_addr
-                asm.load(R10, 8, false, Place::Frame(8)); // slice_ptr
-                asm.load(RDI, 8, false, Place::At(R10)); // start
-                asm.load(RSI, 8, false, Place::Displaced { base: R10, disp: 8 }); // end
+                asm.jcc(x86_64::NE, parent_check);
+
+                // --- Child persistent worker thread (RSP == child_stack, 16-byte aligned) ---
+                let outer_loop = asm.label();
+                let spin_loop = asm.label();
+                let park = asm.label();
+                let clear_sleep = asm.label();
+                let have_work = asm.label();
+                let end_ok = asm.label();
+                let skip_call = asm.label();
+
+                asm.load(x86_64::R12, 8, false, Place::Frame(0)); // slot_ptr
+                asm.load(
+                    x86_64::R13,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: x86_64::R12,
+                        disp: 8,
+                    },
+                ); // pool_ptr
+                asm.load(
+                    x86_64::R14,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: x86_64::R12,
+                        disp: 16,
+                    },
+                ); // tid
+                asm.mov32(x86_64::R15, 0); // last_gen = 0
+
+                asm.bind(outer_loop);
+                asm.mov32(x86_64::RBX, 0); // spin = 0
+
+                asm.bind(spin_loop);
+                asm.load(RAX, 4, false, Place::At(x86_64::R12)); // slot.gen
+                asm.cmp(RAX, x86_64::R15);
+                asm.jcc(x86_64::NE, have_work);
+                asm.mov32(RDX, 4096);
+                asm.cmp(x86_64::RBX, RDX);
+                asm.jcc(x86_64::AE, park);
+                asm.pause();
+                asm.mov32(RDX, 1);
+                asm.add(x86_64::RBX, RDX);
+                asm.jmp(spin_loop);
+
+                asm.bind(park);
+                asm.mov(RDI, x86_64::R12);
+                asm.mov32(RDX, 4);
+                asm.add(RDI, RDX); // &slot.sleeping
+                asm.mov32(RAX, 1);
+                asm.xchg32_rdi_eax(); // slot.sleeping = 1 (seq_cst)
+                asm.load(RAX, 4, false, Place::At(x86_64::R12)); // re-check slot.gen
+                asm.cmp(RAX, x86_64::R15);
+                asm.jcc(x86_64::NE, clear_sleep);
+                asm.mov(RDI, x86_64::R12);
+                asm.mov32(RSI, 128); // FUTEX_WAIT_PRIVATE
+                asm.mov(RDX, x86_64::R15);
+                asm.mov32(R10, 0);
+                asm.mov32(R8, 0);
+                asm.mov32(R9, 0);
+                asm.mov32(RAX, 202); // SYS_futex
+                asm.syscall();
+
+                asm.bind(clear_sleep);
+                asm.mov(RDI, x86_64::R12);
+                asm.mov32(RDX, 4);
+                asm.add(RDI, RDX);
+                asm.mov32(RAX, 0);
+                asm.xchg32_rdi_eax(); // slot.sleeping = 0
+                asm.jmp(outer_loop);
+
+                asm.bind(have_work);
+                asm.mov(x86_64::R15, RAX); // last_gen = new_gen
+                asm.load(
+                    x86_64::R11,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: x86_64::R13,
+                        disp: 64,
+                    },
+                ); // worker_addr
                 asm.load(
                     R8,
                     8,
                     false,
                     Place::Displaced {
-                        base: R10,
-                        disp: 16,
+                        base: x86_64::R13,
+                        disp: 72,
                     },
                 ); // ctx
+                asm.load(
+                    R9,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: x86_64::R13,
+                        disp: 80,
+                    },
+                ); // total
+                asm.load(
+                    R10,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: x86_64::R13,
+                        disp: 88,
+                    },
+                ); // chunk
+                asm.mov(RDI, x86_64::R14);
+                asm.imul(RDI, R10); // start = tid * chunk
+                asm.mov(RSI, RDI);
+                asm.add(RSI, R10); // start + chunk
+                asm.cmp(RSI, R9);
+                asm.jcc(x86_64::B, end_ok);
+                asm.mov(RSI, R9); // end = min(start + chunk, total)
+                asm.bind(end_ok);
+                asm.cmp(RDI, RSI);
+                asm.jcc(x86_64::AE, skip_call);
                 asm.call_reg(x86_64::R11);
-                asm.mov32(RAX, 60); // SYS_exit (thread exit only)
-                asm.mov32(RDI, 0);
-                asm.syscall();
-                asm.bind(parent_done);
-                return;
-            }
-            Raw::ThreadJoin => {
-                // RDI = ctid_ptr (u32*). Wait via FUTEX_WAIT until *ctid_ptr == 0.
-                let again = asm.label();
-                let done = asm.label();
-                asm.bind(again);
-                asm.load(RDX, 4, false, Place::At(RDI));
-                asm.test32(RDX);
-                asm.jcc(Z, done);
-                asm.mov32(RSI, 0); // FUTEX_WAIT
-                asm.mov32(R10, 0); // timeout = NULL
+
+                asm.bind(skip_call);
+                asm.mov(RDI, x86_64::R13);
+                asm.mov32(RDX, 128);
+                asm.add(RDI, RDX); // &pool.remaining
+                asm.mov32(RAX, u32::MAX); // -1
+                asm.lock_xadd32_rdi_eax(); // old remaining in RAX
+                asm.cmp_imm8(RAX, 1);
+                asm.jcc(x86_64::NE, outer_loop);
+                asm.load(
+                    RAX,
+                    4,
+                    false,
+                    Place::Displaced {
+                        base: x86_64::R13,
+                        disp: 132,
+                    },
+                ); // pool.main_sleeping
+                asm.test32(RAX);
+                asm.jcc(Z, outer_loop);
+                asm.mov(RDI, x86_64::R13);
+                asm.mov32(RDX, 128);
+                asm.add(RDI, RDX);
+                asm.mov32(RSI, 129); // FUTEX_WAKE_PRIVATE
+                asm.mov32(RDX, 1);
+                asm.mov32(R10, 0);
                 asm.mov32(R8, 0);
                 asm.mov32(R9, 0);
                 asm.mov32(RAX, 202); // SYS_futex
                 asm.syscall();
-                asm.jmp(again);
+                asm.jmp(outer_loop);
+
+                // --- Parent path ---
+                asm.bind(parent_check);
+                asm.test(RAX);
+                asm.jcc(LE, clone_fail);
+                asm.release_stack(16);
+                asm.jmp(done);
+
+                asm.bind(clone_fail);
+                asm.load(RDI, 8, false, Place::Frame(8));
+                asm.mov32(RSI, WORKER_STACK);
+                asm.mov32(RAX, 11); // SYS_munmap
+                asm.syscall();
+
+                asm.bind(mmap_fail);
+                asm.mov64(RAX, -1i64 as u64);
+                asm.release_stack(16);
+
                 asm.bind(done);
-                asm.mov32(RAX, 0);
                 return;
             }
-            Raw::ThreadCall => {
-                unreachable!("ThreadCall is lowered directly in x86_64")
+            Raw::ThreadCall
+            | Raw::AtomicLoad32
+            | Raw::AtomicStore32
+            | Raw::AtomicLoad64
+            | Raw::AtomicStore64
+            | Raw::AtomicCas32
+            | Raw::AtomicAdd32
+            | Raw::CpuPause => {
+                unreachable!("architecture raw op is lowered directly in x86_64")
             }
             Raw::ThreadAlloc => {
                 // RDI = bytes -> mmap(NULL, bytes, PROT_RW, MAP_PRIVATE|MAP_ANON, -1, 0)
@@ -384,12 +585,6 @@ impl System for Linux {
                 asm.mov64(R8, u64::MAX);
                 asm.mov32(R9, 0);
                 asm.mov32(RAX, SYS_MMAP);
-                asm.syscall();
-                return;
-            }
-            Raw::ThreadFree => {
-                // RDI = ptr, RSI = bytes -> munmap(ptr, bytes)
-                asm.mov32(RAX, 11); // SYS_munmap
                 asm.syscall();
                 return;
             }

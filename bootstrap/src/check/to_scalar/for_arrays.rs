@@ -17,11 +17,12 @@ use crate::target::spirv::{
 
 /// Upper bound on worker threads passed to `System::ParallelFor`.
 const MAX_PARALLEL_THREADS: u64 = 64;
-/// Minimum multiply-accumulate operations per worker thread before spawning OS
-/// threads for CPU GEMM (`8M` MACs ≈ `16.8M` FLOPs). Keeps small matrices such
-/// as `64×64×64` and `128×128×128` single-threaded, gives `256×256×256` 2
-/// threads, and scales `512×512` / `1024×1024` / `2048×2048` across all cores.
-const MIN_GEMM_MACS_PER_THREAD: u64 = 8_388_608;
+/// Minimum multiply-accumulate operations per worker thread before dispatching
+/// to the persistent worker pool for CPU GEMM (`2M` MACs ≈ `4.2M` FLOPs). Keeps
+/// small matrices such as `64×64×64` and `128×128×128` single-threaded, lets
+/// `256×256×256` scale up to 8 threads, and scales `512×512` / `1024×1024` /
+/// `2048×2048` across all cores.
+const MIN_GEMM_MACS_PER_THREAD: u64 = 2_097_152;
 /// Minimum output rows per worker thread for 2D CPU GEMM row partitioning.
 const MIN_GEMM_ROWS_PER_THREAD: u64 = 32;
 /// Minimum `f32` elements per worker thread for parallel elementwise CPU loops.

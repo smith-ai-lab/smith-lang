@@ -1804,6 +1804,10 @@ impl Machine<'_> {
                         ..
                     } => vec![Word::Int(1)],
                     Op::System {
+                        call: System::Raw(super::Raw::PoolState),
+                        ..
+                    } => vec![Word::Int(0)],
+                    Op::System {
                         call:
                             System::Raw(
                                 super::Raw::GpuRead
@@ -1812,10 +1816,17 @@ impl Machine<'_> {
                                 | super::Raw::GpuClose
                                 | super::Raw::GpuGetenv
                                 | super::Raw::ThreadSpawn
-                                | super::Raw::ThreadJoin
                                 | super::Raw::ThreadCall
                                 | super::Raw::ThreadAlloc
-                                | super::Raw::ThreadFree,
+                                | super::Raw::AtomicLoad32
+                                | super::Raw::AtomicStore32
+                                | super::Raw::AtomicLoad64
+                                | super::Raw::AtomicStore64
+                                | super::Raw::AtomicCas32
+                                | super::Raw::AtomicAdd32
+                                | super::Raw::FutexWait
+                                | super::Raw::FutexWake
+                                | super::Raw::CpuPause,
                             ),
                         ..
                     } => vec![Word::Int(-38i64 as u64)],

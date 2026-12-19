@@ -899,8 +899,49 @@ impl Asm {
         });
     }
 
+    /// `pause`, the spin-wait hint.
+    pub fn pause(&mut self) {
+        self.bytes(&[0xf3, 0x90]);
+    }
+
+    /// `mov rd32, rs32`, zero-extending the low 32 bits of `rs` into `rd`.
+    pub fn mov32_reg(&mut self, rd: Reg, rs: Reg) {
+        self.writing(Some(rd), |a| {
+            let rex = if rd.0 >= 8 || rs.0 >= 8 {
+                Some(0x40 | ((rs.0 >> 3) << 2) | (rd.0 >> 3))
+            } else {
+                None
+            };
+            if let Some(r) = rex {
+                a.bytes(&[r]);
+            }
+            a.bytes(&[0x89, Self::modrm(rs, rd)]);
+        });
+    }
+
+    /// `xchg dword ptr [rdi], eax` (implicit `LOCK`, full seq_cst store of `eax`).
+    pub fn xchg32_rdi_eax(&mut self) {
+        self.writing(Some(RAX), |a| {
+            a.bytes(&[0x87, 0x07]);
+        });
+    }
+
+    /// `lock xadd dword ptr [rdi], eax` (seq_cst fetch-add; returns old 32-bit value in `eax`).
+    pub fn lock_xadd32_rdi_eax(&mut self) {
+        self.writing(Some(RAX), |a| {
+            a.bytes(&[0xf0, 0x0f, 0xc1, 0x07]);
+        });
+    }
+
+    /// `lock cmpxchg dword ptr [rdi], edx` (seq_cst CAS comparing against `eax`; old value in `eax`).
+    pub fn lock_cmpxchg32_rdi_edx(&mut self) {
+        self.writing(Some(RAX), |a| {
+            a.bytes(&[0xf0, 0x0f, 0xb1, 0x17]);
+        });
+    }
+
     /// `imul rd, rs`, which keeps the low 64 bits.
-    fn imul(&mut self, rd: Reg, rs: Reg) {
+    pub fn imul(&mut self, rd: Reg, rs: Reg) {
         self.writing(Some(rd), |a| {
             a.bytes(&[Self::rex_w(rd, rs), 0x0f, 0xaf, Self::modrm(rd, rs)]);
         });
@@ -1284,14 +1325,14 @@ pub const LE: u8 = 0xe;
 pub const L: u8 = 0xc;
 pub const S: u8 = 0x8;
 /// Below, as unsigned numbers.
-const B: u8 = 0x2;
+pub const B: u8 = 0x2;
 /// The last operation overflowed, as signed numbers.
 const O: u8 = 0x0;
 const NO: u8 = 0x1;
 /// Above, and not below or the same, as unsigned numbers or as floats.
 const A: u8 = 0x7;
 /// Not below, which is above or the same, for unsigned numbers and floats.
-const AE: u8 = 0x3;
+pub const AE: u8 = 0x3;
 const BE: u8 = 0x6;
 const P: u8 = 0xa;
 const NP: u8 = 0xb;
@@ -1363,11 +1404,19 @@ pub trait System {
                     | Raw::GpuCallC
                     | Raw::GpuMtlDispatch
                     | Raw::CpuCount
+                    | Raw::PoolState
                     | Raw::ThreadSpawn
-                    | Raw::ThreadJoin
                     | Raw::ThreadCall
                     | Raw::ThreadAlloc
-                    | Raw::ThreadFree
+                    | Raw::AtomicLoad32
+                    | Raw::AtomicStore32
+                    | Raw::AtomicLoad64
+                    | Raw::AtomicStore64
+                    | Raw::AtomicCas32
+                    | Raw::AtomicAdd32
+                    | Raw::FutexWait
+                    | Raw::FutexWake
+                    | Raw::CpuPause
             ),
             "a target that has no such call refuses the program before it is built"
         );
@@ -3508,6 +3557,120 @@ impl<S: System> Writer<'_, S> {
                 ];
                 self.run(asm, &moves);
                 asm.call_register(RDX);
+                asm.mov32(RAX, 0);
+                self.finish(asm, results[0], RAX, true);
+            }
+            Op::System {
+                call: Call::Raw(Raw::AtomicLoad32),
+                args,
+            } => {
+                self.read_into(asm, RDI, args[0]);
+                asm.load(RAX, 4, false, Place::At(RDI));
+                self.finish(asm, results[0], RAX, true);
+            }
+            Op::System {
+                call: Call::Raw(Raw::AtomicStore32),
+                args,
+            } => {
+                let moves = vec![
+                    Move {
+                        to: Loc::Register(RDI),
+                        from: self.loc(args[0]),
+                        width: self.width(args[0]),
+                    },
+                    Move {
+                        to: Loc::Register(RSI),
+                        from: self.loc(args[1]),
+                        width: self.width(args[1]),
+                    },
+                ];
+                self.run(asm, &moves);
+                asm.mov32_reg(RAX, RSI);
+                asm.xchg32_rdi_eax();
+                asm.mov32(RAX, 0);
+                self.finish(asm, results[0], RAX, true);
+            }
+            Op::System {
+                call: Call::Raw(Raw::AtomicLoad64),
+                args,
+            } => {
+                self.read_into(asm, RDI, args[0]);
+                asm.load(RAX, 8, false, Place::At(RDI));
+                self.finish(asm, results[0], RAX, true);
+            }
+            Op::System {
+                call: Call::Raw(Raw::AtomicStore64),
+                args,
+            } => {
+                let moves = vec![
+                    Move {
+                        to: Loc::Register(RDI),
+                        from: self.loc(args[0]),
+                        width: self.width(args[0]),
+                    },
+                    Move {
+                        to: Loc::Register(RSI),
+                        from: self.loc(args[1]),
+                        width: self.width(args[1]),
+                    },
+                ];
+                self.run(asm, &moves);
+                asm.store(Place::At(RDI), RSI, 8);
+                asm.mov32(RAX, 0);
+                self.finish(asm, results[0], RAX, true);
+            }
+            Op::System {
+                call: Call::Raw(Raw::AtomicCas32),
+                args,
+            } => {
+                let moves = vec![
+                    Move {
+                        to: Loc::Register(RDI),
+                        from: self.loc(args[0]),
+                        width: self.width(args[0]),
+                    },
+                    Move {
+                        to: Loc::Register(RSI),
+                        from: self.loc(args[1]),
+                        width: self.width(args[1]),
+                    },
+                    Move {
+                        to: Loc::Register(RDX),
+                        from: self.loc(args[2]),
+                        width: self.width(args[2]),
+                    },
+                ];
+                self.run(asm, &moves);
+                asm.mov32_reg(RAX, RSI);
+                asm.lock_cmpxchg32_rdi_edx();
+                self.finish(asm, results[0], RAX, true);
+            }
+            Op::System {
+                call: Call::Raw(Raw::AtomicAdd32),
+                args,
+            } => {
+                let moves = vec![
+                    Move {
+                        to: Loc::Register(RDI),
+                        from: self.loc(args[0]),
+                        width: self.width(args[0]),
+                    },
+                    Move {
+                        to: Loc::Register(RSI),
+                        from: self.loc(args[1]),
+                        width: self.width(args[1]),
+                    },
+                ];
+                self.run(asm, &moves);
+                asm.mov32_reg(RAX, RSI);
+                asm.lock_xadd32_rdi_eax();
+                self.finish(asm, results[0], RAX, true);
+            }
+            Op::System {
+                call: Call::Raw(Raw::CpuPause),
+                ..
+            } => {
+                asm.pause();
                 asm.mov32(RAX, 0);
                 self.finish(asm, results[0], RAX, true);
             }

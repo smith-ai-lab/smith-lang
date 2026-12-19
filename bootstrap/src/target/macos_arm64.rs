@@ -317,20 +317,52 @@ impl<const FILES: bool, const PROCESS: bool> System for Macos<FILES, PROCESS> {
             asm.release_stack(48);
             return;
         }
-        if call == Raw::ThreadAlloc {
-            // pthread_create manages its own thread stack on macOS; return a
-            // positive sentinel so <parallel_for> proceeds without extra mmap.
-            asm.mov_w(X0, 1);
+        if call == Raw::PoolState {
+            asm.slot_address(X0, macho::POOL_STATE_SLOT);
             return;
         }
-        if call == Raw::ThreadFree {
+        if call == Raw::ThreadAlloc {
+            // X0 = bytes -> mmap(NULL, bytes, PROT_RW, MAP_PRIVATE|MAP_ANON, -1, 0)
+            let (prot, flags) = MMAP_REQUEST;
+            asm.mov(X1, X0);
             asm.mov_w(X0, 0);
+            asm.mov_w(X2, prot as u16);
+            asm.mov_w(X3, flags as u16);
+            asm.mov64(X4, u64::MAX);
+            asm.mov_w(X5, 0);
+            asm.call(MMAP);
+            return;
+        }
+        if call == Raw::FutexWait {
+            // X0 = addr, X1 = expected -> __ulock_wait(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, addr, expected, 0)
+            asm.mov(X2, X1);
+            asm.mov(X1, X0);
+            asm.mov64(X0, 0x0100_0001);
+            asm.mov_w(X3, 0);
+            asm.call(macho::ULOCK_WAIT);
+            return;
+        }
+        if call == Raw::FutexWake {
+            // X0 = addr, X1 = count -> __ulock_wake(op, addr, 0)
+            const X9: u32 = 9;
+            const X10: u32 = 10;
+            const LS: u32 = 0x9;
+            let single = asm.label();
+            asm.mov64(X9, 0x0100_0001); // UL_COMPARE_AND_WAIT | ULF_NO_ERRNO
+            asm.mov64(X10, 0x0100_0101); // UL_COMPARE_AND_WAIT | ULF_WAKE_ALL | ULF_NO_ERRNO
+            // cmp x1, #1; b.ls single
+            asm.word(0xf100_043f);
+            asm.cond(LS, single);
+            asm.mov(X9, X10);
+            asm.bind(single);
+            asm.mov(X1, X0);
+            asm.mov(X0, X9);
+            asm.mov_w(X2, 0);
+            asm.call(macho::ULOCK_WAKE);
             return;
         }
         if call == Raw::ThreadSpawn {
-            // X0 = worker_addr, X1 = slice_ptr ([start, end, ctx, worker_addr]),
-            // X2 = stack_top (unused), X3 = ctid_slot (pthread_t*).
-            const X9: u32 = 9;
+            // X0 = slot_ptr ([gen: u32, sleeping: u32, pool_ptr: u64, tid: u64]).
             let trampoline = asm.label();
             let after_trampoline = asm.label();
             let spawn_ok = asm.label();
@@ -338,42 +370,43 @@ impl<const FILES: bool, const PROCESS: bool> System for Macos<FILES, PROCESS> {
 
             asm.branch(after_trampoline);
 
-            // void *trampoline(void *slice_ptr /* X0 */)
+            // void *trampoline(void *slot_ptr /* X0 */) — persistent worker loop.
             asm.bind(trampoline);
             // stp x29, x30, [sp, #-16]!
             asm.word(0xa9bf_7bfd);
-            asm.mov(X9, X0);
-            asm.load(X0, 8, false, Place::At(X9)); // start
-            asm.load(X1, 8, false, Place::Displaced { base: X9, disp: 8 }); // end
-            asm.load(X2, 8, false, Place::Displaced { base: X9, disp: 16 }); // ctx
-            asm.load(X9, 8, false, Place::Displaced { base: X9, disp: 24 }); // worker_addr
-            asm.call_reg(X9);
-            asm.mov_w(X0, 0); // return NULL
-            // ldp x29, x30, [sp], #16
-            asm.word(0xa8c1_7bfd);
-            asm.ret();
+            asm.emit_pool_worker_loop(
+                |a| {
+                    a.mov(X2, X1);
+                    a.mov(X1, X0);
+                    a.mov64(X0, 0x0100_0001);
+                    a.mov_w(X3, 0);
+                    a.call(macho::ULOCK_WAIT);
+                },
+                |a| {
+                    a.mov(X1, X0);
+                    a.mov64(X0, 0x0100_0001);
+                    a.mov_w(X2, 0);
+                    a.call(macho::ULOCK_WAKE);
+                },
+            );
 
             asm.bind(after_trampoline);
-            // pthread_create(ctid_slot, NULL, trampoline, slice_ptr)
-            asm.mov(X0, X3);
-            asm.mov(X3, X1);
-            asm.mov_w(X1, 0);
+            // pthread_create(&tid, NULL, trampoline, slot_ptr) + pthread_detach(tid)
+            asm.reserve_stack(16);
+            asm.mov(X3, X0); // arg = slot_ptr
+            asm.stack_address(X0, 0); // &tid
+            asm.mov_w(X1, 0); // attr = NULL
             asm.address(X2, trampoline);
             asm.call(macho::PTHREAD_CREATE);
             asm.cbz_w(X0, spawn_ok);
             asm.mov_w(X0, 0);
             asm.branch(spawn_done);
             asm.bind(spawn_ok);
+            asm.load(X0, 8, false, Place::Frame(0));
+            asm.call(macho::PTHREAD_DETACH);
             asm.mov_w(X0, 1);
             asm.bind(spawn_done);
-            return;
-        }
-        if call == Raw::ThreadJoin {
-            // X0 = ctid_slot (pthread_t*) -> pthread_join(*ctid_slot, NULL)
-            asm.load(X0, 8, false, Place::At(X0));
-            asm.mov_w(X1, 0);
-            asm.call(macho::PTHREAD_JOIN);
-            asm.mov_w(X0, 0);
+            asm.release_stack(16);
             return;
         }
         if call == Raw::GpuMtlDispatch {

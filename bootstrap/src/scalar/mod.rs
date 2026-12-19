@@ -655,23 +655,43 @@ pub enum Raw {
     /// Calls macOS Metal `objc_msgSend(enc, sel, tg_size, tpg_size)` where
     /// `sizes_ptr` points to `[dx, dy, dz, lx, ly, lz: u64]`.
     GpuMtlDispatch,
-    /// Returns the number of online CPU threads (clamped to `[1, 8]`), or `1`
-    /// on targets without OS thread support.
+    /// Returns the number of online CPU threads, or `1` on targets without OS
+    /// thread support.
     CpuCount,
-    /// Spawns an OS worker thread running `worker_addr(start, end, ctx)` where
-    /// `slice_ptr` holds `[start: u64, end: u64, ctx: Address]`, using
-    /// `stack_top` and `ctid_ptr`. Returns `> 0` on success or `< 0` on error.
+    /// Returns the address of a static 8-byte zero-initialized writable slot
+    /// holding the persistent thread-pool pointer (or `0` on single-threaded
+    /// targets).
+    PoolState,
+    /// Spawns a detached persistent pool worker thread given `slot_ptr: Address`
+    /// (`[gen: u32, sleeping: u32, pool_ptr: u64, tid: u64]`). Returns `> 0` on
+    /// success or `<= 0` on error.
     ThreadSpawn,
-    /// Waits for a spawned worker thread identified by `ctid_ptr` to finish.
-    ThreadJoin,
     /// Calls `worker_addr(start, end, ctx)` synchronously on the calling thread
     /// using Smith's internal calling convention.
     ThreadCall,
-    /// Allocates an OS worker thread stack (`bytes`) via `mmap`, returning its
-    /// address as `u64` (or `< 0` on error).
+    /// Allocates `bytes` of zero-initialized anonymous read-write memory via
+    /// `mmap`, returning its address as `u64` (or `< 0` on error).
     ThreadAlloc,
-    /// Releases an OS worker thread stack `(ptr, bytes)` via `munmap`.
-    ThreadFree,
+    /// 32-bit atomic load-acquire at `addr`, zero-extended to `u64`.
+    AtomicLoad32,
+    /// 32-bit atomic store-seq_cst of `val` to `addr`.
+    AtomicStore32,
+    /// 64-bit atomic load-acquire at `addr`.
+    AtomicLoad64,
+    /// 64-bit atomic store-release of `val` to `addr`.
+    AtomicStore64,
+    /// 32-bit atomic seq_cst compare-exchange `(addr, expected, desired)`,
+    /// returning the previous 32-bit value zero-extended to `u64`.
+    AtomicCas32,
+    /// 32-bit atomic seq_cst fetch-add `(addr, delta)`, returning the previous
+    /// 32-bit value zero-extended to `u64`.
+    AtomicAdd32,
+    /// OS futex/ulock wait while `*(u32*)addr == expected`.
+    FutexWait,
+    /// OS futex/ulock wake up to `count` waiters on `addr`.
+    FutexWake,
+    /// CPU spin-wait pause/yield hint (`pause` on x86-64, `yield` on arm64).
+    CpuPause,
 }
 
 /// What an instruction does with two integers of the same size, except a
