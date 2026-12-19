@@ -673,9 +673,16 @@ fn main() <Gpu> {
 }
 "#;
     let mc_counts = count_gpu_ops(&lower(multi_cpu_read_src.as_bytes()).expect("lower multi cpu"));
+    // `a` has 2 CPU reads (`a[0]`, `a[3]`) so it must stay OUT_INLINE (never
+    // downloaded twice); only single-CPU-read `b` stays OUT_RESIDENT to batch
+    // with `c` before the final CPU expression.
     assert_eq!(
-        mc_counts.resident_dispatches, 0,
-        "multi-CPU-read binding `a` must not stay GPU-resident, got {mc_counts:?}"
+        mc_counts.resident_dispatches, 1,
+        "only single-CPU-read `b` should stay GPU-resident (not multi-CPU-read `a`), got {mc_counts:?}"
+    );
+    assert_eq!(
+        mc_counts.downloads, 1,
+        "multi-CPU-read binding `a` must not incur repeated GPU downloads, got {mc_counts:?}"
     );
 }
 
