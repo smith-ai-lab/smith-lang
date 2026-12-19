@@ -3687,14 +3687,16 @@ impl<'a> Lowering<'a> {
     }
 
     /// Lowers `std.gpu.read(buf)`:
-    /// - Inside `gpu.run` or `with device(gpu)`, binds the buffer's persistent
-    ///   device handle as a borrowed resident GPU handle (zero host->GPU upload
-    ///   and zero GPU->host download).
-    /// - Outside device scopes, peeks the device buffer without freeing it,
-    ///   falling back to host values when `handle == 0`.
+    /// - Inside `gpu.run` or `with device(gpu)` when directly bound to an
+    ///   immutable `Stmt::Define` RHS, binds the buffer's persistent device
+    ///   handle as a borrowed resident GPU handle (zero host->GPU upload and
+    ///   zero GPU->host download).
+    /// - Otherwise, peeks the device buffer without freeing it, falling back
+    ///   to host values when `handle == 0`.
     pub(super) fn gpu_read_call(
         &mut self,
         out: &mut Out<'a>,
+        expr_addr: usize,
         call: &'a Call,
         _instance: &Instance,
         gives: &Ty,
@@ -3710,7 +3712,7 @@ impl<'a> Lowering<'a> {
         }
         let handle = buf_scalars[0];
         let host_vals = &buf_scalars[1..];
-        if self.in_device > 0 {
+        if self.in_device > 0 && self.gpu_read_bind_addr == Some(expr_addr) {
             self.last_gpu_handle = Some(handle);
             self.last_gpu_handle_is_f16 = false;
             self.last_gpu_handle_borrowed = true;
@@ -4332,13 +4334,18 @@ impl<'a> Lowering<'a> {
                     let at = out.find(name).expect("checked");
                     let nty = out.names()[at].ty.clone();
                     let nraw = out.read(at);
-                    let nvals = self.held_as(out, &nty, &f32_ty, nraw);
-                    let h = if out.gpu_f16_handles.contains(name) {
-                        out.gpu_handles.get(name).copied()
+                    if let Some(&h) = out.gpu_handles.get(name) {
+                        let is_f16 = out.gpu_f16_handles.contains(name);
+                        if is_f16 && (h == old_handle || self.gpu_run_temp_handles.contains(&h)) {
+                            (self.held_as(out, &nty, &f32_ty, nraw), Some(h))
+                        } else {
+                            let materialized =
+                                self.download_gpu_values(out, h, &nty, &nraw, false, is_f16);
+                            (self.held_as(out, &nty, &f32_ty, materialized), None)
+                        }
                     } else {
-                        None
-                    };
-                    (nvals, h)
+                        (self.held_as(out, &nty, &f32_ty, nraw), None)
+                    }
                 }
                 Expr::For(_) => {
                     self.resident_for_addr = Some(addr(&items[0]));

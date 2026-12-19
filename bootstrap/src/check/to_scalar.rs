@@ -511,6 +511,10 @@ struct Lowering<'a> {
     /// Address of the specific `Expr::For` allowed to keep its output resident
     /// in device memory (`OUT_RESIDENT`) inside `std.gpu.run`.
     resident_for_addr: Option<usize>,
+    /// Address of the RHS expression of an immutable `Stmt::Define` inside a
+    /// GPU device scope, so `std.gpu.read` only takes the borrowed-handle fast
+    /// path when directly bound to an immutable name.
+    gpu_read_bind_addr: Option<usize>,
     /// Resident GPU buffer handle produced by the most recent `OUT_RESIDENT`
     /// `for` expression.
     last_gpu_handle: Option<form::Value>,
@@ -580,6 +584,7 @@ impl<'a> Lowering<'a> {
             in_gpu_kernel: false,
             next_gpu_kernel_id: 0,
             resident_for_addr: None,
+            gpu_read_bind_addr: None,
             last_gpu_handle: None,
             last_gpu_handle_is_f16: false,
             last_gpu_handle_borrowed: false,
@@ -2746,7 +2751,14 @@ impl<'a> Lowering<'a> {
                     if set_block_resident {
                         self.resident_for_addr = Some(addr(value));
                     }
+                    let prev_gpu_read_bind = self.gpu_read_bind_addr;
+                    self.gpu_read_bind_addr = if self.in_device > 0 && !*var {
+                        Some(addr(value))
+                    } else {
+                        None
+                    };
                     let (ty, value) = self.expr(out, value, env);
+                    self.gpu_read_bind_addr = prev_gpu_read_bind;
                     if set_block_resident {
                         self.resident_for_addr = prev_resident;
                     }
@@ -3452,7 +3464,8 @@ impl<'a> Lowering<'a> {
                         }
                         if gpu_fn_name == Some("read")
                             && !self.in_comptime
-                            && let Some(res) = self.gpu_read_call(out, call, &instance, &gives, env)
+                            && let Some(res) =
+                                self.gpu_read_call(out, addr(expr), call, &instance, &gives, env)
                         {
                             return res;
                         }
@@ -3513,8 +3526,14 @@ impl<'a> Lowering<'a> {
                                 return res;
                             }
                             if gpu_fn_name == Some("read")
-                                && let Some(res) =
-                                    self.gpu_read_call(out, call, &instance, &gives, env)
+                                && let Some(res) = self.gpu_read_call(
+                                    out,
+                                    addr(expr),
+                                    call,
+                                    &instance,
+                                    &gives,
+                                    env,
+                                )
                             {
                                 return res;
                             }
