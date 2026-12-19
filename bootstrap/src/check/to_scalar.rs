@@ -514,6 +514,8 @@ struct Lowering<'a> {
     /// Resident GPU buffer handle produced by the most recent `OUT_RESIDENT`
     /// `for` expression.
     last_gpu_handle: Option<form::Value>,
+    /// Whether `last_gpu_handle` stores `ElementType::F16` (2-byte half) elements.
+    last_gpu_handle_is_f16: bool,
     /// Resident GPU buffer handles allocated inside the current `std.gpu.run`
     /// scope that should be freed on exit if not retained as the new buffer.
     gpu_run_temp_handles: Vec<form::Value>,
@@ -576,6 +578,7 @@ impl<'a> Lowering<'a> {
             next_gpu_kernel_id: 0,
             resident_for_addr: None,
             last_gpu_handle: None,
+            last_gpu_handle_is_f16: false,
             gpu_run_temp_handles: Vec::new(),
             in_gpu_run: 0,
             inlining_gpu_helpers: HashSet::new(),
@@ -2728,6 +2731,7 @@ impl<'a> Lowering<'a> {
                     let written = value;
                     self.last_comptime_fixed = None;
                     self.last_gpu_handle = None;
+                    self.last_gpu_handle_is_f16 = false;
                     let set_block_resident = track_gpu_scope
                         && !*var
                         && self.resident_for_addr.is_none()
@@ -2743,6 +2747,7 @@ impl<'a> Lowering<'a> {
                     }
                     let comptime_fixed = self.last_comptime_fixed.take();
                     let gpu_handle = self.last_gpu_handle.take();
+                    let gpu_handle_is_f16 = std::mem::take(&mut self.last_gpu_handle_is_f16);
                     // What gives a function with a name is that function, whatever
                     // the call that gives it is lowered to.
                     let ty = match self.typed.types.get(&addr(written)).map(|t| t.subst(env)) {
@@ -2771,7 +2776,11 @@ impl<'a> Lowering<'a> {
                     out.fused_scalars.remove(key.as_ref());
                     if let Some(h) = gpu_handle {
                         out.gpu_handles.insert(key.to_string(), h);
-                        out.gpu_f16_handles.remove(key.as_ref());
+                        if gpu_handle_is_f16 {
+                            out.gpu_f16_handles.insert(key.to_string());
+                        } else {
+                            out.gpu_f16_handles.remove(key.as_ref());
+                        }
                         if track_gpu_scope && let Some(scope) = out.gpu_handle_scopes.last_mut() {
                             scope.push(h);
                         }

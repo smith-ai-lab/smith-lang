@@ -259,12 +259,22 @@ fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<Compiled
 
     let a_buf = &buf_names[gemm.a_input];
     let b_buf = &buf_names[gemm.b_input];
+    let native_f16_tiles = all_buffers[gemm.a_input].element == ElementType::F16
+        && all_buffers[gemm.b_input].element == ElementType::F16;
+    let tile_msl = if native_f16_tiles { "half" } else { "float" };
+    let frag_msl = if native_f16_tiles {
+        "simdgroup_half8x8"
+    } else {
+        "simdgroup_float8x8"
+    };
     let (bm, bn) = msl_gemm_tile_dims(gemm);
     let bk: u32 = GEMM_TILE; // 16
-    // Pad larger tiles by 4 floats per row to eliminate shared-memory bank
-    // conflicts during `simdgroup_load`, while keeping `16x16` compact (`256`).
-    let a_stride = if bm == GEMM_TILE { bk } else { bk + 4 };
-    let b_stride = if bn == GEMM_TILE { bn } else { bn + 4 };
+    // Pad larger tiles by 16 bytes (4 floats or 8 halfs) per row to eliminate
+    // shared-memory bank conflicts during `simdgroup_load`, while keeping
+    // `16x16` compact (`256`).
+    let pad: u32 = if native_f16_tiles { 8 } else { 4 };
+    let a_stride = if bm == GEMM_TILE { bk } else { bk + pad };
+    let b_stride = if bn == GEMM_TILE { bn } else { bn + pad };
     let tile_a_elems = bm * a_stride;
     let tile_b_elems = bk * b_stride;
     let a_load_elems = bm * bk;
@@ -298,8 +308,9 @@ fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<Compiled
     src.push_str("#endif\n");
     src.push_str("using namespace metal;\n\n");
 
-    // Staged 8x8 sub-tile store helper (reuses `tile_a + sg_id * 64u`, 0 extra
-    // threadgroup memory) for edge tiles, `f16` output, or fused bias epilogues.
+    // Staged 8x8 sub-tile store helper (reuses `tile_a + sg_id * 64u` for f32
+    // tiles, or `sg_stage + sg_id * 64u` for native half tiles) for edge tiles,
+    // `f16` output, or fused bias epilogues.
     src.push_str("#ifndef SMITH_NO_SIMDGROUP_MATRIX\n");
     let _ = writeln!(src, "static inline void {entry_point}_store_subtile(");
     src.push_str("    simdgroup_float8x8 frag,\n");
@@ -356,8 +367,13 @@ fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<Compiled
     src.push_str("    uint lane_id [[thread_index_in_simdgroup]]\n");
     src.push_str(") {\n");
 
-    let _ = writeln!(src, "    threadgroup float tile_a[{tile_a_elems}];");
-    let _ = writeln!(src, "    threadgroup float tile_b[{tile_b_elems}];");
+    let _ = writeln!(src, "    threadgroup {tile_msl} tile_a[{tile_a_elems}];");
+    let _ = writeln!(src, "    threadgroup {tile_msl} tile_b[{tile_b_elems}];");
+    if native_f16_tiles {
+        src.push_str("#ifndef SMITH_NO_SIMDGROUP_MATRIX\n");
+        src.push_str("    threadgroup float sg_stage[256];\n");
+        src.push_str("#endif\n");
+    }
     let _ = writeln!(src, "    const uint tile_row = tg_id.y * {bm}u;");
     let _ = writeln!(src, "    const uint tile_col = tg_id.x * {bn}u;");
     let _ = writeln!(
@@ -404,6 +420,21 @@ fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<Compiled
     } else {
         format!("b_base + k_b * {}u + c", gemm.n)
     };
+    let a_load_expr = if native_f16_tiles {
+        format!("{a_buf}[{a_idx}]")
+    } else {
+        format!("float({a_buf}[{a_idx}])")
+    };
+    let b_load_expr = if native_f16_tiles {
+        format!("{b_buf}[{b_idx}]")
+    } else {
+        format!("float({b_buf}[{b_idx}])")
+    };
+    let tile_zero = if native_f16_tiles {
+        "half(0.0f)"
+    } else {
+        "0.0f"
+    };
 
     let emit_tile_loads = |out: &mut String| {
         let _ = writeln!(
@@ -421,7 +452,7 @@ fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<Compiled
         out.push_str("                const uint k_a = k0 + lc;\n");
         let _ = writeln!(
             out,
-            "                tile_a[lr * {a_stride}u + lc] = float({a_buf}[{a_idx}]);"
+            "                tile_a[lr * {a_stride}u + lc] = {a_load_expr};"
         );
         out.push_str("            }\n");
         let _ = writeln!(
@@ -434,7 +465,7 @@ fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<Compiled
         out.push_str("                const uint c = tile_col + lc;\n");
         let _ = writeln!(
             out,
-            "                tile_b[lr * {b_stride}u + lc] = float({b_buf}[{b_idx}]);"
+            "                tile_b[lr * {b_stride}u + lc] = {b_load_expr};"
         );
         out.push_str("            }\n");
         out.push_str("        } else {\n");
@@ -448,7 +479,7 @@ fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<Compiled
         out.push_str("                const uint k_a = k0 + lc;\n");
         let _ = writeln!(
             out,
-            "                tile_a[lr * {a_stride}u + lc] = (r < {}u && k_a < {}u) ? float({a_buf}[{a_idx}]) : 0.0f;",
+            "                tile_a[lr * {a_stride}u + lc] = (r < {}u && k_a < {}u) ? {a_load_expr} : {tile_zero};",
             gemm.m, gemm.k
         );
         out.push_str("            }\n");
@@ -462,7 +493,7 @@ fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<Compiled
         out.push_str("                const uint c = tile_col + lc;\n");
         let _ = writeln!(
             out,
-            "                tile_b[lr * {b_stride}u + lc] = (k_b < {}u && c < {}u) ? float({b_buf}[{b_idx}]) : 0.0f;",
+            "                tile_b[lr * {b_stride}u + lc] = (k_b < {}u && c < {}u) ? {b_load_expr} : {tile_zero};",
             gemm.k, gemm.n
         );
         out.push_str("            }\n");
@@ -489,10 +520,10 @@ fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<Compiled
     src.push_str("        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     src.push_str("        if (sg_id < 4u) {\n");
     for mi in 0..sg_m_tiles {
-        let _ = writeln!(src, "            simdgroup_float8x8 a_{mi};");
+        let _ = writeln!(src, "            {frag_msl} a_{mi};");
     }
     for ni in 0..sg_n_tiles {
-        let _ = writeln!(src, "            simdgroup_float8x8 b_{ni};");
+        let _ = writeln!(src, "            {frag_msl} b_{ni};");
     }
     for k_sub in [0u32, 8u32] {
         for mi in 0..sg_m_tiles {
@@ -522,6 +553,11 @@ fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<Compiled
     src.push_str("        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     src.push_str("    }\n");
 
+    let stage_base = if native_f16_tiles {
+        "sg_stage"
+    } else {
+        "tile_a"
+    };
     src.push_str("    if (sg_id < 4u) {\n");
     if can_direct_store {
         src.push_str("        if (full_tile) {\n");
@@ -537,7 +573,10 @@ fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<Compiled
             }
         }
         src.push_str("        } else {\n");
-        src.push_str("            threadgroup float* sg_buf = tile_a + sg_id * 64u;\n");
+        let _ = writeln!(
+            src,
+            "            threadgroup float* sg_buf = {stage_base} + sg_id * 64u;"
+        );
         for mi in 0..sg_m_tiles {
             let row_off = mi * 8;
             for ni in 0..sg_n_tiles {
@@ -550,7 +589,10 @@ fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<Compiled
         }
         src.push_str("        }\n");
     } else {
-        src.push_str("        threadgroup float* sg_buf = tile_a + sg_id * 64u;\n");
+        let _ = writeln!(
+            src,
+            "        threadgroup float* sg_buf = {stage_base} + sg_id * 64u;"
+        );
         let bias_arg = match bias_info {
             Some((bname, _)) => format!("{bname}, "),
             None => String::new(),
@@ -594,10 +636,17 @@ fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<Compiled
     let _ = writeln!(src, "            const uint lc = e & {bn_mask}u;");
     src.push_str("            float acc_p = s_acc[p];\n");
     let _ = writeln!(src, "            for (uint kk = 0u; kk < {bk}u; ++kk) {{");
-    let _ = writeln!(
-        src,
-        "                acc_p += tile_a[lr * {a_stride}u + kk] * tile_b[kk * {b_stride}u + lc];"
-    );
+    if native_f16_tiles {
+        let _ = writeln!(
+            src,
+            "                acc_p += float(tile_a[lr * {a_stride}u + kk]) * float(tile_b[kk * {b_stride}u + lc]);"
+        );
+    } else {
+        let _ = writeln!(
+            src,
+            "                acc_p += tile_a[lr * {a_stride}u + kk] * tile_b[kk * {b_stride}u + lc];"
+        );
+    }
     src.push_str("            }\n");
     src.push_str("            s_acc[p] = acc_p;\n");
     src.push_str("        }\n");

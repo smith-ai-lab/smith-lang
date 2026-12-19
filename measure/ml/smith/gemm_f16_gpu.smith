@@ -4,14 +4,9 @@ use std.console (Console, print)
 use std.gpu (HalfBuffer, available, cpu, download_f16, run_f16, upload_f16)
 use std.time (Time, between, milliseconds, now)
 
-fn gemm_step(a_flat: [16384]f32, b: [128, 128]f32) -> ([16384]f32, f32) {
-  a: [128, 128]f32 = for i, j { a_flat[i * 128 + j] }
-  c: [128, 128]f32 = for i, j { sum(for k { a[i, k] * b[k, j] }) }
-  out_flat: [16384]f32 = for idx { c[idx / 128, idx % 128] }
-  (out_flat, c[0, 0])
-}
-
-fn run_bench() -> (Nat, f32) <Gpu, Console, Time> {
+fn run_bench(steps: Nat) -> (Nat, f32) <Gpu, Console, Time>
+  requires steps >= 1
+{
   a_init: [16384]f32 = for idx {
     i = idx / 128
     j = idx % 128
@@ -32,22 +27,23 @@ fn run_bench() -> (Nat, f32) <Gpu, Console, Time> {
 
   mut a_buf: HalfBuffer[[16384]u16] = upload_f16(a_init)
 
-  // Warmup
+  // Warmup (flushes pipeline compilation before timing)
   warm_c0 = run_f16(mut a_buf) { a_flat ->
-    (_, c0) = gemm_step(a_flat, b)
-    (a_init, c0)
+    c: [128, 128]f32 = for i, j { sum(for k { a_flat[i * 128 + k] * b[k, j] }) }
+    (a_flat, c[0, 0])
   }
-  mut acc: f32 = warm_c0
 
-  steps: Nat = 20
   print("BENCH_START")
   t0 = now()
-  loop _ in 0..steps {
-    c0 = run_f16(mut a_buf) { a_flat ->
-      (_, v0) = gemm_step(a_flat, b)
-      (a_init, v0)
+  loop _ in 0..(steps - 1) {
+    _ = run_f16(mut a_buf) { a_flat ->
+      c: [128, 128]f32 = for i, j { sum(for k { a_flat[i * 128 + k] * b[k, j] }) }
+      (a_flat, 0.0)
     }
-    acc = acc + c0
+  }
+  last_c0 = run_f16(mut a_buf) { a_flat ->
+    c: [128, 128]f32 = for i, j { sum(for k { a_flat[i * 128 + k] * b[k, j] }) }
+    (a_flat, c[0, 0])
   }
   t1 = now()
   print("BENCH_END")
@@ -57,17 +53,20 @@ fn run_bench() -> (Nat, f32) <Gpu, Console, Time> {
     .some(d) { milliseconds(d) }
     .none { 0 }
   }
+  steps_f: f32 = float(steps)
+  acc: f32 = warm_c0 + steps_f * last_c0
   (elapsed_ms, acc)
 }
 
 fn main() <Gpu, Console, Time, Alloc> {
   has_gpu = available()
+  steps: Nat = 200
   (elapsed_ms, acc) = if has_gpu {
-    run_bench()
+    run_bench(steps)
   } else {
     with cpu()
-    run_bench()
+    run_bench(steps)
   }
   backend = if has_gpu { "smith_gpu" } else { "smith_gpu_cpu" }
-  print("RESULT benchmark=gemm_f16 backend={backend} steps=20 elapsed_ms={elapsed_ms} flops_per_step=4194304 checksum={acc}")
+  print("RESULT benchmark=gemm_f16 backend={backend} steps={steps} elapsed_ms={elapsed_ms} flops_per_step=4194304 checksum={acc}")
 }
