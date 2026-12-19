@@ -475,6 +475,8 @@ impl Target {
                 );
             }
         }
+        let stripped = strip_unused_gpu_blobs(program, self);
+        let program = stripped.as_ref().unwrap_or(program);
         match self {
             Target::LinuxX64 => linux_x64::emit(program),
             Target::MacosX64 => macos_x64::emit(program),
@@ -555,4 +557,80 @@ impl Target {
             )],
         }
     }
+}
+
+/// Strips the unused shader backend payload from combined `[spirv_len][msl_len][spirv][msl]`
+/// compute kernel blobs referenced by `<gpu_dispatch>`:
+/// - macOS targets (`MacosArm64`, `MacosX64`) only run Metal/MSL, so SPIR-V bytes are stripped.
+/// - Linux and Windows targets only run Vulkan/SPIR-V, so MSL bytes are stripped.
+fn strip_unused_gpu_blobs(program: &Program, target: Target) -> Option<Program> {
+    let keep_msl = match target {
+        Target::MacosArm64 | Target::MacosX64 => true,
+        Target::LinuxX64 | Target::LinuxArm64 | Target::WindowsX64 | Target::WindowsArm64 => false,
+        Target::Wasm | Target::Aarch64None => return None,
+    };
+    let disp_fn = program
+        .functions
+        .iter()
+        .position(|f| f.name == "<gpu_dispatch>")?;
+    let mut blob_indices = std::collections::HashSet::new();
+    for func in &program.functions {
+        let mut data_consts = std::collections::HashMap::new();
+        for blk in &func.blocks {
+            for ins in &blk.instructions {
+                if let crate::scalar::Op::Constant(crate::scalar::Constant::Data(d)) = ins.op
+                    && let Some(&r) = ins.results.first()
+                {
+                    data_consts.insert(r, d);
+                }
+            }
+        }
+        for blk in &func.blocks {
+            for ins in &blk.instructions {
+                if let crate::scalar::Op::Call { function, args } = &ins.op
+                    && *function == disp_fn
+                {
+                    for arg in args {
+                        if let Some(&d) = data_consts.get(arg) {
+                            blob_indices.insert(d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if blob_indices.is_empty() {
+        return None;
+    }
+    let mut cloned = program.clone();
+    let mut changed = false;
+    for d in blob_indices {
+        let Some(datum) = cloned.data.get_mut(d) else {
+            continue;
+        };
+        if !datum.addresses.is_empty() || datum.bytes.len() < 8 {
+            continue;
+        }
+        let spirv_len = u32::from_le_bytes(datum.bytes[0..4].try_into().unwrap()) as usize;
+        let msl_len = u32::from_le_bytes(datum.bytes[4..8].try_into().unwrap()) as usize;
+        if 8 + spirv_len + msl_len != datum.bytes.len() {
+            continue;
+        }
+        if keep_msl && spirv_len > 0 {
+            let mut trimmed = Vec::with_capacity(8 + msl_len);
+            trimmed.extend_from_slice(&0u32.to_le_bytes());
+            trimmed.extend_from_slice(&(msl_len as u32).to_le_bytes());
+            trimmed.extend_from_slice(&datum.bytes[8 + spirv_len..]);
+            datum.bytes = trimmed;
+            changed = true;
+        } else if !keep_msl && msl_len > 0 {
+            let mut trimmed = Vec::with_capacity(8 + spirv_len);
+            trimmed.extend_from_slice(&(spirv_len as u32).to_le_bytes());
+            trimmed.extend_from_slice(&0u32.to_le_bytes());
+            trimmed.extend_from_slice(&datum.bytes[8..8 + spirv_len]);
+            datum.bytes = trimmed;
+            changed = true;
+        }
+    }
+    if changed { Some(cloned) } else { None }
 }

@@ -283,6 +283,8 @@ fn lower_with_boxed(
         functions[at] = frames::poll_any_stub(&lowering.through.clone().unwrap_or_default());
     }
     if !lowering.pending_compute_blobs.is_empty() {
+        let mut seen_kernels: HashMap<(Vec<u8>, Vec<u8>), (u32, usize)> = HashMap::new();
+        let mut datum_remap: HashMap<usize, (u32, usize)> = HashMap::new();
         for (datum_idx, kernel_id, mut spec, pos) in
             std::mem::take(&mut lowering.pending_compute_blobs)
         {
@@ -309,12 +311,88 @@ fn lower_with_boxed(
                         Vec::new()
                     }
                 };
+            // Deduplicate identical compiled kernels (keyed on SPIR-V's
+            // binding/dispatch/local header + full MSL blob after kernel_id)
+            // so repeated shapes/ops differing only in SPIR-V `OpName` debug
+            // strings share one embedded shader blob and one GPU pipeline.
+            if spirv_blob.len() >= 40 && msl_blob.len() > 8 {
+                let key = (spirv_blob[8..40].to_vec(), msl_blob[8..].to_vec());
+                if let Some(&(canon_kid, canon_datum)) = seen_kernels.get(&key) {
+                    datum_remap.insert(datum_idx, (canon_kid, canon_datum));
+                    continue;
+                }
+                seen_kernels.insert(key, (kernel_id, datum_idx));
+            }
             let mut combined = Vec::with_capacity(8 + spirv_blob.len() + msl_blob.len());
             combined.extend_from_slice(&(spirv_blob.len() as u32).to_le_bytes());
             combined.extend_from_slice(&(msl_blob.len() as u32).to_le_bytes());
             combined.extend_from_slice(&spirv_blob);
             combined.extend_from_slice(&msl_blob);
             lowering.data[datum_idx] = form::Datum::from(combined);
+        }
+        if !datum_remap.is_empty()
+            && let Some(disp_fn) = functions.iter().position(|f| f.name == "<gpu_dispatch>")
+        {
+            for func in &mut functions {
+                let mut data_consts: HashMap<form::Value, usize> = HashMap::new();
+                for blk in &func.blocks {
+                    for ins in &blk.instructions {
+                        if let form::Op::Constant(form::Constant::Data(d)) = ins.op
+                            && let Some(&r) = ins.results.first()
+                        {
+                            data_consts.insert(r, d);
+                        }
+                    }
+                }
+                for blk in &mut func.blocks {
+                    let has_remap = blk.instructions.iter().any(|ins| {
+                        matches!(
+                            &ins.op,
+                            form::Op::Call { function, args }
+                                if *function == disp_fn
+                                    && args.len() >= 2
+                                    && data_consts
+                                        .get(&args[1])
+                                        .is_some_and(|d| datum_remap.contains_key(d))
+                        )
+                    });
+                    if !has_remap {
+                        continue;
+                    }
+                    let old_ins = std::mem::take(&mut blk.instructions);
+                    let mut new_ins = Vec::with_capacity(old_ins.len() + 8);
+                    for mut ins in old_ins {
+                        if let form::Op::Call {
+                            function,
+                            ref mut args,
+                        } = ins.op
+                            && function == disp_fn
+                            && args.len() >= 2
+                            && let Some(&old_d) = data_consts.get(&args[1])
+                            && let Some(&(canon_kid, canon_d)) = datum_remap.get(&old_d)
+                        {
+                            let kid_val = form::Value(func.types.len());
+                            func.types.push(form::Type::Int(form::Bits::B32));
+                            new_ins.push(form::Instruction {
+                                results: vec![kid_val],
+                                op: form::Op::Constant(form::Constant::Int(u64::from(canon_kid))),
+                                at: ins.at,
+                            });
+                            let blob_val = form::Value(func.types.len());
+                            func.types.push(form::Type::Address);
+                            new_ins.push(form::Instruction {
+                                results: vec![blob_val],
+                                op: form::Op::Constant(form::Constant::Data(canon_d)),
+                                at: ins.at,
+                            });
+                            args[0] = kid_val;
+                            args[1] = blob_val;
+                        }
+                        new_ins.push(ins);
+                    }
+                    blk.instructions = new_ins;
+                }
+            }
         }
     }
     if !lowering.errors.is_empty() {
@@ -2743,10 +2821,13 @@ impl<'a> Lowering<'a> {
                     self.last_gpu_handle_is_f16 = false;
                     self.last_gpu_handle_borrowed = false;
                     let set_block_resident = track_gpu_scope
-                        && !*var
                         && self.resident_for_addr.is_none()
                         && self.expr_supports_gpu_resident(value, env)
-                        && self.should_keep_gpu_resident(name, rest, env);
+                        && if *var {
+                            self.should_keep_mut_gpu_resident(name, rest, env)
+                        } else {
+                            self.should_keep_gpu_resident(name, rest, env)
+                        };
                     let prev_resident = self.resident_for_addr;
                     if set_block_resident {
                         self.resident_for_addr = Some(addr(value));
@@ -2847,7 +2928,42 @@ impl<'a> Lowering<'a> {
                         }
                         _ => false,
                     };
+                    let rest = &stmts[stmt_idx + 1..];
+                    let whole_var = fields.is_empty() && element.is_none();
+                    let assign_resident = track_gpu_scope
+                        && whole_var
+                        && self.resident_for_addr.is_none()
+                        && out
+                            .find(name)
+                            .is_some_and(|idx| out.names()[idx].home.is_none())
+                        && self.expr_supports_gpu_resident(value, env)
+                        && self.should_keep_mut_gpu_resident(name, rest, env);
+                    let prev_resident = self.resident_for_addr;
+                    if assign_resident {
+                        self.last_gpu_handle = None;
+                        self.last_gpu_handle_is_f16 = false;
+                        self.last_gpu_handle_borrowed = false;
+                        self.resident_for_addr = Some(addr(value));
+                    }
                     let (val_ty, value) = self.expr(out, value, env);
+                    if assign_resident {
+                        self.resident_for_addr = prev_resident;
+                    }
+                    let assign_gpu_handle = if assign_resident {
+                        self.last_gpu_handle.take()
+                    } else {
+                        None
+                    };
+                    let assign_gpu_is_f16 = if assign_resident {
+                        std::mem::take(&mut self.last_gpu_handle_is_f16)
+                    } else {
+                        false
+                    };
+                    let assign_gpu_borrowed = if assign_resident {
+                        std::mem::take(&mut self.last_gpu_handle_borrowed)
+                    } else {
+                        false
+                    };
                     self.keep_in_region(out, name, &value);
                     // The value the name held is dropped where another takes
                     // its place.
@@ -3032,8 +3148,22 @@ impl<'a> Lowering<'a> {
                     out.names_mut()[at]
                         .values
                         .splice(start..start + size, value);
-                    out.gpu_handles.remove(name.as_str());
-                    out.gpu_f16_handles.remove(name.as_str());
+                    if let Some(h) = assign_gpu_handle {
+                        out.gpu_handles.insert(name.clone(), h);
+                        if assign_gpu_is_f16 {
+                            out.gpu_f16_handles.insert(name.clone());
+                        } else {
+                            out.gpu_f16_handles.remove(name.as_str());
+                        }
+                        if !assign_gpu_borrowed
+                            && let Some(scope) = out.gpu_handle_scopes.last_mut()
+                        {
+                            scope.push(h);
+                        }
+                    } else {
+                        out.gpu_handles.remove(name.as_str());
+                        out.gpu_f16_handles.remove(name.as_str());
+                    }
                     out.fused_scalars.remove(name.as_str());
                     Vec::new()
                 }
@@ -3368,7 +3498,7 @@ impl<'a> Lowering<'a> {
                     Callee::Boundary => unreachable!("a fact is never computed"),
                     Callee::Narrow(narrowing) => self.narrow_call(out, expr, call, narrowing, env),
                     Callee::Float => self.float_call(out, expr, call, env),
-                    Callee::Reduction => self.reduction_call(out, call, env),
+                    Callee::Reduction => self.reduction_call(out, expr, call, env),
                     Callee::Map => self.map_call(out, expr, call, env),
                     Callee::Zeros => self.zeros_call(out, expr, env),
                     Callee::Concat => self.concat_call(out, expr, call, env),

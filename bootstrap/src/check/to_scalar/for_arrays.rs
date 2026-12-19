@@ -97,7 +97,14 @@ impl<'a> Lowering<'a> {
                 size,
             }
         };
-        if let Some(ref spec) = extracted_spec {
+        let is_const_fill = matches!(
+            f.round.body.as_slice(),
+            [Stmt::Expr(Expr::Float { .. } | Expr::Number { .. })]
+        );
+        let is_resident = self.resident_for_addr == Some(addr(expr));
+        if let Some(ref spec) = extracted_spec
+            && (is_resident || !spec.inputs.is_empty() || !is_const_fill)
+        {
             let bindings_res = self.build_gpu_bindings(out, spec);
             let (bindings_ptr, binding_count) = match bindings_res {
                 Ok(b) => b,
@@ -118,7 +125,6 @@ impl<'a> Lowering<'a> {
                 }
             };
             let (kernel_id, datum_idx) = self.embed_gpu_kernel_blob(spec, expr.pos());
-            let is_resident = self.resident_for_addr == Some(addr(expr));
             let out_mode = if is_resident {
                 OUT_RESIDENT
             } else {
@@ -1365,6 +1371,7 @@ impl<'a> Lowering<'a> {
     pub(super) fn reduction_call(
         &mut self,
         out: &mut Out<'a>,
+        expr: &'a Expr,
         call: &'a Call,
         env: &[Ty],
     ) -> (Ty, Vec<form::Value>) {
@@ -1465,6 +1472,12 @@ impl<'a> Lowering<'a> {
                 }
             };
             let (kernel_id, datum_idx) = self.embed_gpu_kernel_blob(spec, call.pos);
+            let is_resident = self.resident_for_addr == Some(addr(expr));
+            let out_mode = if is_resident {
+                OUT_RESIDENT
+            } else {
+                OUT_INLINE
+            };
             let out_bytes = u64::from(spec.output.element.byte_stride());
             let fty = spec.output.element.scalar_type();
             let out_slot = out.emit(
@@ -1476,7 +1489,7 @@ impl<'a> Lowering<'a> {
             let kid = out.int(form::Bits::B32, i128::from(kernel_id));
             let blob_addr = out.constant(form::Constant::Data(datum_idx), form::Type::Address);
             let bcount = out.int(form::Bits::B64, i128::from(binding_count));
-            let omode = out.int(form::Bits::B32, i128::from(OUT_INLINE));
+            let omode = out.int(form::Bits::B32, i128::from(out_mode));
             let obytes = out.int(form::Bits::B64, i128::from(out_bytes));
             let res = self.call_runtime(
                 out,
@@ -1496,6 +1509,7 @@ impl<'a> Lowering<'a> {
                 ],
             );
             let ok = res[0];
+            let out_handle = res[1];
             let cpu_blk = out.new_block();
             let gpu_blk = out.new_block();
             let done_blk = out.new_block();
@@ -1504,13 +1518,24 @@ impl<'a> Lowering<'a> {
             out.switch_to(ok, vec![cpu_blk, gpu_blk]);
 
             out.current = gpu_blk;
-            let gpu_val = out.emit(
-                form::Op::Load {
-                    ty: fty,
-                    address: out_slot,
-                },
-                vec![fty],
-            )[0];
+            let gpu_val = if is_resident {
+                self.last_gpu_handle = Some(out_handle);
+                self.last_gpu_handle_is_f16 = false;
+                match fty {
+                    form::Type::Float(bits) => out.float(bits, 0),
+                    form::Type::Int(bits) => out.int(bits, 0),
+                    form::Type::Address => out.constant(form::Constant::Null, fty),
+                    form::Type::Vector(_) => unreachable!("scalar reduction"),
+                }
+            } else {
+                out.emit(
+                    form::Op::Load {
+                        ty: fty,
+                        address: out_slot,
+                    },
+                    vec![fty],
+                )[0]
+            };
             out.blocks[out.current].end = form::End::Jump(form::Jump {
                 block: done_blk,
                 args: vec![gpu_val],
@@ -3657,6 +3682,59 @@ impl<'a> Lowering<'a> {
                 out.current = done_blk;
                 return done_params;
             }
+        }
+        if host_vals.len() == 1
+            && let Some(et) = element_type_of(ty)
+        {
+            let byte_len = u64::from(et.byte_stride());
+            let dst_frame = out.emit(
+                form::Op::Frame {
+                    bytes: byte_len.max(8),
+                },
+                vec![form::Type::Address],
+            )[0];
+            let blen = out.int(form::Bits::B64, i128::from(byte_len));
+            let free_flag = out.int(form::Bits::B8, i128::from(u8::from(free_after)));
+            let ok = self.call_runtime(
+                out,
+                Runtime::GpuDownload,
+                vec![handle, dst_frame, blen, free_flag],
+                vec![form::Type::Int(form::Bits::B8)],
+            )[0];
+            let gpu_blk = out.new_block();
+            let cpu_blk = out.new_block();
+            let done_blk = out.new_block();
+            let done_param = out.fresh(out.types[host_vals[0].0]);
+            out.blocks[done_blk].params = vec![done_param];
+            out.switch_to(ok, vec![cpu_blk, gpu_blk]);
+
+            out.current = gpu_blk;
+            let want_ty = et.scalar_type();
+            let mut loaded = out.emit(
+                form::Op::Load {
+                    ty: want_ty,
+                    address: dst_frame,
+                },
+                vec![want_ty],
+            )[0];
+            if let form::Type::Int(want_b) = out.types[host_vals[0].0]
+                && want_b.count() < 32
+            {
+                loaded = out.emit(form::Op::Narrow(loaded), vec![form::Type::Int(want_b)])[0];
+            }
+            out.blocks[out.current].end = form::End::Jump(form::Jump {
+                block: done_blk,
+                args: vec![loaded],
+            });
+
+            out.current = cpu_blk;
+            out.blocks[out.current].end = form::End::Jump(form::Jump {
+                block: done_blk,
+                args: vec![host_vals[0]],
+            });
+
+            out.current = done_blk;
+            return vec![done_param];
         }
         host_vals.to_vec()
     }
@@ -6189,6 +6267,12 @@ impl<'a> Lowering<'a> {
         match expr {
             Expr::For(_) => true,
             Expr::Call(call) => {
+                if call.qualifier.is_none()
+                    && matches!(call.callee.as_str(), "sum" | "mean")
+                    && call.args.len() == 1
+                {
+                    return true;
+                }
                 if let Callee::Run(inst, _) = self.typed.callee(call, env)
                     && self.is_inlinable_gpu_helper(&inst, call)
                 {
@@ -6207,10 +6291,11 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// Decides whether an immutable GPU array binding `name` defined before
-    /// `rest` should stay GPU-resident (`OUT_RESIDENT`) so downstream GPU
-    /// kernels consume its handle via `BINDING_RESIDENT` without downloading
-    /// to CPU.
+    /// Decides whether an immutable GPU array or scalar reduction binding `name`
+    /// defined before `rest` should stay GPU-resident (`OUT_RESIDENT`) so
+    /// downstream GPU kernels consume its handle via `BINDING_RESIDENT` or
+    /// consecutive GPU kernels batch into one command buffer before the first
+    /// CPU read of `name`.
     pub(super) fn should_keep_gpu_resident(
         &self,
         name: &str,
@@ -6220,7 +6305,362 @@ impl<'a> Lowering<'a> {
         let mut gpu_uses = 0usize;
         let mut cpu_uses = 0usize;
         self.count_gpu_vs_cpu_uses_in_stmts(name, rest, env, false, &mut gpu_uses, &mut cpu_uses);
-        gpu_uses > 0 && cpu_uses <= 1
+        if gpu_uses > 0 && cpu_uses <= 1 {
+            return true;
+        }
+        cpu_uses == 1 && self.has_gpu_op_before_cpu_use(name, rest, env)
+    }
+
+    /// Decides whether a `mut` GPU array binding `name` (either at its initial
+    /// `Stmt::Define` or at a whole-variable `Stmt::Assign`) can safely stay
+    /// GPU-resident (`OUT_RESIDENT`) until its next whole-variable overwrite
+    /// or block exit (e.g. straight-line gradient accumulators in `autodiff`).
+    /// Rejects variables mutated inside nested loops/matches, partially
+    /// assigned (field/index), or passed as `mut` arguments.
+    pub(super) fn should_keep_mut_gpu_resident(
+        &self,
+        name: &str,
+        rest: &'a [Stmt],
+        env: &[Ty],
+    ) -> bool {
+        let mut gpu_uses = 0usize;
+        let mut cpu_uses = 0usize;
+        let mut saw_gpu_op_before_cpu = false;
+        let mut seen_cpu = false;
+        for stmt in rest {
+            match stmt {
+                Stmt::Define {
+                    name: def_name,
+                    value,
+                    ..
+                } => {
+                    if self.expr_has_unsafe_mut_use(name, value) {
+                        return false;
+                    }
+                    let prev_c = cpu_uses;
+                    self.count_gpu_vs_cpu_uses_in_expr(
+                        name,
+                        value,
+                        env,
+                        false,
+                        &mut gpu_uses,
+                        &mut cpu_uses,
+                    );
+                    if cpu_uses > prev_c {
+                        seen_cpu = true;
+                    } else if !seen_cpu && self.expr_has_gpu_dispatch(value, env) {
+                        saw_gpu_op_before_cpu = true;
+                    }
+                    if def_name == name {
+                        break;
+                    }
+                }
+                Stmt::Assign {
+                    name: assign_name,
+                    fields,
+                    at,
+                    value,
+                    ..
+                } => {
+                    if self.expr_has_unsafe_mut_use(name, value) {
+                        return false;
+                    }
+                    if let Some(boxed_at) = at
+                        && (self.expr_has_unsafe_mut_use(name, &boxed_at.0)
+                            || self.expr_has_unsafe_mut_use(name, &boxed_at.1))
+                    {
+                        return false;
+                    }
+                    if assign_name == name {
+                        if !fields.is_empty() || at.is_some() {
+                            return false;
+                        }
+                        // Whole-variable overwrite in this block: count uses in
+                        // the RHS (which reads the current version of `name`),
+                        // then stop scanning since this version is now dead.
+                        self.count_gpu_vs_cpu_uses_in_expr(
+                            name,
+                            value,
+                            env,
+                            false,
+                            &mut gpu_uses,
+                            &mut cpu_uses,
+                        );
+                        break;
+                    }
+                    let prev_c = cpu_uses;
+                    self.count_gpu_vs_cpu_uses_in_stmts(
+                        name,
+                        std::slice::from_ref(stmt),
+                        env,
+                        false,
+                        &mut gpu_uses,
+                        &mut cpu_uses,
+                    );
+                    if cpu_uses > prev_c {
+                        seen_cpu = true;
+                    } else if !seen_cpu && self.stmt_has_gpu_dispatch(stmt, env) {
+                        saw_gpu_op_before_cpu = true;
+                    }
+                }
+                Stmt::Destructure { pattern, value, .. } => {
+                    if self.expr_has_unsafe_mut_use(name, value) {
+                        return false;
+                    }
+                    let prev_c = cpu_uses;
+                    self.count_gpu_vs_cpu_uses_in_expr(
+                        name,
+                        value,
+                        env,
+                        false,
+                        &mut gpu_uses,
+                        &mut cpu_uses,
+                    );
+                    if cpu_uses > prev_c {
+                        seen_cpu = true;
+                    } else if !seen_cpu && self.expr_has_gpu_dispatch(value, env) {
+                        saw_gpu_op_before_cpu = true;
+                    }
+                    if pattern_names(pattern).iter().any(|(n, _)| *n == name) {
+                        break;
+                    }
+                }
+                Stmt::Expr(e) => {
+                    if self.expr_has_unsafe_mut_use(name, e) {
+                        return false;
+                    }
+                    let prev_c = cpu_uses;
+                    self.count_gpu_vs_cpu_uses_in_expr(
+                        name,
+                        e,
+                        env,
+                        false,
+                        &mut gpu_uses,
+                        &mut cpu_uses,
+                    );
+                    if cpu_uses > prev_c {
+                        seen_cpu = true;
+                    } else if !seen_cpu && self.expr_has_gpu_dispatch(e, env) {
+                        saw_gpu_op_before_cpu = true;
+                    }
+                }
+            }
+        }
+        (gpu_uses > 0 && cpu_uses <= 1) || (cpu_uses == 1 && saw_gpu_op_before_cpu)
+    }
+
+    /// Returns whether `expr` mutates `name` inside a nested control-flow
+    /// construct (`loop`, `match`, `lambda`) or passes `name` as a `mut` arg.
+    fn expr_has_unsafe_mut_use(&self, name: &str, expr: &'a Expr) -> bool {
+        match expr {
+            Expr::Call(c) => {
+                c.args.iter().any(|a| {
+                    (a.given_back && matches!(&a.value, Expr::Name { name: n, .. } if n == name))
+                        || self.expr_has_unsafe_mut_use(name, &a.value)
+                })
+            }
+            Expr::Loop(l) => {
+                l.range.as_ref().is_some_and(|r| {
+                    self.expr_has_unsafe_mut_use(name, &r.from)
+                        || self.expr_has_unsafe_mut_use(name, &r.to)
+                }) || l
+                    .over
+                    .as_ref()
+                    .is_some_and(|o| self.expr_has_unsafe_mut_use(name, &o.value))
+                    || self.stmts_mutate_var(name, &l.body)
+            }
+            Expr::Match(m) => {
+                self.expr_has_unsafe_mut_use(name, &m.of)
+                    || m.arms.iter().any(|arm| self.stmts_mutate_var(name, &arm.body))
+            }
+            Expr::Lambda(l) => {
+                !l.params.iter().any(|(p, _)| p == name) && self.stmts_mutate_var(name, &l.body)
+            }
+            Expr::Arith { left, right, .. } => {
+                self.expr_has_unsafe_mut_use(name, left)
+                    || self.expr_has_unsafe_mut_use(name, right)
+            }
+            Expr::Field { of, .. } => self.expr_has_unsafe_mut_use(name, of),
+            Expr::Index { of, index, .. } => {
+                self.expr_has_unsafe_mut_use(name, of)
+                    || self.expr_has_unsafe_mut_use(name, index)
+            }
+            Expr::Slice { of, from, to, .. } => {
+                self.expr_has_unsafe_mut_use(name, of)
+                    || from
+                        .as_ref()
+                        .is_some_and(|f| self.expr_has_unsafe_mut_use(name, f))
+                    || to
+                        .as_ref()
+                        .is_some_and(|t| self.expr_has_unsafe_mut_use(name, t))
+            }
+            Expr::Tuple { items, .. } | Expr::List { items, .. } => {
+                items.iter().any(|e| self.expr_has_unsafe_mut_use(name, e))
+            }
+            Expr::Case {
+                payload: Some(p), ..
+            }
+            | Expr::Return { value: Some(p), .. } => self.expr_has_unsafe_mut_use(name, p),
+            Expr::Interp { parts, .. } => parts.iter().any(|part| {
+                matches!(part, crate::parser::Part::Expr(e) if self.expr_has_unsafe_mut_use(name, e))
+            }),
+            _ => false,
+        }
+    }
+
+    fn stmts_mutate_var(&self, name: &str, stmts: &'a [Stmt]) -> bool {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Define { name: d, value, .. } => {
+                    if self.expr_has_unsafe_mut_use(name, value) {
+                        return true;
+                    }
+                    if d == name {
+                        return false;
+                    }
+                }
+                Stmt::Assign {
+                    name: a, at, value, ..
+                } => {
+                    if a == name || self.expr_has_unsafe_mut_use(name, value) {
+                        return true;
+                    }
+                    if let Some(boxed_at) = at
+                        && (self.expr_has_unsafe_mut_use(name, &boxed_at.0)
+                            || self.expr_has_unsafe_mut_use(name, &boxed_at.1))
+                    {
+                        return true;
+                    }
+                }
+                Stmt::Destructure { pattern, value, .. } => {
+                    if self.expr_has_unsafe_mut_use(name, value) {
+                        return true;
+                    }
+                    if pattern_names(pattern).iter().any(|(n, _)| *n == name) {
+                        return false;
+                    }
+                }
+                Stmt::Expr(e) => {
+                    if self.expr_has_unsafe_mut_use(name, e) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns whether at least one GPU kernel dispatch occurs in `rest`
+    /// before the statement that reads `name` on the CPU.
+    fn has_gpu_op_before_cpu_use(&self, name: &str, rest: &'a [Stmt], env: &[Ty]) -> bool {
+        let mut saw_gpu_op = false;
+        self.scan_gpu_op_before_cpu_use(name, rest, env, &mut saw_gpu_op)
+    }
+
+    fn scan_gpu_op_before_cpu_use(
+        &self,
+        name: &str,
+        stmts: &'a [Stmt],
+        env: &[Ty],
+        saw_gpu_op: &mut bool,
+    ) -> bool {
+        for stmt in stmts {
+            // Unwrap single-arm `match` blocks produced by `__code_bind` (used
+            // by `std.autodiff` and `std.optim.muon`) so subsequent GPU ops in
+            // nested generated blocks are visible before the final CPU read.
+            if let Stmt::Expr(Expr::Match(m)) = stmt
+                && m.arms.len() == 1
+                && !pattern_names(&m.arms[0].pattern)
+                    .iter()
+                    .any(|(n, _)| *n == name)
+            {
+                let mut g = 0usize;
+                let mut c = 0usize;
+                self.count_gpu_vs_cpu_uses_in_expr(name, &m.of, env, false, &mut g, &mut c);
+                if c > 0 {
+                    return *saw_gpu_op;
+                }
+                if self.expr_has_gpu_dispatch(&m.of, env) {
+                    *saw_gpu_op = true;
+                }
+                if self.scan_gpu_op_before_cpu_use(name, &m.arms[0].body, env, saw_gpu_op) {
+                    return true;
+                }
+                continue;
+            }
+            let mut g = 0usize;
+            let mut c = 0usize;
+            self.count_gpu_vs_cpu_uses_in_stmts(
+                name,
+                std::slice::from_ref(stmt),
+                env,
+                false,
+                &mut g,
+                &mut c,
+            );
+            if c > 0 {
+                return *saw_gpu_op;
+            }
+            if matches!(stmt, Stmt::Define { name: d, .. } if d == name)
+                || matches!(stmt, Stmt::Destructure { pattern, .. } if pattern_names(pattern).iter().any(|(n, _)| *n == name))
+            {
+                return false;
+            }
+            if self.stmt_has_gpu_dispatch(stmt, env) {
+                *saw_gpu_op = true;
+            }
+        }
+        false
+    }
+
+    fn stmt_has_gpu_dispatch(&self, stmt: &'a Stmt, env: &[Ty]) -> bool {
+        match stmt {
+            Stmt::Define { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::Destructure { value, .. }
+            | Stmt::Expr(value) => self.expr_has_gpu_dispatch(value, env),
+        }
+    }
+
+    fn expr_has_gpu_dispatch(&self, expr: &'a Expr, env: &[Ty]) -> bool {
+        match expr {
+            Expr::For(_) => true,
+            Expr::Call(call) => {
+                if call.qualifier.is_none()
+                    && matches!(call.callee.as_str(), "sum" | "mean")
+                    && call.args.len() == 1
+                {
+                    return true;
+                }
+                if let Callee::Run(inst, _) = self.typed.callee(call, env)
+                    && self.is_inlinable_gpu_helper(&inst, call)
+                {
+                    return true;
+                }
+                call.args
+                    .iter()
+                    .any(|a| self.expr_has_gpu_dispatch(&a.value, env))
+            }
+            Expr::Arith { left, right, .. } => {
+                self.expr_has_gpu_dispatch(left, env) || self.expr_has_gpu_dispatch(right, env)
+            }
+            Expr::Tuple { items, .. } | Expr::List { items, .. } => {
+                items.iter().any(|e| self.expr_has_gpu_dispatch(e, env))
+            }
+            Expr::Loop(l) => l.body.iter().any(|s| self.stmt_has_gpu_dispatch(s, env)),
+            Expr::Match(m) => {
+                self.expr_has_gpu_dispatch(&m.of, env)
+                    || m.arms
+                        .iter()
+                        .any(|arm| arm.body.iter().any(|s| self.stmt_has_gpu_dispatch(s, env)))
+            }
+            Expr::Field { of, .. } => self.expr_has_gpu_dispatch(of, env),
+            Expr::Case {
+                payload: Some(p), ..
+            }
+            | Expr::Return { value: Some(p), .. } => self.expr_has_gpu_dispatch(p, env),
+            _ => false,
+        }
     }
 
     fn count_gpu_vs_cpu_uses_in_stmts(

@@ -117,7 +117,7 @@ const OFF_MTL_BATCH_ENC: u64 = 664;
 const OFF_MTL_BATCH_COUNT: u64 = 672;
 const OFF_MTL_POOL_COUNT: u64 = 680;
 const OFF_MTL_PEND_COUNT: u64 = 688;
-const MTL_BATCH_MAX: u64 = 32;
+const MTL_BATCH_MAX: u64 = 256;
 
 // Pipeline cache table: 256 entries * 80 bytes = 20480 bytes (1024..21504).
 const OFF_PIPE_TABLE: u64 = 1024;
@@ -133,12 +133,12 @@ const BUF_CAP: u64 = 1024;
 const BUF_STRIDE: u64 = 32;
 // Entry layout: +0 in_use, +8 vk_buf, +16 vk_mem, +24 size.
 
-// Metal buffer recycling pools (55296..56576, within CTX_SIZE = 65536).
+// Metal buffer recycling pools (55296..63488, within CTX_SIZE = 65536).
 // Each entry is 16 bytes: +0 mtl_buffer_ptr (u64), +8 byte_len (u64).
 const OFF_MTL_POOL: u64 = 55296;
-const MTL_POOL_CAP: u64 = 16; // 16 * 16 = 256 bytes (55296..55552)
-const OFF_MTL_PEND: u64 = 55552;
-const MTL_PEND_CAP: u64 = 64; // 64 * 16 = 1024 bytes (55552..56576)
+const MTL_POOL_CAP: u64 = 128; // 128 * 16 = 2048 bytes (55296..57344)
+const OFF_MTL_PEND: u64 = 57344;
+const MTL_PEND_CAP: u64 = 384; // 384 * 16 = 6144 bytes (57344..63488)
 const MTL_POOL_STRIDE: u64 = 16;
 
 fn frame(b: &mut Builder, bytes: u64) -> Value {
