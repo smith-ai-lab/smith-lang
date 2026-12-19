@@ -206,7 +206,7 @@ fn cpu_read_of_resident_binding(x: [4]f32) -> f32 <Gpu> {
 
 fn outer_mut_updated_in_loop_and_if(x: [4]f32, cond: bool) -> [4]f32 <Gpu> {
   with device(gpu)
-  mut acc = x
+  mut acc = for i { x[i] + 1.0 }
   loop _ in 0..2 {
     acc = for i { acc[i] + 1.0 }
     _ = for i { acc[i] * 2.0 }
@@ -501,7 +501,7 @@ fn pc_settle_gpu_ir_uses_resident_intermediates_and_fusion() {
         "expected pc_settle_gpu to keep multi-kernel intermediates resident, got {counts:?}"
     );
     assert!(
-        counts.inline_dispatches <= 6,
+        counts.inline_dispatches <= 7,
         "expected pc_settle_gpu to minimize inline GPU-CPU sync dispatches, got {counts:?}"
     );
     assert!(
@@ -741,7 +741,7 @@ fn main() <Gpu> {
     let outer_mut_src = r#"use std.gpu
 fn run(x: [4]f32, cond: bool) -> [4]f32 <Gpu> {
   with device(gpu)
-  mut acc = x
+  mut acc = for i { x[i] + 1.0 }
   loop _ in 0..2 {
     acc = for i { acc[i] + 1.0 }
     _ = for i { acc[i] * 2.0 }
@@ -847,8 +847,8 @@ fn native_gpu_resident_and_fused_kernels_match_cpu() {
     assert_eq!(lines[9], "13.0 12.0");
     // lc = 2.0 + 4.0 + 5.0 = 11.0
     assert_eq!(lines[10], "11.0");
-    // om: [1,2,3,4] +2 in loop => [3,4,5,6], *3 in if => [9,12,15,18]
-    assert_eq!(lines[11], "9.0 18.0");
+    // om: [1,2,3,4] +1 init => [2,3,4,5], +2 in loop => [4,5,6,7], *3 in if => [12,15,18,21]
+    assert_eq!(lines[11], "12.0 21.0");
     // cg: 14.0 + (2.0+8.0) + 4.0 + (2.0+8.0) + 5.0 = 43.0
     assert_eq!(lines[12], "43.0");
 

@@ -6520,7 +6520,7 @@ impl<'a> Lowering<'a> {
                         return true;
                     }
                     if d == name {
-                        return false;
+                        return true;
                     }
                 }
                 Stmt::Assign {
