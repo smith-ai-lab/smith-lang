@@ -713,8 +713,18 @@ impl<'a> Lowering<'a> {
         let mut values = Vec::new();
         for field in fields {
             let at = out.find(&field.name).expect("checked");
-            args.push(out.names()[at].ty.clone());
-            values.extend(out.read(at));
+            let ty = out.names()[at].ty.clone();
+            let vals = out.read(at);
+            args.push(ty.clone());
+            if !self.in_gpu_kernel
+                && let Some(&handle) = out.gpu_handles.get(&field.name)
+            {
+                let is_f16 = out.gpu_f16_handles.contains(&field.name);
+                let materialized = self.download_gpu_values(out, handle, &ty, &vals, false, is_f16);
+                values.extend(materialized);
+            } else {
+                values.extend(vals);
+            }
         }
         (Ty::Struct(s, args), values)
     }
@@ -1055,9 +1065,41 @@ impl<'a> Lowering<'a> {
         let param = (String::new(), Ty::Fn(Vec::new()));
         let body = (self.argument(out, &call.args[0].value, &param, env).func).expect("a function");
         let gives = self.typed.type_of(expr, env);
+        // If `with gpu.cpu()` is entered inside `with device(gpu)` while
+        // resident GPU handles are live, materialize them to their host slots
+        // before entering CPU mode so code inside `with gpu.cpu()` never reads
+        // all-zero placeholders.
+        if !self.in_gpu_kernel && !out.gpu_handles.is_empty() {
+            let mut handle_entries: Vec<(String, form::Value)> = out
+                .gpu_handles
+                .iter()
+                .map(|(k, &v)| (k.clone(), v))
+                .collect();
+            handle_entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            for (name, handle) in handle_entries {
+                if let Some(at) = out.find(&name) {
+                    let ty = out.names()[at].ty.clone();
+                    let vals = out.read(at);
+                    let is_f16 = out.gpu_f16_handles.contains(&name);
+                    let materialized =
+                        self.download_gpu_values(out, handle, &ty, &vals, false, is_f16);
+                    out.assign(at, materialized);
+                }
+            }
+        }
+        let saved_gpu_handles = std::mem::take(&mut out.gpu_handles);
+        let saved_gpu_f16 = std::mem::take(&mut out.gpu_f16_handles);
+        let saved_in_device = self.in_device;
+        let saved_in_f16 = self.in_f16_device;
+        self.in_device = 0;
+        self.in_f16_device = 0;
         let _ = self.call_runtime(out, Runtime::GpuCpuEnter, Vec::new(), Vec::new());
         let mut result = self.run_func(out, body, Vec::new(), &gives, false);
         let _ = self.call_runtime(out, Runtime::GpuCpuExit, Vec::new(), Vec::new());
+        self.in_device = saved_in_device;
+        self.in_f16_device = saved_in_f16;
+        out.gpu_handles = saved_gpu_handles;
+        out.gpu_f16_handles = saved_gpu_f16;
         if gives == Ty::Nothing {
             result.clear();
         }

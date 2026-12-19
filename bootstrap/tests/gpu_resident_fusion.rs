@@ -21,6 +21,10 @@ pub const ONCE: &[Test] = &[
         "pc_settle_gpu_ir_uses_resident_intermediates_and_fusion",
         pc_settle_gpu_ir_uses_resident_intermediates_and_fusion,
     ),
+    (
+        "fusion_and_residency_soundness_regressions",
+        fusion_and_residency_soundness_regressions,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -145,6 +149,47 @@ fn non_fused_mutation_barrier(x: [4]f32) -> [4]f32 <Gpu> {
   for i { a[i] + k }
 }
 
+fn bump_elem(v: mut f32) {
+  v = v + 10.0
+}
+
+fn loop_indexing_in_consumer(x: [4]f32) -> [4]f32 <Gpu> {
+  with device(gpu)
+  a = for i { x[i] + 1.0 }
+  for i {
+    mut acc: f32 = 0.0
+    loop j in 0..4 {
+      acc = acc + a[j]
+    }
+    acc + a[i]
+  }
+}
+
+fn transitive_mut_barrier(x: [4]f32) -> [4]f32 <Gpu> {
+  with device(gpu)
+  mut k: f32 = 2.0
+  a = for i { x[i] * k }
+  b = for i { a[i] + 1.0 }
+  k = 10.0
+  for i { b[i] + k }
+}
+
+fn mut_index_arg_barrier(x: [4]f32) -> [4]f32 <Gpu> {
+  with device(gpu)
+  mut s = x
+  a = for i { s[i] * 2.0 }
+  bump_elem(mut s[0])
+  for i { a[i] + s[i] }
+}
+
+fn cpu_read_of_resident_binding(x: [4]f32) -> f32 <Gpu> {
+  with device(gpu)
+  a = for i { x[i] + 1.0 }
+  b = for i { a[i] * 2.0 }
+  c = for i { a[i] + 3.0 }
+  a[0] + b[0] + c[0]
+}
+
 fn run_all() <Gpu, Console, Alloc> {
   x: [4]f32 = [1.0, 2.0, 3.0, 4.0]
   y: [4]f32 = [0.5, -1.0, 1.5, 2.0]
@@ -158,6 +203,10 @@ fn run_all() <Gpu, Console, Alloc> {
   m22: [2, 2]f32 = [[1.0, 2.0], [3.0, 4.0]]
   tr = non_fused_transpose(m22)
   mb = non_fused_mutation_barrier(x)
+  li = loop_indexing_in_consumer(x)
+  tm = transitive_mut_barrier(x)
+  mi = mut_index_arg_barrier(x)
+  lc = cpu_read_of_resident_binding(x)
   print("{c1[0]} {c1[3]}")
   print("{m_val}")
   print("{c3[0, 0, 0]} {c3[1, 1, 1]}")
@@ -165,6 +214,10 @@ fn run_all() <Gpu, Console, Alloc> {
   print("{rl[0]} {rl[3]}")
   print("{tr[0, 1]} {tr[1, 0]}")
   print("{mb[0]} {mb[3]}")
+  print("{li[0]} {li[3]}")
+  print("{tm[0]} {tm[3]}")
+  print("{mi[0]} {mi[3]}")
+  print("{lc}")
 }
 
 fn main() <Gpu, Console, Alloc> {
@@ -349,6 +402,130 @@ fn pc_settle_gpu_ir_uses_resident_intermediates_and_fusion() {
     );
 }
 
+fn fusion_and_residency_soundness_regressions() {
+    let check_kernel_count = |label: &str, src: &str, expected: usize| {
+        let spirv = emit_gpu_kernels(src.as_bytes())
+            .unwrap_or_else(|e| panic!("{label}: spirv failed: {e:?}"));
+        let msl = emit_gpu_msl_kernels(src.as_bytes())
+            .unwrap_or_else(|e| panic!("{label}: msl failed: {e:?}"));
+        assert_eq!(
+            spirv.len(),
+            expected,
+            "{label}: expected {expected} SPIR-V kernel(s), got {}",
+            spirv.len()
+        );
+        assert_eq!(
+            msl.len(),
+            expected,
+            "{label}: expected {expected} MSL kernel(s), got {}",
+            msl.len()
+        );
+    };
+
+    // 1. Expr::Loop indexing `a[j]` inside consumer `for i`: must NOT fuse.
+    check_kernel_count(
+        "loop_indexing_in_consumer",
+        r#"use std.gpu
+fn run(x: [4]f32) -> f32 <Gpu> {
+  with device(gpu)
+  a = for i { x[i] + 1.0 }
+  b = for i {
+    mut acc: f32 = 0.0
+    loop j in 0..4 {
+      acc = acc + a[j]
+    }
+    acc + a[i]
+  }
+  b[0]
+}
+fn main() <Gpu> {
+  _ = run([1.0, 2.0, 3.0, 4.0])
+}
+"#,
+        2,
+    );
+
+    // 2. Transitive mutation barrier `a = for { x[i] * k }; b = for { a[i] + 1 }; k = 10; for { b[i] + k }`:
+    // `a` fuses into `b`, but `b` must NOT fuse across `k = 10.0`.
+    check_kernel_count(
+        "transitive_mut_barrier",
+        r#"use std.gpu
+fn run(x: [4]f32) -> f32 <Gpu> {
+  with device(gpu)
+  mut k: f32 = 2.0
+  a = for i { x[i] * k }
+  b = for i { a[i] + 1.0 }
+  k = 10.0
+  c = for i { b[i] + k }
+  c[0]
+}
+fn main() <Gpu> {
+  _ = run([1.0, 2.0, 3.0, 4.0])
+}
+"#,
+        2,
+    );
+
+    // 3. `mut arr[k]` argument between producer and consumer: must NOT fuse.
+    check_kernel_count(
+        "mut_index_arg_barrier",
+        r#"use std.gpu
+fn bump_elem(v: mut f32) {
+  v = v + 10.0
+}
+fn run(x: [4]f32) -> f32 <Gpu> {
+  with device(gpu)
+  mut s = x
+  a = for i { s[i] * 2.0 }
+  bump_elem(mut s[0])
+  b = for i { a[i] + s[i] }
+  b[0]
+}
+fn main() <Gpu> {
+  _ = run([1.0, 2.0, 3.0, 4.0])
+}
+"#,
+        2,
+    );
+
+    // 4. Nested 1-statement GPU helpers lower cleanly with active-helper tracking.
+    let nested_helpers_src = r#"use std.gpu
+fn h2(x: [4]f32) -> [4]f32 {
+  for i { x[i] + 1.0 }
+}
+fn h1(x: [4]f32) -> f32 {
+  0.5 * sum(h2(x))
+}
+fn run(x: [4]f32) -> f32 <Gpu> {
+  with device(gpu)
+  h1(x)
+}
+fn main() <Gpu> {
+  _ = run([1.0, 2.0, 3.0, 4.0])
+}
+"#;
+    let _ = lower(nested_helpers_src.as_bytes()).expect("nested GPU helpers must lower");
+
+    // 5. A GPU `for` binding with multiple CPU reads must NOT stay GPU-resident.
+    let multi_cpu_read_src = r#"use std.gpu
+fn run(x: [4]f32) -> f32 <Gpu> {
+  with device(gpu)
+  a = for i { x[i] + 1.0 }
+  b = for i { a[i] * 2.0 }
+  c = for i { a[i] + 3.0 }
+  a[0] + a[3] + b[0] + c[0]
+}
+fn main() <Gpu> {
+  _ = run([1.0, 2.0, 3.0, 4.0])
+}
+"#;
+    let mc_counts = count_gpu_ops(&lower(multi_cpu_read_src.as_bytes()).expect("lower multi cpu"));
+    assert_eq!(
+        mc_counts.resident_dispatches, 0,
+        "multi-CPU-read binding `a` must not stay GPU-resident, got {mc_counts:?}"
+    );
+}
+
 fn native_gpu_resident_and_fused_kernels_match_cpu() {
     let Some(target) = Target::host() else {
         return;
@@ -384,7 +561,11 @@ fn native_gpu_resident_and_fused_kernels_match_cpu() {
 
     // Verify expected mathematical outputs on CPU fallback first.
     let lines: Vec<&str> = cpu_stdout.lines().collect();
-    assert_eq!(lines.len(), 7, "expected 7 output lines, got: {cpu_stdout}");
+    assert_eq!(
+        lines.len(),
+        11,
+        "expected 11 output lines, got: {cpu_stdout}"
+    );
     // c1[0] = ((1.0+0.5)*2 - 1)^2 + 0.5 = 2^2 + 0.5 = 4.5
     // c1[3] = ((4.0+2.0)*2 - 1)^2 + 0.5 = 11^2 + 0.5 = 121.5
     assert_eq!(lines[0], "4.5 121.5");
@@ -397,6 +578,14 @@ fn native_gpu_resident_and_fused_kernels_match_cpu() {
     assert_eq!(lines[5], "8.0 6.0");
     // mb[0] = 1*2 + 10 = 12.0, mb[3] = 4*2 + 10 = 18.0
     assert_eq!(lines[6], "12.0 18.0");
+    // li[0] = sum([2,3,4,5]) + 2 = 16.0, li[3] = 14 + 5 = 19.0
+    assert_eq!(lines[7], "16.0 19.0");
+    // tm[0] = (1*2 + 1) + 10 = 13.0, tm[3] = (4*2 + 1) + 10 = 19.0
+    assert_eq!(lines[8], "13.0 19.0");
+    // mi[0] = (1*2) + (1+10) = 13.0, mi[3] = (4*2) + 4 = 12.0
+    assert_eq!(lines[9], "13.0 12.0");
+    // lc = 2.0 + 4.0 + 5.0 = 11.0
+    assert_eq!(lines[10], "11.0");
 
     // Run on native GPU when available (Vulkan on Linux, Metal on macOS).
     let mut gpu_cmd = std::process::Command::new(&bin);

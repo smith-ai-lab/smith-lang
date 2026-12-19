@@ -5694,6 +5694,9 @@ impl<'a> Lowering<'a> {
         let Template::Free(f) = instance.template else {
             return false;
         };
+        if self.inlining_gpu_helpers.contains(&f) {
+            return false;
+        }
         let defs = self.typed.defs;
         if !defs.signatures[f].effects.is_empty() {
             return false;
@@ -5730,6 +5733,9 @@ impl<'a> Lowering<'a> {
         gives: Ty,
         env: &[Ty],
     ) -> (Ty, Vec<form::Value>) {
+        let Template::Free(helper_id) = instance.template else {
+            unreachable!("is_inlinable_gpu_helper only allows Template::Free");
+        };
         let typed = self.typed;
         let defs = typed.defs;
         let inner = typed.env_of(&Callee::Run(instance.clone(), gives.clone()));
@@ -5794,8 +5800,10 @@ impl<'a> Lowering<'a> {
         if !of_prelude(view.f.pos) {
             out.written = form::names::intern(&self.name_of(&instance));
         }
+        self.inlining_gpu_helpers.insert(helper_id);
         let code = Code::Stmts(&view.f.body);
         let mut result = self.leaving(out, code, &instance.args, (&gives, false), limits);
+        self.inlining_gpu_helpers.remove(&helper_id);
         out.written = written;
         out.gpu_handles = saved_gpu_handles;
         out.gpu_f16_handles = saved_gpu_f16;
@@ -6005,10 +6013,8 @@ impl<'a> Lowering<'a> {
                 }
             }
             Expr::Lambda(l) => {
-                if !l.params.iter().any(|(p, _)| p == name) {
-                    self.count_gpu_vs_cpu_uses_in_stmts(
-                        name, &l.body, env, in_loop, gpu_uses, cpu_uses,
-                    );
+                if !l.params.iter().any(|(p, _)| p == name) && used_names(&l.body).contains(&name) {
+                    *cpu_uses += 2;
                 }
             }
             Expr::Arith { left, right, .. } => {
@@ -6071,7 +6077,7 @@ impl<'a> Lowering<'a> {
         rest: &'a [Stmt],
         env: &[Ty],
     ) -> Option<FusedProducer<'a>> {
-        if name == "_" || rest.is_empty() {
+        if name == "_" || rest.is_empty() || out.fused_producers.contains_key(name) {
             return None;
         }
         let Expr::For(prod_for) = rhs else {
@@ -6155,9 +6161,13 @@ impl<'a> Lowering<'a> {
         }
 
         // Ensure no free variable captured by `prod_for` (or its transitive fused
-        // dependencies) is mutated, shadowed, or passed `mut` in `rest[..cons_idx]`.
+        // dependencies) is shadowed by the consumer's loop indices, or mutated,
+        // shadowed, or passed `mut` in `rest[..cons_idx]`.
         let mut prod_free: HashSet<String> = HashSet::new();
         Self::collect_free_vars_with_fused(out, prod_for, &mut prod_free);
+        if cons_idx_names.iter().any(|idx| prod_free.contains(*idx)) {
+            return None;
+        }
         for mid_stmt in &rest[..cons_idx] {
             for s in statements(std::slice::from_ref(mid_stmt)) {
                 match s {
@@ -6180,11 +6190,19 @@ impl<'a> Lowering<'a> {
             for e in exprs(values(std::slice::from_ref(mid_stmt))) {
                 if let Expr::Call(c) = e {
                     for arg in &c.args {
-                        if arg.given_back
-                            && let Expr::Name { name: m, .. } = &arg.value
-                            && prod_free.contains(m)
-                        {
-                            return None;
+                        if arg.given_back {
+                            let mut root = &arg.value;
+                            while let Expr::Field { of, .. }
+                            | Expr::Index { of, .. }
+                            | Expr::Slice { of, .. } = root
+                            {
+                                root = of;
+                            }
+                            if let Expr::Name { name: m, .. } = root
+                                && prod_free.contains(m)
+                            {
+                                return None;
+                            }
                         }
                     }
                 }
@@ -6254,11 +6272,38 @@ impl<'a> Lowering<'a> {
                     if c.qualifier.is_none() && matches!(c.callee.as_str(), "sum" | "mean") {
                         return false;
                     }
-                    if let Callee::Run(inst, _) = self.typed.callee(c, env)
-                        && let Template::Free(f) = inst.template
-                        && !self.typed.defs.signatures[f].effects.is_empty()
-                    {
-                        return false;
+                    match self.typed.callee(c, env) {
+                        Callee::Run(inst, _) => {
+                            if self.typed.defs.is_operation_of(&inst) {
+                                return false;
+                            }
+                            match inst.template {
+                                Template::Free(f) => {
+                                    if !self.typed.defs.signatures[f].effects.is_empty() {
+                                        return false;
+                                    }
+                                }
+                                Template::Impl(i, fi) => {
+                                    let Some(info) = &self.typed.defs.impls[i] else {
+                                        return false;
+                                    };
+                                    if !self.typed.defs.trait_sigs[info.of][fi].effects.is_empty()
+                                        || !self.typed.defs.view(inst.template).effects.is_empty()
+                                    {
+                                        return false;
+                                    }
+                                }
+                                Template::Given(..) => {}
+                            }
+                        }
+                        Callee::Construct(_, _)
+                        | Callee::Case(_)
+                        | Callee::Narrow(_)
+                        | Callee::Float
+                        | Callee::Intrinsic
+                        | Callee::Boundary
+                        | Callee::Zeros => {}
+                        _ => return false,
                     }
                 }
                 _ => {}
@@ -6287,6 +6332,10 @@ impl<'a> Lowering<'a> {
                             ok = false;
                             break;
                         }
+                        if name == prod_name {
+                            ok = false;
+                            break;
+                        }
                         if shadowed.insert(name.clone()) {
                             added.push(name.clone());
                         }
@@ -6294,7 +6343,7 @@ impl<'a> Lowering<'a> {
                     Stmt::Assign {
                         name, at, value, ..
                     } => {
-                        if name == prod_name && !shadowed.contains(prod_name) {
+                        if name == prod_name {
                             ok = false;
                             break;
                         }
@@ -6318,9 +6367,16 @@ impl<'a> Lowering<'a> {
                             break;
                         }
                         for (n, _) in pattern_names(pattern) {
+                            if n == prod_name {
+                                ok = false;
+                                break;
+                            }
                             if shadowed.insert(n.to_string()) {
                                 added.push(n.to_string());
                             }
+                        }
+                        if !ok {
+                            break;
                         }
                     }
                     Stmt::Expr(e) => {
@@ -6344,11 +6400,10 @@ impl<'a> Lowering<'a> {
             shadowed: &mut HashSet<String>,
         ) -> bool {
             match expr {
-                Expr::Name { name, .. } => name != prod_name || shadowed.contains(prod_name),
+                Expr::Name { name, .. } => name != prod_name,
                 Expr::Index { of, index, .. } => {
                     if let Expr::Name { name, .. } = of.as_ref()
                         && name == prod_name
-                        && !shadowed.contains(prod_name)
                     {
                         let idxs: Vec<&str> = match index.as_ref() {
                             Expr::Name { name: n, .. } => vec![n.as_str()],
@@ -6387,10 +6442,17 @@ impl<'a> Lowering<'a> {
                             .as_ref()
                             .is_none_or(|t| check_expr(t, prod_name, cons_indices, shadowed))
                 }
-                Expr::Call(c) => c
-                    .args
-                    .iter()
-                    .all(|a| check_expr(&a.value, prod_name, cons_indices, shadowed)),
+                Expr::Call(c) => {
+                    if c.qualifier.is_none() && c.callee == prod_name {
+                        return false;
+                    }
+                    c.through
+                        .as_ref()
+                        .is_none_or(|t| check_expr(t, prod_name, cons_indices, shadowed))
+                        && c.args
+                            .iter()
+                            .all(|a| check_expr(&a.value, prod_name, cons_indices, shadowed))
+                }
                 Expr::Tuple { items, .. } | Expr::List { items, .. } => items
                     .iter()
                     .all(|i| check_expr(i, prod_name, cons_indices, shadowed)),
@@ -6401,6 +6463,12 @@ impl<'a> Lowering<'a> {
                     for arm in &m.arms {
                         let mut added = Vec::new();
                         for (n, _) in pattern_names(&arm.pattern) {
+                            if n == prod_name {
+                                for k in added {
+                                    shadowed.remove(&k);
+                                }
+                                return false;
+                            }
                             if shadowed.insert(n.to_string()) {
                                 added.push(n.to_string());
                             }
@@ -6427,7 +6495,14 @@ impl<'a> Lowering<'a> {
                     }
                     _ => true,
                 }),
-                _ => true,
+                Expr::Unbuilt { .. }
+                | Expr::Hole { .. }
+                | Expr::Text { .. }
+                | Expr::Number { .. }
+                | Expr::Float { .. }
+                | Expr::Break { .. }
+                | Expr::Return { value: None, .. } => true,
+                Expr::Loop(_) | Expr::Lambda(_) | Expr::For(_) => false,
             }
         }
 
@@ -6441,10 +6516,9 @@ impl<'a> Lowering<'a> {
             if idx_set.contains(name) {
                 continue;
             }
+            into.insert(name.to_string());
             if let Some(prod) = out.fused_producers.get(name) {
                 Self::collect_free_vars_with_fused(out, prod.for_expr, into);
-            } else {
-                into.insert(name.to_string());
             }
         }
     }

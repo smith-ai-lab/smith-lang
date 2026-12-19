@@ -158,6 +158,7 @@ impl<'a> Lowering<'a> {
                     Some(at) => out.assign(at, values),
                     None => out.define(&key, ty.clone(), values),
                 }
+                out.fused_scalars.remove(key.as_ref());
             }
             Pattern::Tuple { items, .. } => {
                 let Ty::Tuple(of) = ty else {
@@ -612,10 +613,19 @@ impl<'a> Lowering<'a> {
         for (ptr, room, stride) in row.list_frees {
             self.free_list_buffer(out, ptr, room, stride);
         }
+        let saved_fused_scalars = if !out.fused_scalars.is_empty() {
+            Some(out.fused_scalars.clone())
+        } else {
+            None
+        };
         for (name, ty, value) in row.binds {
             out.define(&name, ty, value);
+            out.fused_scalars.remove(&name);
         }
         let gives = self.block(out, &arms.arms[row.arm].body, arms.env);
+        if let Some(prev) = saved_fused_scalars {
+            out.fused_scalars = prev;
+        }
         // What the pattern bound, and what another arm handed on, ends here.
         self.drop_at(out, Site::Arm(addr(&arms.arms[row.arm])));
         let names = self.names(out, arms);
