@@ -518,6 +518,9 @@ struct Lowering<'a> {
     /// Nesting depth inside `std.gpu.run` / `std.gpu.run_f16` body lowering,
     /// where `gpu_run_call` itself manages resident handle lifetimes.
     in_gpu_run: usize,
+    /// Active GPU helper function indices currently being inlined by
+    /// `in_place_gpu_helper`, guarding against direct and mutual recursion.
+    inlining_gpu_helpers: HashSet<usize>,
     /// Whether large fixed-size arrays/matrices may be heap-boxed as a single
     /// `Type::Address`. Enabled only when the entry point carries `<Alloc>` so
     /// no-`<Alloc>` programs and freestanding bare-metal targets never emit
@@ -572,6 +575,7 @@ impl<'a> Lowering<'a> {
             last_gpu_handle: None,
             gpu_run_temp_handles: Vec::new(),
             in_gpu_run: 0,
+            inlining_gpu_helpers: HashSet::new(),
             allow_boxed_arrays,
         }
     }
@@ -2661,6 +2665,11 @@ impl<'a> Lowering<'a> {
         } else {
             None
         };
+        let saved_fused_scalars = if !out.fused_scalars.is_empty() {
+            Some(out.fused_scalars.clone())
+        } else {
+            None
+        };
         let mut result = Vec::new();
         for (stmt_idx, stmt) in stmts.iter().enumerate() {
             if !self.typed.proved_tests.is_empty()
@@ -2756,6 +2765,7 @@ impl<'a> Lowering<'a> {
                         None => out.define(&key, ty, value),
                     }
                     out.fused_producers.remove(key.as_ref());
+                    out.fused_scalars.remove(key.as_ref());
                     if let Some(h) = gpu_handle {
                         out.gpu_handles.insert(key.to_string(), h);
                         out.gpu_f16_handles.remove(key.as_ref());
@@ -2991,6 +3001,7 @@ impl<'a> Lowering<'a> {
                         .splice(start..start + size, value);
                     out.gpu_handles.remove(name.as_str());
                     out.gpu_f16_handles.remove(name.as_str());
+                    out.fused_scalars.remove(name.as_str());
                     Vec::new()
                 }
                 Stmt::Destructure { pattern, value, .. } => {
@@ -3000,6 +3011,7 @@ impl<'a> Lowering<'a> {
                         out.gpu_handles.remove(n);
                         out.gpu_f16_handles.remove(n);
                         out.fused_producers.remove(n);
+                        out.fused_scalars.remove(n);
                     }
                     Vec::new()
                 }
@@ -3022,6 +3034,9 @@ impl<'a> Lowering<'a> {
                     }
                 }
             }
+        }
+        if let Some(prev) = saved_fused_scalars {
+            out.fused_scalars = prev;
         }
         // What the block owns and did not hand on ends with it.
         if let Some(last) = stmts.last() {
