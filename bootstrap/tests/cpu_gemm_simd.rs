@@ -249,14 +249,9 @@ fn main() <Console, Alloc> {
     for &target in Target::ALL {
         let bytes = compile(source.as_bytes(), target)
             .unwrap_or_else(|e| panic!("compile failed for {target:?}: {e:?}"));
-        let limit = if target.name() == "macos_arm64" {
-            100_000
-        } else {
-            120_000
-        };
         assert!(
-            bytes.len() <= limit,
-            "executable for {target:?} unexpectedly large: {} bytes (limit {limit})",
+            bytes.len() <= 100_000,
+            "executable for {target:?} unexpectedly large: {} bytes (limit 100000)",
             bytes.len()
         );
     }
