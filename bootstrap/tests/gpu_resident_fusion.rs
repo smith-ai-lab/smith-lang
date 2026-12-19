@@ -204,6 +204,52 @@ fn cpu_read_of_resident_binding(x: [4]f32) -> f32 <Gpu> {
   a[0] + b[0] + c[0]
 }
 
+fn outer_mut_updated_in_loop_and_if(x: [4]f32, cond: bool) -> [4]f32 <Gpu> {
+  with device(gpu)
+  mut acc = x
+  loop _ in 0..2 {
+    acc = for i { acc[i] + 1.0 }
+    _ = for i { acc[i] * 2.0 }
+  }
+  if cond {
+    acc = for i { acc[i] * 3.0 }
+    _ = for i { acc[i] + 1.0 }
+  }
+  acc
+}
+
+struct OptPair {
+  a: Option[[4]f32]
+  b: [4]f32
+}
+
+fn coerced_gpu_bindings_and_struct_fields(x: [4]f32) -> f32 <Gpu> {
+  with device(gpu)
+  opt_s: Option[f32] = sum(for i { x[i] + 1.0 })
+  p1 = OptPair(
+    a: for i { x[i] * 2.0 },
+    b: for i { x[i] + 3.0 },
+  )
+  r = for i { x[i] * 2.0 }
+  p2 = OptPair(
+    a: r,
+    b: for i { r[i] + 3.0 },
+  )
+  v1 = match opt_s {
+    .some(v) { v }
+    .none { 0.0 }
+  }
+  v2 = match p1.a {
+    .some(arr) { arr[0] + arr[3] }
+    .none { 0.0 }
+  }
+  v3 = match p2.a {
+    .some(arr) { arr[0] + arr[3] }
+    .none { 0.0 }
+  }
+  v1 + v2 + p1.b[0] + v3 + p2.b[0]
+}
+
 fn run_all() <Gpu, Console, Alloc> {
   x: [4]f32 = [1.0, 2.0, 3.0, 4.0]
   y: [4]f32 = [0.5, -1.0, 1.5, 2.0]
@@ -221,6 +267,8 @@ fn run_all() <Gpu, Console, Alloc> {
   tm = transitive_mut_barrier(x)
   mi = mut_index_arg_barrier(x)
   lc = cpu_read_of_resident_binding(x)
+  om = outer_mut_updated_in_loop_and_if(x, true)
+  cg = coerced_gpu_bindings_and_struct_fields(x)
   print("{c1[0]} {c1[3]}")
   print("{m_val}")
   print("{c3[0, 0, 0]} {c3[1, 1, 1]}")
@@ -232,6 +280,8 @@ fn run_all() <Gpu, Console, Alloc> {
   print("{tm[0]} {tm[3]}")
   print("{mi[0]} {mi[3]}")
   print("{lc}")
+  print("{om[0]} {om[3]}")
+  print("{cg}")
 }
 
 fn main() <Gpu, Console, Alloc> {
@@ -684,6 +734,57 @@ fn main() <Gpu> {
         mc_counts.downloads, 1,
         "multi-CPU-read binding `a` must not incur repeated GPU downloads, got {mc_counts:?}"
     );
+
+    // 6. Outer `mut` GPU array assigned inside `loop`/`if` must NOT become
+    //    `OUT_RESIDENT` (otherwise the inner block frees its handle and leaves
+    //    dummy zeros in the outer `mut` variable).
+    let outer_mut_src = r#"use std.gpu
+fn run(x: [4]f32, cond: bool) -> [4]f32 <Gpu> {
+  with device(gpu)
+  mut acc = x
+  loop _ in 0..2 {
+    acc = for i { acc[i] + 1.0 }
+    _ = for i { acc[i] * 2.0 }
+  }
+  if cond {
+    acc = for i { acc[i] * 3.0 }
+    _ = for i { acc[i] + 1.0 }
+  }
+  acc
+}
+fn main() <Gpu> {
+  _ = run([1.0, 2.0, 3.0, 4.0], true)
+}
+"#;
+    let om_counts = count_gpu_ops(&lower(outer_mut_src.as_bytes()).expect("lower outer mut"));
+    assert_eq!(
+        om_counts.resident_dispatches, 0,
+        "outer `mut` updated inside `loop`/`if` must not use OUT_RESIDENT, got {om_counts:?}"
+    );
+
+    // 7. Indexed `mut` call argument (`bump(mut acc[0])`) must disable `mut`
+    //    GPU residency for `acc`.
+    let mut_idx_res_src = r#"use std.gpu
+fn bump_elem(v: mut f32) {
+  v = v + 10.0
+}
+fn run(x: [4]f32) -> f32 <Gpu> {
+  with device(gpu)
+  mut acc = for i { x[i] + 1.0 }
+  bump_elem(mut acc[0])
+  res = for i { acc[i] * 2.0 }
+  res[0]
+}
+fn main() <Gpu> {
+  _ = run([1.0, 2.0, 3.0, 4.0])
+}
+"#;
+    let mi_res_counts =
+        count_gpu_ops(&lower(mut_idx_res_src.as_bytes()).expect("lower mut index residency"));
+    assert_eq!(
+        mi_res_counts.resident_dispatches, 0,
+        "`mut` array passed via `mut acc[0]` must not stay OUT_RESIDENT, got {mi_res_counts:?}"
+    );
 }
 
 fn native_gpu_resident_and_fused_kernels_match_cpu() {
@@ -723,8 +824,8 @@ fn native_gpu_resident_and_fused_kernels_match_cpu() {
     let lines: Vec<&str> = cpu_stdout.lines().collect();
     assert_eq!(
         lines.len(),
-        11,
-        "expected 11 output lines, got: {cpu_stdout}"
+        13,
+        "expected 13 output lines, got: {cpu_stdout}"
     );
     // c1[0] = ((1.0+0.5)*2 - 1)^2 + 0.5 = 2^2 + 0.5 = 4.5
     // c1[3] = ((4.0+2.0)*2 - 1)^2 + 0.5 = 11^2 + 0.5 = 121.5
@@ -746,6 +847,10 @@ fn native_gpu_resident_and_fused_kernels_match_cpu() {
     assert_eq!(lines[9], "13.0 12.0");
     // lc = 2.0 + 4.0 + 5.0 = 11.0
     assert_eq!(lines[10], "11.0");
+    // om: [1,2,3,4] +2 in loop => [3,4,5,6], *3 in if => [9,12,15,18]
+    assert_eq!(lines[11], "9.0 18.0");
+    // cg: 14.0 + (2.0+8.0) + 4.0 + (2.0+8.0) + 5.0 = 43.0
+    assert_eq!(lines[12], "43.0");
 
     // Run on native GPU when available (Vulkan on Linux, Metal on macOS).
     let mut gpu_cmd = std::process::Command::new(&bin);

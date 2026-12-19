@@ -6453,12 +6453,15 @@ impl<'a> Lowering<'a> {
     /// construct (`loop`, `match`, `lambda`) or passes `name` as a `mut` arg.
     fn expr_has_unsafe_mut_use(&self, name: &str, expr: &'a Expr) -> bool {
         match expr {
-            Expr::Call(c) => {
-                c.args.iter().any(|a| {
-                    (a.given_back && matches!(&a.value, Expr::Name { name: n, .. } if n == name))
-                        || self.expr_has_unsafe_mut_use(name, &a.value)
-                })
-            }
+            Expr::Call(c) => c.args.iter().any(|a| {
+                (a.given_back && {
+                    let mut root = &a.value;
+                    while let Expr::Index { of, .. } | Expr::Field { of, .. } = root {
+                        root = of;
+                    }
+                    matches!(root, Expr::Name { name: n, .. } if n == name)
+                }) || self.expr_has_unsafe_mut_use(name, &a.value)
+            }),
             Expr::Loop(l) => {
                 l.range.as_ref().is_some_and(|r| {
                     self.expr_has_unsafe_mut_use(name, &r.from)

@@ -493,13 +493,19 @@ impl<'a> Lowering<'a> {
                 let producers = call
                     .args
                     .iter()
-                    .filter(|a| self.expr_supports_gpu_resident(&a.value, env))
+                    .filter(|a| {
+                        !self.typed.widened.contains_key(&addr(&a.value))
+                            && !self.typed.wrapped.contains_key(&addr(&a.value))
+                            && self.expr_supports_gpu_resident(&a.value, env)
+                    })
                     .count();
                 let resident_names = call
                     .args
                     .iter()
                     .filter(|a| {
-                        matches!(&a.value, Expr::Name { name, .. } if out.gpu_handles.contains_key(name))
+                        !self.typed.widened.contains_key(&addr(&a.value))
+                            && !self.typed.wrapped.contains_key(&addr(&a.value))
+                            && matches!(&a.value, Expr::Name { name, .. } if out.gpu_handles.contains_key(name))
                     })
                     .count();
                 producers >= 2 || (producers >= 1 && resident_names >= 1)
@@ -514,20 +520,25 @@ impl<'a> Lowering<'a> {
                     .iter()
                     .position(|f| &f.name == name)
                     .expect("checked");
-                if self.expr_supports_gpu_resident(value, env) {
+                let no_coercion = !self.typed.widened.contains_key(&addr(value))
+                    && !self.typed.wrapped.contains_key(&addr(value));
+                if no_coercion && self.expr_supports_gpu_resident(value, env) {
                     self.last_gpu_handle = None;
                     self.last_gpu_handle_is_f16 = false;
+                    self.last_gpu_handle_borrowed = false;
                     let prev_res = self.resident_for_addr;
                     self.resident_for_addr = Some(addr(value));
                     let (fty, fvals) = self.expr(out, value, env);
                     self.resident_for_addr = prev_res;
                     if let Some(handle) = self.last_gpu_handle.take() {
                         let is_f16 = std::mem::take(&mut self.last_gpu_handle_is_f16);
-                        deferred.push((at, fty, fvals, handle, true, is_f16));
+                        let borrowed = std::mem::take(&mut self.last_gpu_handle_borrowed);
+                        deferred.push((at, fty, fvals, handle, !borrowed, is_f16));
                     } else {
                         fields[at] = fvals;
                     }
-                } else if let Expr::Name { name: var_name, .. } = value
+                } else if no_coercion
+                    && let Expr::Name { name: var_name, .. } = value
                     && let Some(&handle) = out.gpu_handles.get(var_name)
                     && let Some(bound_at) = out.find(var_name)
                 {
