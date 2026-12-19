@@ -147,6 +147,8 @@ pub const DLSYM_SLOT: usize = 1;
 pub const GPU_STATE_SLOT: usize = 2;
 /// Writable slot index for cached ARMv9 SME capability flags (slot 4).
 pub const SME_CAPS_SLOT: usize = 4;
+/// Writable slot index for the persistent `<parallel_for>` thread-pool pointer (slot 5).
+pub const POOL_STATE_SLOT: usize = 5;
 
 /// Writes a dynamic ELF executable that loads `libdl.so.2` and `libc.so.6`
 /// through the platform dynamic linker so standalone GPU programs can call
@@ -204,7 +206,7 @@ where
     let dynamic_size = (dynamic_entries * 16) as u64;
     let got_off_in_rw = dynamic_size;
     let got_vaddr = rw_vaddr + got_off_in_rw;
-    let got_size: u64 = 5 * 8; // dlopen, dlsym, gpu_state[0..16], sme_caps
+    let got_size: u64 = 6 * 8; // dlopen, dlsym, gpu_state[0..16], sme_caps, pool_state
     let rw_size = dynamic_size + got_size;
 
     let code_vaddr = BASE + code_off as u64;
@@ -356,8 +358,8 @@ where
     push_dyn(&mut out, 9, 24); // DT_RELAENT
     push_dyn(&mut out, 0, 0); // DT_NULL
 
-    // .got (5 zero-initialized 8-byte slots: dlopen, dlsym, gpu_state[0..16], sme_caps)
-    out.extend_from_slice(&[0u8; 40]);
+    // .got (6 zero-initialized 8-byte slots: dlopen, dlsym, gpu_state[0..16], sme_caps, pool_state)
+    out.extend_from_slice(&[0u8; 48]);
     assert_eq!(out.len() as u64, rw_file_off + rw_size);
 
     (out, code_vaddr)

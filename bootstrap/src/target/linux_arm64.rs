@@ -29,9 +29,9 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
             });
         return (executable, super::shifted(parts, code_addr));
     }
-    if program.uses_gemm() {
+    if program.uses_gemm() || program.uses_parallel() {
         let code_len = asm.len() + data.iter().map(|(_, d)| d.len()).sum::<usize>();
-        let bss_bytes = ((elf::SME_CAPS_SLOT + 1) * 8) as u64;
+        let bss_bytes = ((elf::POOL_STATE_SLOT + 1) * 8) as u64;
         let (executable, code_addr) = elf::executable_with_bss(
             Machine::Aarch64,
             code_len,
@@ -359,76 +359,129 @@ impl System for Linux {
                 asm.release_stack(128);
                 return;
             }
-            Raw::ThreadSpawn => {
-                // X0 = worker_addr, X1 = slice_ptr ([start, end, ctx]),
-                // X2 = stack_top (16-byte aligned), X3 = ctid_ptr (u32*).
-                // Linux arm64 clone(flags: x0, stack: x1, ptid: x2, tls: x3, ctid: x4).
-                const X9: u32 = 9;
-                const X10: u32 = 10;
-                let parent_done = asm.label();
-                asm.add_or_sub_imm(true, X9, X2, 16); // child_stack = stack_top - 16
-                asm.store(Place::At(X9), X0, 8);
-                asm.store(Place::Displaced { base: X9, disp: 8 }, X1, 8);
-                asm.mov(X4, X3); // ctid_ptr in X4
-                asm.mov(X1, X9); // child_stack in X1
-                // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_CHILD_CLEARTID
-                asm.mov64(X0, 0x0021_0f00);
-                asm.mov_w(X2, 0); // ptid = NULL
-                asm.mov_w(X3, 0); // tls = NULL
-                asm.mov_w(X8, 220); // SYS_clone
-                asm.svc();
-                // cmp x0, #0; b.ne parent_done
-                asm.word(0xf100_001f);
-                asm.cond(arm64::NE, parent_done);
-                // Child thread: SP == child_stack (16-byte aligned).
-                asm.load(X9, 8, false, Place::Frame(0)); // worker_addr
-                asm.load(X10, 8, false, Place::Frame(8)); // slice_ptr
-                asm.load(X0, 8, false, Place::At(X10)); // start
-                asm.load(X1, 8, false, Place::Displaced { base: X10, disp: 8 }); // end
-                asm.load(
-                    X2,
-                    8,
-                    false,
-                    Place::Displaced {
-                        base: X10,
-                        disp: 16,
-                    },
-                ); // ctx
-                asm.call_reg(X9);
-                asm.mov_w(X0, 0);
-                asm.mov_w(X8, 93); // SYS_exit (thread exit only)
-                asm.svc();
-                asm.bind(parent_done);
+            Raw::PoolState => {
+                asm.slot_address(X0, elf::POOL_STATE_SLOT);
                 return;
             }
-            Raw::ThreadJoin => {
-                // X0 = ctid_ptr (u32*). Wait via FUTEX_WAIT until *ctid_ptr == 0.
-                const X9: u32 = 9;
-                let again = asm.label();
-                let done = asm.label();
-                asm.mov(X9, X0);
-                asm.bind(again);
-                asm.load(X2, 4, false, Place::At(X9));
-                // cmp w2, #0; b.eq done
-                asm.word(0x7100_005f);
-                asm.cond(arm64::NE ^ 1, done);
-                asm.mov(X0, X9);
-                asm.mov_w(X1, 0); // FUTEX_WAIT
-                asm.mov_w(X3, 0); // timeout = NULL
+            Raw::FutexWait => {
+                // X0 = addr, X1 = expected -> futex(addr, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0)
+                asm.mov(X2, X1);
+                asm.mov_w(X1, 128); // FUTEX_WAIT_PRIVATE
+                asm.mov_w(X3, 0);
                 asm.mov_w(X4, 0);
                 asm.mov_w(X5, 0);
                 asm.mov_w(X8, 98); // SYS_futex
                 asm.svc();
-                asm.branch(again);
-                asm.bind(done);
-                // Full inner-shareable barrier (dmb ish) guarantees acquire ordering
-                // on both the fast path (*ctid == 0) and slow path (after futex wake).
-                asm.word(0xd503_3bbf);
-                asm.mov_w(X0, 0);
                 return;
             }
-            Raw::ThreadCall => {
-                unreachable!("ThreadCall is lowered directly in arm64")
+            Raw::FutexWake => {
+                // X0 = addr, X1 = count -> futex(addr, FUTEX_WAKE_PRIVATE, count, NULL, NULL, 0)
+                asm.mov(X2, X1);
+                asm.mov_w(X1, 129); // FUTEX_WAKE_PRIVATE
+                asm.mov_w(X3, 0);
+                asm.mov_w(X4, 0);
+                asm.mov_w(X5, 0);
+                asm.mov_w(X8, 98); // SYS_futex
+                asm.svc();
+                return;
+            }
+            Raw::ThreadSpawn => {
+                // X0 = slot_ptr ([gen: u32, sleeping: u32, pool_ptr: u64, tid: u64]).
+                // Allocates a 64 KB stack via mmap and spawns a detached persistent worker thread.
+                const WORKER_STACK: u64 = 65_536;
+                const X9: u32 = 9;
+                let mmap_fail = asm.label();
+                let parent_check = asm.label();
+                let clone_fail = asm.label();
+                let done = asm.label();
+
+                asm.reserve_stack(16);
+                asm.store(Place::Frame(0), X0, 8); // save slot_ptr
+
+                // mmap(NULL, WORKER_STACK, PROT_RW, MAP_PRIVATE|MAP_ANON, -1, 0)
+                asm.mov_w(X0, 0);
+                asm.mov64(X1, WORKER_STACK);
+                asm.mov_w(X2, PROT_READ_WRITE);
+                asm.mov_w(X3, MAP_PRIVATE_ANONYMOUS);
+                asm.mov64(X4, u64::MAX);
+                asm.mov_w(X5, 0);
+                asm.mov_w(X8, SYS_MMAP);
+                asm.svc();
+                // cmp x0, #0; b.le mmap_fail
+                asm.word(0xf100_001f);
+                asm.cond(LE, mmap_fail);
+
+                asm.store(Place::Frame(8), X0, 8); // save stack_base
+                asm.mov64(X9, WORKER_STACK - 16);
+                // add x1, x0, x9 (child_stack = stack_base + WORKER_STACK - 16, 16-byte aligned)
+                asm.word(0x8b00_0000 | (X9 << 16) | (X0 << 5) | X1);
+                asm.load(X9, 8, false, Place::Frame(0)); // slot_ptr
+                asm.store(Place::At(X1), X9, 8);
+
+                // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
+                asm.mov64(X0, 0x0001_0f00);
+                asm.mov_w(X2, 0); // ptid
+                asm.mov_w(X3, 0); // tls
+                asm.mov_w(X4, 0); // ctid
+                asm.mov_w(X8, 220); // SYS_clone
+                asm.svc();
+                // cmp x0, #0; b.ne parent_check
+                asm.word(0xf100_001f);
+                asm.cond(arm64::NE, parent_check);
+
+                // --- Child persistent worker thread (SP == child_stack, 16-byte aligned) ---
+                asm.load(X0, 8, false, Place::Frame(0)); // slot_ptr
+                asm.emit_pool_worker_loop(
+                    |a| {
+                        a.mov(X2, X1);
+                        a.mov_w(X1, 128); // FUTEX_WAIT_PRIVATE
+                        a.mov_w(X3, 0);
+                        a.mov_w(X4, 0);
+                        a.mov_w(X5, 0);
+                        a.mov_w(X8, 98); // SYS_futex
+                        a.svc();
+                    },
+                    |a| {
+                        a.mov(X2, X1);
+                        a.mov_w(X1, 129); // FUTEX_WAKE_PRIVATE
+                        a.mov_w(X3, 0);
+                        a.mov_w(X4, 0);
+                        a.mov_w(X5, 0);
+                        a.mov_w(X8, 98); // SYS_futex
+                        a.svc();
+                    },
+                );
+
+                // --- Parent path ---
+                asm.bind(parent_check);
+                // cmp x0, #0; b.le clone_fail
+                asm.word(0xf100_001f);
+                asm.cond(LE, clone_fail);
+                asm.release_stack(16);
+                asm.branch(done);
+
+                asm.bind(clone_fail);
+                asm.load(X0, 8, false, Place::Frame(8));
+                asm.mov64(X1, WORKER_STACK);
+                asm.mov_w(X8, 215); // SYS_munmap
+                asm.svc();
+
+                asm.bind(mmap_fail);
+                asm.mov64(X0, -1i64 as u64);
+                asm.release_stack(16);
+
+                asm.bind(done);
+                return;
+            }
+            Raw::ThreadCall
+            | Raw::AtomicLoad32
+            | Raw::AtomicStore32
+            | Raw::AtomicLoad64
+            | Raw::AtomicStore64
+            | Raw::AtomicCas32
+            | Raw::AtomicAdd32
+            | Raw::CpuPause => {
+                unreachable!("architecture raw op is lowered directly in arm64")
             }
             Raw::ThreadAlloc => {
                 // X0 = bytes -> mmap(NULL, bytes, PROT_RW, MAP_PRIVATE|MAP_ANON, -1, 0)
@@ -439,12 +492,6 @@ impl System for Linux {
                 asm.mov64(X4, u64::MAX);
                 asm.mov_w(X5, 0);
                 asm.mov_w(X8, SYS_MMAP);
-                asm.svc();
-                return;
-            }
-            Raw::ThreadFree => {
-                // X0 = ptr, X1 = bytes -> munmap(ptr, bytes)
-                asm.mov_w(X8, 215); // SYS_munmap
                 asm.svc();
                 return;
             }

@@ -294,9 +294,13 @@ impl<const FILES: bool, const PROCESS: bool> System for Macos<FILES, PROCESS> {
             asm.mov32(RAX, 1);
             return;
         }
+        if call == Raw::PoolState {
+            asm.mov32(RAX, 0);
+            return;
+        }
         if matches!(
             call,
-            Raw::ThreadSpawn | Raw::ThreadJoin | Raw::ThreadAlloc | Raw::ThreadFree
+            Raw::ThreadSpawn | Raw::ThreadAlloc | Raw::FutexWait | Raw::FutexWake
         ) {
             asm.mov64(RAX, -38i64 as u64);
             return;

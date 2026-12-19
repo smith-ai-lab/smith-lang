@@ -366,9 +366,13 @@ impl<
             asm.mov_w(X0, 1);
             return;
         }
+        if call == Raw::PoolState {
+            asm.mov_w(X0, 0);
+            return;
+        }
         if matches!(
             call,
-            Raw::ThreadSpawn | Raw::ThreadJoin | Raw::ThreadAlloc | Raw::ThreadFree
+            Raw::ThreadSpawn | Raw::ThreadAlloc | Raw::FutexWait | Raw::FutexWake
         ) {
             asm.mov64(X0, -38i64 as u64);
             return;

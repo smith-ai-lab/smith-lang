@@ -15,7 +15,8 @@ const V4F32: Type = Type::Vector(Lane::Float(FloatBits::F32));
 const V2F64: Type = Type::Vector(Lane::Float(FloatBits::F64));
 
 const MAX_THREADS: u64 = 64;
-const WORKER_STACK_BYTES: u64 = 65_536;
+const POOL_STATE_BYTES: u64 = 8192;
+const MAIN_SPIN_ITERS: u64 = 4096;
 const GEMM_NC: u64 = 64;
 const GEMM_KC: u64 = 64;
 
@@ -66,14 +67,29 @@ fn min_u64(b: &mut Builder, a: Value, bv: Value) -> Value {
 
 /// `<parallel_for>(worker_addr: Address, total: u64, ctx: Address, max_threads: u64) -> ()`
 ///
-/// Short-circuits synchronously without querying CPU count when `total < 2` or
-/// `max_threads < 2`. Otherwise queries online CPU count via `Raw::CpuCount`,
-/// partitions `[0, total)` into `min(cpus, total, max_threads, MAX_THREADS)`
-/// disjoint chunks, spawns `threads - 1` OS worker threads via
-/// `Raw::ThreadSpawn`, executes chunk 0 on the calling thread via
-/// `Raw::ThreadCall`, joins all spawned workers via `Raw::ThreadJoin`, and
-/// frees worker stacks. Gracefully falls back to synchronous execution on
-/// single-threaded targets or if thread creation fails.
+/// Short-circuits synchronously without querying CPU count or touching the pool
+/// when `total < 2` or `max_threads < 2`. Otherwise lazily initializes a
+/// process-wide persistent worker thread pool (spawning up to `min(cpus - 1, 63)`
+/// detached daemon threads once), acquires the non-blocking `busy` CAS lock
+/// (falling back synchronously on nested/re-entrant calls so they never
+/// deadlock), dispatches disjoint chunks via per-worker generation counters with
+/// hybrid spin + OS futex/ulock parking, runs chunk 0 on the calling thread, and
+/// waits for completion before releasing the pool lock.
+///
+/// Pool state layout (8192-byte zero-initialized page):
+/// - `+0`:   `busy: AtomicU32` (0 = free, 1 = active caller)
+/// - `+8`:   `num_workers: u64` (0..=63)
+/// - `+64`:  `worker_addr: Address`
+/// - `+72`:  `ctx: Address`
+/// - `+80`:  `total: u64`
+/// - `+88`:  `chunk: u64`
+/// - `+128`: `remaining: AtomicU32`
+/// - `+132`: `main_sleeping: AtomicU32`
+/// - `+128 + t * 64` (for worker `t` in `1..=63`):
+///   - `+0`:  `gen: AtomicU32`
+///   - `+4`:  `sleeping: AtomicU32`
+///   - `+8`:  `pool_ptr: u64`
+///   - `+16`: `tid: u64`
 pub(super) fn parallel_for() -> Function {
     let mut b = Builder::new();
     let p = b.params(&[ADDR, U64, ADDR, U64]);
@@ -83,50 +99,161 @@ pub(super) fn parallel_for() -> Function {
     let one64 = b.int(Bits::B64, 1);
     let two64 = b.int(Bits::B64, 2);
     let max_t = b.int(Bits::B64, MAX_THREADS);
+    let sixty_four64 = b.int(Bits::B64, 64);
+    let one_twenty_eight64 = b.int(Bits::B64, 128);
+    let spin_limit = b.int(Bits::B64, MAIN_SPIN_ITERS);
+    let ptr_tmp = b.emit(Op::Frame { bytes: 8 }, &[ADDR])[0];
 
     let (empty_ret, _) = b.block(&[]);
     let (check_limit, _) = b.block(&[]);
-    let (check_cpus, _) = b.block(&[]);
+    let (check_pool, _) = b.block(&[]);
+    let (init_pool, _) = b.block(&[]);
+    let (init_alloc_ok, _) = b.block(&[]);
+    let (sp_head, sp_p) = b.block(&[U64, U64]); // (t, spawned)
+    let (sp_body, _) = b.block(&[]);
+    let (sp_done, sp_done_p) = b.block(&[U64]); // (spawned)
+    let (try_lock, try_lock_p) = b.block(&[U64]); // (pool_u64)
+    let (dispatch, disp_p) = b.block(&[ADDR]); // (pool_addr)
+    let (dispatch_work, _) = b.block(&[]);
+    let (wake_head, wake_p) = b.block(&[U64]); // (t)
+    let (wake_body, _) = b.block(&[]);
+    let (wake_syscall, _) = b.block(&[]);
+    let (wake_next, _) = b.block(&[]);
+    let (run_main, _) = b.block(&[]);
+    let (spin_head, spin_p) = b.block(&[U64]); // (spin_iter)
+    let (spin_step, _) = b.block(&[]);
+    let (park_enter, _) = b.block(&[]);
+    let (park_loop, _) = b.block(&[]);
+    let (park_wait, park_wait_p) = b.block(&[U64]); // (r)
+    let (park_clear, _) = b.block(&[]);
+    let (unlock_done, _) = b.block(&[]);
+    let (unlock_single, _) = b.block(&[]);
     let (single_blk, _) = b.block(&[]);
-    let (multi_blk, _) = b.block(&[]);
+
     let is_zero = b.compare(Compare::Equal, total, zero64);
     branch(&mut b, is_zero, empty_ret, vec![], check_limit, vec![]);
 
     b.at(empty_ret);
     b.ret(vec![]);
 
-    // Avoid even the `CpuCount` syscall when the caller or item count caps
-    // execution to a single thread.
+    // Short-circuit synchronously before querying pool state or CPU count.
     b.at(check_limit);
     let total_or_max = min_u64(&mut b, total, max_threads);
     let limit = min_u64(&mut b, total_or_max, max_t);
     let limit_single = b.compare(Compare::LessU, limit, two64);
-    branch(&mut b, limit_single, single_blk, vec![], check_cpus, vec![]);
+    branch(&mut b, limit_single, single_blk, vec![], check_pool, vec![]);
 
-    // Query online CPU count directly; any value < 1 (including negative error
-    // codes such as -38 on freestanding targets) falls back to 1 thread.
-    b.at(check_cpus);
+    // Check process-wide static pool slot (0 or <0 on single-threaded targets).
+    b.at(check_pool);
+    let pool_slot_u64 = raw(&mut b, Raw::PoolState, vec![]);
+    let has_slot = b.compare(Compare::LessS, zero64, pool_slot_u64);
+    let (load_slot, _) = b.block(&[]);
+    branch(&mut b, has_slot, load_slot, vec![], single_blk, vec![]);
+
+    b.at(load_slot);
+    let pool_u64 = raw(&mut b, Raw::AtomicLoad64, vec![pool_slot_u64]);
+    let pool_uninit = b.compare(Compare::Equal, pool_u64, zero64);
+    branch(
+        &mut b,
+        pool_uninit,
+        init_pool,
+        vec![],
+        try_lock,
+        vec![pool_u64],
+    );
+
+    // Cold path: initialize the persistent pool once per process.
+    b.at(init_pool);
     let raw_cpus = raw(&mut b, Raw::CpuCount, vec![]);
-    let lt_one = b.compare(Compare::LessS, raw_cpus, one64);
-    let cpus_ge1 = b.choose(lt_one, one64, raw_cpus);
-    let threads = min_u64(&mut b, cpus_ge1, limit);
+    let lt_two = b.compare(Compare::LessS, raw_cpus, two64);
+    let (alloc_pool_blk, _) = b.block(&[]);
+    branch(&mut b, lt_two, single_blk, vec![], alloc_pool_blk, vec![]);
 
-    let is_single = b.compare(Compare::LessU, threads, two64);
-    branch(&mut b, is_single, single_blk, vec![], multi_blk, vec![]);
+    b.at(alloc_pool_blk);
+    let cpus = min_u64(&mut b, raw_cpus, max_t);
+    let target_workers = b.binary(Binary::Sub, cpus, one64);
+    let pool_bytes = b.int(Bits::B64, POOL_STATE_BYTES);
+    let new_pool_u64 = raw(&mut b, Raw::ThreadAlloc, vec![pool_bytes]);
+    let alloc_ok = b.compare(Compare::LessS, zero64, new_pool_u64);
+    branch(&mut b, alloc_ok, init_alloc_ok, vec![], single_blk, vec![]);
 
-    // Single-threaded fast path.
-    b.at(single_blk);
+    b.at(init_alloc_ok);
+    b.store(ptr_tmp, new_pool_u64);
+    let init_pool_addr = b.load(ADDR, ptr_tmp);
+    // Hold busy = 1 during initialization and the first dispatch.
+    let _ = raw(&mut b, Raw::AtomicStore32, vec![init_pool_addr, one64]);
+    b.jump(sp_head, vec![one64, zero64]);
+
+    b.at(sp_head);
+    let (sp_t, sp_count) = (sp_p[0], sp_p[1]);
+    let sp_more = b.compare(Compare::LessU, sp_count, target_workers);
+    branch(&mut b, sp_more, sp_body, vec![], sp_done, vec![sp_count]);
+
+    b.at(sp_body);
+    let sp_off = b.binary(Binary::Mul, sp_t, sixty_four64);
+    let sp_off2 = b.binary(Binary::Add, sp_off, one_twenty_eight64);
+    let sp_slot = b.binary(Binary::Add, init_pool_addr, sp_off2);
+    store_off(&mut b, sp_slot, 8, new_pool_u64); // pool_ptr
+    store_off(&mut b, sp_slot, 16, sp_t); // tid (1..=63)
+    let tid_res = raw(&mut b, Raw::ThreadSpawn, vec![sp_slot]);
+    let sp_ok = b.compare(Compare::LessS, zero64, tid_res);
+    let sp_t_next = b.binary(Binary::Add, sp_t, one64);
+    let sp_c_next = b.binary(Binary::Add, sp_count, one64);
+    branch(
+        &mut b,
+        sp_ok,
+        sp_head,
+        vec![sp_t_next, sp_c_next],
+        sp_done,
+        vec![sp_count],
+    );
+
+    b.at(sp_done);
+    let spawned_workers = sp_done_p[0];
+    store_off(&mut b, init_pool_addr, 8, spawned_workers);
     let _ = raw(
         &mut b,
-        Raw::ThreadCall,
-        vec![worker_addr, zero64, total, ctx],
+        Raw::AtomicStore64,
+        vec![pool_slot_u64, new_pool_u64],
     );
-    b.ret(vec![]);
+    b.jump(dispatch, vec![init_pool_addr]);
 
-    // Multi-threaded path: partition [0, total) across `threads` workers.
-    // For large work items (chunk >= 32), align chunk size up to a multiple of
-    // 16 so interior worker boundaries stay aligned to SIMD/SME tile widths.
-    b.at(multi_blk);
+    // Warm path: acquire pool.busy via CAS(0 -> 1); fall back synchronously if busy.
+    b.at(try_lock);
+    b.store(ptr_tmp, try_lock_p[0]);
+    let warm_pool_addr = b.load(ADDR, ptr_tmp);
+    let prev_busy = raw(
+        &mut b,
+        Raw::AtomicCas32,
+        vec![warm_pool_addr, zero64, one64],
+    );
+    let got_lock = b.compare(Compare::Equal, prev_busy, zero64);
+    branch(
+        &mut b,
+        got_lock,
+        dispatch,
+        vec![warm_pool_addr],
+        single_blk,
+        vec![],
+    );
+
+    // Dispatch work while holding pool.busy == 1.
+    b.at(dispatch);
+    let pool_addr = disp_p[0];
+    let num_workers = load_off(&mut b, U64, pool_addr, 8);
+    let avail_threads = b.binary(Binary::Add, num_workers, one64);
+    let threads = min_u64(&mut b, avail_threads, limit);
+    let is_single = b.compare(Compare::LessU, threads, two64);
+    branch(
+        &mut b,
+        is_single,
+        unlock_single,
+        vec![],
+        dispatch_work,
+        vec![],
+    );
+
+    b.at(dispatch_work);
     let t_minus_1 = b.binary(Binary::Sub, threads, one64);
     let num = b.binary(Binary::Add, total, t_minus_1);
     let raw_chunk = b.binary(Binary::DivU, num, threads);
@@ -138,135 +265,118 @@ pub(super) fn parallel_for() -> Function {
     let lt32 = b.compare(Compare::LessU, raw_chunk, thirty_two64);
     let chunk = b.choose(lt32, raw_chunk, aligned_chunk);
 
-    // Per-thread metadata on the main thread's stack frame (max 64 threads,
-    // 3,584 bytes total):
-    //   slices:  64 * 32 = 2048 bytes ([start: u64, end: u64, ctx: Address, worker_addr: Address])
-    //   ctids:   64 * 8  = 512 bytes  (u32 futex word on Linux, pthread_t on macOS)
-    //   stacks:  64 * 8  = 512 bytes  (stack base pointer per thread)
-    //   spawned: 64 * 8  = 512 bytes  (1 if spawned, 0 otherwise)
-    let slices_buf = b.emit(Op::Frame { bytes: 2048 }, &[ADDR])[0];
-    let ctids_buf = b.emit(Op::Frame { bytes: 512 }, &[ADDR])[0];
-    let stacks_buf = b.emit(Op::Frame { bytes: 512 }, &[ADDR])[0];
-    let spawned_buf = b.emit(Op::Frame { bytes: 512 }, &[ADDR])[0];
-
-    let stack_sz = b.int(Bits::B64, WORKER_STACK_BYTES);
-    let eight64 = b.int(Bits::B64, 8);
-    let one32 = b.int(Bits::B32, 1);
-
-    // Spawn loop: t in 1..threads
-    let (sp_head, sp_p) = b.block(&[U64]);
-    let (sp_body, _) = b.block(&[]);
-    let (sp_empty, _) = b.block(&[]);
-    let (sp_work, _) = b.block(&[]);
-    let (sp_ok, _) = b.block(&[]);
-    let (sp_fail, _) = b.block(&[]);
-    let (sp_next, _) = b.block(&[]);
-    let (run_main, _) = b.block(&[]);
-    b.jump(sp_head, vec![one64]);
-
-    b.at(sp_head);
-    let t_idx = sp_p[0];
-    let sp_cond = b.compare(Compare::LessU, t_idx, threads);
-    branch(&mut b, sp_cond, sp_body, vec![], run_main, vec![]);
-
-    b.at(sp_body);
-    let off8 = b.binary(Binary::Mul, t_idx, eight64);
-    let stack_slot = b.binary(Binary::Add, stacks_buf, off8);
-    let spawned_slot = b.binary(Binary::Add, spawned_buf, off8);
-    let ctid_slot = b.binary(Binary::Add, ctids_buf, off8);
-    let s_t = b.binary(Binary::Mul, t_idx, chunk);
-    let has_work = b.compare(Compare::LessU, s_t, total);
-    branch(&mut b, has_work, sp_work, vec![], sp_empty, vec![]);
-
-    b.at(sp_empty);
-    b.store(spawned_slot, zero64);
-    b.jump(sp_next, vec![]);
-
-    b.at(sp_work);
-    let s_plus_c = b.binary(Binary::Add, s_t, chunk);
-    let e_t = min_u64(&mut b, s_plus_c, total);
-    let slice_off = b.binary(Binary::Mul, t_idx, thirty_two64);
-    let slice_ptr = b.binary(Binary::Add, slices_buf, slice_off);
-    store_off(&mut b, slice_ptr, 0, s_t);
-    store_off(&mut b, slice_ptr, 8, e_t);
-    store_off(&mut b, slice_ptr, 16, ctx);
-    store_off(&mut b, slice_ptr, 24, worker_addr);
-    b.store(ctid_slot, one32);
-
-    let stack_base = raw(&mut b, Raw::ThreadAlloc, vec![stack_sz]);
-    let (sp_have_stack, _) = b.block(&[]);
-    let (sp_no_stack, _) = b.block(&[]);
-    let alloc_ok = b.compare(Compare::LessS, zero64, stack_base);
-    branch(&mut b, alloc_ok, sp_have_stack, vec![], sp_no_stack, vec![]);
-
-    b.at(sp_no_stack);
-    b.store(spawned_slot, zero64);
-    let _ = raw(&mut b, Raw::ThreadCall, vec![worker_addr, s_t, e_t, ctx]);
-    b.jump(sp_next, vec![]);
-
-    b.at(sp_have_stack);
-    let stack_top = b.binary(Binary::Add, stack_base, stack_sz);
-    let tid = raw(
+    let chunk_m1 = b.binary(Binary::Sub, chunk, one64);
+    let total_p_cm1 = b.binary(Binary::Add, total, chunk_m1);
+    let needed_threads = b.binary(Binary::DivU, total_p_cm1, chunk);
+    let actual_threads = min_u64(&mut b, threads, needed_threads);
+    let actual_single = b.compare(Compare::LessU, actual_threads, two64);
+    let (publish_job, _) = b.block(&[]);
+    branch(
         &mut b,
-        Raw::ThreadSpawn,
-        vec![worker_addr, slice_ptr, stack_top, ctid_slot],
+        actual_single,
+        unlock_single,
+        vec![],
+        publish_job,
+        vec![],
     );
-    let spawned_ok = b.compare(Compare::LessS, zero64, tid);
-    branch(&mut b, spawned_ok, sp_ok, vec![], sp_fail, vec![]);
 
-    b.at(sp_ok);
-    b.store(stack_slot, stack_base);
-    b.store(spawned_slot, one64);
-    b.jump(sp_next, vec![]);
+    b.at(publish_job);
+    let active_workers = b.binary(Binary::Sub, actual_threads, one64);
+    store_off(&mut b, pool_addr, 64, worker_addr);
+    store_off(&mut b, pool_addr, 72, ctx);
+    store_off(&mut b, pool_addr, 80, total);
+    store_off(&mut b, pool_addr, 88, chunk);
+    let rem_addr = at_off(&mut b, pool_addr, 128);
+    let ms_addr = at_off(&mut b, pool_addr, 132);
+    let _ = raw(&mut b, Raw::AtomicStore32, vec![rem_addr, active_workers]);
+    b.jump(wake_head, vec![one64]);
 
-    b.at(sp_fail);
-    let _ = raw(&mut b, Raw::ThreadFree, vec![stack_base, stack_sz]);
-    b.store(spawned_slot, zero64);
-    let _ = raw(&mut b, Raw::ThreadCall, vec![worker_addr, s_t, e_t, ctx]);
-    b.jump(sp_next, vec![]);
+    // Wake workers t = 1..=active_workers via per-worker generation counter.
+    b.at(wake_head);
+    let wt = wake_p[0];
+    let wt_more = b.compare(Compare::LessU, wt, actual_threads);
+    branch(&mut b, wt_more, wake_body, vec![], run_main, vec![]);
 
-    b.at(sp_next);
-    let t_next = b.binary(Binary::Add, t_idx, one64);
-    b.jump(sp_head, vec![t_next]);
+    b.at(wake_body);
+    let w_off = b.binary(Binary::Mul, wt, sixty_four64);
+    let w_off2 = b.binary(Binary::Add, w_off, one_twenty_eight64);
+    let w_slot = b.binary(Binary::Add, pool_addr, w_off2);
+    let _ = raw(&mut b, Raw::AtomicAdd32, vec![w_slot, one64]);
+    let w_sleep = at_off(&mut b, w_slot, 4);
+    let asleep = raw(&mut b, Raw::AtomicLoad32, vec![w_sleep]);
+    let need_wake = b.compare(Compare::LessU, zero64, asleep);
+    branch(&mut b, need_wake, wake_syscall, vec![], wake_next, vec![]);
 
-    // Main thread executes chunk 0: [0, min(chunk, total)).
+    b.at(wake_syscall);
+    let _ = raw(&mut b, Raw::FutexWake, vec![w_slot, one64]);
+    b.jump(wake_next, vec![]);
+
+    b.at(wake_next);
+    let wt_next = b.binary(Binary::Add, wt, one64);
+    b.jump(wake_head, vec![wt_next]);
+
+    // Execute chunk 0 on the calling thread: [0, min(chunk, total)).
     b.at(run_main);
     let e0 = min_u64(&mut b, chunk, total);
     let _ = raw(&mut b, Raw::ThreadCall, vec![worker_addr, zero64, e0, ctx]);
+    b.jump(spin_head, vec![zero64]);
 
-    // Join loop: t in 1..threads
-    let (jn_head, jn_p) = b.block(&[U64]);
-    let (jn_body, _) = b.block(&[]);
-    let (jn_wait, _) = b.block(&[]);
-    let (jn_next, _) = b.block(&[]);
-    let (done, _) = b.block(&[]);
-    b.jump(jn_head, vec![one64]);
+    // Hybrid spin-wait followed by OS futex/ulock wait until pool.remaining == 0.
+    b.at(spin_head);
+    let sp_iter = spin_p[0];
+    let rem_now = raw(&mut b, Raw::AtomicLoad32, vec![rem_addr]);
+    let rem_zero = b.compare(Compare::Equal, rem_now, zero64);
+    let (check_spin, _) = b.block(&[]);
+    branch(&mut b, rem_zero, unlock_done, vec![], check_spin, vec![]);
 
-    b.at(jn_head);
-    let jt = jn_p[0];
-    let jn_cond = b.compare(Compare::LessU, jt, threads);
-    branch(&mut b, jn_cond, jn_body, vec![], done, vec![]);
+    b.at(check_spin);
+    let keep_spin = b.compare(Compare::LessU, sp_iter, spin_limit);
+    branch(&mut b, keep_spin, spin_step, vec![], park_enter, vec![]);
 
-    b.at(jn_body);
-    let j_off8 = b.binary(Binary::Mul, jt, eight64);
-    let j_spawned_slot = b.binary(Binary::Add, spawned_buf, j_off8);
-    let was_spawned = b.load(U64, j_spawned_slot);
-    let is_sp = b.compare(Compare::LessU, zero64, was_spawned);
-    branch(&mut b, is_sp, jn_wait, vec![], jn_next, vec![]);
+    b.at(spin_step);
+    let _ = raw(&mut b, Raw::CpuPause, vec![]);
+    let sp_next = b.binary(Binary::Add, sp_iter, one64);
+    b.jump(spin_head, vec![sp_next]);
 
-    b.at(jn_wait);
-    let j_ctid_slot = b.binary(Binary::Add, ctids_buf, j_off8);
-    let j_stack_slot = b.binary(Binary::Add, stacks_buf, j_off8);
-    let _ = raw(&mut b, Raw::ThreadJoin, vec![j_ctid_slot]);
-    let j_stack = b.load(U64, j_stack_slot);
-    let _ = raw(&mut b, Raw::ThreadFree, vec![j_stack, stack_sz]);
-    b.jump(jn_next, vec![]);
+    b.at(park_enter);
+    let _ = raw(&mut b, Raw::AtomicStore32, vec![ms_addr, one64]);
+    b.jump(park_loop, vec![]);
 
-    b.at(jn_next);
-    let jt_next = b.binary(Binary::Add, jt, one64);
-    b.jump(jn_head, vec![jt_next]);
+    b.at(park_loop);
+    let rem_park = raw(&mut b, Raw::AtomicLoad32, vec![rem_addr]);
+    let rem_park_zero = b.compare(Compare::Equal, rem_park, zero64);
+    branch(
+        &mut b,
+        rem_park_zero,
+        park_clear,
+        vec![],
+        park_wait,
+        vec![rem_park],
+    );
 
-    b.at(done);
+    b.at(park_wait);
+    let _ = raw(&mut b, Raw::FutexWait, vec![rem_addr, park_wait_p[0]]);
+    b.jump(park_loop, vec![]);
+
+    b.at(park_clear);
+    let _ = raw(&mut b, Raw::AtomicStore32, vec![ms_addr, zero64]);
+    b.jump(unlock_done, vec![]);
+
+    b.at(unlock_done);
+    let _ = raw(&mut b, Raw::AtomicStore32, vec![pool_addr, zero64]);
+    b.ret(vec![]);
+
+    b.at(unlock_single);
+    let _ = raw(&mut b, Raw::AtomicStore32, vec![pool_addr, zero64]);
+    b.jump(single_blk, vec![]);
+
+    // Single-threaded fast path (also used for re-entrant fallback).
+    b.at(single_blk);
+    let _ = raw(
+        &mut b,
+        Raw::ThreadCall,
+        vec![worker_addr, zero64, total, ctx],
+    );
     b.ret(vec![]);
 
     let mut f = b.finish(&[]);

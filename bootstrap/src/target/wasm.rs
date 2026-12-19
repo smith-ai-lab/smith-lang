@@ -1661,6 +1661,10 @@ impl Lowering<'_> {
                 self.code.i64_const(1);
                 self.set(results[0]);
             }
+            System::Raw(crate::scalar::Raw::PoolState) => {
+                self.code.i64_const(0);
+                self.set(results[0]);
+            }
             System::Raw(crate::scalar::Raw::GpuState) => {
                 self.code
                     .i32_const(self.context.gpu_state.expect("gpu_state allocated") as i32);
@@ -1684,10 +1688,17 @@ impl Lowering<'_> {
                 | crate::scalar::Raw::Now
                 | crate::scalar::Raw::CloseQueue
                 | crate::scalar::Raw::ThreadSpawn
-                | crate::scalar::Raw::ThreadJoin
                 | crate::scalar::Raw::ThreadCall
                 | crate::scalar::Raw::ThreadAlloc
-                | crate::scalar::Raw::ThreadFree
+                | crate::scalar::Raw::AtomicLoad32
+                | crate::scalar::Raw::AtomicStore32
+                | crate::scalar::Raw::AtomicLoad64
+                | crate::scalar::Raw::AtomicStore64
+                | crate::scalar::Raw::AtomicCas32
+                | crate::scalar::Raw::AtomicAdd32
+                | crate::scalar::Raw::FutexWait
+                | crate::scalar::Raw::FutexWake
+                | crate::scalar::Raw::CpuPause
                 | crate::scalar::Raw::GpuRead
                 | crate::scalar::Raw::GpuWrite
                 | crate::scalar::Raw::GpuOpen

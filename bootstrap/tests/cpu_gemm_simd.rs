@@ -242,16 +242,21 @@ fn main() <Console, Alloc> {
     }
     assert_eq!(
         par_max_threads,
-        vec![2, 2, 32],
-        "expected work-proportional max_threads [2, 2, 32] for [256,256]f64, [4,164,164]f32, and [1024,1024]f32"
+        vec![8, 4, 32],
+        "expected work-proportional max_threads [8, 4, 32] for [256,256]f64, [4,164,164]f32, and [1024,1024]f32"
     );
 
     for &target in Target::ALL {
         let bytes = compile(source.as_bytes(), target)
             .unwrap_or_else(|e| panic!("compile failed for {target:?}: {e:?}"));
+        let limit = if target == Target::MacosArm64 {
+            100_000
+        } else {
+            120_000
+        };
         assert!(
-            bytes.len() < 120_000,
-            "executable for {target:?} unexpectedly large: {} bytes",
+            bytes.len() <= limit,
+            "executable for {target:?} unexpectedly large: {} bytes (limit {limit})",
             bytes.len()
         );
     }
@@ -346,8 +351,16 @@ fn main() <Console, Alloc> {
                     "{target:?} missing _pthread_create import"
                 );
                 assert!(
-                    contains_bytes(&bytes, b"_pthread_join\0"),
-                    "{target:?} missing _pthread_join import"
+                    contains_bytes(&bytes, b"_pthread_detach\0"),
+                    "{target:?} missing _pthread_detach import"
+                );
+                assert!(
+                    contains_bytes(&bytes, b"___ulock_wait\0"),
+                    "{target:?} missing ___ulock_wait import"
+                );
+                assert!(
+                    contains_bytes(&bytes, b"___ulock_wake\0"),
+                    "{target:?} missing ___ulock_wake import"
                 );
             }
         } else {

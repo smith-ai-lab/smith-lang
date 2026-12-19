@@ -26,7 +26,7 @@ const SIGNATURE_PAGE: usize = 0x1000;
 /// The symbols a program may import from `libSystem`, in the order of their
 /// slots in `__got`. A program that never asks for memory imports only the
 /// first three.
-const IMPORTS: [&str; 36] = [
+const IMPORTS: [&str; 38] = [
     "_write",
     "___error",
     "__exit",
@@ -62,7 +62,9 @@ const IMPORTS: [&str; 36] = [
     "_dlsym",
     "_sysctlbyname",
     "_pthread_create",
-    "_pthread_join",
+    "_pthread_detach",
+    "___ulock_wait",
+    "___ulock_wake",
 ];
 /// `write`, which writes bytes to a file.
 pub const WRITE: usize = 0;
@@ -94,12 +96,18 @@ pub const DLSYM: usize = 32;
 pub const SYSCTLBYNAME: usize = 33;
 /// `pthread_create`, which spawns a worker thread via `libSystem`.
 pub const PTHREAD_CREATE: usize = 34;
-/// `pthread_join`, which waits for a worker thread to finish.
-pub const PTHREAD_JOIN: usize = 35;
-/// Slot index of the 16-byte writable `gpu_state` cell (slots 36 and 37).
-pub const GPU_STATE_SLOT: usize = 36;
-/// Slot index of the 8-byte writable `sme_caps` cache cell (slot 38).
-pub const SME_CAPS_SLOT: usize = 38;
+/// `pthread_detach`, which detaches a persistent worker thread via `libSystem`.
+pub const PTHREAD_DETACH: usize = 35;
+/// `__ulock_wait`, which parks a thread on a 32-bit word via `libSystem`.
+pub const ULOCK_WAIT: usize = 36;
+/// `__ulock_wake`, which wakes parked threads on a 32-bit word via `libSystem`.
+pub const ULOCK_WAKE: usize = 37;
+/// Slot index of the 16-byte writable `gpu_state` cell (slots 38 and 39).
+pub const GPU_STATE_SLOT: usize = 38;
+/// Slot index of the 8-byte writable `sme_caps` cache cell (slot 40).
+pub const SME_CAPS_SLOT: usize = 40;
+/// Slot index of the 8-byte writable persistent thread-pool pointer (slot 41).
+pub const POOL_STATE_SLOT: usize = 41;
 /// The slot of the wrapper of the call `Raw` names, which a program that uses
 /// the network or the clock imports with all the others.
 pub fn slot(call: Raw) -> usize {
@@ -153,11 +161,19 @@ pub fn slot(call: Raw) -> usize {
         | Raw::GpuCallC
         | Raw::GpuMtlDispatch
         | Raw::CpuCount
+        | Raw::PoolState
         | Raw::ThreadSpawn
-        | Raw::ThreadJoin
         | Raw::ThreadCall
         | Raw::ThreadAlloc
-        | Raw::ThreadFree => {
+        | Raw::AtomicLoad32
+        | Raw::AtomicStore32
+        | Raw::AtomicLoad64
+        | Raw::AtomicStore64
+        | Raw::AtomicCas32
+        | Raw::AtomicAdd32
+        | Raw::FutexWait
+        | Raw::FutexWake
+        | Raw::CpuPause => {
             unreachable!(
                 "which kernel it is, process calls, and what only Linux has, call nothing here"
             )
@@ -356,7 +372,7 @@ pub fn executable(
 ) -> Vec<u8> {
     let page = machine.page;
     let extra = if imports.len() == IMPORTS.len() {
-        24
+        32
     } else {
         0
     };
