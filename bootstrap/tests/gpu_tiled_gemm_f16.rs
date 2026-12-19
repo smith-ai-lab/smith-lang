@@ -38,6 +38,14 @@ pub const ONCE: &[Test] = &[
         "gemm_f32_gpu_keeps_both_operands_resident_via_gpu_read",
         gemm_f32_gpu_keeps_both_operands_resident_via_gpu_read,
     ),
+    (
+        "gpu_read_borrowed_handle_guarded_to_direct_immutable_define",
+        gpu_read_borrowed_handle_guarded_to_direct_immutable_define,
+    ),
+    (
+        "gpu_run_f16_materializes_borrowed_gpu_read_as_next",
+        gpu_run_f16_materializes_borrowed_gpu_read_as_next,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -830,6 +838,165 @@ fn main() <Console, Alloc> {
     assert!(
         (nums[0] - nums[1]).abs() < 1e-6 && nums[2].abs() < 1e-6,
         "expected exact match from dual-resident gpu.read check, got {nums:?}"
+    );
+}
+
+fn gpu_read_borrowed_handle_guarded_to_direct_immutable_define() {
+    const SRC: &str = r#"use std.console (Console, print)
+use std.gpu
+
+fn cond_and_non_binding_read(cond: bool) -> (f32, f32) <Gpu> {
+  a_init: [4]f32 = for i { float(i + 1) }
+  b_init: [4]f32 = for i { float(i + 1) * 2.0 }
+  c_init: [4]f32 = for i { float(i + 1) * 100.0 }
+  mut a_buf = gpu.upload(a_init)
+  mut b_buf = gpu.upload(b_init)
+  c_buf = gpu.upload(c_init)
+
+  // Update `b_buf` on GPU so its device buffer diverges from `b_init`.
+  _ = gpu.run(mut b_buf) { b ->
+    next_b = for i { b[i] + 10.0 }
+    (next_b, ())
+  }
+
+  // Conditional `gpu.read` is not a direct immutable `Stmt::Define` RHS, so
+  // both branches must materialize via `<gpu_download>` rather than leaking a
+  // borrowed handle for `c_buf` when `cond` is true.
+  v_cond = gpu.run(mut a_buf) { a ->
+    x = if cond { gpu.read(b_buf) } else { gpu.read(c_buf) }
+    res = for i { a[i] + x[i] }
+    (a, res[1])
+  }
+
+  // Non-binding `(a, gpu.read(b_buf))` must materialize `b_buf` rather than
+  // returning stale host values.
+  b_direct = gpu.run(mut a_buf) { a ->
+    (a, gpu.read(b_buf))
+  }
+
+  _ = gpu.download(take a_buf)
+  _ = gpu.download(take b_buf)
+  _ = gpu.download(take c_buf)
+  (v_cond, b_direct[1])
+}
+
+fn main() <Console, Alloc> {
+  with gpu.cpu()
+  (t_cond, t_direct) = cond_and_non_binding_read(true)
+  (f_cond, f_direct) = cond_and_non_binding_read(false)
+  print("{t_cond} {t_direct} {f_cond} {f_direct}")
+}
+"#;
+    let prog = lower(SRC.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let helper = prog
+        .functions
+        .iter()
+        .find(|f| f.name.contains("cond_and_non_binding_read"))
+        .expect("cond_and_non_binding_read function in scalar IR");
+    let mut downloads = 0usize;
+    for blk in &helper.blocks {
+        for inst in &blk.instructions {
+            if let scalar::Op::Call { function, .. } = &inst.op
+                && prog.functions[*function].name == "<gpu_download>"
+            {
+                downloads += 1;
+            }
+        }
+    }
+    // 3 final `gpu.download(take ...)` + 2 conditional `gpu.read` peeks +
+    // 1 non-binding `(a, gpu.read(b_buf))` peek + 1 `res[1]` readback +
+    // cold cpu_blk fallbacks for the 2 GPU dispatches.
+    assert!(
+        downloads >= 7,
+        "expected conditional and non-binding gpu.read calls to emit <gpu_download>, got {downloads}"
+    );
+
+    let run = scalar::run(&prog);
+    assert_eq!(run.status, 0, "cond_and_non_binding_read failed");
+    let text = String::from_utf8(run.stdout).expect("utf8");
+    let nums: Vec<f32> = text
+        .split_whitespace()
+        .map(|s| s.parse::<f32>().expect("float"))
+        .collect();
+    // a[1] = 2.0, updated b[1] = 4.0 + 10.0 = 14.0, c[1] = 200.0
+    assert_close(
+        &nums,
+        &[16.0, 14.0, 202.0, 14.0],
+        1e-5,
+        "conditional and non-binding gpu.read",
+    );
+}
+
+fn gpu_run_f16_materializes_borrowed_gpu_read_as_next() {
+    const SRC: &str = r#"use std.console (Console, print)
+use std.gpu
+
+fn copy_borrowed_into_f16() -> (f32, f32) <Gpu> {
+  a_init: [4]f32 = for i { float(i + 1) }
+  b_init: [4]f32 = for i { float(i + 1) * 2.0 }
+  mut a_buf = gpu.upload_f16(a_init)
+  mut b_buf = gpu.upload(b_init)
+
+  // Update `b_buf` on GPU so its device buffer diverges from `b_init`.
+  _ = gpu.run(mut b_buf) { b ->
+    next_b = for i { b[i] + 10.0 }
+    (next_b, ())
+  }
+
+  // Returning a borrowed `gpu.read(b_buf)` binding as `next` in `gpu.run_f16`
+  // must materialize `b_buf` from device memory and upload into `a_buf` without
+  // aliasing or freeing `b_buf`.
+  _ = gpu.run_f16(mut a_buf) { _a ->
+    b = gpu.read(b_buf)
+    (b, 0.0)
+  }
+
+  a_final = gpu.download_f16(take a_buf)
+  b_final = gpu.download(take b_buf)
+  (a_final[1], b_final[1])
+}
+
+fn main() <Console, Alloc> {
+  with gpu.cpu()
+  (a1, b1) = copy_borrowed_into_f16()
+  print("{a1} {b1}")
+}
+"#;
+    let prog = lower(SRC.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let helper = prog
+        .functions
+        .iter()
+        .find(|f| f.name.contains("copy_borrowed_into_f16"))
+        .expect("copy_borrowed_into_f16 function in scalar IR");
+    let mut downloads = 0usize;
+    for blk in &helper.blocks {
+        for inst in &blk.instructions {
+            if let scalar::Op::Call { function, .. } = &inst.op
+                && prog.functions[*function].name == "<gpu_download>"
+            {
+                downloads += 1;
+            }
+        }
+    }
+    // 2 final downloads (`download_f16` + `download`) + 1 materialization peek
+    // in `gpu_run_f16` + 1 cold cpu_blk fallback for the `gpu.run` dispatch.
+    assert!(
+        downloads >= 4,
+        "expected gpu.run_f16 returning borrowed gpu.read to materialize via <gpu_download>, got {downloads}"
+    );
+
+    let run = scalar::run(&prog);
+    assert_eq!(run.status, 0, "copy_borrowed_into_f16 failed");
+    let text = String::from_utf8(run.stdout).expect("utf8");
+    let nums: Vec<f32> = text
+        .split_whitespace()
+        .map(|s| s.parse::<f32>().expect("float"))
+        .collect();
+    assert_close(
+        &nums,
+        &[14.0, 14.0],
+        1e-3,
+        "gpu.run_f16 returning borrowed gpu.read as next",
     );
 }
 
