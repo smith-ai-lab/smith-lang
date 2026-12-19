@@ -739,7 +739,7 @@ fn main() <Console, Alloc> {
         let qemu_gemm_source = gemm_source.replace("0..25", "0..4");
         let expected_qemu_gemm = vec![expected_v, expected_v, expected_v * 4.0];
         let gemm_bytes = build(qemu_gemm_source.as_bytes(), arm64_target)
-            .expect("compile repeated 256x256 GEMM for linux_arm64");
+            .expect("compile repeated 256x256 GEMM for arm64");
         let gemm_path = dir.join("gemm256");
         crate::executable::write(&gemm_path, &gemm_bytes);
         let mut cmd = std::process::Command::new("qemu-aarch64");
