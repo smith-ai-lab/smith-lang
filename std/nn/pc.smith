@@ -287,12 +287,14 @@ pub fn settle_until[i: Nat, h: Nat, o: Nat](
     next_h = for j {
       h_cur[j] - state_lr * (e1[j] - (1.0 - h_act[j] * h_act[j]) * back_e[j])
     }
-    hidden = next_h
-    steps_taken = k + 1
     next_act = for j { tanh(next_h[j]) }
     next_pred = affine(model.w2, model.b2, next_act)
+    e1_sq = sum(for j { (next_h[j] - mu1[j]) ^ 2 })
+    e2_sq = sum(for j { (target[j] - next_pred[j]) ^ 2 })
+    cur_energy = 0.5 * e1_sq + 0.5 * e2_sq
+    hidden = next_h
     pred = next_pred
-    cur_energy = energy(mu1, next_h) + energy(next_pred, target)
+    steps_taken = k + 1
   }
   Settled(
     state: PcState(hidden: hidden, pred: pred),

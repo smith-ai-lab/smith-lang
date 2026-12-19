@@ -25,6 +25,10 @@ pub const ONCE: &[Test] = &[
         "fusion_and_residency_soundness_regressions",
         fusion_and_residency_soundness_regressions,
     ),
+    (
+        "gpu_kernel_dedup_target_stripping_and_batched_residency",
+        gpu_kernel_dedup_target_stripping_and_batched_residency,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -39,6 +43,7 @@ struct GpuIrCounts {
     resident_dispatches: usize,
     uploads: usize,
     downloads: usize,
+    free_after_downloads: usize,
     frees: usize,
 }
 
@@ -75,7 +80,16 @@ fn count_gpu_ops(prog: &scalar::Program) -> GpuIrCounts {
                             }
                         }
                         "<gpu_upload>" => counts.uploads += 1,
-                        "<gpu_download>" => counts.downloads += 1,
+                        "<gpu_download>" => {
+                            counts.downloads += 1;
+                            if args
+                                .last()
+                                .and_then(|v| const_ints.get(v))
+                                .is_some_and(|&f| f == 1)
+                            {
+                                counts.free_after_downloads += 1;
+                            }
+                        }
                         "<gpu_free>" => counts.frees += 1,
                         _ => {}
                     }
@@ -387,19 +401,158 @@ fn main() <Gpu> {
     assert_eq!(mb_counts.downloads, 0);
 }
 
+fn count_unique_gpu_blobs(prog: &scalar::Program) -> usize {
+    let mut blobs = std::collections::HashSet::new();
+    let Some(disp_fn) = prog
+        .functions
+        .iter()
+        .position(|f| f.name == "<gpu_dispatch>")
+    else {
+        return 0;
+    };
+    for func in &prog.functions {
+        if func.name.starts_with('<') {
+            continue;
+        }
+        let mut data_consts = HashMap::new();
+        for blk in &func.blocks {
+            for ins in &blk.instructions {
+                if let scalar::Op::Constant(scalar::Constant::Data(d)) = ins.op
+                    && let Some(&r) = ins.results.first()
+                {
+                    data_consts.insert(r, d);
+                }
+            }
+        }
+        for blk in &func.blocks {
+            for ins in &blk.instructions {
+                if let scalar::Op::Call { function, args } = &ins.op
+                    && *function == disp_fn
+                {
+                    for arg in args {
+                        if let Some(&d) = data_consts.get(arg) {
+                            blobs.insert(d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    blobs.len()
+}
+
 fn pc_settle_gpu_ir_uses_resident_intermediates_and_fusion() {
     let source =
         std::fs::read("../measure/ml/smith/pc_settle_gpu.smith").expect("read pc_settle_gpu.smith");
     let prog = lower(&source).expect("lower pc_settle_gpu.smith");
     let counts = count_gpu_ops(&prog);
     assert!(
-        counts.resident_dispatches >= 8,
+        counts.resident_dispatches >= 20,
         "expected pc_settle_gpu to keep multi-kernel intermediates resident, got {counts:?}"
     );
     assert!(
-        counts.frees >= counts.resident_dispatches,
+        counts.inline_dispatches <= 6,
+        "expected pc_settle_gpu to minimize inline GPU-CPU sync dispatches, got {counts:?}"
+    );
+    assert!(
+        counts.frees + counts.free_after_downloads >= counts.resident_dispatches,
         "expected every resident intermediate to be freed, got {counts:?}"
     );
+    let unique_blobs = count_unique_gpu_blobs(&prog);
+    assert!(
+        unique_blobs < counts.dispatches,
+        "expected identical GPU kernels in pc_settle_gpu to deduplicate (unique={unique_blobs}, dispatches={})",
+        counts.dispatches
+    );
+}
+
+fn gpu_kernel_dedup_target_stripping_and_batched_residency() {
+    let src = r#"use std.gpu
+
+struct Pair {
+  a: [4]f32
+  b: [4]f32
+}
+
+fn run(x: [4]f32, y: [4]f32) -> (Pair, f32) <Gpu> {
+  with device(gpu)
+  // Two identical kernels over different inputs: must deduplicate to 1 blob.
+  p1 = for i { x[i] * 2.0 + 1.0 }
+  p2 = for i { y[i] * 2.0 + 1.0 }
+  // Straight-line mut accumulator: must stay GPU-resident across overwrite.
+  mut acc = for i { p1[i] + p2[i] }
+  acc = for i { acc[i] + x[i] }
+  // Struct constructor with two `for` fields: both batch before downloading.
+  pair = Pair(
+    a: for i { acc[i] + 1.0 },
+    b: for i { acc[i] - 1.0 },
+  )
+  // Two consecutive scalar reductions: first stays OUT_RESIDENT so both batch.
+  s1 = sum(for i { p1[i] * p1[i] })
+  s2 = sum(for i { p2[i] * p2[i] })
+  (pair, s1 + s2)
+}
+
+fn main() <Gpu> {
+  with gpu.cpu()
+  _ = run([1.0, 2.0, 3.0, 4.0], [0.5, 1.5, 2.5, 3.5])
+}
+"#;
+    let prog = lower(src.as_bytes()).expect("lower dedup/residency program");
+    let counts = count_gpu_ops(&prog);
+    assert!(
+        counts.resident_dispatches >= 7,
+        "expected p1, p2, mut acc (x2), Pair fields (x2), and s1 to be OUT_RESIDENT, got {counts:?}"
+    );
+    assert_eq!(
+        counts.inline_dispatches, 1,
+        "expected only final reduction s2 to flush inline, got {counts:?}"
+    );
+    assert!(
+        counts.frees + counts.free_after_downloads >= counts.resident_dispatches,
+        "expected every resident buffer to be freed, got {counts:?}"
+    );
+    let unique_blobs = count_unique_gpu_blobs(&prog);
+    assert!(
+        unique_blobs < counts.dispatches,
+        "expected identical kernels p1 and p2 to share one shader blob (unique={unique_blobs}, dispatches={})",
+        counts.dispatches
+    );
+
+    // Verify target-specific shader stripping across all native targets:
+    // - Apple targets strip SPIR-V magic (0x07230203 LE) and retain MSL
+    // - Vulkan targets strip MSL (`#include <metal_stdlib>`) and retain SPIR-V
+    let spirv_magic: &[u8] = &[0x03, 0x02, 0x23, 0x07];
+    let msl_header: &[u8] = b"#include <metal_stdlib>";
+    for &target in Target::ALL {
+        let bin = compile(src.as_bytes(), target)
+            .unwrap_or_else(|e| panic!("compile failed for {}: {e:?}", target.name()));
+        let has_spirv = bin.windows(spirv_magic.len()).any(|w| w == spirv_magic);
+        let has_msl = bin.windows(msl_header.len()).any(|w| w == msl_header);
+        if target.name().starts_with("macos") {
+            assert!(
+                !has_spirv,
+                "{}: binary must strip unused SPIR-V shader blobs",
+                target.name()
+            );
+            assert!(
+                has_msl,
+                "{}: binary must retain MSL shader blobs",
+                target.name()
+            );
+        } else if target.is_machine_code() && !target.is_freestanding() {
+            assert!(
+                !has_msl,
+                "{}: binary must strip unused MSL shader blobs",
+                target.name()
+            );
+            assert!(
+                has_spirv,
+                "{}: binary must retain SPIR-V shader blobs",
+                target.name()
+            );
+        }
+    }
 }
 
 fn fusion_and_residency_soundness_regressions() {

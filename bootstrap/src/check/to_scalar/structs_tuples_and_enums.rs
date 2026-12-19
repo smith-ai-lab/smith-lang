@@ -485,11 +485,71 @@ impl<'a> Lowering<'a> {
             }
             return fields.concat();
         }
-        for Arg { name, value, .. } in &call.args {
-            let (_, value) = self.expr(out, value, env);
-            let (name, _) = name.as_ref().expect("checked");
-            let at = def.fields.iter().position(|f| &f.name == name);
-            fields[at.expect("checked")] = value;
+        let batch_gpu_fields = self.in_device > 0
+            && !self.in_comptime
+            && !self.in_gpu_kernel
+            && self.resident_for_addr.is_none()
+            && {
+                let producers = call
+                    .args
+                    .iter()
+                    .filter(|a| self.expr_supports_gpu_resident(&a.value, env))
+                    .count();
+                let resident_names = call
+                    .args
+                    .iter()
+                    .filter(|a| {
+                        matches!(&a.value, Expr::Name { name, .. } if out.gpu_handles.contains_key(name))
+                    })
+                    .count();
+                producers >= 2 || (producers >= 1 && resident_names >= 1)
+            };
+        if batch_gpu_fields {
+            let mut deferred: Vec<(usize, Ty, Vec<form::Value>, form::Value, bool, bool)> =
+                Vec::new();
+            for Arg { name, value, .. } in &call.args {
+                let (name, _) = name.as_ref().expect("checked");
+                let at = def
+                    .fields
+                    .iter()
+                    .position(|f| &f.name == name)
+                    .expect("checked");
+                if self.expr_supports_gpu_resident(value, env) {
+                    self.last_gpu_handle = None;
+                    self.last_gpu_handle_is_f16 = false;
+                    let prev_res = self.resident_for_addr;
+                    self.resident_for_addr = Some(addr(value));
+                    let (fty, fvals) = self.expr(out, value, env);
+                    self.resident_for_addr = prev_res;
+                    if let Some(handle) = self.last_gpu_handle.take() {
+                        let is_f16 = std::mem::take(&mut self.last_gpu_handle_is_f16);
+                        deferred.push((at, fty, fvals, handle, true, is_f16));
+                    } else {
+                        fields[at] = fvals;
+                    }
+                } else if let Expr::Name { name: var_name, .. } = value
+                    && let Some(&handle) = out.gpu_handles.get(var_name)
+                    && let Some(bound_at) = out.find(var_name)
+                {
+                    let fty = out.names()[bound_at].ty.clone();
+                    let fvals = out.read(bound_at);
+                    let is_f16 = out.gpu_f16_handles.contains(var_name);
+                    deferred.push((at, fty, fvals, handle, false, is_f16));
+                } else {
+                    fields[at] = self.expr(out, value, env).1;
+                }
+            }
+            for (at, fty, fvals, handle, free_after, is_f16) in deferred {
+                fields[at] =
+                    self.download_gpu_values(out, handle, &fty, &fvals, free_after, is_f16);
+            }
+        } else {
+            for Arg { name, value, .. } in &call.args {
+                let (_, value) = self.expr(out, value, env);
+                let (name, _) = name.as_ref().expect("checked");
+                let at = def.fields.iter().position(|f| &f.name == name);
+                fields[at.expect("checked")] = value;
+            }
         }
         for (at, default) in defs.left_out(call) {
             fields[at] = self.expr(out, default, inner).1;
