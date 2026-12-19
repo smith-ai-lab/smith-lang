@@ -64,18 +64,20 @@ fn min_u64(b: &mut Builder, a: Value, bv: Value) -> Value {
     b.choose(lt, a, bv)
 }
 
-/// `<parallel_for>(worker_addr: Address, total: u64, ctx: Address) -> ()`
+/// `<parallel_for>(worker_addr: Address, total: u64, ctx: Address, max_threads: u64) -> ()`
 ///
-/// Queries online CPU count via `Raw::CpuCount`, partitions `[0, total)` into
-/// up to `MAX_THREADS` disjoint chunks, spawns `threads - 1` OS worker threads
-/// via `Raw::ThreadSpawn`, executes chunk 0 on the calling thread via
+/// Short-circuits synchronously without querying CPU count when `total < 2` or
+/// `max_threads < 2`. Otherwise queries online CPU count via `Raw::CpuCount`,
+/// partitions `[0, total)` into `min(cpus, total, max_threads, MAX_THREADS)`
+/// disjoint chunks, spawns `threads - 1` OS worker threads via
+/// `Raw::ThreadSpawn`, executes chunk 0 on the calling thread via
 /// `Raw::ThreadCall`, joins all spawned workers via `Raw::ThreadJoin`, and
 /// frees worker stacks. Gracefully falls back to synchronous execution on
 /// single-threaded targets or if thread creation fails.
 pub(super) fn parallel_for() -> Function {
     let mut b = Builder::new();
-    let p = b.params(&[ADDR, U64, ADDR]);
-    let (worker_addr, total, ctx) = (p[0], p[1], p[2]);
+    let p = b.params(&[ADDR, U64, ADDR, U64]);
+    let (worker_addr, total, ctx, max_threads) = (p[0], p[1], p[2], p[3]);
 
     let zero64 = b.int(Bits::B64, 0);
     let one64 = b.int(Bits::B64, 1);
@@ -83,12 +85,23 @@ pub(super) fn parallel_for() -> Function {
     let max_t = b.int(Bits::B64, MAX_THREADS);
 
     let (empty_ret, _) = b.block(&[]);
+    let (check_limit, _) = b.block(&[]);
     let (check_cpus, _) = b.block(&[]);
+    let (single_blk, _) = b.block(&[]);
+    let (multi_blk, _) = b.block(&[]);
     let is_zero = b.compare(Compare::Equal, total, zero64);
-    branch(&mut b, is_zero, empty_ret, vec![], check_cpus, vec![]);
+    branch(&mut b, is_zero, empty_ret, vec![], check_limit, vec![]);
 
     b.at(empty_ret);
     b.ret(vec![]);
+
+    // Avoid even the `CpuCount` syscall when the caller or item count caps
+    // execution to a single thread.
+    b.at(check_limit);
+    let total_or_max = min_u64(&mut b, total, max_threads);
+    let limit = min_u64(&mut b, total_or_max, max_t);
+    let limit_single = b.compare(Compare::LessU, limit, two64);
+    branch(&mut b, limit_single, single_blk, vec![], check_cpus, vec![]);
 
     // Query online CPU count directly; any value < 1 (including negative error
     // codes such as -38 on freestanding targets) falls back to 1 thread.
@@ -96,11 +109,8 @@ pub(super) fn parallel_for() -> Function {
     let raw_cpus = raw(&mut b, Raw::CpuCount, vec![]);
     let lt_one = b.compare(Compare::LessS, raw_cpus, one64);
     let cpus_ge1 = b.choose(lt_one, one64, raw_cpus);
-    let cpus_clamped = min_u64(&mut b, cpus_ge1, max_t);
-    let threads = min_u64(&mut b, cpus_clamped, total);
+    let threads = min_u64(&mut b, cpus_ge1, limit);
 
-    let (single_blk, _) = b.block(&[]);
-    let (multi_blk, _) = b.block(&[]);
     let is_single = b.compare(Compare::LessU, threads, two64);
     branch(&mut b, is_single, single_blk, vec![], multi_blk, vec![]);
 

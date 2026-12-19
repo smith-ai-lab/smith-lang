@@ -156,25 +156,22 @@ fn main() <Console, Alloc> {
     }
 }
 
-/// Verifies that large 2D `f64` GEMM and large 3D batched GEMM emit
-/// `System::ParallelFor` and compile cleanly across all targets.
+/// Verifies that small CPU GEMMs (`64×64`) stay single-threaded with zero
+/// `System::ParallelFor` dispatch, while medium/large 2D `f64`/`f32` GEMMs and
+/// 3D batched GEMMs emit `System::ParallelFor` with work-proportional
+/// `max_threads` caps and compile cleanly across all targets.
 fn cpu_gemm_large_f64_and_batched_emit_parallel_for_and_compile_all_targets() {
-    let source = r#"use std.console (Console, print)
+    let small_source = r#"use std.console (Console, print)
 
 fn main() <Console, Alloc> {
-  a: [65, 65]f64 = for i, j { float((i * 3 + j) % 11) * 0.0625 }
-  b: [65, 65]f64 = for i, j { float((i + j * 5) % 13) * 0.0625 }
+  a: [64, 64]f32 = for i, j { float((i * 3 + j) % 11) * 0.0625 }
+  b: [64, 64]f32 = for i, j { float((i + j * 5) % 13) * 0.0625 }
   c = for i, j { sum(for k { a[i, k] * b[k, j] }) }
-
-  ba: [4, 41, 41]f32 = for t, i, k { float((t + i * 3 + k) % 7) * 0.125 }
-  bb: [4, 41, 41]f32 = for t, k, j { float((t + k + j * 5) % 9) * 0.125 }
-  bc = for t, i, j { sum(for k { ba[t, i, k] * bb[t, k, j] }) }
-
-  print("{c[0, 0]} {c[64, 64]} {bc[0, 0, 0]} {bc[3, 40, 40]}")
+  print("{c[0, 0]} {c[63, 63]}")
 }
 "#;
-    let prog = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
-    let par_count = prog
+    let small_prog = lower(small_source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let small_par = small_prog
         .functions
         .iter()
         .flat_map(|f| &f.blocks)
@@ -189,9 +186,64 @@ fn main() <Console, Alloc> {
             )
         })
         .count();
+    assert_eq!(
+        small_par, 0,
+        "expected [64, 64]f32 GEMM to run single-threaded without System::ParallelFor, got {small_par}"
+    );
     assert!(
-        par_count >= 2,
-        "expected System::ParallelFor for both [65, 65]f64 and [4, 41, 41]f32 GEMM, got {par_count}"
+        !small_prog.functions.iter().any(|f| f.name == "<parallel_for>"),
+        "expected [64, 64]f32 GEMM not to pull in <parallel_for> runtime"
+    );
+
+    let source = r#"use std.console (Console, print)
+
+fn main() <Console, Alloc> {
+  a: [256, 256]f64 = for i, j { float((i * 3 + j) % 11) * 0.0625 }
+  b: [256, 256]f64 = for i, j { float((i + j * 5) % 13) * 0.0625 }
+  c = for i, j { sum(for k { a[i, k] * b[k, j] }) }
+
+  ba: [4, 164, 164]f32 = for t, i, k { float((t + i * 3 + k) % 7) * 0.125 }
+  bb: [4, 164, 164]f32 = for t, k, j { float((t + k + j * 5) % 9) * 0.125 }
+  bc = for t, i, j { sum(for k { ba[t, i, k] * bb[t, k, j] }) }
+
+  la: [1024, 1024]f32 = for i, j { float((i + j) % 7) * 0.0625 }
+  lb: [1024, 1024]f32 = for i, j { float((i * 3 + j) % 5) * 0.0625 }
+  lc = for i, j { sum(for k { la[i, k] * lb[k, j] }) }
+
+  print("{c[0, 0]} {c[255, 255]} {bc[0, 0, 0]} {bc[3, 163, 163]} {lc[0, 0]} {lc[1023, 1023]}")
+}
+"#;
+    let prog = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    scalar::check(&prog).expect("lowered ParallelFor GEMM program must be well-formed");
+    let mut par_max_threads = Vec::new();
+    for f in &prog.functions {
+        for b in &f.blocks {
+            for inst in &b.instructions {
+                if let Op::System {
+                    call: System::ParallelFor { .. },
+                    args,
+                } = &inst.op
+                {
+                    let mt_val = args[2];
+                    let mt = b
+                        .instructions
+                        .iter()
+                        .find_map(|def| match (&def.results[..], &def.op) {
+                            ([r], Op::Constant(scalar::Constant::Int(v))) if *r == mt_val => {
+                                Some(*v)
+                            }
+                            _ => None,
+                        })
+                        .expect("ParallelFor max_threads arg should be a constant");
+                    par_max_threads.push(mt);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        par_max_threads,
+        vec![2, 2, 32],
+        "expected work-proportional max_threads [2, 2, 32] for [256,256]f64, [4,164,164]f32, and [1024,1024]f32"
     );
 
     for &target in Target::ALL {

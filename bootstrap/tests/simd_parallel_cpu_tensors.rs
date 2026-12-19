@@ -294,18 +294,18 @@ fn f32_reduction_with_header_const_exit_arg_passes_check() {
 
 /// Verifies that large `gpu.cpu()` elementwise and GEMM tensors emit
 /// `System::ParallelFor`, compile cleanly for every target in `Target::ALL`,
-/// and stay well under the 100 KB binary size budget.
+/// and stay well under the 150 KB binary size budget.
 fn parallel_for_emitted_for_large_gpu_cpu_tensors_and_compiles_all_targets() {
     let source = r#"use std.console (Console, print)
 use std.gpu
 
 fn run_gpu_cpu() -> f32 <Gpu> {
   with device(gpu)
-  a: [65, 65]f32 = for i, j { float((i * 7 + j * 3) % 17) * 0.0625 }
-  b: [65, 65]f32 = for i, j { float((i * 5 + j * 11) % 13) * 0.0625 }
+  a: [512, 512]f32 = for i, j { float((i * 7 + j * 3) % 17) * 0.0625 }
+  b: [512, 512]f32 = for i, j { float((i * 5 + j * 11) % 13) * 0.0625 }
   e = for i, j { a[i, j] * 2.0 + b[i, j] }
   c = for i, j { sum(for k { a[i, k] * b[k, j] }) }
-  e[0, 0] + e[64, 64] + c[0, 0] + c[64, 64]
+  e[0, 0] + e[511, 511] + c[0, 0] + c[511, 511]
 }
 
 fn main() <Console, Alloc> {
@@ -324,7 +324,7 @@ fn main() <Console, Alloc> {
         .count();
     assert!(
         par_count >= 2,
-        "expected System::ParallelFor for both [65, 65] elementwise and [65, 65] GEMM, got {par_count}"
+        "expected System::ParallelFor for both [512, 512] elementwise and [512, 512] GEMM, got {par_count}"
     );
 
     for &target in Target::ALL {
@@ -339,9 +339,9 @@ fn main() <Console, Alloc> {
 }
 
 /// Runs native executables on odd/non-SIMD-multiple and non-multiple-of-threads
-/// shapes (`3`, `7`, `17`, `65`, `129`) under `with gpu.cpu()` across repeated
-/// iterations and verifies exact numerical agreement with reference calculations
-/// and zero data races.
+/// shapes (`3`, `7`, `17`, `65`, `129`, `257`) under `with gpu.cpu()` across
+/// repeated iterations and verifies exact numerical agreement with reference
+/// calculations and zero data races.
 fn simd_and_multithreaded_gpu_cpu_match_scalar_across_odd_shapes() {
     let source = r#"use std.console (Console, print)
 use std.gpu
@@ -354,6 +354,11 @@ fn gemm_65(a: [65, 65]f32, b: [65, 65]f32) -> [65, 65]f32 <Gpu> {
 fn gemm_at_65(at: [65, 65]f32, b: [65, 65]f32) -> [65, 65]f32 <Gpu> {
   with device(gpu)
   for i, j { sum(for k { at[k, i] * b[k, j] }) }
+}
+
+fn gemm_257(a: [257, 257]f32, b: [257, 257]f32) -> [257, 257]f32 <Gpu> {
+  with device(gpu)
+  for i, j { sum(for k { a[i, k] * b[k, j] }) }
 }
 
 fn elem_129(a: [129, 129]f32, b: [129, 129]f32) -> [129, 129]f32 <Gpu> {
@@ -372,6 +377,11 @@ fn main() <Console, Alloc> {
   c2 = gemm_65(a65, b65)
   ct = gemm_at_65(at65, b65)
 
+  a257: [257, 257]f32 = for i, j { float((i * 7 + j * 3) % 19) * 0.0625 }
+  b257: [257, 257]f32 = for i, j { float((i * 5 + j * 11) % 17) * 0.0625 }
+  p1 = gemm_257(a257, b257)
+  p2 = gemm_257(a257, b257)
+
   a129: [129, 129]f32 = for i, j { float((i * 3 + j * 5) % 23) * 0.125 }
   b129: [129, 129]f32 = for i, j { float((i * 11 + j * 2) % 13) * 0.0625 }
   e1 = elem_129(a129, b129)
@@ -383,16 +393,16 @@ fn main() <Console, Alloc> {
   v17: [17]f32 = for i { float(i + 1) * 0.25 }
   v65: [65]f32 = for i { float(i + 1) * 0.125 }
 
-  print("{c1[0, 0]} {c1[32, 33]} {c1[64, 64]} {c2[0, 0]} {c2[32, 33]} {c2[64, 64]} {ct[0, 0]} {ct[32, 33]} {ct[64, 64]} {e1[0, 0]} {e1[64, 65]} {e1[128, 128]} {e2[0, 0]} {e2[64, 65]} {e2[128, 128]} {sum(v3)} {sum(v7)} {sum(v17)} {mean(v65)}")
+  print("{c1[0, 0]} {c1[32, 33]} {c1[64, 64]} {c2[0, 0]} {c2[32, 33]} {c2[64, 64]} {ct[0, 0]} {ct[32, 33]} {ct[64, 64]} {e1[0, 0]} {e1[64, 65]} {e1[128, 128]} {e2[0, 0]} {e2[64, 65]} {e2[128, 128]} {sum(v3)} {sum(v7)} {sum(v17)} {mean(v65)} {p1[0, 0]} {p1[128, 129]} {p1[256, 256]} {p2[0, 0]} {p2[128, 129]} {p2[256, 256]}")
 }
 "#;
 
     // Compute exact f64 reference values in Rust.
     let a65 = |i: usize, j: usize| (((i * 7 + j * 3) % 19) as f64) * 0.0625;
     let b65 = |i: usize, j: usize| (((i * 5 + j * 11) % 17) as f64) * 0.0625;
-    let gemm_ref = |i: usize, j: usize| -> f32 {
+    let gemm_ref = |n: usize, i: usize, j: usize| -> f32 {
         let mut s = 0.0f64;
-        for k in 0..65 {
+        for k in 0..n {
             s += a65(i, k) * b65(k, j);
         }
         s as f32
@@ -403,15 +413,15 @@ fn main() <Console, Alloc> {
         (a * 1.5 - b) as f32
     };
     let expected = vec![
-        gemm_ref(0, 0),
-        gemm_ref(32, 33),
-        gemm_ref(64, 64),
-        gemm_ref(0, 0),
-        gemm_ref(32, 33),
-        gemm_ref(64, 64),
-        gemm_ref(0, 0),
-        gemm_ref(32, 33),
-        gemm_ref(64, 64),
+        gemm_ref(65, 0, 0),
+        gemm_ref(65, 32, 33),
+        gemm_ref(65, 64, 64),
+        gemm_ref(65, 0, 0),
+        gemm_ref(65, 32, 33),
+        gemm_ref(65, 64, 64),
+        gemm_ref(65, 0, 0),
+        gemm_ref(65, 32, 33),
+        gemm_ref(65, 64, 64),
         elem_ref(0, 0),
         elem_ref(64, 65),
         elem_ref(128, 128),
@@ -422,6 +432,12 @@ fn main() <Console, Alloc> {
         (1..=7).map(|i| i as f32 * 0.5).sum::<f32>(),
         (1..=17).map(|i| i as f32 * 0.25).sum::<f32>(),
         (1..=65).map(|i| i as f32 * 0.125).sum::<f32>() / 65.0,
+        gemm_ref(257, 0, 0),
+        gemm_ref(257, 128, 129),
+        gemm_ref(257, 256, 256),
+        gemm_ref(257, 0, 0),
+        gemm_ref(257, 128, 129),
+        gemm_ref(257, 256, 256),
     ];
 
     for target in runnable() {
@@ -443,5 +459,8 @@ fn main() <Console, Alloc> {
         assert_eq!(actual[9], actual[12], "elem repeat 0,0 mismatch");
         assert_eq!(actual[10], actual[13], "elem repeat 64,65 mismatch");
         assert_eq!(actual[11], actual[14], "elem repeat 128,128 mismatch");
+        assert_eq!(actual[19], actual[22], "gemm 257 repeat 0,0 mismatch");
+        assert_eq!(actual[20], actual[23], "gemm 257 repeat 128,129 mismatch");
+        assert_eq!(actual[21], actual[24], "gemm 257 repeat 256,256 mismatch");
     }
 }

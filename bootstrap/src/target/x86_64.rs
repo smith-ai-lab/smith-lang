@@ -3531,7 +3531,7 @@ impl<S: System> Writer<'_, S> {
                 call: Call::ParallelFor { worker, runner },
                 args,
             } => {
-                // runner(worker_addr: RDI, total: RSI, ctx: R8)
+                // runner(worker_addr: RDI, total: RSI, ctx: R8, max_threads: R9)
                 let moves = vec![
                     Move {
                         to: Loc::Register(RSI),
@@ -3542,6 +3542,11 @@ impl<S: System> Writer<'_, S> {
                         to: Loc::Register(R8),
                         from: self.loc(args[1]),
                         width: self.width(args[1]),
+                    },
+                    Move {
+                        to: Loc::Register(R9),
+                        from: self.loc(args[2]),
+                        width: self.width(args[2]),
                     },
                 ];
                 self.run(asm, &moves);
