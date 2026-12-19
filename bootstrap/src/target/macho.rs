@@ -335,11 +335,12 @@ impl Layout {
     }
 
     /// Where `__data` is, in the file and in memory from the start of
-    /// `__DATA`: just after `__got` (plus 16-byte `gpu_state` and 8-byte
-    /// `sme_caps` when native GPU or SME GEMM is linked).
+    /// `__DATA`: just after `__got` (plus 16-byte `gpu_state`, 8-byte
+    /// `sme_caps`, and 8-byte `pool_state` when native GPU, SME GEMM, or
+    /// `<parallel_for>` is linked).
     fn writable_offset(&self) -> u64 {
         let extra = if self.imports as usize == IMPORTS.len() {
-            24
+            EXTRA_SLOTS_BYTES
         } else {
             0
         };
@@ -354,6 +355,11 @@ impl Layout {
         self.signature_offset + self.signature_size - self.linkedit_offset
     }
 }
+
+/// Writable runtime state slots reserved immediately after `__got` when the
+/// full `IMPORTS` table is linked: 16-byte `gpu_state` (slots 38..40), 8-byte
+/// `sme_caps` (slot 40), and 8-byte `pool_state` (slot 41).
+const EXTRA_SLOTS_BYTES: u64 = 32;
 
 /// The executable whose `__text` holds `code_size` bytes, which imports
 /// `imports`, and whose `__data` holds `writable` bytes of the program's data,
@@ -372,7 +378,7 @@ pub fn executable(
 ) -> Vec<u8> {
     let page = machine.page;
     let extra = if imports.len() == IMPORTS.len() {
-        32
+        EXTRA_SLOTS_BYTES
     } else {
         0
     };
