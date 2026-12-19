@@ -23,6 +23,7 @@ pub struct MslOffscreenDraw<'a> {
 
 #[cfg(target_os = "macos")]
 mod imp {
+    use std::cell::RefCell;
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::ptr;
     use std::sync::Arc;
@@ -625,6 +626,18 @@ mod imp {
         }
     }
 
+    struct PooledMtlBuffer {
+        buffer: Id,
+        contents: *mut u8,
+        alloc_len: usize,
+    }
+
+    #[derive(Default)]
+    struct MetalBufferPool {
+        ready: Vec<PooledMtlBuffer>,
+        pending_free: Vec<PooledMtlBuffer>,
+    }
+
     /// Live Metal compute context backed by `Metal.framework` and `libobjc.A.dylib`.
     pub struct MetalContext {
         libs: Arc<MetalLibs>,
@@ -652,9 +665,12 @@ mod imp {
         batch_cmd: Id,
         batch_enc: Id,
         batch_count: u32,
+        // Size-matched MTLBuffer recycling pool (deferred while `batch_cmd != null`).
+        buffer_pool: RefCell<MetalBufferPool>,
     }
 
     const MTL_BATCH_MAX: u32 = 32;
+    const MTL_POOL_CAP: usize = 16;
 
     impl MetalContext {
         /// Attempts to initialize the system default Metal GPU device.
@@ -735,6 +751,7 @@ mod imp {
                 batch_cmd: ptr::null_mut(),
                 batch_enc: ptr::null_mut(),
                 batch_count: 0,
+                buffer_pool: RefCell::new(MetalBufferPool::default()),
             })
         }
 
@@ -758,10 +775,28 @@ mod imp {
             self.stats = TransferStats::default();
         }
 
+        /// Number of idle `MTLBuffer`s currently held in the ready recycling pool.
+        pub fn pooled_buffer_count(&self) -> usize {
+            self.buffer_pool.borrow().ready.len()
+        }
+
         /// Allocates an uninitialized buffer in `MTLResourceStorageModeShared`
-        /// unified memory.
+        /// unified memory, reusing an idle size-matched buffer from the ready
+        /// pool when available.
         pub fn alloc_buffer(&self, size: usize) -> Result<MetalBuffer, String> {
             let alloc_len = size.max(4);
+            {
+                let mut pool = self.buffer_pool.borrow_mut();
+                if let Some(pos) = pool.ready.iter().position(|e| e.alloc_len == alloc_len) {
+                    let entry = pool.ready.swap_remove(pos);
+                    return Ok(MetalBuffer {
+                        libs: Arc::clone(&self.libs),
+                        buffer: entry.buffer,
+                        contents: entry.contents,
+                        size,
+                    });
+                }
+            }
             let raw = unsafe {
                 self.libs.msg_new_buffer(
                     self.device,
@@ -799,7 +834,8 @@ mod imp {
             Ok(buf)
         }
 
-        /// Flushes any pending batched compute dispatches and waits for completion.
+        /// Flushes any pending batched compute dispatches, waits for completion,
+        /// and moves any pending-free buffers into the ready recycling pool.
         pub fn flush(&mut self) -> Result<(), String> {
             if self.batch_cmd.is_null() {
                 return Ok(());
@@ -828,6 +864,16 @@ mod imp {
                 Ok(())
             };
             unsafe { self.libs.release(cmd) };
+            // GPU has finished executing `cmd`, so deferred frees are now hazard-free.
+            let mut pool = self.buffer_pool.borrow_mut();
+            let pending: Vec<PooledMtlBuffer> = pool.pending_free.drain(..).collect();
+            for entry in pending {
+                if pool.ready.len() < MTL_POOL_CAP {
+                    pool.ready.push(entry);
+                } else {
+                    unsafe { self.libs.release(entry.buffer) };
+                }
+            }
             res
         }
 
@@ -840,9 +886,26 @@ mod imp {
             Ok(out)
         }
 
-        /// Releases a Metal buffer (equivalent to `drop(buf)`).
-        pub fn destroy_buffer(&self, buf: MetalBuffer) {
-            drop(buf);
+        /// Recycles a Metal buffer into the size-matched pool (deferring reuse
+        /// until `flush()` completes if a batched command buffer is open).
+        pub fn destroy_buffer(&self, mut buf: MetalBuffer) {
+            if buf.buffer.is_null() {
+                return;
+            }
+            let entry = PooledMtlBuffer {
+                buffer: buf.buffer,
+                contents: buf.contents,
+                alloc_len: buf.size.max(4),
+            };
+            buf.buffer = ptr::null_mut();
+            let mut pool = self.buffer_pool.borrow_mut();
+            if !self.batch_cmd.is_null() {
+                pool.pending_free.push(entry);
+            } else if pool.ready.len() < MTL_POOL_CAP {
+                pool.ready.push(entry);
+            } else {
+                unsafe { self.libs.release(entry.buffer) };
+            }
         }
 
         /// Compiles an MSL compute kernel into a `MetalPipeline`.
@@ -1114,14 +1177,20 @@ mod imp {
             let mut dev_out = self.alloc_buffer(out_bytes)?;
 
             let refs: Vec<&MetalBuffer> = dev_inputs.iter().collect();
-            self.dispatch(
-                &pipeline,
-                &refs,
-                &mut dev_out,
-                kernel.dispatch_groups(),
-                kernel.threads_per_threadgroup(),
-            )?;
-            self.download(&dev_out)
+            let res = self
+                .dispatch(
+                    &pipeline,
+                    &refs,
+                    &mut dev_out,
+                    kernel.dispatch_groups(),
+                    kernel.threads_per_threadgroup(),
+                )
+                .and_then(|()| self.download(&dev_out));
+            for b in dev_inputs {
+                self.destroy_buffer(b);
+            }
+            self.destroy_buffer(dev_out);
+            res
         }
 
         /// Executes a headless offscreen `MTLRenderPassDescriptor` into an
@@ -1848,8 +1917,13 @@ mod imp {
     impl Drop for MetalContext {
         fn drop(&mut self) {
             let _ = self.flush();
-            // Release Metal objects BEFORE `self.libs` (Arc<MetalLibs>) drops,
-            // guaranteeing `dlclose` never runs before `release`.
+            // Release all pooled buffers and Metal objects BEFORE `self.libs`
+            // (`Arc<MetalLibs>`) drops, guaranteeing `dlclose` never runs before `release`.
+            let mut pool = self.buffer_pool.borrow_mut();
+            for entry in pool.ready.drain(..).chain(pool.pending_free.drain(..)) {
+                unsafe { self.libs.release(entry.buffer) };
+            }
+            drop(pool);
             unsafe {
                 self.libs.release(self.command_queue);
                 self.command_queue = ptr::null_mut();
@@ -1916,6 +1990,10 @@ mod imp {
         }
 
         pub fn reset_stats(&mut self) {}
+
+        pub fn pooled_buffer_count(&self) -> usize {
+            0
+        }
 
         pub fn alloc_buffer(&self, _size: usize) -> Result<MetalBuffer, String> {
             Err("Metal is only available on macOS".to_string())
