@@ -1920,7 +1920,10 @@ mod imp {
             // Release all pooled buffers and Metal objects BEFORE `self.libs`
             // (`Arc<MetalLibs>`) drops, guaranteeing `dlclose` never runs before `release`.
             let mut pool = self.buffer_pool.borrow_mut();
-            for entry in pool.ready.drain(..).chain(pool.pending_free.drain(..)) {
+            for entry in pool.ready.drain(..) {
+                unsafe { self.libs.release(entry.buffer) };
+            }
+            for entry in pool.pending_free.drain(..) {
                 unsafe { self.libs.release(entry.buffer) };
             }
             drop(pool);
