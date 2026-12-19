@@ -371,6 +371,7 @@ impl<'a> Lowering<'a> {
             Code::Stmts(_) => None,
         };
         let temp_depth = out.temp_drops.len();
+        let gpu_scope_depth = out.gpu_handle_scopes.len();
         out.returns.push(Returns {
             gives: gives.clone(),
             limits: limits.clone(),
@@ -381,6 +382,7 @@ impl<'a> Lowering<'a> {
                 Code::Stmts(_) => None,
             },
             temp_depth,
+            gpu_scope_depth,
         });
         let result = match code {
             Code::Stmts(body) => self.block(out, body, env),
@@ -391,6 +393,7 @@ impl<'a> Lowering<'a> {
                     body: true,
                     direct_each: None,
                     temp_depth,
+                    gpu_scope_depth,
                 });
                 self.block(out, &l.body, env);
                 out.loops.pop();
@@ -674,6 +677,7 @@ impl<'a> Lowering<'a> {
                         body: false,
                         direct_each: Some(idx),
                         temp_depth: out.direct_each[idx].temp_depth,
+                        gpu_scope_depth: out.direct_each[idx].gpu_scope_depth,
                     });
                     self.block(out, &each.body, &each_env);
                     out.loops.pop();

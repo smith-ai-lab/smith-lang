@@ -36,7 +36,9 @@ impl<'a> Lowering<'a> {
         expr: &'a Expr,
     ) -> (Ty, Vec<form::Value>) {
         let from_depth = out.loops.last().expect("checked").temp_depth;
+        let from_gpu_depth = out.loops.last().expect("checked").gpu_scope_depth;
         self.drop_active_temps(out, from_depth);
+        self.free_active_gpu_handles(out, from_gpu_depth);
         self.drop_at(out, Site::Leave(addr(expr)));
         if let Some(idx) = out.loops.last().expect("checked").direct_each {
             let limits = out.direct_each[idx].limits.clone();
@@ -237,8 +239,14 @@ impl<'a> Lowering<'a> {
             body: false,
             direct_each: None,
             temp_depth: out.temp_drops.len(),
+            gpu_scope_depth: out.gpu_handle_scopes.len(),
         };
         let names = out.names().len();
+        let saved_fused_scalars = if keep.is_some() && !out.fused_producers.is_empty() {
+            Some(out.fused_scalars.clone())
+        } else {
+            None
+        };
         if let Some((name, t, _, to)) = &range {
             // A number below the end is on this round, and the rest leave.
             let signed = t.signed();
@@ -266,7 +274,12 @@ impl<'a> Lowering<'a> {
             out.current = inside;
             match keep {
                 // Each index of a `for` is below its size.
-                Some((.., indices)) => self.define_indices(out, indices, (params[0], *t)),
+                Some((.., indices)) => {
+                    self.define_indices(out, indices, (params[0], *t));
+                    if saved_fused_scalars.is_some() {
+                        self.eval_fused_producers_at_indices(out, &l.body, indices);
+                    }
+                }
                 None => {
                     if *name != "_" {
                         out.define(name, Ty::Int(*t), params[..counter_len].to_vec());
@@ -276,6 +289,9 @@ impl<'a> Lowering<'a> {
         }
         out.loops.push(round);
         let gives = self.block(out, &l.body, env);
+        if let Some(prev) = saved_fused_scalars {
+            out.fused_scalars = prev;
+        }
         if let Some((home, element, _)) = keep {
             self.keep_round(out, l, (home, element), params[0], gives, env);
         }
@@ -355,6 +371,7 @@ impl<'a> Lowering<'a> {
             body: false,
             direct_each: None,
             temp_depth: out.temp_drops.len(),
+            gpu_scope_depth: out.gpu_handle_scopes.len(),
         };
         let names = out.names().len();
         let i = params[0];
@@ -491,6 +508,7 @@ impl<'a> Lowering<'a> {
                 return_target,
                 in_body: false,
                 temp_depth: out.temp_drops.len(),
+                gpu_scope_depth: out.gpu_handle_scopes.len(),
             });
         }
         out.frames.push(vec![walked, body]);
@@ -575,8 +593,10 @@ impl<'a> Lowering<'a> {
                 };
                 let limits = out.returns.last().expect("checked").limits.clone();
                 let from_depth = out.returns.last().map(|r| r.temp_depth).unwrap_or(0);
+                let from_gpu_depth = out.returns.last().map(|r| r.gpu_scope_depth).unwrap_or(0);
                 out.current = yes;
                 self.drop_active_temps(out, from_depth);
+                self.free_active_gpu_handles(out, from_gpu_depth);
                 let (args, names) = match out.returns.last().and_then(|r| r.kept) {
                     Some(outer_kept) => {
                         let ran = self.truth(out, true);
