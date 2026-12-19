@@ -2763,6 +2763,7 @@ impl<'a> Lowering<'a> {
         } else {
             None
         };
+        let mut local_mut_names: HashSet<&'a str> = HashSet::new();
         let mut result = Vec::new();
         for (stmt_idx, stmt) in stmts.iter().enumerate() {
             if !self.typed.proved_tests.is_empty()
@@ -2793,8 +2794,11 @@ impl<'a> Lowering<'a> {
                     // elementwise consumer `for` later in this block, defer its
                     // evaluation and inline it directly into the consumer kernel.
                     let rest = &stmts[stmt_idx + 1..];
+                    let key = super::ownership::discard_slot(name, *pos, *var);
+                    let existing = out.find(&key);
                     if track_gpu_scope
                         && !*var
+                        && existing.is_none()
                         && self.resident_for_addr.is_none()
                         && let Some(prod) = self.can_fuse_gpu_producer(out, name, value, rest, env)
                     {
@@ -2812,7 +2816,6 @@ impl<'a> Lowering<'a> {
                     // its statements once each, in order, so an assignment
                     // makes the name stand for the new values from then
                     // on, and a name bound to the old ones keeps them.
-                    let key = super::ownership::discard_slot(name, *pos, *var);
                     self.defining_frame =
                         matches!(value, Expr::Call(c) if crate::check::frames::is_frame_call(c));
                     let written = value;
@@ -2822,8 +2825,13 @@ impl<'a> Lowering<'a> {
                     self.last_gpu_handle_borrowed = false;
                     let set_block_resident = track_gpu_scope
                         && self.resident_for_addr.is_none()
+                        && !self.typed.widened.contains_key(&addr(value))
+                        && !self.typed.wrapped.contains_key(&addr(value))
                         && self.expr_supports_gpu_resident(value, env)
-                        && if *var {
+                        && if existing.is_some() {
+                            local_mut_names.contains(name.as_str())
+                                && self.should_keep_mut_gpu_resident(name, rest, env)
+                        } else if *var {
                             self.should_keep_mut_gpu_resident(name, rest, env)
                         } else {
                             self.should_keep_gpu_resident(name, rest, env)
@@ -2833,7 +2841,7 @@ impl<'a> Lowering<'a> {
                         self.resident_for_addr = Some(addr(value));
                     }
                     let prev_gpu_read_bind = self.gpu_read_bind_addr;
-                    self.gpu_read_bind_addr = if self.in_device > 0 && !*var {
+                    self.gpu_read_bind_addr = if self.in_device > 0 && !*var && existing.is_none() {
                         Some(addr(value))
                     } else {
                         None
@@ -2869,7 +2877,12 @@ impl<'a> Lowering<'a> {
                     };
                     match out.find(&key) {
                         Some(at) => out.assign(at, value),
-                        None => out.define(&key, ty, value),
+                        None => {
+                            if *var {
+                                local_mut_names.insert(name.as_str());
+                            }
+                            out.define(&key, ty, value);
+                        }
                     }
                     out.fused_producers.remove(key.as_ref());
                     out.fused_scalars.remove(key.as_ref());
@@ -2932,7 +2945,10 @@ impl<'a> Lowering<'a> {
                     let whole_var = fields.is_empty() && element.is_none();
                     let assign_resident = track_gpu_scope
                         && whole_var
+                        && local_mut_names.contains(name.as_str())
                         && self.resident_for_addr.is_none()
+                        && !self.typed.widened.contains_key(&addr(value))
+                        && !self.typed.wrapped.contains_key(&addr(value))
                         && out
                             .find(name)
                             .is_some_and(|idx| out.names()[idx].home.is_none())
