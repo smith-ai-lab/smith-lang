@@ -33,6 +33,14 @@ pub const ONCE: &[Test] = &[
         "the_fast_trig_of_an_f64_is_the_exact_one_wherever_it_is_sure_on_the_evaluator",
         || the_fast_trig_on_evaluator(true),
     ),
+    (
+        "the_fast_trig_of_an_f32_matches_exact_near_pi_over_4_on_the_evaluator",
+        || the_fast_trig_boundaries_on_evaluator(false),
+    ),
+    (
+        "the_fast_trig_of_an_f64_matches_exact_near_pi_over_4_on_the_evaluator",
+        || the_fast_trig_boundaries_on_evaluator(true),
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -51,6 +59,14 @@ pub const MACHINE: &[Test] = &[
     (
         "the_fast_trig_of_an_f64_is_the_exact_one_wherever_it_is_sure_in_every_executable",
         || the_fast_trig_in_every_executable(true),
+    ),
+    (
+        "the_fast_trig_of_an_f32_matches_exact_near_pi_over_4_in_every_executable",
+        || the_fast_trig_boundaries_in_every_executable(false),
+    ),
+    (
+        "the_fast_trig_of_an_f64_matches_exact_near_pi_over_4_in_every_executable",
+        || the_fast_trig_boundaries_in_every_executable(true),
     ),
 ];
 
@@ -431,6 +447,181 @@ fn the_fast_trig_in_every_executable(is_double: bool) {
         assert!(
             sure * 1000 >= total * 999,
             "trig_fast(cos={cosine}) was sure of {sure} of {total}"
+        );
+    }
+}
+
+fn trig_boundary_anchors(is_double: bool) -> Vec<u64> {
+    if is_double {
+        vec![
+            0x3fe9_1eb8_51eb_bfbb, // 0.7850000000016658, regression witness near pi/4
+            std::f64::consts::FRAC_PI_4.to_bits(),
+            (-std::f64::consts::FRAC_PI_4).to_bits(),
+            (3.0 * std::f64::consts::FRAC_PI_4).to_bits(),
+            std::f64::consts::FRAC_PI_2.to_bits(),
+            std::f64::consts::PI.to_bits(),
+            (3.0 * std::f64::consts::FRAC_PI_2).to_bits(),
+            (100.0 * std::f64::consts::FRAC_PI_2 + std::f64::consts::FRAC_PI_4).to_bits(),
+            (10000.0 * std::f64::consts::FRAC_PI_2 + std::f64::consts::FRAC_PI_4).to_bits(),
+            (10000.0 * std::f64::consts::FRAC_PI_2).to_bits(),
+        ]
+    } else {
+        vec![
+            u64::from((0.785_000_000_001_665_8_f64 as f32).to_bits()),
+            u64::from(std::f32::consts::FRAC_PI_4.to_bits()),
+            u64::from((-std::f32::consts::FRAC_PI_4).to_bits()),
+            u64::from((3.0_f32 * std::f32::consts::FRAC_PI_4).to_bits()),
+            u64::from(std::f32::consts::FRAC_PI_2.to_bits()),
+            u64::from(std::f32::consts::PI.to_bits()),
+            u64::from((3.0_f32 * std::f32::consts::FRAC_PI_2).to_bits()),
+            u64::from((100.0_f32 * std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_4).to_bits()),
+            u64::from(
+                (10000.0_f32 * std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_4).to_bits(),
+            ),
+            u64::from((10000.0_f32 * std::f32::consts::FRAC_PI_2).to_bits()),
+        ]
+    }
+}
+
+fn trig_boundary_program(is_double: bool, cosine: bool, steps: u64) -> Program {
+    let anchors = trig_boundary_anchors(is_double);
+    let mut table = Vec::with_capacity(anchors.len() * 8);
+    for bits in &anchors {
+        table.extend_from_slice(&bits.to_le_bytes());
+    }
+    let count = (anchors.len() as u64) * steps;
+
+    let held: RefCell<Vec<(Runtime, Option<Function>)>> = RefCell::new(Vec::new());
+    let fast = place(
+        Runtime::TrigFast {
+            double: is_double,
+            cosine,
+        },
+        &held,
+    );
+    let exact = place(
+        Runtime::TrigExact {
+            double: is_double,
+            cosine,
+        },
+        &held,
+    );
+    let size = if is_double {
+        FloatBits::F64
+    } else {
+        FloatBits::F32
+    };
+    let float = Type::Float(size);
+
+    let mut b = Builder::new();
+    let (head, p) = b.block(&[LONG, LONG, LONG]);
+    let (body, _) = b.block(&[]);
+    let (finish, fin) = b.block(&[LONG, LONG]);
+    let zero = long(&mut b, 0);
+    b.jump(head, vec![zero, zero, zero]);
+    b.at(head);
+    let (i, sure, wrong) = (p[0], p[1], p[2]);
+    let total = long(&mut b, count);
+    let more = b.compare(Compare::LessU, i, total);
+    b.switch(more, vec![(finish, vec![sure, wrong]), (body, vec![])]);
+    b.at(body);
+
+    let steps_val = long(&mut b, steps);
+    let anchor_idx = b.binary(Binary::DivU, i, steps_val);
+    let step = b.binary(Binary::RemU, i, steps_val);
+    let eight = long(&mut b, 8);
+    let offset = b.binary(Binary::Mul, anchor_idx, eight);
+    let base_ptr = b.emit(Op::Constant(Constant::Data(0)), &[Type::Address])[0];
+    let addr = b.binary(Binary::Add, base_ptr, offset);
+    let base_bits = b.load(LONG, addr);
+    let half_steps = long(&mut b, steps / 2);
+    let start_bits = b.binary(Binary::Sub, base_bits, half_steps);
+    let bits = b.binary(Binary::Add, start_bits, step);
+    let x = if is_double {
+        b.float_from_bits(bits)
+    } else {
+        let bits32 = b.narrow(bits, Bits::B32);
+        b.float_from_bits(bits32)
+    };
+
+    let result = b.call(fast, vec![x], &[float, BYTE]);
+    let (value, certain) = (result[0], result[1]);
+    let one_long = long(&mut b, 1);
+    let next = b.binary(Binary::Add, i, one_long);
+    let (check, _) = b.block(&[]);
+    let (join, q) = b.block(&[LONG, LONG]);
+    b.switch(certain, vec![(join, vec![sure, wrong]), (check, vec![])]);
+    b.at(check);
+    let right = b.call(exact, vec![x], &[float]);
+    let ours = b.float_bits(value);
+    let theirs = b.float_bits(right[0]);
+    let same = b.compare(Compare::Equal, ours, theirs);
+    let sure_one = b.binary(Binary::Add, sure, one_long);
+    let wrong_one = b.binary(Binary::Add, wrong, one_long);
+    let wrong_next = b.choose(same, wrong, wrong_one);
+    b.jump(join, vec![sure_one, wrong_next]);
+    b.at(join);
+    b.jump(head, vec![next, q[0], q[1]]);
+    b.at(finish);
+    emit_counts(&mut b, total, fin[0], fin[1]);
+    let main = b.finish(&[]);
+    let mut functions: Vec<Function> = held
+        .into_inner()
+        .into_iter()
+        .map(|(_, f)| f.expect("built"))
+        .collect();
+    functions.push(main);
+    let main = functions.len() - 1;
+    Program {
+        data: vec![table.into()],
+        functions,
+        main,
+    }
+}
+
+fn the_fast_trig_boundaries_on_evaluator(is_double: bool) {
+    for cosine in [false, true] {
+        let program = trig_boundary_program(is_double, cosine, 1);
+        assert_eq!(scalar::check(&program), Ok(()));
+        let said = scalar::run(&program);
+        assert_eq!(said.status, 0);
+        let (total, sure, wrong) = counts(&said.stdout);
+        assert_eq!(total, trig_boundary_anchors(is_double).len() as u64);
+        assert_eq!(
+            wrong, 0,
+            "trig_fast(cos={cosine}) disagreed with trig_exact on {wrong} of {sure} boundary inputs"
+        );
+    }
+}
+
+fn the_fast_trig_boundaries_in_every_executable(is_double: bool) {
+    for cosine in [false, true] {
+        let small = trig_boundary_program(is_double, cosine, 1);
+        let said = scalar::run(&small);
+        for target in runnable() {
+            scalar_runs_as(&small, target, &said);
+        }
+        let steps = 4096u64;
+        let program = trig_boundary_program(is_double, cosine, steps);
+        let Some(target) = Target::host().filter(|t| t.builds_floats()) else {
+            return;
+        };
+        let bytes = target.emit(&program);
+        record(target, &[&bytes]);
+        if fingerprinting() {
+            return;
+        }
+        let ran = run(&bytes);
+        assert_eq!(ran.status, 0);
+        let (total, sure, wrong) = counts(&ran.stdout);
+        assert_eq!(total, (trig_boundary_anchors(is_double).len() as u64) * steps);
+        assert_eq!(
+            wrong, 0,
+            "of {total} boundary floats, {wrong} were wrong in the {sure} trig_fast(cos={cosine}) was sure of"
+        );
+        assert!(
+            sure * 10 >= total * 7,
+            "trig_fast(cos={cosine}) was sure of {sure} of {total} boundary floats"
         );
     }
 }

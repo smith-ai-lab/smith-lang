@@ -98,13 +98,18 @@ fn sin_poly(f: &mut Builder, rhh: Value, rll: Value, r2: Value, r2e: Value) -> (
     let t5_e2 = f.float_fused(Fused::MulAdd, r5, s5_lo, t5_e1);
     let t5_lo = f.float_fused(Fused::MulAdd, r5e, s5_hi, t5_e2);
 
-    // `r^7 * S7`
+    // `r^7 = r7 + r7e`
     let r7 = mul(f, r5, r2);
+    let r7_e1 = f.float_fused(Fused::MulSub, r5, r2, r7);
+    let r7_e2 = f.float_fused(Fused::MulAdd, r5e, r2, r7_e1);
+    let r7e = f.float_fused(Fused::MulAdd, r5, r2e, r7_e2);
+
     let s7_hi = lit(f, S7_HI);
     let s7_lo = lit(f, S7_LO);
     let t7_hi = mul(f, r7, s7_hi);
     let t7_e1 = f.float_fused(Fused::MulSub, r7, s7_hi, t7_hi);
-    let t7_lo = f.float_fused(Fused::MulAdd, r7, s7_lo, t7_e1);
+    let t7_e2 = f.float_fused(Fused::MulAdd, r7, s7_lo, t7_e1);
+    let t7_lo = f.float_fused(Fused::MulAdd, r7e, s7_hi, t7_e2);
 
     // Tail `r^9 * (S9 + r^2 * (...))`
     let mut poly = lit(f, S21);
@@ -160,13 +165,18 @@ fn cos_poly(f: &mut Builder, r2: Value, r2e: Value) -> (Value, Value) {
     let t6_e2 = f.float_fused(Fused::MulAdd, r6, c6_lo, t6_e1);
     let t6_lo = f.float_fused(Fused::MulAdd, r6e, c6_hi, t6_e2);
 
-    // `r^8 * C8`
+    // `r^8 = r8 + r8e`
     let r8 = mul(f, r4, r4);
+    let r8_e1 = f.float_fused(Fused::MulSub, r4, r4, r8);
+    let two_r4 = mul(f, two, r4);
+    let r8e = f.float_fused(Fused::MulAdd, two_r4, r4e, r8_e1);
+
     let c8_hi = lit(f, C8_HI);
     let c8_lo = lit(f, C8_LO);
     let t8_hi = mul(f, r8, c8_hi);
     let t8_e1 = f.float_fused(Fused::MulSub, r8, c8_hi, t8_hi);
-    let t8_lo = f.float_fused(Fused::MulAdd, r8, c8_lo, t8_e1);
+    let t8_e2 = f.float_fused(Fused::MulAdd, r8, c8_lo, t8_e1);
+    let t8_lo = f.float_fused(Fused::MulAdd, r8e, c8_hi, t8_e2);
 
     // Tail `r^10 * (C10 + r^2 * (...))`
     let mut poly = lit(f, C22);
@@ -321,9 +331,9 @@ pub(super) fn fast(double: bool, cosine: bool) -> Function {
     let rel_scale = number(
         &mut f,
         if double {
-            2f64.powi(-70)
+            2f64.powi(-67)
         } else {
-            2f64.powi(-69)
+            2f64.powi(-66)
         },
     );
     let rel_err = mul(&mut f, abs_rhi, rel_scale);
