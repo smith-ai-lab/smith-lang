@@ -30,6 +30,10 @@ pub const ONCE: &[Test] = &[
         "std_gpu_f16_conversion_and_half_buffer_roundtrip",
         std_gpu_f16_conversion_and_half_buffer_roundtrip,
     ),
+    (
+        "gemm_f16_run_f16_keeps_half_buffer_resident_without_mid_loop_download",
+        gemm_f16_run_f16_keeps_half_buffer_resident_without_mid_loop_download,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -329,14 +333,53 @@ fn msl_tiled_gemm_simdgroup_matrix_and_f16_validate() {
     assert!(big_msl.source().contains("float s_acc[32];"));
     assert!(big_msl.source().contains("if (full_tile) {"));
 
-    // Half-precision (`half`) storage with `simdgroup_float8x8` `f32` accumulation.
-    let f16_spec = make_f16_gemm_spec(13, 17, 29, true);
-    let f16_msl = msl::emit_kernel(&f16_spec).expect("emit f16 tiled GEMM MSL");
-    let f16_summary = msl::validate_msl(f16_msl.source()).expect("validate f16 tiled GEMM MSL");
-    assert!(f16_summary.is_tiled_gemm);
-    assert!(f16_msl.source().contains("device const half* in_buf_0"));
-    assert!(f16_msl.source().contains("device half* out_buf"));
-    assert!(f16_msl.source().contains("half(val)"));
+    // Native half-precision (`threadgroup half` + `simdgroup_half8x8` loads with
+    // `simdgroup_float8x8` `f32` accumulation) across all 3 tile tiers (16x16,
+    // 32x32, 64x64) and Intel `#else` scalar fallback.
+    for (m, n, k, tile_a_elems, tile_b_elems, acc_name) in [
+        (13u32, 17u32, 29u32, 256u32, 256u32, "acc_0_0"),
+        (65, 65, 65, 768, 640, "acc_1_1"),
+        (128, 128, 128, 1536, 1152, "acc_3_3"),
+    ] {
+        let f16_spec = make_f16_gemm_spec(m, n, k, m == 13);
+        let f16_msl = msl::emit_kernel(&f16_spec).expect("emit f16 tiled GEMM MSL");
+        let f16_summary =
+            msl::validate_msl(f16_msl.source()).expect("validate f16 tiled GEMM MSL");
+        assert!(f16_summary.is_tiled_gemm);
+        let src = f16_msl.source();
+        assert!(src.contains("device const half* in_buf_0"));
+        assert!(src.contains("device const half* in_buf_1"));
+        assert!(src.contains("device half* out_buf"));
+        assert!(
+            src.contains(&format!("threadgroup half tile_a[{tile_a_elems}];")),
+            "expected threadgroup half tile_a[{tile_a_elems}] for {m}x{n}x{k}:\n{src}"
+        );
+        assert!(
+            src.contains(&format!("threadgroup half tile_b[{tile_b_elems}];")),
+            "expected threadgroup half tile_b[{tile_b_elems}] for {m}x{n}x{k}:\n{src}"
+        );
+        assert!(src.contains("threadgroup float sg_stage[256];"));
+        assert!(src.contains("simdgroup_half8x8 a_0;"));
+        assert!(src.contains("simdgroup_half8x8 b_0;"));
+        assert!(src.contains(&format!("simdgroup_float8x8 {acc_name}")));
+        assert!(src.contains("half(0.0f)"));
+        assert!(src.contains("half(val)"));
+        assert!(
+            src.contains("acc_p += float(tile_a["),
+            "expected Intel #else scalar f32-widened fallback for {m}x{n}x{k}"
+        );
+    }
+
+    // Mixed F16 x F32 inputs fall back cleanly to `threadgroup float` + `simdgroup_float8x8`.
+    let mut mixed_spec = make_f16_gemm_spec(64, 64, 64, false);
+    mixed_spec.inputs[1].element = ElementType::F32;
+    let mixed_msl = msl::emit_kernel(&mixed_spec).expect("emit mixed f16/f32 GEMM MSL");
+    let mixed_summary =
+        msl::validate_msl(mixed_msl.source()).expect("validate mixed f16/f32 GEMM MSL");
+    assert!(mixed_summary.is_tiled_gemm);
+    assert!(mixed_msl.source().contains("threadgroup float tile_a[640];"));
+    assert!(mixed_msl.source().contains("simdgroup_float8x8 a_0;"));
+    assert!(!mixed_msl.source().contains("simdgroup_half8x8"));
 }
 
 fn spirv_tiled_gemm_workgroup_barrier_and_f16_validate() {
@@ -533,6 +576,78 @@ fn dup(xs: [4]f32) -> (gpu.HalfBuffer[[4]u16], gpu.HalfBuffer[[4]u16]) <Gpu> {
     assert!(
         check(bad_copy.as_bytes()).is_err(),
         "duplicating gpu.HalfBuffer must be refused (without Copy)"
+    );
+}
+
+fn gemm_f16_run_f16_keeps_half_buffer_resident_without_mid_loop_download() {
+    let bench_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../measure/ml/smith/gemm_f16_gpu.smith");
+    let source = std::fs::read(&bench_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", bench_path.display()));
+
+    // 1. MSL kernels extracted from gemm_f16_gpu.smith must be native f16 tiled GEMM
+    //    using `threadgroup half` and `simdgroup_half8x8` with `simdgroup_float8x8` acc.
+    let msl_kernels = emit_gpu_msl_kernels(&source).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        msl_kernels.len() >= 3,
+        "expected >= 3 tiled f16 GEMM kernels in gemm_f16_gpu.smith, got {}",
+        msl_kernels.len()
+    );
+    for k in &msl_kernels {
+        let g = k
+            .spec
+            .gemm
+            .as_ref()
+            .unwrap_or_else(|| panic!("expected tiled GemmSpec for {}", k.spec.name));
+        assert_eq!(k.spec.inputs[g.a_input].element, ElementType::F16);
+        assert_eq!(k.spec.inputs[g.b_input].element, ElementType::F16);
+        assert_eq!(k.spec.output.element, ElementType::F16);
+        let summary = msl::validate_msl(k.source()).expect("validate gemm_f16 MSL");
+        assert!(summary.is_tiled_gemm);
+        assert!(k.source().contains("threadgroup half tile_a[1536];"));
+        assert!(k.source().contains("simdgroup_half8x8 a_0;"));
+        assert!(k.source().contains("simdgroup_float8x8 acc_3_3"));
+    }
+
+    // 2. Lowered scalar IR for `run_bench` must not emit `GpuUpload` or `GpuDownload`
+    //    inside the pipelined `run_f16` loop (only 2 initial `upload_f16`, 2 `download_f16`,
+    //    and 2 `c[0, 0]` readbacks for warmup + final step).
+    let program = lower(&source).unwrap_or_else(|e| panic!("{e:?}"));
+    let run_bench = program
+        .functions
+        .iter()
+        .find(|f| f.name.contains("run_bench"))
+        .expect("run_bench function in scalar IR");
+    let mut uploads = 0usize;
+    let mut downloads = 0usize;
+    let mut dispatches = 0usize;
+    for blk in &run_bench.blocks {
+        for inst in &blk.instructions {
+            if let scalar::Op::Call { function, .. } = &inst.op {
+                let callee = &program.functions[*function].name;
+                if callee == "<gpu_upload>" {
+                    uploads += 1;
+                } else if callee == "<gpu_download>" {
+                    downloads += 1;
+                } else if callee == "<gpu_dispatch>" {
+                    dispatches += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        uploads, 2,
+        "expected only 2 GpuUpload calls (b_buf + a_buf, zero inside run_f16), got {uploads}"
+    );
+    // 4 host readbacks (b_buf, warm c[0,0], last c[0,0], final a_buf) + 3 cold `cpu_blk`
+    // fallbacks (one per GpuDispatch, never taken when GpuDispatch succeeds on GPU).
+    assert_eq!(
+        downloads, 7,
+        "expected 7 GpuDownload calls (4 host readbacks + 3 cold cpu_blk fallbacks, zero on pipelined GPU hot path), got {downloads}"
+    );
+    assert!(
+        dispatches >= 3,
+        "expected >= 3 GpuDispatch calls (warmup + loop + final), got {dispatches}"
     );
 }
 

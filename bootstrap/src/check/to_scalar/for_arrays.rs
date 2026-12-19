@@ -264,21 +264,32 @@ impl<'a> Lowering<'a> {
                 let saved_in_device = self.in_device;
                 let saved_in_f16 = self.in_f16_device;
                 let saved_kernels = self.gpu_kernels.take();
-                let saved_gpu_handles = if self.in_gpu_run == 0 {
-                    Some((
-                        std::mem::take(&mut out.gpu_handles),
-                        std::mem::take(&mut out.gpu_f16_handles),
-                    ))
-                } else {
-                    None
-                };
+                let saved_gpu_handles = std::mem::take(&mut out.gpu_handles);
+                let saved_gpu_f16 = std::mem::take(&mut out.gpu_f16_handles);
+                let mut restored_bindings: Vec<(usize, Vec<form::Value>)> = Vec::new();
+                if self.in_gpu_run > 0 {
+                    for inp in &spec.inputs {
+                        if let Some(&handle) = saved_gpu_handles.get(&inp.name)
+                            && let Some(at) = out.find(&inp.name)
+                        {
+                            let b_ty = out.names()[at].ty.clone();
+                            let old_vals = out.read(at);
+                            let is_f16 = saved_gpu_f16.contains(&inp.name);
+                            let mat = self
+                                .download_gpu_values(out, handle, &b_ty, &old_vals, false, is_f16);
+                            restored_bindings.push((at, old_vals));
+                            out.assign(at, mat);
+                        }
+                    }
+                }
                 self.in_device = 0;
                 self.in_f16_device = 0;
                 self.lower_for_cpu(out, f, &home, element, &indices, boxed, env);
-                if let Some((h, f16)) = saved_gpu_handles {
-                    out.gpu_handles = h;
-                    out.gpu_f16_handles = f16;
+                for (at, old_vals) in restored_bindings {
+                    out.assign(at, old_vals);
                 }
+                out.gpu_handles = saved_gpu_handles;
+                out.gpu_f16_handles = saved_gpu_f16;
                 self.in_device = saved_in_device;
                 self.in_f16_device = saved_in_f16;
                 self.gpu_kernels = saved_kernels;
@@ -294,6 +305,7 @@ impl<'a> Lowering<'a> {
 
                 out.current = done_blk;
                 self.last_gpu_handle = Some(out_handle);
+                self.last_gpu_handle_is_f16 = spec.output.element == ElementType::F16;
                 if self.in_gpu_run > 0 {
                     self.gpu_run_temp_handles.push(out_handle);
                 }
@@ -367,21 +379,32 @@ impl<'a> Lowering<'a> {
             let saved_in_device = self.in_device;
             let saved_in_f16 = self.in_f16_device;
             let saved_kernels = self.gpu_kernels.take();
-            let saved_gpu_handles = if self.in_gpu_run == 0 {
-                Some((
-                    std::mem::take(&mut out.gpu_handles),
-                    std::mem::take(&mut out.gpu_f16_handles),
-                ))
-            } else {
-                None
-            };
+            let saved_gpu_handles = std::mem::take(&mut out.gpu_handles);
+            let saved_gpu_f16 = std::mem::take(&mut out.gpu_f16_handles);
+            let mut restored_bindings: Vec<(usize, Vec<form::Value>)> = Vec::new();
+            if self.in_gpu_run > 0 {
+                for inp in &spec.inputs {
+                    if let Some(&handle) = saved_gpu_handles.get(&inp.name)
+                        && let Some(at) = out.find(&inp.name)
+                    {
+                        let b_ty = out.names()[at].ty.clone();
+                        let old_vals = out.read(at);
+                        let is_f16 = saved_gpu_f16.contains(&inp.name);
+                        let mat =
+                            self.download_gpu_values(out, handle, &b_ty, &old_vals, false, is_f16);
+                        restored_bindings.push((at, old_vals));
+                        out.assign(at, mat);
+                    }
+                }
+            }
             self.in_device = 0;
             self.in_f16_device = 0;
             self.lower_for_cpu(out, f, &home, element, &indices, boxed, env);
-            if let Some((h, f16)) = saved_gpu_handles {
-                out.gpu_handles = h;
-                out.gpu_f16_handles = f16;
+            for (at, old_vals) in restored_bindings {
+                out.assign(at, old_vals);
             }
+            out.gpu_handles = saved_gpu_handles;
+            out.gpu_f16_handles = saved_gpu_f16;
             self.in_device = saved_in_device;
             self.in_f16_device = saved_in_f16;
             self.gpu_kernels = saved_kernels;
@@ -1893,8 +1916,11 @@ impl<'a> Lowering<'a> {
         for b in captured {
             if let Some((in_elem, in_size)) = b.ty.elements()
                 && in_size > 0
-                && let Some(in_et) = self.gpu_element_type(in_elem)
+                && let Some(mut in_et) = self.gpu_element_type(in_elem)
             {
+                if in_et == ElementType::F32 && out.gpu_f16_handles.contains(&b.name) {
+                    in_et = ElementType::F16;
+                }
                 let in_shape = match &b.ty {
                     Ty::Matrix(_, s) => s.iter().map(|&n| n as u32).collect(),
                     _ => vec![in_size as u32],
@@ -2059,13 +2085,21 @@ impl<'a> Lowering<'a> {
         } else {
             None
         };
-        // Inside `std.gpu.run_f16`, upgrade tiled f32 GEMM contractions to half-precision
-        // (`f16`) storage buffers with `f32` accumulation.
+        // Inside `std.gpu.run_f16`, upgrade tiled f32 GEMM contractions (and
+        // non-reduction f32 array kernels) to half-precision (`f16`) storage
+        // buffers with `f32` accumulation so intermediates and updated
+        // `HalfBuffer` values stay GPU-resident as `half*`.
         if self.in_f16_device > 0
             && let Some(ref g) = gemm
             && output.element == ElementType::F32
-            && inputs[g.a_input].element == ElementType::F32
-            && inputs[g.b_input].element == ElementType::F32
+            && matches!(
+                inputs[g.a_input].element,
+                ElementType::F32 | ElementType::F16
+            )
+            && matches!(
+                inputs[g.b_input].element,
+                ElementType::F32 | ElementType::F16
+            )
         {
             inputs[g.a_input].element = ElementType::F16;
             inputs[g.b_input].element = ElementType::F16;
@@ -2074,6 +2108,11 @@ impl<'a> Lowering<'a> {
             {
                 inputs[bi].element = ElementType::F16;
             }
+            output.element = ElementType::F16;
+        } else if self.in_f16_device > 0
+            && reduction == ReductionKind::None
+            && output.element == ElementType::F32
+        {
             output.element = ElementType::F16;
         }
         let local_size = if gemm.is_some() {
@@ -2358,63 +2397,97 @@ impl<'a> Lowering<'a> {
         };
 
         let match_operand_a = |expr: &Expr| -> Option<(usize, bool, u32)> {
-            let (buf_name, idx_names) = Self::extract_indexed_names(expr)?;
-            let buf_idx = inputs.iter().position(|b| b.name == buf_name)?;
-            let buf = &inputs[buf_idx];
-            if !buf.element.is_float() {
-                return None;
-            }
-            match (batch_idx_name, idx_names.as_slice()) {
-                (Some(bn), [x0, x1, x2]) if *x0 == bn => {
-                    if *x1 == i_name && *x2 == k_name && buf.shape == [batch, m, k] {
-                        Some((buf_idx, false, m * k))
-                    } else if *x1 == k_name && *x2 == i_name && buf.shape == [batch, k, m] {
-                        Some((buf_idx, true, k * m))
-                    } else {
-                        None
-                    }
+            if let Some((buf_name, idx_names)) = Self::extract_indexed_names(expr) {
+                let buf_idx = inputs.iter().position(|b| b.name == buf_name)?;
+                let buf = &inputs[buf_idx];
+                if !buf.element.is_float() {
+                    return None;
                 }
-                (_, [x0, x1]) => {
-                    if *x0 == i_name && *x1 == k_name && buf.shape == [m, k] {
-                        Some((buf_idx, false, 0))
-                    } else if *x0 == k_name && *x1 == i_name && buf.shape == [k, m] {
-                        Some((buf_idx, true, 0))
-                    } else {
-                        None
+                return match (batch_idx_name, idx_names.as_slice()) {
+                    (Some(bn), [x0, x1, x2]) if *x0 == bn => {
+                        if *x1 == i_name && *x2 == k_name && buf.shape == [batch, m, k] {
+                            Some((buf_idx, false, m * k))
+                        } else if *x1 == k_name && *x2 == i_name && buf.shape == [batch, k, m] {
+                            Some((buf_idx, true, k * m))
+                        } else {
+                            None
+                        }
                     }
-                }
-                _ => None,
+                    (_, [x0, x1]) => {
+                        if *x0 == i_name && *x1 == k_name && buf.shape == [m, k] {
+                            Some((buf_idx, false, 0))
+                        } else if *x0 == k_name && *x1 == i_name && buf.shape == [k, m] {
+                            Some((buf_idx, true, 0))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
             }
+            if batch_idx_name.is_none()
+                && let Some((buf_name, row, stride, col)) = Self::extract_flat_2d_index(expr)
+            {
+                let buf_idx = inputs.iter().position(|b| b.name == buf_name)?;
+                let buf = &inputs[buf_idx];
+                if !buf.element.is_float() || buf.shape != [m * k] {
+                    return None;
+                }
+                if row == i_name && stride == k && col == k_name {
+                    return Some((buf_idx, false, 0));
+                }
+                if row == k_name && stride == m && col == i_name {
+                    return Some((buf_idx, true, 0));
+                }
+            }
+            None
         };
 
         let match_operand_b = |expr: &Expr| -> Option<(usize, bool, u32)> {
-            let (buf_name, idx_names) = Self::extract_indexed_names(expr)?;
-            let buf_idx = inputs.iter().position(|b| b.name == buf_name)?;
-            let buf = &inputs[buf_idx];
-            if !buf.element.is_float() {
-                return None;
-            }
-            match (batch_idx_name, idx_names.as_slice()) {
-                (Some(bn), [x0, x1, x2]) if *x0 == bn => {
-                    if *x1 == k_name && *x2 == j_name && buf.shape == [batch, k, n] {
-                        Some((buf_idx, false, k * n))
-                    } else if *x1 == j_name && *x2 == k_name && buf.shape == [batch, n, k] {
-                        Some((buf_idx, true, n * k))
-                    } else {
-                        None
-                    }
+            if let Some((buf_name, idx_names)) = Self::extract_indexed_names(expr) {
+                let buf_idx = inputs.iter().position(|b| b.name == buf_name)?;
+                let buf = &inputs[buf_idx];
+                if !buf.element.is_float() {
+                    return None;
                 }
-                (_, [x0, x1]) => {
-                    if *x0 == k_name && *x1 == j_name && buf.shape == [k, n] {
-                        Some((buf_idx, false, 0))
-                    } else if *x0 == j_name && *x1 == k_name && buf.shape == [n, k] {
-                        Some((buf_idx, true, 0))
-                    } else {
-                        None
+                return match (batch_idx_name, idx_names.as_slice()) {
+                    (Some(bn), [x0, x1, x2]) if *x0 == bn => {
+                        if *x1 == k_name && *x2 == j_name && buf.shape == [batch, k, n] {
+                            Some((buf_idx, false, k * n))
+                        } else if *x1 == j_name && *x2 == k_name && buf.shape == [batch, n, k] {
+                            Some((buf_idx, true, n * k))
+                        } else {
+                            None
+                        }
                     }
-                }
-                _ => None,
+                    (_, [x0, x1]) => {
+                        if *x0 == k_name && *x1 == j_name && buf.shape == [k, n] {
+                            Some((buf_idx, false, 0))
+                        } else if *x0 == j_name && *x1 == k_name && buf.shape == [n, k] {
+                            Some((buf_idx, true, 0))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
             }
+            if batch_idx_name.is_none()
+                && let Some((buf_name, row, stride, col)) = Self::extract_flat_2d_index(expr)
+            {
+                let buf_idx = inputs.iter().position(|b| b.name == buf_name)?;
+                let buf = &inputs[buf_idx];
+                if !buf.element.is_float() || buf.shape != [k * n] {
+                    return None;
+                }
+                if row == k_name && stride == n && col == j_name {
+                    return Some((buf_idx, false, 0));
+                }
+                if row == j_name && stride == k && col == k_name {
+                    return Some((buf_idx, true, 0));
+                }
+            }
+            None
         };
 
         let ((a_input, a_trans, a_batch_stride), (b_input, b_trans, b_batch_stride)) =
@@ -2439,6 +2512,69 @@ impl<'a> Lowering<'a> {
             b_batch_stride,
             bias_input,
         })
+    }
+
+    fn extract_flat_2d_index(expr: &Expr) -> Option<(String, &str, u32, &str)> {
+        let Expr::Index { of, index, .. } = expr else {
+            return None;
+        };
+        let buf_name = match of.as_ref() {
+            Expr::Name { name, .. } => name.clone(),
+            other => {
+                let (root, fields) = field_access_path(other)?;
+                format!("{root}.{}", fields.join("."))
+            }
+        };
+        let Expr::Arith {
+            op: ArithOp::Add,
+            left,
+            right,
+            ..
+        } = index.as_ref()
+        else {
+            return None;
+        };
+        fn match_mul(e: &Expr) -> Option<(&str, u32)> {
+            let Expr::Arith {
+                op: ArithOp::Mul,
+                left: ml,
+                right: mr,
+                ..
+            } = e
+            else {
+                return None;
+            };
+            match (ml.as_ref(), mr.as_ref()) {
+                (
+                    Expr::Name { name, .. },
+                    Expr::Number {
+                        negative: false,
+                        magnitude,
+                        ..
+                    },
+                )
+                | (
+                    Expr::Number {
+                        negative: false,
+                        magnitude,
+                        ..
+                    },
+                    Expr::Name { name, .. },
+                ) => u32::try_from(*magnitude).ok().map(|s| (name.as_str(), s)),
+                _ => None,
+            }
+        }
+        if let (Some((row, stride)), Expr::Name { name: col, .. }) =
+            (match_mul(left), right.as_ref())
+        {
+            return Some((buf_name, row, stride, col.as_str()));
+        }
+        if let (Expr::Name { name: col, .. }, Some((row, stride))) =
+            (left.as_ref(), match_mul(right))
+        {
+            return Some((buf_name, row, stride, col.as_str()));
+        }
+        None
     }
 
     fn extract_indexed_names(expr: &Expr) -> Option<(String, Vec<&str>)> {
@@ -3047,6 +3183,109 @@ impl<'a> Lowering<'a> {
         Ok((cur_ty, cur_vals, None))
     }
 
+    fn materialize_gpu_input_host_ptr(
+        &mut self,
+        out: &mut Out<'a>,
+        inp: &BufferBinding,
+        bound_ty: &Ty,
+        bound_values: &[form::Value],
+        bound_home: &Option<Home>,
+    ) -> Result<form::Value, String> {
+        let elem_stride = u64::from(inp.element.byte_stride());
+        let byte_len = u64::from(inp.len) * elem_stride;
+        if let Some(home) = bound_home {
+            if inp.element == ElementType::F16 && home.stride == 4 {
+                let bytes = out.int(form::Bits::B64, i128::from(byte_len.max(8)));
+                let dst_ptr = out.emit(
+                    form::Op::System {
+                        call: form::System::Allocate,
+                        args: vec![bytes],
+                    },
+                    vec![form::Type::Address],
+                )[0];
+                self.copy_f32_to_f16_loop(
+                    out,
+                    home.frame,
+                    dst_ptr,
+                    u64::from(inp.len),
+                    home.stride,
+                );
+                Ok(dst_ptr)
+            } else if home.stride == elem_stride {
+                Ok(home.frame)
+            } else {
+                let vals = out.load_array(home);
+                if vals.len() != inp.len as usize {
+                    return Err(format!(
+                        "GPU input `{}` element count mismatch (expected {}, got {})",
+                        inp.name,
+                        inp.len,
+                        vals.len()
+                    ));
+                }
+                Ok(Self::store_gpu_values_to_frame(out, &vals, inp.element).0)
+            }
+        } else if self.is_boxed_array(bound_ty) && bound_values.len() == 1 {
+            let (in_elem, _) = bound_ty.elements().expect("boxed array");
+            let elem_scalars = self.scalars(in_elem);
+            let (_, native_stride) = form::element(&elem_scalars);
+            if inp.element == ElementType::F16
+                && elem_scalars[0] == form::Type::Float(form::FloatBits::F32)
+            {
+                let bytes = out.int(form::Bits::B64, i128::from(byte_len.max(8)));
+                let dst_ptr = out.emit(
+                    form::Op::System {
+                        call: form::System::Allocate,
+                        args: vec![bytes],
+                    },
+                    vec![form::Type::Address],
+                )[0];
+                self.copy_f32_to_f16_loop(
+                    out,
+                    bound_values[0],
+                    dst_ptr,
+                    u64::from(inp.len),
+                    native_stride,
+                );
+                Ok(dst_ptr)
+            } else if native_stride == elem_stride {
+                Ok(bound_values[0])
+            } else {
+                Ok(Self::copy_boxed_to_gpu_buf(
+                    out,
+                    bound_values[0],
+                    u64::from(inp.len),
+                    elem_scalars[0],
+                    native_stride,
+                    inp.element,
+                ))
+            }
+        } else {
+            if bound_values.len() != inp.len as usize {
+                return Err(format!(
+                    "GPU input `{}` scalar count mismatch (expected {}, got {})",
+                    inp.name,
+                    inp.len,
+                    bound_values.len()
+                ));
+            }
+            if inp.element == ElementType::F16 {
+                let src_frame =
+                    Self::store_gpu_values_to_frame(out, bound_values, ElementType::F32).0;
+                let dst_frame = out.emit(
+                    form::Op::Frame {
+                        bytes: byte_len.max(8),
+                    },
+                    vec![form::Type::Address],
+                )[0];
+                self.copy_f32_to_f16_loop(out, src_frame, dst_frame, u64::from(inp.len), 4);
+                Ok(dst_frame)
+            } else {
+                Ok(Self::store_gpu_values_to_frame(out, bound_values, inp.element).0)
+            }
+        }
+    }
+
     /// Builds the on-stack bindings table for `Runtime::GpuDispatch`.
     /// Each 24-byte entry is `[kind: u32, pad: u32, ptr_or_id: Address/u64, byte_len: u64]`.
     fn build_gpu_bindings(
@@ -3066,97 +3305,6 @@ impl<'a> Lowering<'a> {
                 self.resolve_gpu_input_binding(out, &inp.name)?;
             let elem_stride = u64::from(inp.element.byte_stride());
             let byte_len = u64::from(inp.len) * elem_stride;
-            let host_ptr = if let Some(ref home) = bound_home {
-                if inp.element == ElementType::F16 && home.stride == 4 {
-                    let bytes = out.int(form::Bits::B64, i128::from(byte_len.max(8)));
-                    let dst_ptr = out.emit(
-                        form::Op::System {
-                            call: form::System::Allocate,
-                            args: vec![bytes],
-                        },
-                        vec![form::Type::Address],
-                    )[0];
-                    self.copy_f32_to_f16_loop(
-                        out,
-                        home.frame,
-                        dst_ptr,
-                        u64::from(inp.len),
-                        home.stride,
-                    );
-                    dst_ptr
-                } else if home.stride == elem_stride {
-                    home.frame
-                } else {
-                    let vals = out.load_array(home);
-                    if vals.len() != inp.len as usize {
-                        return Err(format!(
-                            "GPU input `{}` element count mismatch (expected {}, got {})",
-                            inp.name,
-                            inp.len,
-                            vals.len()
-                        ));
-                    }
-                    Self::store_gpu_values_to_frame(out, &vals, inp.element).0
-                }
-            } else if self.is_boxed_array(&bound_ty) && bound_values.len() == 1 {
-                let (in_elem, _) = bound_ty.elements().expect("boxed array");
-                let elem_scalars = self.scalars(in_elem);
-                let (_, native_stride) = form::element(&elem_scalars);
-                if inp.element == ElementType::F16
-                    && elem_scalars[0] == form::Type::Float(form::FloatBits::F32)
-                {
-                    let bytes = out.int(form::Bits::B64, i128::from(byte_len.max(8)));
-                    let dst_ptr = out.emit(
-                        form::Op::System {
-                            call: form::System::Allocate,
-                            args: vec![bytes],
-                        },
-                        vec![form::Type::Address],
-                    )[0];
-                    self.copy_f32_to_f16_loop(
-                        out,
-                        bound_values[0],
-                        dst_ptr,
-                        u64::from(inp.len),
-                        native_stride,
-                    );
-                    dst_ptr
-                } else if native_stride == elem_stride {
-                    bound_values[0]
-                } else {
-                    Self::copy_boxed_to_gpu_buf(
-                        out,
-                        bound_values[0],
-                        u64::from(inp.len),
-                        elem_scalars[0],
-                        native_stride,
-                        inp.element,
-                    )
-                }
-            } else {
-                if bound_values.len() != inp.len as usize {
-                    return Err(format!(
-                        "GPU input `{}` scalar count mismatch (expected {}, got {})",
-                        inp.name,
-                        inp.len,
-                        bound_values.len()
-                    ));
-                }
-                if inp.element == ElementType::F16 {
-                    let src_frame =
-                        Self::store_gpu_values_to_frame(out, &bound_values, ElementType::F32).0;
-                    let dst_frame = out.emit(
-                        form::Op::Frame {
-                            bytes: byte_len.max(8),
-                        },
-                        vec![form::Type::Address],
-                    )[0];
-                    self.copy_f32_to_f16_loop(out, src_frame, dst_frame, u64::from(inp.len), 4);
-                    dst_frame
-                } else {
-                    Self::store_gpu_values_to_frame(out, &bound_values, inp.element).0
-                }
-            };
             let entry = out.moved(table, (idx as u64) * 24);
             let off8 = out.moved(entry, 8);
             let off16 = out.moved(entry, 16);
@@ -3203,6 +3351,13 @@ impl<'a> Lowering<'a> {
                 });
 
                 out.current = inl_blk;
+                let host_ptr = self.materialize_gpu_input_host_ptr(
+                    out,
+                    inp,
+                    &bound_ty,
+                    &bound_values,
+                    &bound_home,
+                )?;
                 let k_inl = out.int(form::Bits::B32, i128::from(BINDING_INLINE));
                 out.emit(
                     form::Op::Store {
@@ -3227,6 +3382,13 @@ impl<'a> Lowering<'a> {
 
                 out.current = next_blk;
             } else {
+                let host_ptr = self.materialize_gpu_input_host_ptr(
+                    out,
+                    inp,
+                    &bound_ty,
+                    &bound_values,
+                    &bound_home,
+                )?;
                 let k_inl = out.int(form::Bits::B32, i128::from(BINDING_INLINE));
                 out.emit(
                     form::Op::Store {
@@ -3337,6 +3499,17 @@ impl<'a> Lowering<'a> {
             };
             let byte_len = total * stride;
             if self.is_boxed_array(ty) && host_vals.len() == 1 {
+                let zero64 = out.int(form::Bits::B64, 0);
+                let is_zero = out.compare(form::Compare::Equal, handle, zero64);
+                let try_dl_blk = out.new_block();
+                let gpu_blk = out.new_block();
+                let cpu_blk = out.new_block();
+                let done_blk = out.new_block();
+                let done_param = out.fresh(form::Type::Address);
+                out.blocks[done_blk].params = vec![done_param];
+                out.switch_to(is_zero, vec![try_dl_blk, cpu_blk]);
+
+                out.current = try_dl_blk;
                 let bytes = out.int(form::Bits::B64, i128::from(byte_len.max(8)));
                 let dst_ptr = out.emit(
                     form::Op::System {
@@ -3353,12 +3526,6 @@ impl<'a> Lowering<'a> {
                     vec![handle, dst_ptr, blen, free_flag],
                     vec![form::Type::Int(form::Bits::B8)],
                 )[0];
-
-                let gpu_blk = out.new_block();
-                let cpu_blk = out.new_block();
-                let done_blk = out.new_block();
-                let done_param = out.fresh(form::Type::Address);
-                out.blocks[done_blk].params = vec![done_param];
                 out.switch_to(ok, vec![cpu_blk, gpu_blk]);
 
                 out.current = gpu_blk;
@@ -3980,31 +4147,70 @@ impl<'a> Lowering<'a> {
             return None;
         }
         let old_handle = buf_vals[0];
-        let old_packed = &buf_vals[1..];
+        let old_packed = buf_vals[1..].to_vec();
         let byte_len = total * 2;
-        let old_packed_ptr = if self.is_boxed_array(&packed_ty) && old_packed.len() == 1 {
-            old_packed[0]
-        } else {
-            let frame = out.emit(
-                form::Op::Frame {
-                    bytes: byte_len.max(8),
-                },
-                vec![form::Type::Address],
-            )[0];
-            for (i, &v) in old_packed.iter().enumerate() {
-                let a = out.moved(frame, (i as u64) * 2);
-                out.emit(
-                    form::Op::Store {
-                        ty: form::Type::Int(form::Bits::B16),
-                        address: a,
-                        value: v,
+        let old_host_f32 = {
+            let zero64 = out.int(form::Bits::B64, 0);
+            let is_zero = out.compare(form::Compare::Equal, old_handle, zero64);
+            let gpu_blk = out.new_block();
+            let cpu_blk = out.new_block();
+            let done_blk = out.new_block();
+            let f32_types: Vec<form::Type> = if self.is_boxed_array(&f32_ty) {
+                vec![form::Type::Address]
+            } else {
+                vec![form::Type::Float(form::FloatBits::F32); total as usize]
+            };
+            let done_params: Vec<form::Value> = f32_types.iter().map(|&t| out.fresh(t)).collect();
+            out.blocks[done_blk].params = done_params.clone();
+            out.switch_to(is_zero, vec![gpu_blk, cpu_blk]);
+
+            out.current = gpu_blk;
+            let dummy_vals: Vec<form::Value> = f32_types
+                .iter()
+                .map(|&t| match t {
+                    form::Type::Address => out.constant(form::Constant::Null, t),
+                    form::Type::Float(bits) => out.float(bits, 0),
+                    form::Type::Int(bits) => out.int(bits, 0),
+                    form::Type::Vector(_) => unreachable!("scalar element"),
+                })
+                .collect();
+            out.blocks[out.current].end = form::End::Jump(form::Jump {
+                block: done_blk,
+                args: dummy_vals,
+            });
+
+            out.current = cpu_blk;
+            let old_packed_ptr = if self.is_boxed_array(&packed_ty) && old_packed.len() == 1 {
+                old_packed[0]
+            } else {
+                let frame = out.emit(
+                    form::Op::Frame {
+                        bytes: byte_len.max(8),
                     },
-                    Vec::new(),
-                );
-            }
-            frame
+                    vec![form::Type::Address],
+                )[0];
+                for (i, &v) in old_packed.iter().enumerate() {
+                    let a = out.moved(frame, (i as u64) * 2);
+                    out.emit(
+                        form::Op::Store {
+                            ty: form::Type::Int(form::Bits::B16),
+                            address: a,
+                            value: v,
+                        },
+                        Vec::new(),
+                    );
+                }
+                frame
+            };
+            let unpacked = self.unpack_f16_ptr_to_f32_array(out, old_packed_ptr, &f32_ty, total)?;
+            out.blocks[out.current].end = form::End::Jump(form::Jump {
+                block: done_blk,
+                args: unpacked,
+            });
+
+            out.current = done_blk;
+            done_params
         };
-        let old_host_f32 = self.unpack_f16_ptr_to_f32_array(out, old_packed_ptr, &f32_ty, total)?;
         let f32_scalar_count = old_host_f32.len();
 
         let saved_names_len = out.names().len();
@@ -4032,21 +4238,62 @@ impl<'a> Lowering<'a> {
         self.in_gpu_run += 1;
         self.in_f16_device += 1;
         self.last_gpu_handle = None;
+        self.last_gpu_handle_is_f16 = false;
 
-        let (next_f32_vals, result_vals) = if let Some((last, init)) = lambda.body.split_last()
+        let (next_f32_vals, result_vals, kept_handle) = if let Some((last, init)) =
+            lambda.body.split_last()
             && let Stmt::Expr(Expr::Tuple { items, .. }) = last
             && items.len() == 2
         {
             for stmt in init {
-                self.resident_for_addr = None;
+                self.resident_for_addr = match stmt {
+                    Stmt::Define {
+                        value: rhs @ Expr::For(_),
+                        ..
+                    } => Some(addr(rhs)),
+                    _ => None,
+                };
                 let _ = self.block(out, std::slice::from_ref(stmt), env);
+                self.resident_for_addr = None;
             }
+            let (next_vals, item0_handle) = match &items[0] {
+                Expr::Name { name, .. } if out.find(name).is_some() => {
+                    let at = out.find(name).expect("checked");
+                    let nty = out.names()[at].ty.clone();
+                    let nraw = out.read(at);
+                    let nvals = self.held_as(out, &nty, &f32_ty, nraw);
+                    let h = if out.gpu_f16_handles.contains(name) {
+                        out.gpu_handles.get(name).copied()
+                    } else {
+                        None
+                    };
+                    (nvals, h)
+                }
+                Expr::For(_) => {
+                    self.resident_for_addr = Some(addr(&items[0]));
+                    self.last_gpu_handle = None;
+                    self.last_gpu_handle_is_f16 = false;
+                    let (nty, nraw) = self.expr(out, &items[0], env);
+                    self.resident_for_addr = None;
+                    let h = if self.last_gpu_handle_is_f16 {
+                        self.last_gpu_handle.take()
+                    } else {
+                        self.last_gpu_handle = None;
+                        None
+                    };
+                    self.last_gpu_handle_is_f16 = false;
+                    (self.held_as(out, &nty, &f32_ty, nraw), h)
+                }
+                _ => {
+                    self.resident_for_addr = None;
+                    let (nty, nraw) = self.expr(out, &items[0], env);
+                    (self.held_as(out, &nty, &f32_ty, nraw), None)
+                }
+            };
             self.resident_for_addr = None;
-            let (nty, nraw) = self.expr(out, &items[0], env);
-            let next_vals = self.held_as(out, &nty, &f32_ty, nraw);
             let (res_ty, res_raw) = self.expr(out, &items[1], env);
             let res_vals = self.held_as(out, &res_ty, &r_ty, res_raw);
-            (next_vals, res_vals)
+            (next_vals, res_vals, item0_handle)
         } else {
             self.resident_for_addr = None;
             let raw_pair_vals = self.block(out, &lambda.body, env);
@@ -4058,6 +4305,7 @@ impl<'a> Lowering<'a> {
                 self.in_device -= 1;
                 self.resident_for_addr = prev_resident;
                 self.last_gpu_handle = None;
+                self.last_gpu_handle_is_f16 = false;
                 out.names_mut().truncate(saved_names_len);
                 out.gpu_handles = saved_gpu_handles;
                 out.gpu_f16_handles = saved_gpu_f16_handles;
@@ -4067,6 +4315,7 @@ impl<'a> Lowering<'a> {
             (
                 pair_vals[..f32_scalar_count].to_vec(),
                 pair_vals[f32_scalar_count..].to_vec(),
+                None,
             )
         };
 
@@ -4075,22 +4324,61 @@ impl<'a> Lowering<'a> {
         self.in_device -= 1;
         self.resident_for_addr = prev_resident;
         self.last_gpu_handle = None;
+        self.last_gpu_handle_is_f16 = false;
 
         let temps = std::mem::replace(&mut self.gpu_run_temp_handles, saved_temps);
         for h in temps {
-            let _ = self.call_runtime(out, Runtime::GpuFree, vec![h], Vec::new());
+            if Some(h) != kept_handle {
+                let _ = self.call_runtime(out, Runtime::GpuFree, vec![h], Vec::new());
+            }
         }
-        let _ = self.call_runtime(out, Runtime::GpuFree, vec![old_handle], Vec::new());
+        if Some(old_handle) != kept_handle {
+            let _ = self.call_runtime(out, Runtime::GpuFree, vec![old_handle], Vec::new());
+        }
 
-        let (next_packed_ptr, next_packed_vals) =
-            self.pack_f32_array_to_f16(out, &f32_ty, &next_f32_vals, &packed_ty, total)?;
-        let blen = out.int(form::Bits::B64, i128::from(byte_len));
-        let new_handle = self.call_runtime(
-            out,
-            Runtime::GpuUpload,
-            vec![next_packed_ptr, blen],
-            vec![form::Type::Int(form::Bits::B64)],
-        )[0];
+        let (new_handle, next_packed_vals) = if kept_handle == Some(old_handle) {
+            (old_handle, old_packed)
+        } else if let Some(h) = kept_handle {
+            let zero64 = out.int(form::Bits::B64, 0);
+            let is_zero = out.compare(form::Compare::Equal, h, zero64);
+            let gpu_blk = out.new_block();
+            let cpu_blk = out.new_block();
+            let done_blk = out.new_block();
+            let done_params: Vec<form::Value> = old_packed
+                .iter()
+                .map(|&v| out.fresh(out.types[v.0]))
+                .collect();
+            out.blocks[done_blk].params = done_params.clone();
+            out.switch_to(is_zero, vec![gpu_blk, cpu_blk]);
+
+            out.current = gpu_blk;
+            out.blocks[out.current].end = form::End::Jump(form::Jump {
+                block: done_blk,
+                args: old_packed,
+            });
+
+            out.current = cpu_blk;
+            let (_, packed_vals) =
+                self.pack_f32_array_to_f16(out, &f32_ty, &next_f32_vals, &packed_ty, total)?;
+            out.blocks[out.current].end = form::End::Jump(form::Jump {
+                block: done_blk,
+                args: packed_vals,
+            });
+
+            out.current = done_blk;
+            (h, done_params)
+        } else {
+            let (next_packed_ptr, packed_vals) =
+                self.pack_f32_array_to_f16(out, &f32_ty, &next_f32_vals, &packed_ty, total)?;
+            let blen = out.int(form::Bits::B64, i128::from(byte_len));
+            let uploaded = self.call_runtime(
+                out,
+                Runtime::GpuUpload,
+                vec![next_packed_ptr, blen],
+                vec![form::Type::Int(form::Bits::B64)],
+            )[0];
+            (uploaded, packed_vals)
+        };
 
         out.names_mut().truncate(saved_names_len);
         out.gpu_handles = saved_gpu_handles;
