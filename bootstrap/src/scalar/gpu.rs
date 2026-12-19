@@ -1580,6 +1580,66 @@ pub(super) fn upload(
     b.jump(mtl_check_h, vec![copy_h]);
 
     b.at(pool_miss);
+    // When allocating an uninitialized GPU output buffer (`is_null_data`, no
+    // CPU write to `.contents`), a size-matched buffer in `OFF_MTL_PEND` can
+    // be recycled immediately: all dispatches in the open batch execute on a
+    // serial `MTLComputeCommandEncoder` (`MTLDispatchTypeSerial`) with default
+    // hazard tracking, so Metal orders earlier reads/writes before the new
+    // dispatch writes this buffer. CPU uploads (`!is_null_data`) never touch
+    // `OFF_MTL_PEND`.
+    let (pend_init, _) = b.block(&[]);
+    let (pend_loop, pend_p) = b.block(&[U64]);
+    let [qi] = pend_p[..] else { unreachable!() };
+    let (pend_body, _) = b.block(&[]);
+    let (pend_hit, pend_hp) = b.block(&[ADDR]);
+    let [pend_hit_ent] = pend_hp[..] else {
+        unreachable!()
+    };
+    let (mtl_alloc_branch, _) = b.block(&[]);
+    branch(
+        &mut b,
+        is_null_data,
+        pend_init,
+        vec![],
+        mtl_alloc_branch,
+        vec![],
+    );
+
+    b.at(pend_init);
+    let pend_cnt = load_off(&mut b, U64, ctx, OFF_MTL_PEND_COUNT);
+    let pend_base = at_off(&mut b, ctx, OFF_MTL_PEND);
+    b.jump(pend_loop, vec![zero64]);
+
+    b.at(pend_loop);
+    let q_more = b.compare(Compare::LessU, qi, pend_cnt);
+    branch(&mut b, q_more, pend_body, vec![], mtl_len_blk, vec![]);
+
+    b.at(pend_body);
+    let q_ent = idx_addr(&mut b, pend_base, qi, stride16);
+    let q_len = load_off(&mut b, U64, q_ent, 8);
+    let q_eq = b.compare(Compare::Equal, q_len, want_len);
+    let next_qi = b.binary(Binary::Add, qi, one64);
+    branch(
+        &mut b,
+        q_eq,
+        pend_hit,
+        vec![q_ent],
+        pend_loop,
+        vec![next_qi],
+    );
+
+    b.at(pend_hit);
+    let pend_h = b.load(U64, pend_hit_ent);
+    let pend_last_idx = b.binary(Binary::Sub, pend_cnt, one64);
+    let pend_last_ent = idx_addr(&mut b, pend_base, pend_last_idx, stride16);
+    let pend_last_h = b.load(U64, pend_last_ent);
+    let pend_last_len = load_off(&mut b, U64, pend_last_ent, 8);
+    b.store(pend_hit_ent, pend_last_h);
+    store_off(&mut b, pend_hit_ent, 8, pend_last_len);
+    store_off(&mut b, ctx, OFF_MTL_PEND_COUNT, pend_last_idx);
+    b.jump(mtl_check_h, vec![pend_h]);
+
+    b.at(mtl_alloc_branch);
     branch(
         &mut b,
         use_len_only,

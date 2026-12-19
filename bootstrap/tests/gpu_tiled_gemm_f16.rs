@@ -34,6 +34,10 @@ pub const ONCE: &[Test] = &[
         "gemm_f16_run_f16_keeps_half_buffer_resident_without_mid_loop_download",
         gemm_f16_run_f16_keeps_half_buffer_resident_without_mid_loop_download,
     ),
+    (
+        "gemm_f32_gpu_keeps_both_operands_resident_via_gpu_read",
+        gemm_f32_gpu_keeps_both_operands_resident_via_gpu_read,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -320,20 +324,21 @@ fn msl_tiled_gemm_simdgroup_matrix_and_f16_validate() {
     assert!(med_msl.source().contains("acc_1_1"));
     assert!(med_msl.source().contains("float s_acc[8];"));
 
-    // Large tier (>= 128): 64x64 threadgroup tile, BK=32, 8 simdgroups (256 threads),
-    // 2x4 = 8 simdgroup_float8x8 accumulators per simdgroup, and float4 vectorized loads.
+    // Large tier (>= 128): 64x64 threadgroup tile, BK=16, 4 simdgroups (128 threads),
+    // 4x4 = 16 simdgroup_float8x8 accumulators per simdgroup, double-buffered with
+    // float4 vectorized loads.
     let big_spec = make_f32_gemm_spec(256, 256, 256, false, false);
     let big_msl = msl::emit_kernel(&big_spec).expect("emit 256x256x256 MSL");
     let big_summary = msl::validate_msl(big_msl.source()).expect("validate 256x256x256 MSL");
     assert!(big_summary.is_tiled_gemm);
     assert_eq!(big_msl.dispatch_groups(), (4, 4, 1));
-    assert_eq!(big_msl.threads_per_threadgroup(), (256, 1, 1));
-    assert!(big_msl.source().contains("threadgroup float tile_a[2304];"));
-    assert!(big_msl.source().contains("threadgroup float tile_b[2176];"));
-    assert!(big_msl.source().contains("if (sg_id < 8u) {"));
-    assert!(big_msl.source().contains("acc_1_3"));
-    assert!(!big_msl.source().contains("acc_2_0"));
-    assert!(big_msl.source().contains("float s_acc[16];"));
+    assert_eq!(big_msl.threads_per_threadgroup(), (128, 1, 1));
+    assert!(big_msl.source().contains("threadgroup float tile_a[2][1280];"));
+    assert!(big_msl.source().contains("threadgroup float tile_b[2][1088];"));
+    assert!(big_msl.source().contains("if (sg_id < 4u) {"));
+    assert!(big_msl.source().contains("acc_3_3"));
+    assert!(!big_msl.source().contains("acc_4_0"));
+    assert!(big_msl.source().contains("float s_acc[32];"));
     assert!(big_msl.source().contains("if (full_tile) {"));
     assert!(
         big_msl
@@ -368,10 +373,40 @@ fn msl_tiled_gemm_simdgroup_matrix_and_f16_validate() {
     // Native half-precision (`threadgroup half` + `simdgroup_half8x8` loads with
     // `simdgroup_float8x8` `f32` accumulation) across all 3 tile tiers (16x16,
     // 32x32, 64x64) and Intel `#else` scalar fallback.
-    for (m, n, k, tile_a_elems, tile_b_elems, stage_elems, threads, acc_name, expect_half4) in [
-        (13u32, 17u32, 29u32, 256u32, 256u32, 256u32, 128u32, "acc_0_0", false),
-        (65, 65, 65, 768, 640, 256, 128, "acc_1_1", false),
-        (128, 128, 128, 2560, 2304, 512, 256, "acc_1_3", true),
+    for (m, n, k, tile_a_decl, tile_b_decl, stage_elems, threads, acc_name, expect_half4) in [
+        (
+            13u32,
+            17u32,
+            29u32,
+            "threadgroup half tile_a[256];",
+            "threadgroup half tile_b[256];",
+            256u32,
+            128u32,
+            "acc_0_0",
+            false,
+        ),
+        (
+            65,
+            65,
+            65,
+            "threadgroup half tile_a[768];",
+            "threadgroup half tile_b[640];",
+            256,
+            128,
+            "acc_1_1",
+            false,
+        ),
+        (
+            128,
+            128,
+            128,
+            "threadgroup half tile_a[2][1536];",
+            "threadgroup half tile_b[2][1152];",
+            256,
+            128,
+            "acc_3_3",
+            true,
+        ),
     ] {
         let f16_spec = make_f16_gemm_spec(m, n, k, m == 13);
         let f16_msl = msl::emit_kernel(&f16_spec).expect("emit f16 tiled GEMM MSL");
@@ -384,12 +419,12 @@ fn msl_tiled_gemm_simdgroup_matrix_and_f16_validate() {
         assert!(src.contains("device const half* in_buf_1"));
         assert!(src.contains("device half* out_buf"));
         assert!(
-            src.contains(&format!("threadgroup half tile_a[{tile_a_elems}];")),
-            "expected threadgroup half tile_a[{tile_a_elems}] for {m}x{n}x{k}:\n{src}"
+            src.contains(tile_a_decl),
+            "expected `{tile_a_decl}` for {m}x{n}x{k}:\n{src}"
         );
         assert!(
-            src.contains(&format!("threadgroup half tile_b[{tile_b_elems}];")),
-            "expected threadgroup half tile_b[{tile_b_elems}] for {m}x{n}x{k}:\n{src}"
+            src.contains(tile_b_decl),
+            "expected `{tile_b_decl}` for {m}x{n}x{k}:\n{src}"
         );
         assert!(src.contains(&format!("threadgroup float sg_stage[{stage_elems}];")));
         assert!(src.contains("simdgroup_half8x8 a_0;"));
@@ -642,9 +677,9 @@ fn gemm_f16_run_f16_keeps_half_buffer_resident_without_mid_loop_download() {
         assert_eq!(k.spec.output.element, ElementType::F16);
         let summary = msl::validate_msl(k.source()).expect("validate gemm_f16 MSL");
         assert!(summary.is_tiled_gemm);
-        assert!(k.source().contains("threadgroup half tile_a[2560];"));
+        assert!(k.source().contains("threadgroup half tile_a[2][1536];"));
         assert!(k.source().contains("simdgroup_half8x8 a_0;"));
-        assert!(k.source().contains("simdgroup_float8x8 acc_1_3"));
+        assert!(k.source().contains("simdgroup_float8x8 acc_3_3"));
         assert!(
             k.source()
                 .contains("const half4 av = *(device const half4*)(")
@@ -690,6 +725,111 @@ fn gemm_f16_run_f16_keeps_half_buffer_resident_without_mid_loop_download() {
     assert!(
         dispatches >= 3,
         "expected >= 3 GpuDispatch calls (warmup + loop + final), got {dispatches}"
+    );
+}
+
+fn gemm_f32_gpu_keeps_both_operands_resident_via_gpu_read() {
+    // 1. Verify `measure/ml/smith/gemm_f32_{64,256,1024,2048}_gpu.smith` keep BOTH
+    //    `a_buf` and `b_buf` resident across `gpu.run` steps with zero per-step
+    //    `GpuUpload` of `B` and emit valid double-buffered 64x64 MSL for >=128.
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for bench_name in [
+        "gemm_f32_64_gpu.smith",
+        "gemm_f32_256_gpu.smith",
+        "gemm_f32_1024_gpu.smith",
+        "gemm_f32_2048_gpu.smith",
+    ] {
+        let bench_path = manifest
+            .parent()
+            .expect("repo root")
+            .join("measure/ml/smith")
+            .join(bench_name);
+        let source = std::fs::read_to_string(&bench_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", bench_path.display()));
+        let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{bench_name}: {e:?}"));
+        let run_bench = program
+            .functions
+            .iter()
+            .find(|f| f.name.contains("run_bench"))
+            .unwrap_or_else(|| panic!("{bench_name}: missing run_bench in scalar IR"));
+        let mut uploads = 0usize;
+        let mut dispatches = 0usize;
+        for blk in &run_bench.blocks {
+            for inst in &blk.instructions {
+                if let scalar::Op::Call { function, .. } = &inst.op {
+                    let callee = &program.functions[*function].name;
+                    if callee == "<gpu_upload>" {
+                        uploads += 1;
+                    } else if callee == "<gpu_dispatch>" {
+                        dispatches += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            uploads, 2,
+            "{bench_name}: expected exactly 2 GpuUpload calls (a_buf + b_buf, zero inside gpu.run), got {uploads}"
+        );
+        assert!(
+            dispatches >= 3,
+            "{bench_name}: expected >= 3 GpuDispatch calls (warmup + loop + final), got {dispatches}"
+        );
+    }
+
+    // 2. Verify `gpu.read` semantics under `with gpu.cpu()` across `gpu.run`,
+    //    `with device(gpu)`, outside device scope, and returning a borrowed
+    //    `gpu.read` value as `next` in `gpu.run`.
+    const DUAL_RESIDENT_SRC: &str = r#"use std.console (Console, print)
+use std.gpu
+
+fn check_dual_resident() -> (f32, f32, f32) {
+  with gpu.cpu()
+  a_init: [4, 4]f32 = for i, j { float(i * 4 + j + 1) * 0.25 }
+  b_init: [4, 4]f32 = for i, j { float((i + j * 3) % 5 + 1) * 0.5 }
+  mut a_buf = gpu.upload(a_init)
+  b_buf = gpu.upload(b_init)
+
+  v_run = gpu.run(mut a_buf) { a ->
+    b = gpu.read(b_buf)
+    c = for i, j { sum(for k { a[i, k] * b[k, j] }) }
+    (a, c[1, 2])
+  }
+
+  v_dev = device(gpu) {
+    b = gpu.read(b_buf)
+    c = for i, j { sum(for k { a_init[i, k] * b[k, j] }) }
+    c[1, 2]
+  }
+
+  // Returning a borrowed `gpu.read` buffer as `next` must copy cleanly without
+  // aliasing or corrupting `b_buf`.
+  _ = gpu.run(mut a_buf) { _a ->
+    b = gpu.read(b_buf)
+    (b, ())
+  }
+  b_peek = gpu.read(b_buf)
+  a_final = gpu.download(take a_buf)
+  _ = gpu.download(take b_buf)
+  (v_run, v_dev, a_final[2, 3] - b_peek[2, 3])
+}
+
+fn main() <Console, Alloc> {
+  (r0, r1, diff) = check_dual_resident()
+  print("{r0} {r1} {diff}")
+}
+"#;
+    let prog = lower(DUAL_RESIDENT_SRC.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let run = scalar::run(&prog);
+    assert_eq!(run.status, 0, "dual-resident gpu.read check failed");
+    let text = String::from_utf8(run.stdout).expect("utf8");
+    let nums: Vec<f32> = text
+        .split_whitespace()
+        .map(|s| s.parse::<f32>().expect("float"))
+        .collect();
+    assert_eq!(nums.len(), 3, "unexpected output:\n{text}");
+    assert!(
+        (nums[0] - nums[1]).abs() < 1e-6 && nums[2].abs() < 1e-6,
+        "expected exact match from dual-resident gpu.read check, got {nums:?}"
     );
 }
 
@@ -1154,6 +1294,50 @@ fn metal_tiered_gemm_tiles_and_batched_dispatch_match_cpu() {
     .expect("batched dispatch on recycled buffer");
     let got_bb = bytes_to_f32_vec(&mtl.download(&buf_e).expect("download recycled result"));
     assert_close(&got_bb, &exp_bb, 5e-2, "metal recycled buffer gemm");
+
+    // Verify pipelined GPU output allocations reuse `pending_free` buffers
+    // directly on the serial compute encoder without accumulating unboundedly
+    // or requiring a mid-loop CPU sync.
+    for _ in 0..4 {
+        let mut tmp_out = mtl
+            .alloc_gpu_output_buffer(128 * 128 * 4)
+            .expect("alloc pipelined gpu output");
+        mtl.dispatch_batched(
+            &chain_pipe,
+            &[&buf_a, &buf_b],
+            &mut tmp_out,
+            chain_msl.dispatch_groups(),
+            chain_msl.threads_per_threadgroup(),
+        )
+        .expect("pipelined batched dispatch");
+        mtl.destroy_buffer(tmp_out);
+        assert!(
+            mtl.pending_free_count() <= 1,
+            "pipelined discarded outputs must recycle from pending_free, got {}",
+            mtl.pending_free_count()
+        );
+    }
+    let mut final_out = mtl
+        .alloc_gpu_output_buffer(128 * 128 * 4)
+        .expect("alloc final pipelined gpu output");
+    mtl.dispatch_batched(
+        &chain_pipe,
+        &[&reused_a, &buf_b],
+        &mut final_out,
+        chain_msl.dispatch_groups(),
+        chain_msl.threads_per_threadgroup(),
+    )
+    .expect("final pipelined batched dispatch");
+    let got_pipelined =
+        bytes_to_f32_vec(&mtl.download(&final_out).expect("download pipelined result"));
+    assert_close(
+        &got_pipelined,
+        &exp_bb,
+        5e-2,
+        "metal pipelined pending_free recycled output gemm",
+    );
+    mtl.destroy_buffer(final_out);
+
     mtl.destroy_buffer(reused_a);
     mtl.destroy_buffer(buf_a);
     mtl.destroy_buffer(buf_b);

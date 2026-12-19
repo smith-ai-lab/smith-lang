@@ -205,6 +205,12 @@ pub fn download[T](buf: take Buffer[T]) -> T <Gpu> {
   buf.value
 }
 
+// Borrows a persistent GPU buffer's value without copying it back to host
+// memory inside `gpu.run` or `with device(gpu)` scopes.
+pub fn read[T: Copy](buf: Buffer[T]) -> T {
+  buf.value
+}
+
 // Runs a GPU kernel over a persistent buffer in place without copying it
 // back to the host.
 pub fn run[T: Copy, R](buf: mut Buffer[T], body: fn(T) -> (T, R)) -> R <Gpu>

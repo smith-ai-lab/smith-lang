@@ -780,6 +780,47 @@ mod imp {
             self.buffer_pool.borrow().ready.len()
         }
 
+        /// Number of `MTLBuffer`s freed while a batched command buffer is open,
+        /// awaiting `flush()` before host writes (and immediately reusable as
+        /// GPU-written output buffers on the serial compute encoder).
+        pub fn pending_free_count(&self) -> usize {
+            self.buffer_pool.borrow().pending_free.len()
+        }
+
+        /// Allocates an uninitialized buffer in `MTLResourceStorageModeShared`
+        /// unified memory for GPU-only writes on the active serial compute
+        /// command encoder, reusing a size-matched buffer from `ready` first
+        /// and then `pending_free` without requiring a CPU sync.
+        pub fn alloc_gpu_output_buffer(&self, size: usize) -> Result<MetalBuffer, String> {
+            let alloc_len = size.max(4);
+            {
+                let mut pool = self.buffer_pool.borrow_mut();
+                if let Some(pos) = pool.ready.iter().position(|e| e.alloc_len == alloc_len) {
+                    let entry = pool.ready.swap_remove(pos);
+                    return Ok(MetalBuffer {
+                        libs: Arc::clone(&self.libs),
+                        buffer: entry.buffer,
+                        contents: entry.contents,
+                        size,
+                    });
+                }
+                if let Some(pos) = pool
+                    .pending_free
+                    .iter()
+                    .position(|e| e.alloc_len == alloc_len)
+                {
+                    let entry = pool.pending_free.swap_remove(pos);
+                    return Ok(MetalBuffer {
+                        libs: Arc::clone(&self.libs),
+                        buffer: entry.buffer,
+                        contents: entry.contents,
+                        size,
+                    });
+                }
+            }
+            self.alloc_buffer(size)
+        }
+
         /// Allocates an uninitialized buffer in `MTLResourceStorageModeShared`
         /// unified memory, reusing an idle size-matched buffer from the ready
         /// pool when available.
@@ -1996,6 +2037,14 @@ mod imp {
 
         pub fn pooled_buffer_count(&self) -> usize {
             0
+        }
+
+        pub fn pending_free_count(&self) -> usize {
+            0
+        }
+
+        pub fn alloc_gpu_output_buffer(&self, _size: usize) -> Result<MetalBuffer, String> {
+            Err("Metal is only available on macOS".to_string())
         }
 
         pub fn alloc_buffer(&self, _size: usize) -> Result<MetalBuffer, String> {
