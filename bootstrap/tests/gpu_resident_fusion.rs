@@ -1,0 +1,425 @@
+//! Tests for GPU-resident intermediate buffers (`OUT_RESIDENT` / `BINDING_RESIDENT`)
+//! and elementwise `for` chain kernel fusion inside `with device(gpu)`.
+
+use std::collections::HashMap;
+
+use smith::target::Target;
+use smith::{compile, emit_gpu_kernels, emit_gpu_msl_kernels, lower, scalar};
+
+use crate::Test;
+
+pub const ONCE: &[Test] = &[
+    (
+        "resident_gpu_intermediates_eliminate_mid_block_downloads",
+        resident_gpu_intermediates_eliminate_mid_block_downloads,
+    ),
+    (
+        "elementwise_for_chain_fusion_reduces_dispatches_and_matches_cpu",
+        elementwise_for_chain_fusion_reduces_dispatches_and_matches_cpu,
+    ),
+    (
+        "pc_settle_gpu_ir_uses_resident_intermediates_and_fusion",
+        pc_settle_gpu_ir_uses_resident_intermediates_and_fusion,
+    ),
+];
+
+pub const MACHINE: &[Test] = &[(
+    "native_gpu_resident_and_fused_kernels_match_cpu",
+    native_gpu_resident_and_fused_kernels_match_cpu,
+)];
+
+#[derive(Default, Debug)]
+struct GpuIrCounts {
+    dispatches: usize,
+    inline_dispatches: usize,
+    resident_dispatches: usize,
+    uploads: usize,
+    downloads: usize,
+    frees: usize,
+}
+
+fn count_gpu_ops(prog: &scalar::Program) -> GpuIrCounts {
+    let mut counts = GpuIrCounts::default();
+    for func in &prog.functions {
+        if func.name.starts_with('<') {
+            continue;
+        }
+        let mut const_ints = HashMap::new();
+        for blk in &func.blocks {
+            for ins in &blk.instructions {
+                if let scalar::Op::Constant(scalar::Constant::Int(v)) = ins.op
+                    && let Some(&r) = ins.results.first()
+                {
+                    const_ints.insert(r, v);
+                }
+            }
+        }
+        for blk in &func.blocks {
+            for ins in &blk.instructions {
+                if let scalar::Op::Call { function, args } = &ins.op {
+                    match prog.functions[*function].name.as_str() {
+                        "<gpu_dispatch>" => {
+                            counts.dispatches += 1;
+                            let omode_val = args.len().checked_sub(3).and_then(|i| args.get(i));
+                            if omode_val
+                                .and_then(|v| const_ints.get(v))
+                                .is_some_and(|&m| m == 1)
+                            {
+                                counts.resident_dispatches += 1;
+                            } else {
+                                counts.inline_dispatches += 1;
+                            }
+                        }
+                        "<gpu_upload>" => counts.uploads += 1,
+                        "<gpu_download>" => counts.downloads += 1,
+                        "<gpu_free>" => counts.frees += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    counts
+}
+
+const RESIDENT_AND_FUSED_PROGRAM: &str = r#"use std.console (Console, print)
+use std.gpu
+
+fn sub_vec(a: [4]f32, b: [4]f32) -> [4]f32 {
+  for i { a[i] - b[i] }
+}
+
+fn fused_1d_chain(x: [4]f32, y: [4]f32) -> [4]f32 <Gpu> {
+  with device(gpu)
+  a = for i { x[i] + y[i] }
+  b = for i { a[i] * 2.0 - 1.0 }
+  for i { b[i] * b[i] + 0.5 }
+}
+
+fn fused_2d_renamed_and_mean(m: [2, 3]f32) -> f32 <Gpu> {
+  with device(gpu)
+  s = for r, c { m[r, c] * 2.0 }
+  t = for i, j { s[i, j] + 1.0 }
+  mean(for p, q { t[p, q] * t[p, q] })
+}
+
+fn fused_3d_chain(a: [2, 2, 2]f32) -> [2, 2, 2]f32 <Gpu> {
+  with device(gpu)
+  b = for i, j, k { a[i, j, k] + 1.0 }
+  for i, j, k { b[i, j, k] * 3.0 }
+}
+
+fn resident_diamond_and_helper(x: [4]f32, y: [4]f32) -> [4]f32 <Gpu> {
+  with device(gpu)
+  diff = sub_vec(x, y)
+  p = for i { diff[i] + 2.0 }
+  q = for i { diff[i] * 3.0 }
+  for i { p[i] + q[i] }
+}
+
+fn resident_loop_with_break(x: [4]f32) -> [4]f32 <Gpu> {
+  with device(gpu)
+  mut cur = x
+  loop step in 0..4 {
+    scaled = for i { cur[i] * 0.5 }
+    next = for i { scaled[i] + 1.0 }
+    cur = next
+    if step == 2 {
+      break
+    }
+  }
+  cur
+}
+
+fn non_fused_transpose(m: [2, 2]f32) -> [2, 2]f32 <Gpu> {
+  with device(gpu)
+  a = for i, j { m[i, j] + 1.0 }
+  for i, j { a[j, i] * 2.0 }
+}
+
+fn non_fused_mutation_barrier(x: [4]f32) -> [4]f32 <Gpu> {
+  with device(gpu)
+  mut k: f32 = 2.0
+  a = for i { x[i] * k }
+  k = 10.0
+  for i { a[i] + k }
+}
+
+fn run_all() <Gpu, Console, Alloc> {
+  x: [4]f32 = [1.0, 2.0, 3.0, 4.0]
+  y: [4]f32 = [0.5, -1.0, 1.5, 2.0]
+  c1 = fused_1d_chain(x, y)
+  m23: [2, 3]f32 = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+  m_val = fused_2d_renamed_and_mean(m23)
+  a3: [2, 2, 2]f32 = [[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]]
+  c3 = fused_3d_chain(a3)
+  rd = resident_diamond_and_helper(x, y)
+  rl = resident_loop_with_break(x)
+  m22: [2, 2]f32 = [[1.0, 2.0], [3.0, 4.0]]
+  tr = non_fused_transpose(m22)
+  mb = non_fused_mutation_barrier(x)
+  print("{c1[0]} {c1[3]}")
+  print("{m_val}")
+  print("{c3[0, 0, 0]} {c3[1, 1, 1]}")
+  print("{rd[0]} {rd[3]}")
+  print("{rl[0]} {rl[3]}")
+  print("{tr[0, 1]} {tr[1, 0]}")
+  print("{mb[0]} {mb[3]}")
+}
+
+fn main() <Gpu, Console, Alloc> {
+  if gpu.available() {
+    run_all()
+  } else {
+    with gpu.cpu()
+    run_all()
+  }
+}
+"#;
+
+fn resident_gpu_intermediates_eliminate_mid_block_downloads() {
+    let diamond_src = r#"use std.gpu
+
+fn sub_vec(a: [4]f32, b: [4]f32) -> [4]f32 {
+  for i { a[i] - b[i] }
+}
+
+fn run(x: [4]f32, y: [4]f32) -> f32 <Gpu> {
+  with device(gpu)
+  diff = sub_vec(x, y)
+  p = for i { diff[i] + 2.0 }
+  q = for i { diff[i] * 3.0 }
+  res = for i { p[i] + q[i] }
+  res[0]
+}
+
+fn main() <Gpu> {
+  _ = run([1.0, 2.0, 3.0, 4.0], [0.5, 1.5, 2.5, 3.5])
+}
+"#;
+    let prog = lower(diamond_src.as_bytes()).expect("lower diamond");
+    let counts = count_gpu_ops(&prog);
+    // `diff` stays OUT_RESIDENT (1 resident dispatch), `p` and `q` both fuse
+    // into `res` (1 inline dispatch), zero mid-block GpuDownloads, and `diff`
+    // is freed at block exit!
+    assert_eq!(
+        counts.dispatches, 2,
+        "expected 2 dispatches (1 resident `diff`, 1 fused `res`), got {counts:?}"
+    );
+    assert_eq!(
+        counts.resident_dispatches, 1,
+        "expected `diff` to stay GPU-resident, got {counts:?}"
+    );
+    assert_eq!(
+        counts.downloads, 0,
+        "expected zero mid-block GpuDownload calls, got {counts:?}"
+    );
+    assert_eq!(
+        counts.frees, 1,
+        "expected 1 GpuFree for resident intermediate `diff`, got {counts:?}"
+    );
+
+    // Must compile cleanly for all native targets.
+    for target in [
+        Target::LinuxX64,
+        Target::MacosArm64,
+        Target::MacosX64,
+        Target::WindowsX64,
+    ] {
+        let bin = compile(RESIDENT_AND_FUSED_PROGRAM.as_bytes(), target)
+            .unwrap_or_else(|e| panic!("compile failed for {target:?}: {e:?}"));
+        assert!(!bin.is_empty());
+    }
+}
+
+fn elementwise_for_chain_fusion_reduces_dispatches_and_matches_cpu() {
+    let check_kernel_count = |label: &str, src: &str, expected: usize| {
+        let spirv = emit_gpu_kernels(src.as_bytes())
+            .unwrap_or_else(|e| panic!("{label}: spirv failed: {e:?}"));
+        let msl = emit_gpu_msl_kernels(src.as_bytes())
+            .unwrap_or_else(|e| panic!("{label}: msl failed: {e:?}"));
+        assert_eq!(
+            spirv.len(),
+            expected,
+            "{label}: expected {expected} SPIR-V kernel(s), got {}",
+            spirv.len()
+        );
+        assert_eq!(
+            msl.len(),
+            expected,
+            "{label}: expected {expected} MSL kernel(s), got {}",
+            msl.len()
+        );
+    };
+
+    check_kernel_count(
+        "1d_3stage_chain",
+        r#"use std.gpu
+fn run(x: [4]f32) -> f32 <Gpu> {
+  with device(gpu)
+  a = for i { x[i] + 1.0 }
+  b = for i { a[i] * 2.0 }
+  c = for i { b[i] * b[i] - 3.0 }
+  c[0]
+}
+fn main() <Gpu> {
+  _ = run([1.0, 2.0, 3.0, 4.0])
+}
+"#,
+        1,
+    );
+
+    check_kernel_count(
+        "2d_renamed_and_mean",
+        r#"use std.gpu
+fn run(m: [2, 3]f32) -> f32 <Gpu> {
+  with device(gpu)
+  s = for r, c { m[r, c] * 2.0 }
+  t = for i, j { s[i, j] + 1.0 }
+  mean(for p, q { t[p, q] * t[p, q] })
+}
+fn main() <Gpu> {
+  _ = run([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+}
+"#,
+        1,
+    );
+
+    check_kernel_count(
+        "3d_chain",
+        r#"use std.gpu
+fn run(a: [2, 2, 2]f32) -> f32 <Gpu> {
+  with device(gpu)
+  b = for i, j, k { a[i, j, k] + 1.0 }
+  c = for i, j, k { b[i, j, k] * 3.0 }
+  c[0, 0, 0]
+}
+fn main() <Gpu> {
+  _ = run([[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]])
+}
+"#,
+        1,
+    );
+
+    // Transpose reads `a[j, i]` (not `a[i, j]`): must NOT fuse, must emit 2 kernels
+    // with `a` kept GPU-resident.
+    let transpose_src = r#"use std.gpu
+fn run(m: [2, 2]f32) -> f32 <Gpu> {
+  with device(gpu)
+  a = for i, j { m[i, j] + 1.0 }
+  b = for i, j { a[j, i] * 2.0 }
+  b[0, 0]
+}
+fn main() <Gpu> {
+  _ = run([[1.0, 2.0], [3.0, 4.0]])
+}
+"#;
+    check_kernel_count("non_fused_transpose", transpose_src, 2);
+    let tr_counts = count_gpu_ops(&lower(transpose_src.as_bytes()).expect("lower transpose"));
+    assert_eq!(tr_counts.resident_dispatches, 1);
+    assert_eq!(tr_counts.downloads, 0);
+
+    // Mutation of captured scalar `k` between producer and consumer: must NOT fuse.
+    let barrier_src = r#"use std.gpu
+fn run(x: [4]f32) -> f32 <Gpu> {
+  with device(gpu)
+  mut k: f32 = 2.0
+  a = for i { x[i] * k }
+  k = 10.0
+  b = for i { a[i] + k }
+  b[0]
+}
+fn main() <Gpu> {
+  _ = run([1.0, 2.0, 3.0, 4.0])
+}
+"#;
+    check_kernel_count("mutation_barrier", barrier_src, 2);
+    let mb_counts = count_gpu_ops(&lower(barrier_src.as_bytes()).expect("lower barrier"));
+    assert_eq!(mb_counts.resident_dispatches, 1);
+    assert_eq!(mb_counts.downloads, 0);
+}
+
+fn pc_settle_gpu_ir_uses_resident_intermediates_and_fusion() {
+    let source =
+        std::fs::read("../measure/ml/smith/pc_settle_gpu.smith").expect("read pc_settle_gpu.smith");
+    let prog = lower(&source).expect("lower pc_settle_gpu.smith");
+    let counts = count_gpu_ops(&prog);
+    assert!(
+        counts.resident_dispatches >= 8,
+        "expected pc_settle_gpu to keep multi-kernel intermediates resident, got {counts:?}"
+    );
+    assert!(
+        counts.frees >= counts.resident_dispatches,
+        "expected every resident intermediate to be freed, got {counts:?}"
+    );
+}
+
+fn native_gpu_resident_and_fused_kernels_match_cpu() {
+    let target = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Target::LinuxX64,
+        ("linux", "aarch64") => Target::LinuxArm64,
+        ("macos", "aarch64") => Target::MacosArm64,
+        ("macos", "x86_64") => Target::MacosX64,
+        ("windows", "x86_64") => Target::WindowsX64,
+        ("windows", "aarch64") => Target::WindowsArm64,
+        _ => return,
+    };
+
+    let bytes = compile(RESIDENT_AND_FUSED_PROGRAM.as_bytes(), target).expect("compile native");
+    let dir =
+        std::env::temp_dir().join(format!("smith_gpu_resident_fusion_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let bin = dir.join(if cfg!(windows) {
+        "resident_fusion.exe"
+    } else {
+        "resident_fusion"
+    });
+    std::fs::write(&bin, &bytes).expect("write exe");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&bin).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).expect("chmod");
+    }
+
+    let mut cpu_cmd = std::process::Command::new(&bin);
+    cpu_cmd.env("SMITH_GPU_DISABLE", "1");
+    let cpu_out = crate::clock::output_within(&mut cpu_cmd, true).expect("run cpu fallback");
+    assert!(
+        cpu_out.status.success(),
+        "CPU fallback failed: {}",
+        String::from_utf8_lossy(&cpu_out.stderr)
+    );
+    let cpu_stdout = String::from_utf8(cpu_out.stdout).expect("utf8");
+
+    // Verify expected mathematical outputs on CPU fallback first.
+    let lines: Vec<&str> = cpu_stdout.lines().collect();
+    assert_eq!(lines.len(), 7, "expected 7 output lines, got: {cpu_stdout}");
+    // c1[0] = ((1.0+0.5)*2 - 1)^2 + 0.5 = 2^2 + 0.5 = 4.5
+    // c1[3] = ((4.0+2.0)*2 - 1)^2 + 0.5 = 11^2 + 0.5 = 121.5
+    assert_eq!(lines[0], "4.5 121.5");
+    // c3[0,0,0] = (1+1)*3 = 6.0, c3[1,1,1] = (8+1)*3 = 27.0
+    assert_eq!(lines[2], "6.0 27.0");
+    // rd[0]: diff[0]=0.5, p=2.5, q=1.5, p+q=4.0
+    // rd[3]: diff[3]=2.0, p=4.0, q=6.0, p+q=10.0
+    assert_eq!(lines[3], "4.0 10.0");
+    // tr[0,1] = (m[1,0]+1)*2 = (3+1)*2 = 8.0, tr[1,0] = (m[0,1]+1)*2 = (2+1)*2 = 6.0
+    assert_eq!(lines[5], "8.0 6.0");
+    // mb[0] = 1*2 + 10 = 12.0, mb[3] = 4*2 + 10 = 18.0
+    assert_eq!(lines[6], "12.0 18.0");
+
+    // Run on native GPU when available (Vulkan on Linux, Metal on macOS).
+    let mut gpu_cmd = std::process::Command::new(&bin);
+    gpu_cmd.env_remove("SMITH_GPU_DISABLE");
+    let gpu_out = crate::clock::output_within(&mut gpu_cmd, true).expect("run native gpu");
+    if gpu_out.status.success() {
+        let gpu_stdout = String::from_utf8(gpu_out.stdout).expect("utf8");
+        assert_eq!(
+            gpu_stdout, cpu_stdout,
+            "GPU output diverged from CPU fallback"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

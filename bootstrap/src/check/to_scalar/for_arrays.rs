@@ -264,9 +264,21 @@ impl<'a> Lowering<'a> {
                 let saved_in_device = self.in_device;
                 let saved_in_f16 = self.in_f16_device;
                 let saved_kernels = self.gpu_kernels.take();
+                let saved_gpu_handles = if self.in_gpu_run == 0 {
+                    Some((
+                        std::mem::take(&mut out.gpu_handles),
+                        std::mem::take(&mut out.gpu_f16_handles),
+                    ))
+                } else {
+                    None
+                };
                 self.in_device = 0;
                 self.in_f16_device = 0;
                 self.lower_for_cpu(out, f, &home, element, &indices, boxed, env);
+                if let Some((h, f16)) = saved_gpu_handles {
+                    out.gpu_handles = h;
+                    out.gpu_f16_handles = f16;
+                }
                 self.in_device = saved_in_device;
                 self.in_f16_device = saved_in_f16;
                 self.gpu_kernels = saved_kernels;
@@ -282,7 +294,9 @@ impl<'a> Lowering<'a> {
 
                 out.current = done_blk;
                 self.last_gpu_handle = Some(out_handle);
-                self.gpu_run_temp_handles.push(out_handle);
+                if self.in_gpu_run > 0 {
+                    self.gpu_run_temp_handles.push(out_handle);
+                }
                 return (ty.clone(), done_params);
             }
 
@@ -353,9 +367,21 @@ impl<'a> Lowering<'a> {
             let saved_in_device = self.in_device;
             let saved_in_f16 = self.in_f16_device;
             let saved_kernels = self.gpu_kernels.take();
+            let saved_gpu_handles = if self.in_gpu_run == 0 {
+                Some((
+                    std::mem::take(&mut out.gpu_handles),
+                    std::mem::take(&mut out.gpu_f16_handles),
+                ))
+            } else {
+                None
+            };
             self.in_device = 0;
             self.in_f16_device = 0;
             self.lower_for_cpu(out, f, &home, element, &indices, boxed, env);
+            if let Some((h, f16)) = saved_gpu_handles {
+                out.gpu_handles = h;
+                out.gpu_f16_handles = f16;
+            }
             self.in_device = saved_in_device;
             self.in_f16_device = saved_in_f16;
             self.gpu_kernels = saved_kernels;
@@ -406,11 +432,17 @@ impl<'a> Lowering<'a> {
         boxed: bool,
         env: &[Ty],
     ) {
-        if self.try_lower_cpu_gemm(out, f, home, element, indices, boxed, env) {
-            return;
-        }
-        if self.try_lower_cpu_elementwise_f32(out, f, home, element, indices, env) {
-            return;
+        let uses_fused = !out.fused_producers.is_empty()
+            && used_names(&f.round.body)
+                .into_iter()
+                .any(|n| out.fused_producers.contains_key(n));
+        if !uses_fused {
+            if self.try_lower_cpu_gemm(out, f, home, element, indices, boxed, env) {
+                return;
+            }
+            if self.try_lower_cpu_elementwise_f32(out, f, home, element, indices, env) {
+                return;
+            }
         }
         self.round(out, &f.round, Some((home, element, indices)), env);
     }
@@ -1442,6 +1474,14 @@ impl<'a> Lowering<'a> {
             let saved_in_device = self.in_device;
             let saved_in_f16 = self.in_f16_device;
             let saved_kernels = self.gpu_kernels.take();
+            let saved_gpu_handles = if self.in_gpu_run == 0 {
+                Some((
+                    std::mem::take(&mut out.gpu_handles),
+                    std::mem::take(&mut out.gpu_f16_handles),
+                ))
+            } else {
+                None
+            };
             self.in_device = 0;
             self.in_f16_device = 0;
             let (elem_ty, acc) = if let Some((_, eval_ty, eval_vals)) = temp_red_bound.take() {
@@ -1538,6 +1578,10 @@ impl<'a> Lowering<'a> {
                 }
                 (elem_ty.clone(), acc)
             };
+            if let Some((h, f16)) = saved_gpu_handles {
+                out.gpu_handles = h;
+                out.gpu_f16_handles = f16;
+            }
             self.in_device = saved_in_device;
             self.in_f16_device = saved_in_f16;
             self.gpu_kernels = saved_kernels;
@@ -1701,8 +1745,19 @@ impl<'a> Lowering<'a> {
                 .map(|((name, _), &n)| (name.as_str(), n))
                 .collect();
             let saved_len = out.names().len();
+            let saved_fused_scalars = if !out.fused_producers.is_empty() {
+                Some(out.fused_scalars.clone())
+            } else {
+                None
+            };
             self.define_indices(out, &indices, (k_param, idx_int));
+            if saved_fused_scalars.is_some() {
+                self.eval_fused_producers_at_indices(out, &inner_f.round.body, &indices);
+            }
             let gives = self.block(out, &inner_f.round.body, env);
+            if let Some(prev) = saved_fused_scalars {
+                out.fused_scalars = prev;
+            }
             out.names_mut().truncate(saved_len);
             let Stmt::Expr(last_expr) = inner_f.round.body.last()? else {
                 return None;
@@ -1783,7 +1838,13 @@ impl<'a> Lowering<'a> {
             .map(|((name, _), &n)| (name.as_str(), n))
             .collect();
 
-        // Find all free variable names referenced in the `for` body.
+        // Collect any fused elementwise `for` producers referenced by this
+        // kernel (transitively, in topological order).
+        let fused_order = Self::collect_fused_producers_order(out, &f.round.body);
+        let fused_names: HashSet<&str> = fused_order.iter().map(|(n, _)| n.as_str()).collect();
+
+        // Find all free variable names referenced in the `for` body and in all
+        // fused producers.
         let mut referenced: HashSet<String> = used_names(&f.round.body)
             .into_iter()
             .map(str::to_string)
@@ -1794,6 +1855,21 @@ impl<'a> Lowering<'a> {
         let mut used_paths: HashSet<(String, Vec<String>)> = HashSet::new();
         let mut bare_names: HashSet<String> = HashSet::new();
         collect_field_uses(&f.round.body, &mut used_paths, &mut bare_names);
+
+        for (_, prod) in &fused_order {
+            let mut prod_refs: HashSet<String> = used_names(&prod.for_expr.round.body)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            for (idx_name, _) in &prod.for_expr.indices {
+                prod_refs.remove(idx_name);
+            }
+            referenced.extend(prod_refs);
+            collect_field_uses(&prod.for_expr.round.body, &mut used_paths, &mut bare_names);
+        }
+        for &fn_name in &fused_names {
+            referenced.remove(fn_name);
+        }
 
         let mut kout = Out::new();
         kout.place = out.place;
@@ -1927,6 +2003,14 @@ impl<'a> Lowering<'a> {
             return Err("`for` comprehension body must end with a value expression".to_string());
         };
         self.in_gpu_kernel = true;
+        if !fused_order.is_empty()
+            && let Err(reason) =
+                self.eval_fused_producers_into_kernel(&mut kout, &fused_order, &indices)
+        {
+            self.in_gpu_kernel = prev_in_gpu_kernel;
+            self.gpu_kernels = saved_kernels;
+            return Err(reason);
+        }
         let gives = self.block(&mut kout, &f.round.body, env);
         let given = self.typed.type_of(last_expr, env);
         let held = self.held_as(&mut kout, &given, element, gives);
@@ -3470,6 +3554,7 @@ impl<'a> Lowering<'a> {
         };
 
         self.in_device += 1;
+        self.in_gpu_run += 1;
         self.last_gpu_handle = None;
 
         let (next_vals, result_vals, kept_handle) = if let Some((last, init)) =
@@ -3530,6 +3615,7 @@ impl<'a> Lowering<'a> {
             let pair_ty = Ty::Tuple(vec![inner_ty.clone(), r_ty]);
             let pair_vals = self.open(out, &pair_ty, &raw_pair_vals);
             if pair_vals.len() < inner_scalar_count {
+                self.in_gpu_run -= 1;
                 self.in_device -= 1;
                 self.resident_for_addr = prev_resident;
                 self.last_gpu_handle = None;
@@ -3546,6 +3632,7 @@ impl<'a> Lowering<'a> {
             )
         };
 
+        self.in_gpu_run -= 1;
         self.in_device -= 1;
         self.resident_for_addr = prev_resident;
         self.last_gpu_handle = None;
@@ -3942,6 +4029,7 @@ impl<'a> Lowering<'a> {
         };
 
         self.in_device += 1;
+        self.in_gpu_run += 1;
         self.in_f16_device += 1;
         self.last_gpu_handle = None;
 
@@ -3966,6 +4054,7 @@ impl<'a> Lowering<'a> {
             let pair_vals = self.open(out, &pair_ty, &raw_pair_vals);
             if pair_vals.len() < f32_scalar_count {
                 self.in_f16_device -= 1;
+                self.in_gpu_run -= 1;
                 self.in_device -= 1;
                 self.resident_for_addr = prev_resident;
                 self.last_gpu_handle = None;
@@ -3982,6 +4071,7 @@ impl<'a> Lowering<'a> {
         };
 
         self.in_f16_device -= 1;
+        self.in_gpu_run -= 1;
         self.in_device -= 1;
         self.resident_for_addr = prev_resident;
         self.last_gpu_handle = None;
@@ -5572,5 +5662,936 @@ impl<'a> Lowering<'a> {
         let key_ty = self.key_ty();
         let child = self.call_random(out, "split_at", args, &key_ty);
         (key_ty, child)
+    }
+
+    /// Returns whether `expr` is a single GPU kernel operation (a `for`
+    /// comprehension, a `sum`/`mean` reduction, or a scalar-scaled reduction
+    /// such as `0.5 * sum(for ...)`).
+    fn expr_is_single_gpu_op(expr: &Expr) -> bool {
+        match expr {
+            Expr::For(_) => true,
+            Expr::Call(c)
+                if c.qualifier.is_none()
+                    && matches!(c.callee.as_str(), "sum" | "mean")
+                    && c.args.len() == 1 =>
+            {
+                true
+            }
+            Expr::Arith { left, right, .. } => {
+                (Self::expr_is_single_gpu_op(left) && !matches!(right.as_ref(), Expr::For(_)))
+                    || (Self::expr_is_single_gpu_op(right)
+                        && !matches!(left.as_ref(), Expr::For(_)))
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns whether `instance` at `call` is a tiny pure single-kernel GPU
+    /// helper (such as `error`, `affine`, `mat_t_vec`, or `energy`) that can
+    /// be lowered in place inside `with device(gpu)` so resident GPU buffer
+    /// handles flow across its boundary without CPU downloads.
+    pub(super) fn is_inlinable_gpu_helper(&self, instance: &Instance, call: &Call) -> bool {
+        let Template::Free(f) = instance.template else {
+            return false;
+        };
+        let defs = self.typed.defs;
+        if !defs.signatures[f].effects.is_empty() {
+            return false;
+        }
+        if call.args.iter().any(|a| a.given_back) {
+            return false;
+        }
+        let func = &defs.file.functions[f];
+        if func.body.len() != 1 {
+            return false;
+        }
+        let Stmt::Expr(body_expr) = &func.body[0] else {
+            return false;
+        };
+        if !Self::expr_is_single_gpu_op(body_expr) {
+            return false;
+        }
+        // Guard against direct self-recursion.
+        let fname = written_name(&func.name);
+        !exprs(values(&func.body))
+            .into_iter()
+            .any(|e| matches!(e, Expr::Call(c) if c.qualifier.is_none() && c.callee == fname))
+    }
+
+    /// Lowers a single-kernel GPU helper in place, forwarding any resident GPU
+    /// buffer handles on its arguments without downloading them to CPU, and
+    /// propagating `OUT_RESIDENT` if the caller requested a resident result.
+    pub(super) fn in_place_gpu_helper(
+        &mut self,
+        out: &mut Out<'a>,
+        expr: &'a Expr,
+        call: &'a Call,
+        instance: Instance,
+        gives: Ty,
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let typed = self.typed;
+        let defs = typed.defs;
+        let inner = typed.env_of(&Callee::Run(instance.clone(), gives.clone()));
+        let view = defs.view(instance.template);
+        let params: Vec<(String, Ty)> = (view.params.iter())
+            .map(|(n, t)| (n.clone(), t.subst(&instance.args)))
+            .collect();
+
+        let mut args: Vec<Option<Bound<'a>>> = vec![None; params.len()];
+        let mut callee_gpu_handles: HashMap<String, form::Value> = HashMap::new();
+        let mut callee_gpu_f16: HashSet<String> = HashSet::new();
+
+        for (arg, at) in call.args.iter().zip(
+            params_of(&params, defs.by_position(instance.template), &call.args).expect("checked"),
+        ) {
+            if let Expr::Name { name, .. } = &arg.value
+                && let Some(&handle) = out.gpu_handles.get(name)
+                && let Some(bound_at) = out.find(name)
+            {
+                let b_ty = out.names()[bound_at].ty.clone();
+                let b_vals = out.read(bound_at);
+                let held = self.held_as(out, &b_ty, &params[at].1, b_vals);
+                let param_name = params[at].0.clone();
+                callee_gpu_handles.insert(param_name.clone(), handle);
+                if out.gpu_f16_handles.contains(name) {
+                    callee_gpu_f16.insert(param_name.clone());
+                }
+                args[at] = Some(Bound {
+                    name: param_name,
+                    ty: params[at].1.clone(),
+                    values: held,
+                    func: None,
+                    home: None,
+                    comptime: None,
+                });
+            } else {
+                args[at] = Some(self.argument(out, &arg.value, &params[at], env));
+            }
+        }
+        for (at, default) in defs.left_out(call) {
+            args[at] = Some(self.argument(out, default, &params[at], &inner));
+        }
+
+        let want_resident = self.resident_for_addr == Some(addr(expr));
+        let prev_resident = self.resident_for_addr;
+        self.resident_for_addr = if want_resident
+            && let [Stmt::Expr(inner_for @ Expr::For(_))] = view.f.body.as_slice()
+        {
+            Some(addr(inner_for))
+        } else {
+            None
+        };
+
+        let frame = args.into_iter().map(|a| a.expect("given")).collect();
+        let limits = out.frames.iter().map(Vec::len).collect();
+        out.frames.push(frame);
+        let caller = std::mem::replace(&mut out.at, out.frames.len() - 1);
+        let saved_gpu_handles = std::mem::replace(&mut out.gpu_handles, callee_gpu_handles);
+        let saved_gpu_f16 = std::mem::replace(&mut out.gpu_f16_handles, callee_gpu_f16);
+        let saved_fused = std::mem::take(&mut out.fused_producers);
+        let written = out.written;
+        if !of_prelude(view.f.pos) {
+            out.written = form::names::intern(&self.name_of(&instance));
+        }
+        let code = Code::Stmts(&view.f.body);
+        let mut result = self.leaving(out, code, &instance.args, (&gives, false), limits);
+        out.written = written;
+        out.gpu_handles = saved_gpu_handles;
+        out.gpu_f16_handles = saved_gpu_f16;
+        out.fused_producers = saved_fused;
+        out.frames.pop();
+        out.at = caller;
+        self.resident_for_addr = prev_resident;
+        if gives == Ty::Nothing {
+            result.clear();
+        }
+        (gives, result)
+    }
+
+    /// Returns whether `expr` can produce a resident GPU buffer handle when
+    /// bound to an immutable local variable inside `with device(gpu)`.
+    pub(super) fn expr_supports_gpu_resident(&self, expr: &'a Expr, env: &[Ty]) -> bool {
+        match expr {
+            Expr::For(_) => true,
+            Expr::Call(call) => {
+                if let Callee::Run(inst, _) = self.typed.callee(call, env)
+                    && self.is_inlinable_gpu_helper(&inst, call)
+                {
+                    let Template::Free(f) = inst.template else {
+                        return false;
+                    };
+                    matches!(
+                        self.typed.defs.file.functions[f].body.as_slice(),
+                        [Stmt::Expr(Expr::For(_))]
+                    )
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Decides whether an immutable GPU array binding `name` defined before
+    /// `rest` should stay GPU-resident (`OUT_RESIDENT`) so downstream GPU
+    /// kernels consume its handle via `BINDING_RESIDENT` without downloading
+    /// to CPU.
+    pub(super) fn should_keep_gpu_resident(
+        &self,
+        name: &str,
+        rest: &'a [Stmt],
+        env: &[Ty],
+    ) -> bool {
+        let mut gpu_uses = 0usize;
+        let mut cpu_uses = 0usize;
+        self.count_gpu_vs_cpu_uses_in_stmts(name, rest, env, false, &mut gpu_uses, &mut cpu_uses);
+        gpu_uses > 0 && cpu_uses <= 1
+    }
+
+    fn count_gpu_vs_cpu_uses_in_stmts(
+        &self,
+        name: &str,
+        stmts: &'a [Stmt],
+        env: &[Ty],
+        in_loop: bool,
+        gpu_uses: &mut usize,
+        cpu_uses: &mut usize,
+    ) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Define {
+                    name: def_name,
+                    value,
+                    ..
+                } => {
+                    self.count_gpu_vs_cpu_uses_in_expr(
+                        name, value, env, in_loop, gpu_uses, cpu_uses,
+                    );
+                    if def_name == name {
+                        return;
+                    }
+                }
+                Stmt::Assign {
+                    name: assign_name,
+                    at,
+                    value,
+                    ..
+                } => {
+                    if assign_name == name {
+                        *cpu_uses += if in_loop { 2 } else { 1 };
+                    }
+                    if let Some(boxed_at) = at {
+                        let (base, idx) = boxed_at.as_ref();
+                        self.count_gpu_vs_cpu_uses_in_expr(
+                            name, base, env, in_loop, gpu_uses, cpu_uses,
+                        );
+                        self.count_gpu_vs_cpu_uses_in_expr(
+                            name, idx, env, in_loop, gpu_uses, cpu_uses,
+                        );
+                    }
+                    self.count_gpu_vs_cpu_uses_in_expr(
+                        name, value, env, in_loop, gpu_uses, cpu_uses,
+                    );
+                }
+                Stmt::Destructure { pattern, value, .. } => {
+                    self.count_gpu_vs_cpu_uses_in_expr(
+                        name, value, env, in_loop, gpu_uses, cpu_uses,
+                    );
+                    if pattern_names(pattern).iter().any(|(n, _)| *n == name) {
+                        return;
+                    }
+                }
+                Stmt::Expr(e) => {
+                    self.count_gpu_vs_cpu_uses_in_expr(name, e, env, in_loop, gpu_uses, cpu_uses);
+                }
+            }
+        }
+    }
+
+    fn count_gpu_vs_cpu_uses_in_expr(
+        &self,
+        name: &str,
+        expr: &'a Expr,
+        env: &[Ty],
+        in_loop: bool,
+        gpu_uses: &mut usize,
+        cpu_uses: &mut usize,
+    ) {
+        match expr {
+            Expr::Name { name: n, .. } if n == name => {
+                *cpu_uses += if in_loop { 2 } else { 1 };
+            }
+            Expr::For(f) => {
+                if !f.indices.iter().any(|(i, _)| i == name)
+                    && used_names(&f.round.body).contains(&name)
+                {
+                    *gpu_uses += 1;
+                }
+            }
+            Expr::Call(call) => {
+                if call.qualifier.is_none()
+                    && matches!(call.callee.as_str(), "sum" | "mean")
+                    && call.args.len() == 1
+                {
+                    match &call.args[0].value {
+                        Expr::Name { name: n, .. } if n == name => {
+                            *gpu_uses += 1;
+                            return;
+                        }
+                        Expr::For(f) => {
+                            if !f.indices.iter().any(|(i, _)| i == name)
+                                && used_names(&f.round.body).contains(&name)
+                            {
+                                *gpu_uses += 1;
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Callee::Run(inst, _) = self.typed.callee(call, env)
+                    && self.is_inlinable_gpu_helper(&inst, call)
+                {
+                    for arg in &call.args {
+                        if let Expr::Name { name: n, .. } = &arg.value
+                            && n == name
+                        {
+                            *gpu_uses += 1;
+                        } else {
+                            self.count_gpu_vs_cpu_uses_in_expr(
+                                name, &arg.value, env, in_loop, gpu_uses, cpu_uses,
+                            );
+                        }
+                    }
+                    return;
+                }
+                for arg in &call.args {
+                    self.count_gpu_vs_cpu_uses_in_expr(
+                        name, &arg.value, env, in_loop, gpu_uses, cpu_uses,
+                    );
+                }
+            }
+            Expr::Loop(l) => {
+                if let Some(r) = &l.range {
+                    self.count_gpu_vs_cpu_uses_in_expr(
+                        name, &r.from, env, in_loop, gpu_uses, cpu_uses,
+                    );
+                    self.count_gpu_vs_cpu_uses_in_expr(
+                        name, &r.to, env, in_loop, gpu_uses, cpu_uses,
+                    );
+                    if r.name == name {
+                        return;
+                    }
+                }
+                if let Some(o) = &l.over {
+                    self.count_gpu_vs_cpu_uses_in_expr(
+                        name, &o.value, env, in_loop, gpu_uses, cpu_uses,
+                    );
+                    if o.name == name {
+                        return;
+                    }
+                }
+                self.count_gpu_vs_cpu_uses_in_stmts(name, &l.body, env, true, gpu_uses, cpu_uses);
+            }
+            Expr::Match(m) => {
+                self.count_gpu_vs_cpu_uses_in_expr(name, &m.of, env, in_loop, gpu_uses, cpu_uses);
+                for arm in &m.arms {
+                    if !pattern_names(&arm.pattern).iter().any(|(n, _)| *n == name) {
+                        self.count_gpu_vs_cpu_uses_in_stmts(
+                            name, &arm.body, env, in_loop, gpu_uses, cpu_uses,
+                        );
+                    }
+                }
+            }
+            Expr::Lambda(l) => {
+                if !l.params.iter().any(|(p, _)| p == name) {
+                    self.count_gpu_vs_cpu_uses_in_stmts(
+                        name, &l.body, env, in_loop, gpu_uses, cpu_uses,
+                    );
+                }
+            }
+            Expr::Arith { left, right, .. } => {
+                self.count_gpu_vs_cpu_uses_in_expr(name, left, env, in_loop, gpu_uses, cpu_uses);
+                self.count_gpu_vs_cpu_uses_in_expr(name, right, env, in_loop, gpu_uses, cpu_uses);
+            }
+            Expr::Field { of, .. } => {
+                self.count_gpu_vs_cpu_uses_in_expr(name, of, env, in_loop, gpu_uses, cpu_uses);
+            }
+            Expr::Index { of, index, .. } => {
+                self.count_gpu_vs_cpu_uses_in_expr(name, of, env, in_loop, gpu_uses, cpu_uses);
+                self.count_gpu_vs_cpu_uses_in_expr(name, index, env, in_loop, gpu_uses, cpu_uses);
+            }
+            Expr::Slice { of, from, to, .. } => {
+                self.count_gpu_vs_cpu_uses_in_expr(name, of, env, in_loop, gpu_uses, cpu_uses);
+                if let Some(f) = from {
+                    self.count_gpu_vs_cpu_uses_in_expr(name, f, env, in_loop, gpu_uses, cpu_uses);
+                }
+                if let Some(t) = to {
+                    self.count_gpu_vs_cpu_uses_in_expr(name, t, env, in_loop, gpu_uses, cpu_uses);
+                }
+            }
+            Expr::Tuple { items, .. } | Expr::List { items, .. } => {
+                for item in items {
+                    self.count_gpu_vs_cpu_uses_in_expr(
+                        name, item, env, in_loop, gpu_uses, cpu_uses,
+                    );
+                }
+            }
+            Expr::Case {
+                payload: Some(p), ..
+            } => {
+                self.count_gpu_vs_cpu_uses_in_expr(name, p, env, in_loop, gpu_uses, cpu_uses);
+            }
+            Expr::Return { value: Some(v), .. } => {
+                self.count_gpu_vs_cpu_uses_in_expr(name, v, env, in_loop, gpu_uses, cpu_uses);
+            }
+            Expr::Interp { parts, .. } => {
+                for part in parts {
+                    if let crate::parser::Part::Expr(e) = part {
+                        self.count_gpu_vs_cpu_uses_in_expr(
+                            name, e, env, in_loop, gpu_uses, cpu_uses,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Checks whether `name = rhs` (where `rhs` is a pure elementwise `for`
+    /// comprehension) can be fused directly into a single downstream same-shape
+    /// elementwise `for` (or `sum`/`mean` of a `for`) in `rest` with zero
+    /// intermediate GPU buffer allocation or dispatch.
+    pub(super) fn can_fuse_gpu_producer(
+        &self,
+        out: &Out<'a>,
+        name: &str,
+        rhs: &'a Expr,
+        rest: &'a [Stmt],
+        env: &[Ty],
+    ) -> Option<FusedProducer<'a>> {
+        if name == "_" || rest.is_empty() {
+            return None;
+        }
+        let Expr::For(prod_for) = rhs else {
+            return None;
+        };
+        if prod_for.indices.is_empty() {
+            return None;
+        }
+        let prod_ty = self.typed.type_of(rhs, env);
+        let (prod_elem, prod_total) = prod_ty.elements()?;
+        if prod_total == 0 || self.gpu_element_type(prod_elem).is_none() {
+            return None;
+        }
+        let prod_shape: Vec<u64> = match &prod_ty {
+            Ty::Matrix(_, s) => s.clone(),
+            _ => vec![prod_total],
+        };
+        if !self.is_pure_elementwise_for_body(&prod_for.round.body, env) {
+            return None;
+        }
+
+        // Find all statements in `rest` (before `name` is shadowed) that use `name`.
+        let mut consumer_idx: Option<usize> = None;
+        for (idx, stmt) in rest.iter().enumerate() {
+            let uses = used_names(std::slice::from_ref(stmt)).contains(&name);
+            if uses {
+                if consumer_idx.is_some() {
+                    return None;
+                }
+                consumer_idx = Some(idx);
+            }
+            let shadowed = match stmt {
+                Stmt::Define { name: d, .. } => d == name,
+                Stmt::Destructure { pattern, .. } => {
+                    pattern_names(pattern).iter().any(|(n, _)| *n == name)
+                }
+                _ => false,
+            };
+            if shadowed {
+                break;
+            }
+        }
+        let cons_idx = consumer_idx?;
+
+        // Extract the consumer `for` comprehension (direct `for`, `sum`/`mean` of
+        // `for`, or a scalar arithmetic expression wrapping `sum`/`mean` of `for`).
+        let cons_expr: &'a Expr = match &rest[cons_idx] {
+            Stmt::Define { value, .. } => value,
+            Stmt::Expr(e) => e,
+            _ => return None,
+        };
+        let (cons_for, cons_for_expr) = Self::extract_fusion_consumer_for(cons_expr, name)?;
+
+        // Shapes and index ranks must match identically.
+        let cons_ty = self.typed.type_of(cons_for_expr, env);
+        let (cons_elem, cons_total) = cons_ty.elements()?;
+        if cons_total == 0 || self.gpu_element_type(cons_elem).is_none() {
+            return None;
+        }
+        let cons_shape: Vec<u64> = match &cons_ty {
+            Ty::Matrix(_, s) => s.clone(),
+            _ => vec![cons_total],
+        };
+        if prod_shape != cons_shape || prod_for.indices.len() != cons_for.indices.len() {
+            return None;
+        }
+
+        // Do not fuse into a contraction/GEMM (`for` containing a nested `for`).
+        if exprs(values(&cons_for.round.body))
+            .into_iter()
+            .any(|e| matches!(e, Expr::For(_)))
+        {
+            return None;
+        }
+
+        // Every use of `name` in `cons_for` must be `name[i0, i1, ...]` with the
+        // exact consumer index variables in exact order.
+        let cons_idx_names: Vec<&str> = cons_for.indices.iter().map(|(n, _)| n.as_str()).collect();
+        if !Self::only_elementwise_indexed_uses(&cons_for.round.body, name, &cons_idx_names) {
+            return None;
+        }
+
+        // Ensure no free variable captured by `prod_for` (or its transitive fused
+        // dependencies) is mutated, shadowed, or passed `mut` in `rest[..cons_idx]`.
+        let mut prod_free: HashSet<String> = HashSet::new();
+        Self::collect_free_vars_with_fused(out, prod_for, &mut prod_free);
+        for mid_stmt in &rest[..cons_idx] {
+            for s in statements(std::slice::from_ref(mid_stmt)) {
+                match s {
+                    Stmt::Assign { name: m, .. } | Stmt::Define { name: m, .. } => {
+                        if prod_free.contains(m) {
+                            return None;
+                        }
+                    }
+                    Stmt::Destructure { pattern, .. } => {
+                        if pattern_names(pattern)
+                            .iter()
+                            .any(|(n, _)| prod_free.contains(*n))
+                        {
+                            return None;
+                        }
+                    }
+                    Stmt::Expr(_) => {}
+                }
+            }
+            for e in exprs(values(std::slice::from_ref(mid_stmt))) {
+                if let Expr::Call(c) = e {
+                    for arg in &c.args {
+                        if arg.given_back
+                            && let Expr::Name { name: m, .. } = &arg.value
+                            && prod_free.contains(m)
+                        {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+
+        Some(FusedProducer {
+            for_expr: prod_for,
+            ty: prod_ty,
+            env: env.to_vec(),
+        })
+    }
+
+    fn extract_fusion_consumer_for(expr: &'a Expr, prod_name: &str) -> Option<(&'a For, &'a Expr)> {
+        match expr {
+            Expr::For(f) => Some((f, expr)),
+            Expr::Call(c)
+                if c.qualifier.is_none()
+                    && matches!(c.callee.as_str(), "sum" | "mean")
+                    && c.args.len() == 1 =>
+            {
+                if let Expr::For(f) = &c.args[0].value {
+                    Some((f, &c.args[0].value))
+                } else {
+                    None
+                }
+            }
+            Expr::Arith { left, right, .. } => {
+                let left_uses = exprs(std::iter::once(left.as_ref()))
+                    .into_iter()
+                    .any(|e| matches!(e, Expr::Name { name, .. } if name == prod_name));
+                let right_uses = exprs(std::iter::once(right.as_ref()))
+                    .into_iter()
+                    .any(|e| matches!(e, Expr::Name { name, .. } if name == prod_name));
+                match (left_uses, right_uses) {
+                    (true, false) => Self::extract_fusion_consumer_for(left, prod_name),
+                    (false, true) => Self::extract_fusion_consumer_for(right, prod_name),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn is_pure_elementwise_for_body(&self, body: &'a [Stmt], env: &[Ty]) -> bool {
+        if !matches!(body.last(), Some(Stmt::Expr(_))) {
+            return false;
+        }
+        for s in statements(body) {
+            match s {
+                Stmt::Assign { .. } => return false,
+                Stmt::Define { var: true, .. } => return false,
+                _ => {}
+            }
+        }
+        for e in exprs(values(body)) {
+            match e {
+                Expr::For(_)
+                | Expr::Loop(_)
+                | Expr::Return { .. }
+                | Expr::Break { .. }
+                | Expr::Lambda(_) => return false,
+                Expr::Call(c) => {
+                    if c.args.iter().any(|a| a.given_back) {
+                        return false;
+                    }
+                    if c.qualifier.is_none() && matches!(c.callee.as_str(), "sum" | "mean") {
+                        return false;
+                    }
+                    if let Callee::Run(inst, _) = self.typed.callee(c, env)
+                        && let Template::Free(f) = inst.template
+                        && !self.typed.defs.signatures[f].effects.is_empty()
+                    {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn only_elementwise_indexed_uses(
+        stmts: &[Stmt],
+        prod_name: &str,
+        cons_indices: &[&str],
+    ) -> bool {
+        fn check_stmts(
+            stmts: &[Stmt],
+            prod_name: &str,
+            cons_indices: &[&str],
+            shadowed: &mut HashSet<String>,
+        ) -> bool {
+            let mut added = Vec::new();
+            let mut ok = true;
+            for stmt in stmts {
+                match stmt {
+                    Stmt::Define { name, value, .. } => {
+                        if !check_expr(value, prod_name, cons_indices, shadowed) {
+                            ok = false;
+                            break;
+                        }
+                        if shadowed.insert(name.clone()) {
+                            added.push(name.clone());
+                        }
+                    }
+                    Stmt::Assign {
+                        name, at, value, ..
+                    } => {
+                        if name == prod_name && !shadowed.contains(prod_name) {
+                            ok = false;
+                            break;
+                        }
+                        if let Some(boxed_at) = at {
+                            let (base, idx) = boxed_at.as_ref();
+                            if !check_expr(base, prod_name, cons_indices, shadowed)
+                                || !check_expr(idx, prod_name, cons_indices, shadowed)
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !check_expr(value, prod_name, cons_indices, shadowed) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    Stmt::Destructure { pattern, value, .. } => {
+                        if !check_expr(value, prod_name, cons_indices, shadowed) {
+                            ok = false;
+                            break;
+                        }
+                        for (n, _) in pattern_names(pattern) {
+                            if shadowed.insert(n.to_string()) {
+                                added.push(n.to_string());
+                            }
+                        }
+                    }
+                    Stmt::Expr(e) => {
+                        if !check_expr(e, prod_name, cons_indices, shadowed) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            for n in added {
+                shadowed.remove(&n);
+            }
+            ok
+        }
+
+        fn check_expr(
+            expr: &Expr,
+            prod_name: &str,
+            cons_indices: &[&str],
+            shadowed: &mut HashSet<String>,
+        ) -> bool {
+            match expr {
+                Expr::Name { name, .. } => name != prod_name || shadowed.contains(prod_name),
+                Expr::Index { of, index, .. } => {
+                    if let Expr::Name { name, .. } = of.as_ref()
+                        && name == prod_name
+                        && !shadowed.contains(prod_name)
+                    {
+                        let idxs: Vec<&str> = match index.as_ref() {
+                            Expr::Name { name: n, .. } => vec![n.as_str()],
+                            Expr::Tuple { items, .. } => {
+                                let mut v = Vec::with_capacity(items.len());
+                                for item in items {
+                                    let Expr::Name { name: n, .. } = item else {
+                                        return false;
+                                    };
+                                    v.push(n.as_str());
+                                }
+                                v
+                            }
+                            _ => return false,
+                        };
+                        return idxs.len() == cons_indices.len()
+                            && idxs
+                                .iter()
+                                .zip(cons_indices)
+                                .all(|(a, b)| a == b && !shadowed.contains(*a));
+                    }
+                    check_expr(of, prod_name, cons_indices, shadowed)
+                        && check_expr(index, prod_name, cons_indices, shadowed)
+                }
+                Expr::Arith { left, right, .. } => {
+                    check_expr(left, prod_name, cons_indices, shadowed)
+                        && check_expr(right, prod_name, cons_indices, shadowed)
+                }
+                Expr::Field { of, .. } => check_expr(of, prod_name, cons_indices, shadowed),
+                Expr::Slice { of, from, to, .. } => {
+                    check_expr(of, prod_name, cons_indices, shadowed)
+                        && from
+                            .as_ref()
+                            .is_none_or(|f| check_expr(f, prod_name, cons_indices, shadowed))
+                        && to
+                            .as_ref()
+                            .is_none_or(|t| check_expr(t, prod_name, cons_indices, shadowed))
+                }
+                Expr::Call(c) => c
+                    .args
+                    .iter()
+                    .all(|a| check_expr(&a.value, prod_name, cons_indices, shadowed)),
+                Expr::Tuple { items, .. } | Expr::List { items, .. } => items
+                    .iter()
+                    .all(|i| check_expr(i, prod_name, cons_indices, shadowed)),
+                Expr::Match(m) => {
+                    if !check_expr(&m.of, prod_name, cons_indices, shadowed) {
+                        return false;
+                    }
+                    for arm in &m.arms {
+                        let mut added = Vec::new();
+                        for (n, _) in pattern_names(&arm.pattern) {
+                            if shadowed.insert(n.to_string()) {
+                                added.push(n.to_string());
+                            }
+                        }
+                        let ok = check_stmts(&arm.body, prod_name, cons_indices, shadowed);
+                        for n in added {
+                            shadowed.remove(&n);
+                        }
+                        if !ok {
+                            return false;
+                        }
+                    }
+                    true
+                }
+                Expr::Case { payload, .. } => payload
+                    .as_ref()
+                    .is_none_or(|p| check_expr(p, prod_name, cons_indices, shadowed)),
+                Expr::Return { value: Some(v), .. } => {
+                    check_expr(v, prod_name, cons_indices, shadowed)
+                }
+                Expr::Interp { parts, .. } => parts.iter().all(|part| match part {
+                    crate::parser::Part::Expr(e) => {
+                        check_expr(e, prod_name, cons_indices, shadowed)
+                    }
+                    _ => true,
+                }),
+                _ => true,
+            }
+        }
+
+        let mut shadowed = HashSet::new();
+        check_stmts(stmts, prod_name, cons_indices, &mut shadowed)
+    }
+
+    fn collect_free_vars_with_fused(out: &Out<'a>, f: &'a For, into: &mut HashSet<String>) {
+        let idx_set: HashSet<&str> = f.indices.iter().map(|(n, _)| n.as_str()).collect();
+        for name in used_names(&f.round.body) {
+            if idx_set.contains(name) {
+                continue;
+            }
+            if let Some(prod) = out.fused_producers.get(name) {
+                Self::collect_free_vars_with_fused(out, prod.for_expr, into);
+            } else {
+                into.insert(name.to_string());
+            }
+        }
+    }
+
+    /// Collects all `out.fused_producers` transitively referenced by `body` in
+    /// topological order (producers before consumers).
+    fn collect_fused_producers_order(
+        out: &Out<'a>,
+        body: &'a [Stmt],
+    ) -> Vec<(String, FusedProducer<'a>)> {
+        if out.fused_producers.is_empty() {
+            return Vec::new();
+        }
+        fn visit<'a>(
+            out: &Out<'a>,
+            name: &str,
+            visited: &mut HashSet<String>,
+            order: &mut Vec<(String, FusedProducer<'a>)>,
+        ) {
+            if visited.contains(name) {
+                return;
+            }
+            let Some(prod) = out.fused_producers.get(name) else {
+                return;
+            };
+            visited.insert(name.to_string());
+            let idx_set: HashSet<&str> = prod
+                .for_expr
+                .indices
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect();
+            for dep in used_names(&prod.for_expr.round.body) {
+                if !idx_set.contains(dep) {
+                    visit(out, dep, visited, order);
+                }
+            }
+            order.push((name.to_string(), prod.clone()));
+        }
+        let mut visited = HashSet::new();
+        let mut order = Vec::new();
+        for name in used_names(body) {
+            visit(out, name, &mut visited, &mut order);
+        }
+        order
+    }
+
+    /// Evaluates fused elementwise producers in topological order inside an
+    /// extracted GPU kernel (`kout`), storing their per-element scalar values
+    /// in `kout.fused_scalars`.
+    fn eval_fused_producers_into_kernel(
+        &mut self,
+        kout: &mut Out<'a>,
+        fused_order: &[(String, FusedProducer<'a>)],
+        indices: &[(&str, u64)],
+    ) -> Result<(), String> {
+        let cons_idx_vals: Vec<(Ty, Vec<form::Value>)> = indices
+            .iter()
+            .map(|&(name, _)| {
+                let at = kout.find(name).expect("consumer index defined");
+                (kout.names()[at].ty.clone(), kout.read(at))
+            })
+            .collect();
+        for (prod_name, prod) in fused_order {
+            let saved_names_len = kout.names().len();
+            for ((prod_idx_name, _), (ity, ivals)) in
+                prod.for_expr.indices.iter().zip(&cons_idx_vals)
+            {
+                if prod_idx_name != "_" {
+                    kout.define(prod_idx_name, ity.clone(), ivals.clone());
+                }
+            }
+            let Some(Stmt::Expr(last_expr)) = prod.for_expr.round.body.last() else {
+                kout.names_mut().truncate(saved_names_len);
+                return Err("fused producer body must end with a value expression".to_string());
+            };
+            let (prod_elem, _) = prod
+                .ty
+                .elements()
+                .ok_or_else(|| "fused producer must have array or matrix type".to_string())?;
+            let gives = self.block(kout, &prod.for_expr.round.body, &prod.env);
+            let given = self.typed.type_of(last_expr, &prod.env);
+            let held = self.held_as(kout, &given, prod_elem, gives);
+            kout.names_mut().truncate(saved_names_len);
+            if held.len() != 1 {
+                return Err(format!(
+                    "fused GPU producer `{prod_name}` must produce 1 scalar, got {}",
+                    held.len()
+                ));
+            }
+            kout.fused_scalars
+                .insert(prod_name.clone(), (prod_elem.clone(), held[0]));
+        }
+        Ok(())
+    }
+
+    /// Evaluates fused elementwise producers in topological order inside a CPU
+    /// fallback `for` loop (`round` or `reduction_loop`), storing their
+    /// per-element scalar values in `out.fused_scalars`.
+    pub(super) fn eval_fused_producers_at_indices(
+        &mut self,
+        out: &mut Out<'a>,
+        body: &'a [Stmt],
+        indices: &[(&str, u64)],
+    ) {
+        let fused_order = Self::collect_fused_producers_order(out, body);
+        if fused_order.is_empty() {
+            return;
+        }
+        let cons_idx_vals: Vec<(Ty, Vec<form::Value>)> = indices
+            .iter()
+            .map(|&(name, _)| {
+                let at = out.find(name).expect("consumer index defined");
+                (out.names()[at].ty.clone(), out.read(at))
+            })
+            .collect();
+        let saved_in_device = self.in_device;
+        let saved_in_f16 = self.in_f16_device;
+        self.in_device = 0;
+        self.in_f16_device = 0;
+        for (prod_name, prod) in &fused_order {
+            let saved_names_len = out.names().len();
+            for ((prod_idx_name, _), (ity, ivals)) in
+                prod.for_expr.indices.iter().zip(&cons_idx_vals)
+            {
+                if prod_idx_name != "_" {
+                    out.define(prod_idx_name, ity.clone(), ivals.clone());
+                }
+            }
+            let Some(Stmt::Expr(last_expr)) = prod.for_expr.round.body.last() else {
+                out.names_mut().truncate(saved_names_len);
+                continue;
+            };
+            let Some((prod_elem, _)) = prod.ty.elements() else {
+                out.names_mut().truncate(saved_names_len);
+                continue;
+            };
+            let gives = self.block(out, &prod.for_expr.round.body, &prod.env);
+            let given = self.typed.type_of(last_expr, &prod.env);
+            let held = self.held_as(out, &given, prod_elem, gives);
+            out.names_mut().truncate(saved_names_len);
+            if let Some(&val) = held.first() {
+                out.fused_scalars
+                    .insert(prod_name.clone(), (prod_elem.clone(), val));
+            }
+        }
+        self.in_device = saved_in_device;
+        self.in_f16_device = saved_in_f16;
     }
 }

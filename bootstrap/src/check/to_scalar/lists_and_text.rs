@@ -654,6 +654,14 @@ impl<'a> Lowering<'a> {
         (of, index): (&'a Expr, &'a Expr),
         env: &[Ty],
     ) -> (Ty, Vec<form::Value>) {
+        // A fused elementwise `for` producer already evaluated its scalar value
+        // at the enclosing consumer's indices, so reading `prod[i, ...]` needs
+        // no memory load.
+        if let Expr::Name { name, .. } = of
+            && let Some((elem_ty, val)) = out.fused_scalars.get(name).cloned()
+        {
+            return (elem_ty, vec![val]);
+        }
         // An array that is kept in the frame is read at the element or slice alone,
         // unless it currently lives in a resident GPU buffer and is being read
         // on the host.

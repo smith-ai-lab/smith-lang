@@ -517,6 +517,9 @@ struct Lowering<'a> {
     /// Resident GPU buffer handles allocated inside the current `std.gpu.run`
     /// scope that should be freed on exit if not retained as the new buffer.
     gpu_run_temp_handles: Vec<form::Value>,
+    /// Nesting depth inside `std.gpu.run` / `std.gpu.run_f16` body lowering,
+    /// where `gpu_run_call` itself manages resident handle lifetimes.
+    in_gpu_run: usize,
     /// Whether large fixed-size arrays/matrices may be heap-boxed as a single
     /// `Type::Address`. Enabled only when the entry point carries `<Alloc>` so
     /// no-`<Alloc>` programs and freestanding bare-metal targets never emit
@@ -571,6 +574,7 @@ impl<'a> Lowering<'a> {
             resident_for_addr: None,
             last_gpu_handle: None,
             gpu_run_temp_handles: Vec::new(),
+            in_gpu_run: 0,
             allow_boxed_arrays,
         }
     }
@@ -644,16 +648,35 @@ struct Out<'a> {
     /// The names of each function lowered in place whose array is read or
     /// assigned at an index, by the number of the function's name.
     homed: HashMap<u32, HashSet<String>>,
-    /// Resident GPU buffer handles (`u64`) for local array bindings inside `std.gpu.run`.
+    /// Resident GPU buffer handles (`u64`) for local array bindings inside
+    /// `with device(gpu)` and `std.gpu.run`.
     gpu_handles: HashMap<String, form::Value>,
     /// Local array bindings whose resident GPU buffer handle holds `f16` (2 bytes/elem) storage.
     gpu_f16_handles: HashSet<String>,
+    /// Stack of resident GPU buffer handles allocated in each active block
+    /// scope inside `with device(gpu)` to be freed on block exit, `break`, or `return`.
+    gpu_handle_scopes: Vec<Vec<form::Value>>,
+    /// Pure elementwise `for` producers skipped at their definition site inside
+    /// `with device(gpu)` and fused directly into their single consumer `for`.
+    fused_producers: HashMap<String, FusedProducer<'a>>,
+    /// Scalar values computed for fused elementwise producers at the current
+    /// element index inside a consumer `for` (both GPU kernel and CPU fallback).
+    fused_scalars: HashMap<String, (Ty, form::Value)>,
     /// Direct buffer homes for captured struct/tuple field arrays inside GPU kernels.
     field_homes: HashMap<(String, Vec<String>), Home>,
     /// Deferred temporary drops scoped to each enclosing statement, so a
     /// temporary list passed to a lending call or operator stays alive until
     /// after the statement finishes using it.
     temp_drops: Vec<Vec<(Ty, Vec<form::Value>)>>,
+}
+
+/// A pure elementwise `for` binding deferred so its body is fused directly
+/// into its single same-shape consumer `for` kernel.
+#[derive(Clone)]
+struct FusedProducer<'a> {
+    for_expr: &'a crate::parser::For,
+    ty: Ty,
+    env: Vec<Ty>,
 }
 
 /// A handler's number: one for each place a call of an effect's name is
@@ -775,6 +798,9 @@ struct Round {
     /// Depth of `Out::temp_drops` when entering this loop, so `break` only drops
     /// deferred temporaries created inside the loop.
     temp_depth: usize,
+    /// Depth of `Out::gpu_handle_scopes` when entering this loop, so `break`
+    /// frees resident GPU handles allocated inside the loop.
+    gpu_scope_depth: usize,
 }
 
 /// A `loop` over a value whose `Iterate::each` propagates `.stop` directly
@@ -787,6 +813,7 @@ struct DirectEach {
     return_target: usize,
     in_body: bool,
     temp_depth: usize,
+    gpu_scope_depth: usize,
 }
 
 /// A function or a lambda being lowered, with the type it gives, how many
@@ -802,6 +829,8 @@ struct Returns {
     /// Depth of `Out::temp_drops` when entering this return target, so `return`
     /// only drops deferred temporaries created inside this function or lambda.
     temp_depth: usize,
+    /// Depth of `Out::gpu_handle_scopes` when entering this return target.
+    gpu_scope_depth: usize,
 }
 
 /// A block that leaves a function or a lambda early: what it gives, and the
@@ -989,6 +1018,9 @@ impl<'a> Out<'a> {
             homed: HashMap::new(),
             gpu_handles: HashMap::new(),
             gpu_f16_handles: HashSet::new(),
+            gpu_handle_scopes: Vec::new(),
+            fused_producers: HashMap::new(),
+            fused_scalars: HashMap::new(),
             field_homes: HashMap::new(),
             temp_drops: Vec::new(),
         };
@@ -2461,6 +2493,23 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// Frees active resident GPU buffer handles from `from_depth` upward (on
+    /// early exit via `return` or `break`) without popping the outer scopes so
+    /// sibling control-flow paths still see their own scopes.
+    pub(super) fn free_active_gpu_handles(&mut self, out: &mut Out<'a>, from_depth: usize) {
+        let handles: Vec<form::Value> = out
+            .gpu_handle_scopes
+            .get(from_depth..)
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.iter().rev().copied())
+            .collect();
+        for h in handles {
+            let _ = self.call_runtime(out, runtime::Runtime::GpuFree, vec![h], Vec::new());
+        }
+    }
+
     /// Detaches the children of each element of a list or a slice, whose
     /// address and size are the first two of `values`.
     fn detach_elements(&mut self, out: &mut Out<'a>, element: &Ty, values: &[form::Value]) {
@@ -2601,8 +2650,19 @@ impl<'a> Lowering<'a> {
     /// if it is an expression.
     fn block(&mut self, out: &mut Out<'a>, stmts: &'a [Stmt], env: &[Ty]) -> Vec<form::Value> {
         let regions = out.regions.len();
+        let track_gpu_scope =
+            self.in_device > 0 && self.in_gpu_run == 0 && !self.in_gpu_kernel && !self.in_comptime;
+        let saved_gpu_scope = if track_gpu_scope {
+            let saved_handles = out.gpu_handles.clone();
+            let saved_f16 = out.gpu_f16_handles.clone();
+            let saved_fused = out.fused_producers.clone();
+            out.gpu_handle_scopes.push(Vec::new());
+            Some((saved_handles, saved_f16, saved_fused))
+        } else {
+            None
+        };
         let mut result = Vec::new();
-        for stmt in stmts {
+        for (stmt_idx, stmt) in stmts.iter().enumerate() {
             if !self.typed.proved_tests.is_empty()
                 && is_proved_test_stmt(stmt, &self.typed.proved_tests)
             {
@@ -2626,6 +2686,25 @@ impl<'a> Lowering<'a> {
                     value,
                     ..
                 } => {
+                    // Elementwise GPU kernel fusion: when an immutable `for`
+                    // binding inside `with device(gpu)` has a single same-shape
+                    // elementwise consumer `for` later in this block, defer its
+                    // evaluation and inline it directly into the consumer kernel.
+                    let rest = &stmts[stmt_idx + 1..];
+                    if track_gpu_scope
+                        && !*var
+                        && self.resident_for_addr.is_none()
+                        && let Some(prod) = self.can_fuse_gpu_producer(out, name, value, rest, env)
+                    {
+                        out.fused_producers.insert(name.clone(), prod);
+                        out.gpu_handles.remove(name.as_str());
+                        out.gpu_f16_handles.remove(name.as_str());
+                        let temps = out.temp_drops.pop().unwrap_or_default();
+                        self.drain_temps(out, temps);
+                        out.place = outer;
+                        result = Vec::new();
+                        continue;
+                    }
                     // A name stands for the values it is bound to, so a
                     // binding needs no instruction of its own. A block runs
                     // its statements once each, in order, so an assignment
@@ -2637,7 +2716,19 @@ impl<'a> Lowering<'a> {
                     let written = value;
                     self.last_comptime_fixed = None;
                     self.last_gpu_handle = None;
+                    let set_block_resident = track_gpu_scope
+                        && !*var
+                        && self.resident_for_addr.is_none()
+                        && self.expr_supports_gpu_resident(value, env)
+                        && self.should_keep_gpu_resident(name, rest, env);
+                    let prev_resident = self.resident_for_addr;
+                    if set_block_resident {
+                        self.resident_for_addr = Some(addr(value));
+                    }
                     let (ty, value) = self.expr(out, value, env);
+                    if set_block_resident {
+                        self.resident_for_addr = prev_resident;
+                    }
                     let comptime_fixed = self.last_comptime_fixed.take();
                     let gpu_handle = self.last_gpu_handle.take();
                     // What gives a function with a name is that function, whatever
@@ -2664,9 +2755,13 @@ impl<'a> Lowering<'a> {
                         Some(at) => out.assign(at, value),
                         None => out.define(&key, ty, value),
                     }
+                    out.fused_producers.remove(key.as_ref());
                     if let Some(h) = gpu_handle {
                         out.gpu_handles.insert(key.to_string(), h);
                         out.gpu_f16_handles.remove(key.as_ref());
+                        if track_gpu_scope && let Some(scope) = out.gpu_handle_scopes.last_mut() {
+                            scope.push(h);
+                        }
                     } else {
                         out.gpu_handles.remove(key.as_ref());
                         out.gpu_f16_handles.remove(key.as_ref());
@@ -2894,11 +2989,18 @@ impl<'a> Lowering<'a> {
                     out.names_mut()[at]
                         .values
                         .splice(start..start + size, value);
+                    out.gpu_handles.remove(name.as_str());
+                    out.gpu_f16_handles.remove(name.as_str());
                     Vec::new()
                 }
                 Stmt::Destructure { pattern, value, .. } => {
                     let (ty, value) = self.expr(out, value, env);
                     self.bind(out, pattern, &ty, value);
+                    for (n, _) in pattern_names(pattern) {
+                        out.gpu_handles.remove(n);
+                        out.gpu_f16_handles.remove(n);
+                        out.fused_producers.remove(n);
+                    }
                     Vec::new()
                 }
                 Stmt::Expr(value) => self.expr(out, value, env).1,
@@ -2906,6 +3008,20 @@ impl<'a> Lowering<'a> {
             let temps = out.temp_drops.pop().unwrap_or_default();
             self.drain_temps(out, temps);
             out.place = outer;
+        }
+        if let Some((saved_handles, saved_f16, saved_fused)) = saved_gpu_scope {
+            let handles = out.gpu_handle_scopes.pop().unwrap_or_default();
+            out.gpu_handles = saved_handles;
+            out.gpu_f16_handles = saved_f16;
+            out.fused_producers = saved_fused;
+            if !out.dead.contains(&out.current) {
+                for h in handles {
+                    if Some(h) != self.last_gpu_handle {
+                        let _ =
+                            self.call_runtime(out, runtime::Runtime::GpuFree, vec![h], Vec::new());
+                    }
+                }
+            }
         }
         // What the block owns and did not hand on ends with it.
         if let Some(last) = stmts.last() {
@@ -3384,6 +3500,13 @@ impl<'a> Lowering<'a> {
                                 return res;
                             }
                         }
+                        if self.in_device > 0
+                            && !self.in_gpu_kernel
+                            && !self.in_comptime
+                            && self.is_inlinable_gpu_helper(&instance, call)
+                        {
+                            return self.in_place_gpu_helper(out, expr, call, instance, gives, env);
+                        }
                         let inner = typed.env_of(&Callee::Run(instance.clone(), gives.clone()));
                         let params = defs.params(instance.template);
                         // `Function.call` of a function that carries an effect a
@@ -3523,7 +3646,9 @@ impl<'a> Lowering<'a> {
                 // What the function owns and did not hand on ends where it
                 // returns.
                 let from_depth = out.returns.last().map(|r| r.temp_depth).unwrap_or(0);
+                let from_gpu_depth = out.returns.last().map(|r| r.gpu_scope_depth).unwrap_or(0);
                 self.drop_active_temps(out, from_depth);
+                self.free_active_gpu_handles(out, from_gpu_depth);
                 self.drop_at(out, Site::Leave(addr(expr)));
                 match out.returns.last().and_then(|r| r.kept) {
                     // The block of a `loop` over a value keeps what it gives
