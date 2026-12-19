@@ -219,15 +219,10 @@ fn main() <Gpu> {
         "expected 1 GpuFree for resident intermediate `diff`, got {counts:?}"
     );
 
-    // Must compile cleanly for all native targets.
-    for target in [
-        Target::LinuxX64,
-        Target::MacosArm64,
-        Target::MacosX64,
-        Target::WindowsX64,
-    ] {
+    // Must compile cleanly for every target in Target::ALL.
+    for &target in Target::ALL {
         let bin = compile(RESIDENT_AND_FUSED_PROGRAM.as_bytes(), target)
-            .unwrap_or_else(|e| panic!("compile failed for {target:?}: {e:?}"));
+            .unwrap_or_else(|e| panic!("compile failed for {}: {e:?}", target.name()));
         assert!(!bin.is_empty());
     }
 }
@@ -355,14 +350,8 @@ fn pc_settle_gpu_ir_uses_resident_intermediates_and_fusion() {
 }
 
 fn native_gpu_resident_and_fused_kernels_match_cpu() {
-    let target = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => Target::LinuxX64,
-        ("linux", "aarch64") => Target::LinuxArm64,
-        ("macos", "aarch64") => Target::MacosArm64,
-        ("macos", "x86_64") => Target::MacosX64,
-        ("windows", "x86_64") => Target::WindowsX64,
-        ("windows", "aarch64") => Target::WindowsArm64,
-        _ => return,
+    let Some(target) = Target::host() else {
+        return;
     };
 
     let bytes = compile(RESIDENT_AND_FUSED_PROGRAM.as_bytes(), target).expect("compile native");
