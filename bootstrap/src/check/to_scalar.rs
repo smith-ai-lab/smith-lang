@@ -2958,7 +2958,9 @@ impl<'a> Lowering<'a> {
                             out.gpu_handle_owners.remove(key.as_ref());
                         } else if track_gpu_scope && !gpu_handle_borrowed {
                             let owner = gpu_handle_owner.unwrap_or(h);
-                            if let Some(scope) = out.gpu_handle_scopes.last_mut() {
+                            if let Some(scope) = out.gpu_handle_scopes.last_mut()
+                                && !scope.contains(&owner)
+                            {
                                 scope.push(owner);
                             }
                             out.gpu_handle_owners.insert(key.to_string(), owner);
@@ -3020,9 +3022,6 @@ impl<'a> Lowering<'a> {
                         && self.resident_for_addr.is_none()
                         && !self.typed.widened.contains_key(&addr(value))
                         && !self.typed.wrapped.contains_key(&addr(value))
-                        && out
-                            .find(name)
-                            .is_some_and(|idx| out.names()[idx].home.is_none())
                         && self.expr_supports_gpu_resident(value, env)
                         && (loop_carried_prev.is_some()
                             || (local_mut_names.contains(name.as_str())
@@ -3090,6 +3089,47 @@ impl<'a> Lowering<'a> {
                                 );
                             }
                         }
+                        out.gpu_downloaded.remove(name.as_str());
+                        if let Some(h) = assign_gpu_handle {
+                            out.gpu_handles.insert(name.clone(), h);
+                            if assign_gpu_is_f16 {
+                                out.gpu_f16_handles.insert(name.clone());
+                            } else {
+                                out.gpu_f16_handles.remove(name.as_str());
+                            }
+                            if let Some((prev_h, prev_owns)) = loop_carried_prev {
+                                let zero64 = out.int(form::Bits::B64, 0);
+                                let free_prev = out.choose(prev_owns, prev_h, zero64);
+                                let _ = self.call_runtime(
+                                    out,
+                                    runtime::Runtime::GpuFree,
+                                    vec![free_prev],
+                                    Vec::new(),
+                                );
+                                let next_owns = if assign_gpu_borrowed {
+                                    out.int(form::Bits::B8, 0)
+                                } else {
+                                    out.int(form::Bits::B8, 1)
+                                };
+                                out.loop_gpu_carried.insert(name.clone(), (h, next_owns));
+                                out.gpu_handle_owners.remove(name.as_str());
+                            } else if !assign_gpu_borrowed {
+                                let owner = assign_gpu_owner.unwrap_or(h);
+                                if let Some(scope) = out.gpu_handle_scopes.last_mut()
+                                    && !scope.contains(&owner)
+                                {
+                                    scope.push(owner);
+                                }
+                                out.gpu_handle_owners.insert(name.clone(), owner);
+                            } else {
+                                out.gpu_handle_owners.remove(name.as_str());
+                            }
+                        } else {
+                            out.gpu_handles.remove(name.as_str());
+                            out.gpu_f16_handles.remove(name.as_str());
+                            out.gpu_handle_owners.remove(name.as_str());
+                        }
+                        out.fused_scalars.remove(name.as_str());
                         let temps = out.temp_drops.pop().unwrap_or_default();
                         self.drain_temps(out, temps);
                         out.place = outer;
@@ -3102,6 +3142,11 @@ impl<'a> Lowering<'a> {
                         let held = out.read(at);
                         let changed = self.replaced(out, &ty, &held, fields, value);
                         out.assign(at, changed);
+                        out.gpu_downloaded.remove(name.as_str());
+                        out.gpu_handles.remove(name.as_str());
+                        out.gpu_f16_handles.remove(name.as_str());
+                        out.gpu_handle_owners.remove(name.as_str());
+                        out.fused_scalars.remove(name.as_str());
                         let temps = out.temp_drops.pop().unwrap_or_default();
                         self.drain_temps(out, temps);
                         out.place = outer;
@@ -3269,7 +3314,9 @@ impl<'a> Lowering<'a> {
                             out.gpu_handle_owners.remove(name.as_str());
                         } else if !assign_gpu_borrowed {
                             let owner = assign_gpu_owner.unwrap_or(h);
-                            if let Some(scope) = out.gpu_handle_scopes.last_mut() {
+                            if let Some(scope) = out.gpu_handle_scopes.last_mut()
+                                && !scope.contains(&owner)
+                            {
                                 scope.push(owner);
                             }
                             out.gpu_handle_owners.insert(name.clone(), owner);

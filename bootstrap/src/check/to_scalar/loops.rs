@@ -180,10 +180,23 @@ impl<'a> Lowering<'a> {
     /// counter.
     pub(super) fn round(&mut self, out: &mut Out<'a>, l: &'a Loop, keep: Option<Keep>, env: &[Ty]) {
         let carried = self.carried_of(out, &l.body);
-        let carried_names: std::collections::HashSet<&str> = carried
+        let mut assigned_names: std::collections::HashSet<String> = carried
             .iter()
-            .map(|&(f, at)| out.frames[f][at].name.as_str())
+            .map(|&(f, at)| out.frames[f][at].name.clone())
             .collect();
+        for stmt in statements(&l.body) {
+            match stmt {
+                Stmt::Define { name, .. } | Stmt::Assign { name, .. } => {
+                    assigned_names.insert(name.clone());
+                }
+                Stmt::Destructure { pattern, .. } => {
+                    for (n, _) in pattern_names(pattern) {
+                        assigned_names.insert(n.to_string());
+                    }
+                }
+                Stmt::Expr(_) => {}
+            }
+        }
         // Hoist CPU downloads of immutable/outer resident GPU handles that are
         // read on CPU inside the loop body so each is downloaded once before
         // entering the loop instead of on every iteration.
@@ -193,7 +206,7 @@ impl<'a> Lowering<'a> {
                 .keys()
                 .filter(|n| {
                     !out.gpu_downloaded.contains_key(n.as_str())
-                        && !carried_names.contains(n.as_str())
+                        && !assigned_names.contains(n.as_str())
                 })
                 .cloned()
                 .collect();
@@ -215,10 +228,11 @@ impl<'a> Lowering<'a> {
                 }
             }
         }
-        // Identify carried `mut` variables that already hold a GPU-resident
-        // handle and are exclusively updated via top-level GPU-resident
-        // assignments in a non-exiting counted loop (e.g. Newton-Schulz in
-        // `muon.step`), threading `(handle: u64, owns: u8)` as loop params.
+        // Identify assigned `mut` variables (whether SSA-valued or homed) that
+        // already hold a GPU-resident handle and are exclusively updated via
+        // top-level GPU-resident assignments in a non-exiting counted loop
+        // (e.g. Newton-Schulz in `muon.step`), threading `(handle: u64, owns: u8)`
+        // as loop params.
         let mut gpu_carried: Vec<(String, form::Value)> = Vec::new();
         if keep.is_none()
             && self.in_device > 0
@@ -226,9 +240,13 @@ impl<'a> Lowering<'a> {
             && !self.in_comptime
             && !can_stop(&l.body)
         {
-            for &(f, at) in &carried {
-                let name = out.frames[f][at].name.clone();
-                if out.frames[f][at].home.is_none()
+            let mut seen = std::collections::HashSet::new();
+            let frame_len = out.frames[out.at].len();
+            for at in 0..frame_len {
+                let name = out.frames[out.at][at].name.clone();
+                if assigned_names.contains(name.as_str())
+                    && out.find(&name) == Some(at)
+                    && seen.insert(name.clone())
                     && let Some(&h_init) = out.gpu_handles.get(&name)
                     && !out.gpu_f16_handles.contains(&name)
                     && !out.loop_gpu_carried.contains_key(&name)
@@ -236,6 +254,39 @@ impl<'a> Lowering<'a> {
                 {
                     gpu_carried.push((name, h_init));
                 }
+            }
+        }
+        // Defensive guard: any variable assigned in this loop that holds a
+        // GPU handle but is NOT carried as a loop GPU param must be
+        // materialized to CPU and evicted from `gpu_handles` before entering
+        // the loop so the loop body never reads a stale handle.
+        if keep.is_none() && !self.in_gpu_kernel && !out.gpu_handles.is_empty() {
+            let gpu_carried_set: std::collections::HashSet<&str> =
+                gpu_carried.iter().map(|(n, _)| n.as_str()).collect();
+            let mut to_evict: Vec<String> = out
+                .gpu_handles
+                .keys()
+                .filter(|n| {
+                    assigned_names.contains(n.as_str()) && !gpu_carried_set.contains(n.as_str())
+                })
+                .cloned()
+                .collect();
+            to_evict.sort();
+            for name in to_evict {
+                if let Some(&handle) = out.gpu_handles.get(&name)
+                    && let Some(bound_at) = out.find(&name)
+                {
+                    let ty = out.names()[bound_at].ty.clone();
+                    let vals = out.read(bound_at);
+                    let is_f16 = out.gpu_f16_handles.contains(&name);
+                    let materialized =
+                        self.download_gpu_values(out, handle, &ty, &vals, false, is_f16);
+                    out.assign(bound_at, materialized);
+                }
+                out.gpu_handles.remove(name.as_str());
+                out.gpu_f16_handles.remove(name.as_str());
+                out.gpu_handle_owners.remove(name.as_str());
+                out.gpu_downloaded.remove(name.as_str());
             }
         }
         let held = |out: &Out<'a>| -> Vec<form::Value> {
