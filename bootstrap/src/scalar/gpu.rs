@@ -117,6 +117,7 @@ const OFF_MTL_BATCH_ENC: u64 = 664;
 const OFF_MTL_BATCH_COUNT: u64 = 672;
 const OFF_MTL_POOL_COUNT: u64 = 680;
 const OFF_MTL_PEND_COUNT: u64 = 688;
+const OFF_MTL_SHARED_LIB: u64 = 696;
 const MTL_BATCH_MAX: u64 = 256;
 
 // Pipeline cache table: 256 entries * 80 bytes = 20480 bytes (1024..21504).
@@ -792,6 +793,7 @@ pub(super) fn init_metal() -> Function {
     store_off(&mut b, ctx, OFF_MTL_BATCH_COUNT, zero64);
     store_off(&mut b, ctx, OFF_MTL_POOL_COUNT, zero64);
     store_off(&mut b, ctx, OFF_MTL_PEND_COUNT, zero64);
+    store_off(&mut b, ctx, OFF_MTL_SHARED_LIB, zero64);
 
     // `MTLGPUFamilyApple7` (1007) = Apple Silicon M1+ with native hardware
     // `simdgroup_matrix` (`simdgroup_float8x8`) support.
@@ -2132,6 +2134,17 @@ pub(super) fn free(init_fn: usize) -> Function {
     b.finish(&[])
 }
 
+/// Returns a pointer to the program's combined `[len: u32][msl_src]` datum on
+/// macOS targets (patched by `target::strip_unused_gpu_blobs`), or `null` when
+/// per-kernel shader blobs are used directly.
+pub(super) fn shared_msl() -> Function {
+    let mut b = Builder::new();
+    b.cold();
+    let ptr = null_addr(&mut b);
+    b.ret(vec![ptr]);
+    b.finish(&[ADDR])
+}
+
 /// Dispatches compiled GPU kernel `kernel_id` directly on Metal (macOS) or
 /// Vulkan (Linux/Windows).
 ///
@@ -2156,6 +2169,7 @@ pub(super) fn dispatch(
     download_fn: usize,
     free_fn: usize,
     copy_fn: usize,
+    shared_msl_fn: usize,
 ) -> Function {
     let mut b = Builder::new();
     let [
@@ -2280,6 +2294,7 @@ pub(super) fn dispatch(
     // --- Register Metal pipeline ---
     b.at(reg_mtl);
     let arg_buf_rm = frame(&mut b, 64);
+    let err_slot = frame(&mut b, 8);
     let device = load_off(&mut b, U64, ctx, OFF_MTL_DEVICE);
     let msg_send = load_off(&mut b, U64, ctx, OFF_OBJC_MSG_SEND);
     let ar_push_rm = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_PUSH);
@@ -2294,6 +2309,48 @@ pub(super) fn dispatch(
     let sel_rel = load_off(&mut b, U64, ctx, OFF_SEL_RELEASE);
     let utf8 = b.int(Bits::B64, 4); // NSUTF8StringEncoding
 
+    // Reuse the program's cached combined MTLLibrary if already compiled.
+    let cached_lib = load_off(&mut b, U64, ctx, OFF_MTL_SHARED_LIB);
+    let has_cached_lib = b.compare(Compare::LessU, zero64, cached_lib);
+    let (rm_need_lib, _) = b.block(&[]);
+    let (rm_use_shared, _) = b.block(&[]);
+    let (rm_compile_lib, rmc_p) = b.block(&[ADDR, U64, U64]);
+    let [compile_ptr, compile_len, is_shared_lib] = rmc_p[..] else {
+        unreachable!()
+    };
+    let (rm_fn, rmf_p) = b.block(&[U64, U64]);
+    let [lib_obj, release_lib] = rmf_p[..] else {
+        unreachable!()
+    };
+    branch(
+        &mut b,
+        has_cached_lib,
+        rm_fn,
+        vec![cached_lib, zero64],
+        rm_need_lib,
+        vec![],
+    );
+
+    b.at(rm_need_lib);
+    let shared_ptr = b.call(shared_msl_fn, vec![], &[ADDR])[0];
+    let shared_u64 = addr_to_u64(&mut b, scratch, shared_ptr);
+    let has_shared = b.compare(Compare::LessU, zero64, shared_u64);
+    branch(
+        &mut b,
+        has_shared,
+        rm_use_shared,
+        vec![],
+        rm_compile_lib,
+        vec![shader_ptr, shader_len, zero64],
+    );
+
+    b.at(rm_use_shared);
+    let shared_len32 = b.load(U32, shared_ptr);
+    let shared_len = b.widen(false, shared_len32, Bits::B64);
+    let shared_src = at_off(&mut b, shared_ptr, 4);
+    b.jump(rm_compile_lib, vec![shared_src, shared_len, one64]);
+
+    b.at(rm_compile_lib);
     // On non-Apple7 Metal GPUs (e.g. Intel Macs), prepend
     // `#define SMITH_NO_SIMDGROUP_MATRIX 1\n` so tiled GEMM shaders compile
     // their scalar fallback instead of referencing `simdgroup_float8x8`.
@@ -2308,7 +2365,7 @@ pub(super) fn dispatch(
         &mut b,
         has_simd,
         rm_have_src,
-        vec![shader_ptr, shader_len],
+        vec![compile_ptr, compile_len],
         rm_no_simd,
         vec![],
     );
@@ -2316,7 +2373,7 @@ pub(super) fn dispatch(
     b.at(rm_no_simd);
     const NO_SIMD_PREFIX: &[u8] = b"#define SMITH_NO_SIMDGROUP_MATRIX 1\n";
     let prefix_len = b.int(Bits::B64, NO_SIMD_PREFIX.len() as u64);
-    let total_len = b.binary(Binary::Add, prefix_len, shader_len);
+    let total_len = b.binary(Binary::Add, prefix_len, compile_len);
     let tmp_buf = b.emit(
         Op::System {
             call: System::Allocate,
@@ -2326,7 +2383,7 @@ pub(super) fn dispatch(
     )[0];
     store_bytes(&mut b, tmp_buf, NO_SIMD_PREFIX);
     let dst_body = at_off(&mut b, tmp_buf, NO_SIMD_PREFIX.len() as u64);
-    let _ = b.call(copy_fn, vec![dst_body, shader_ptr, shader_len], &[]);
+    let _ = b.call(copy_fn, vec![dst_body, compile_ptr, compile_len], &[]);
     b.jump(rm_have_src, vec![tmp_buf, total_len]);
 
     b.at(rm_have_src);
@@ -2337,7 +2394,6 @@ pub(super) fn dispatch(
         msg_send,
         &[src_alloc, sel_init_b, eff_ptr, eff_len, utf8],
     );
-    let err_slot = frame(&mut b, 8);
     b.store(err_slot, zero64);
     let lib = call_c(
         &mut b,
@@ -2348,14 +2404,30 @@ pub(super) fn dispatch(
     let _ = call_c(&mut b, arg_buf_rm, msg_send, &[src_ns, sel_rel]);
     let no_lib = b.compare(Compare::Equal, lib, zero64);
     let (rm_lib_err, _) = b.block(&[]);
-    let (rm_fn, _) = b.block(&[]);
-    branch(&mut b, no_lib, rm_lib_err, vec![], rm_fn, vec![]);
+    let (rm_lib_ok, _) = b.block(&[]);
+    branch(&mut b, no_lib, rm_lib_err, vec![], rm_lib_ok, vec![]);
 
     b.at(rm_lib_err);
     let lib_err_obj = b.load(U64, err_slot);
     let err_c_lib = b.int(Bits::B64, MTL_ERR_SHADER_COMPILE);
     let _ = b.call(fail_metal_fn, vec![ctx, err_c_lib, lib_err_obj], &[]);
     b.jump(cpu_blk, vec![]);
+
+    b.at(rm_lib_ok);
+    let cache_it = b.compare(Compare::LessU, zero64, is_shared_lib);
+    let (rm_cache_lib, _) = b.block(&[]);
+    branch(
+        &mut b,
+        cache_it,
+        rm_cache_lib,
+        vec![],
+        rm_fn,
+        vec![lib, one64],
+    );
+
+    b.at(rm_cache_lib);
+    store_off(&mut b, ctx, OFF_MTL_SHARED_LIB, lib);
+    b.jump(rm_fn, vec![lib, zero64]);
 
     b.at(rm_fn);
     let ent_alloc = call_c(&mut b, arg_buf_rm, msg_send, &[ns_cls, sel_alloc]);
@@ -2365,9 +2437,18 @@ pub(super) fn dispatch(
         msg_send,
         &[ent_alloc, sel_init_b, entry_ptr, entry_len, utf8],
     );
-    let fn_obj = call_c(&mut b, arg_buf_rm, msg_send, &[lib, sel_new_fn, ent_ns]);
+    let fn_obj = call_c(&mut b, arg_buf_rm, msg_send, &[lib_obj, sel_new_fn, ent_ns]);
     let _ = call_c(&mut b, arg_buf_rm, msg_send, &[ent_ns, sel_rel]);
-    let _ = call_c(&mut b, arg_buf_rm, msg_send, &[lib, sel_rel]);
+    let do_rel_lib = b.compare(Compare::LessU, zero64, release_lib);
+    let (rm_rel_lib, _) = b.block(&[]);
+    let (rm_check_fn, _) = b.block(&[]);
+    branch(&mut b, do_rel_lib, rm_rel_lib, vec![], rm_check_fn, vec![]);
+
+    b.at(rm_rel_lib);
+    let _ = call_c(&mut b, arg_buf_rm, msg_send, &[lib_obj, sel_rel]);
+    b.jump(rm_check_fn, vec![]);
+
+    b.at(rm_check_fn);
     let no_fn = b.compare(Compare::Equal, fn_obj, zero64);
     let (rm_fn_err, _) = b.block(&[]);
     let (rm_pso, _) = b.block(&[]);

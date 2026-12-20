@@ -50,6 +50,10 @@ pub const MACHINE: &[Test] = &[
         "metal_matmul_and_contraction_match_cpu",
         metal_matmul_and_contraction_match_cpu,
     ),
+    (
+        "metal_combined_msl_library_compiles_once_and_runs_all_kernels",
+        metal_combined_msl_library_compiles_once_and_runs_all_kernels,
+    ),
 ];
 
 fn f32_slice_to_bytes(xs: &[f32]) -> Vec<u8> {
@@ -1111,4 +1115,99 @@ fn metal_matmul_and_contraction_match_cpu() {
         }
     }
     assert_close(&mm_out, &mm_expected, 1e-4, "metal matmul");
+}
+
+fn metal_combined_msl_library_compiles_once_and_runs_all_kernels() {
+    let kernels =
+        emit_gpu_msl_kernels(MSL_MATMUL_SOURCE.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(kernels.len(), 3);
+    let pairs: Vec<(&str, &str)> = kernels
+        .iter()
+        .map(|k| (k.entry_point(), k.source()))
+        .collect();
+    let (combined_src, entries) = smith::target::combine_msl_kernels(&pairs);
+    assert_eq!(entries, vec!["k_0", "k_1", "k_2"]);
+    assert_eq!(
+        combined_src.matches("#include <metal_stdlib>").count(),
+        1,
+        "combined MSL library must include <metal_stdlib> exactly once"
+    );
+    assert_eq!(
+        combined_src
+            .matches("#include <metal_simdgroup_matrix>")
+            .count(),
+        1,
+        "combined MSL library must include <metal_simdgroup_matrix> once when GEMM is present"
+    );
+    assert_eq!(
+        combined_src.matches("using namespace metal;").count(),
+        1,
+        "combined MSL library must emit `using namespace metal;` exactly once"
+    );
+
+    let Some(mut ctx) = MetalContext::new() else {
+        eprintln!(
+            "skipping live Metal execution in metal_combined_msl_library_compiles_once_and_runs_all_kernels: no Metal device available"
+        );
+        return;
+    };
+    let entry_specs: Vec<(&str, u32)> = entries
+        .iter()
+        .zip(kernels.iter())
+        .map(|(e, k)| (e.as_str(), k.binding_count()))
+        .collect();
+    let pipes = ctx
+        .compile_pipelines_from_source(&combined_src, &entry_specs)
+        .expect("compile combined MSL library once");
+    assert_eq!(pipes.len(), 3);
+
+    // Run kernel 0 (dot) and kernel 2 (tiled GEMM matmul) from the single combined library.
+    let a4 = [1.0f32, 2.0, 3.0, 4.0];
+    let b4 = [0.5f32, 1.5, 2.5, 3.5];
+    let buf_a4 = ctx.upload(&f32_slice_to_bytes(&a4)).expect("upload a4");
+    let buf_b4 = ctx.upload(&f32_slice_to_bytes(&b4)).expect("upload b4");
+    let mut dot_out_buf = ctx.alloc_buffer(4).expect("alloc dot out");
+    ctx.dispatch(
+        &pipes[0],
+        &[&buf_a4, &buf_b4],
+        &mut dot_out_buf,
+        kernels[0].dispatch_groups(),
+        (
+            kernels[0].spec.local_size[0],
+            kernels[0].spec.local_size[1],
+            kernels[0].spec.local_size[2],
+        ),
+    )
+    .expect("dispatch dot from combined library");
+    let dot_out = bytes_to_f32_vec(&ctx.download(&dot_out_buf).expect("download dot"));
+    assert_close(&dot_out, &[25.0], 1e-4, "combined library dot");
+
+    let a23: [f32; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let b34: [f32; 12] = [
+        1.0, 0.0, 2.0, -1.0, 0.5, 1.0, 0.0, 2.0, -1.0, 0.5, 1.0, 0.0,
+    ];
+    let buf_a23 = ctx.upload(&f32_slice_to_bytes(&a23)).expect("upload a23");
+    let buf_b34 = ctx.upload(&f32_slice_to_bytes(&b34)).expect("upload b34");
+    let mut mm_out_buf = ctx.alloc_buffer(8 * 4).expect("alloc mm out");
+    ctx.dispatch(
+        &pipes[2],
+        &[&buf_a23, &buf_b34],
+        &mut mm_out_buf,
+        kernels[2].dispatch_groups(),
+        (
+            kernels[2].spec.local_size[0],
+            kernels[2].spec.local_size[1],
+            kernels[2].spec.local_size[2],
+        ),
+    )
+    .expect("dispatch matmul from combined library");
+    let mm_out = bytes_to_f32_vec(&ctx.download(&mm_out_buf).expect("download mm"));
+    let mut mm_expected = Vec::with_capacity(8);
+    for i in 0..2 {
+        for j in 0..4 {
+            let s: f32 = (0..3).map(|k| a23[i * 3 + k] * b34[k * 4 + j]).sum();
+            mm_expected.push(s);
+        }
+    }
+    assert_close(&mm_out, &mm_expected, 1e-4, "combined library matmul");
 }

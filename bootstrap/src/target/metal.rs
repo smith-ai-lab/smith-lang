@@ -1025,6 +1025,78 @@ mod imp {
             })
         }
 
+        /// Compiles a single combined MSL library source once via
+        /// `newLibraryWithSource:options:error:` and resolves each
+        /// `(entry_point, binding_count)` pair via `newFunctionWithName:`.
+        pub fn compile_pipelines_from_source(
+            &self,
+            source: &str,
+            entries: &[(&str, u32)],
+        ) -> Result<Vec<MetalPipeline>, String> {
+            let _pool = AutoreleasePool::new(&self.libs);
+
+            let owned_source;
+            let effective_source =
+                if !self.supports_simdgroup_matrix && source.contains("metal_simdgroup_matrix") {
+                    owned_source = format!("#define SMITH_NO_SIMDGROUP_MATRIX 1\n{source}");
+                    owned_source.as_str()
+                } else {
+                    source
+                };
+            let src_ns = self.libs.ns_string(effective_source)?;
+            let mut err: Id = ptr::null_mut();
+            let sel_new_lib = self.libs.sel(c"newLibraryWithSource:options:error:");
+            let lib_raw = unsafe {
+                self.libs.msg_new_library(
+                    self.device,
+                    sel_new_lib,
+                    src_ns,
+                    ptr::null_mut(),
+                    &mut err,
+                )
+            };
+            if lib_raw.is_null() {
+                return Err(format!(
+                    "Metal combined MSL compilation failed: {}",
+                    self.libs.error_description(err)
+                ));
+            }
+            let lib = OwnedObjc::new(Arc::clone(&self.libs), lib_raw);
+            let sel_new_fn = self.libs.sel(c"newFunctionWithName:");
+            let sel_new_pipe = self.libs.sel(c"newComputePipelineStateWithFunction:error:");
+
+            let mut pipelines = Vec::with_capacity(entries.len());
+            for &(entry_point, binding_count) in entries {
+                let fn_name_ns = self.libs.ns_string(entry_point)?;
+                let func_raw = unsafe { self.libs.msg_id_id(lib.raw(), sel_new_fn, fn_name_ns) };
+                if func_raw.is_null() {
+                    return Err(format!(
+                        "Metal entry point `{entry_point}` not found in combined library"
+                    ));
+                }
+                let func = OwnedObjc::new(Arc::clone(&self.libs), func_raw);
+
+                let mut pipe_err: Id = ptr::null_mut();
+                let state_raw = unsafe {
+                    self.libs
+                        .msg_new_pipeline(self.device, sel_new_pipe, func.raw(), &mut pipe_err)
+                };
+                if state_raw.is_null() {
+                    return Err(format!(
+                        "Metal compute pipeline creation failed for `{entry_point}`: {}",
+                        self.libs.error_description(pipe_err)
+                    ));
+                }
+                let state = OwnedObjc::new(Arc::clone(&self.libs), state_raw);
+                pipelines.push(MetalPipeline {
+                    libs: Arc::clone(&self.libs),
+                    state: state.into_raw(),
+                    binding_count,
+                });
+            }
+            Ok(pipelines)
+        }
+
         /// Releases a compiled Metal compute pipeline (equivalent to `drop(p)`).
         pub fn destroy_pipeline(&self, p: MetalPipeline) {
             drop(p);
@@ -2078,6 +2150,14 @@ mod imp {
             _entry_point: &str,
             _binding_count: u32,
         ) -> Result<MetalPipeline, String> {
+            Err("Metal is only available on macOS".to_string())
+        }
+
+        pub fn compile_pipelines_from_source(
+            &self,
+            _source: &str,
+            _entries: &[(&str, u32)],
+        ) -> Result<Vec<MetalPipeline>, String> {
             Err("Metal is only available on macOS".to_string())
         }
 

@@ -542,10 +542,14 @@ impl<'a> Lowering<'a> {
                     && let Some(&handle) = out.gpu_handles.get(var_name)
                     && let Some(bound_at) = out.find(var_name)
                 {
-                    let fty = out.names()[bound_at].ty.clone();
-                    let fvals = out.read(bound_at);
-                    let is_f16 = out.gpu_f16_handles.contains(var_name);
-                    deferred.push((at, fty, fvals, handle, false, is_f16));
+                    if let Some(cached) = out.gpu_downloaded.get(var_name) {
+                        fields[at] = cached.clone();
+                    } else {
+                        let fty = out.names()[bound_at].ty.clone();
+                        let fvals = out.read(bound_at);
+                        let is_f16 = out.gpu_f16_handles.contains(var_name);
+                        deferred.push((at, fty, fvals, handle, false, is_f16));
+                    }
                 } else {
                     fields[at] = self.expr(out, value, env).1;
                 }

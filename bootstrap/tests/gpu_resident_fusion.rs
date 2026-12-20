@@ -29,6 +29,10 @@ pub const ONCE: &[Test] = &[
         "gpu_kernel_dedup_target_stripping_and_batched_residency",
         gpu_kernel_dedup_target_stripping_and_batched_residency,
     ),
+    (
+        "transformer_titans_gpu_combined_msl_and_resident_ir",
+        transformer_titans_gpu_combined_msl_and_resident_ir,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -250,6 +254,16 @@ fn coerced_gpu_bindings_and_struct_fields(x: [4]f32) -> f32 <Gpu> {
   v1 + v2 + p1.b[0] + v3 + p2.b[0]
 }
 
+fn loop_carried_gpu_mut(x: [4]f32, steps: Nat) -> [4]f32 <Gpu> {
+  with device(gpu)
+  x0 = for i { x[i] * 2.0 }
+  mut cur = x0
+  loop _ in 0..steps {
+    cur = for i { cur[i] + 1.0 }
+  }
+  for i { cur[i] + x0[i] }
+}
+
 fn run_all() <Gpu, Console, Alloc> {
   x: [4]f32 = [1.0, 2.0, 3.0, 4.0]
   y: [4]f32 = [0.5, -1.0, 1.5, 2.0]
@@ -269,6 +283,8 @@ fn run_all() <Gpu, Console, Alloc> {
   lc = cpu_read_of_resident_binding(x)
   om = outer_mut_updated_in_loop_and_if(x, true)
   cg = coerced_gpu_bindings_and_struct_fields(x)
+  lm0 = loop_carried_gpu_mut(x, 0)
+  lm3 = loop_carried_gpu_mut(x, 3)
   print("{c1[0]} {c1[3]}")
   print("{m_val}")
   print("{c3[0, 0, 0]} {c3[1, 1, 1]}")
@@ -282,6 +298,7 @@ fn run_all() <Gpu, Console, Alloc> {
   print("{lc}")
   print("{om[0]} {om[3]}")
   print("{cg}")
+  print("{lm0[0]} {lm0[3]} {lm3[0]} {lm3[3]}")
 }
 
 fn main() <Gpu, Console, Alloc> {
@@ -578,21 +595,26 @@ fn main() <Gpu> {
         let bin = compile(src.as_bytes(), target)
             .unwrap_or_else(|e| panic!("compile failed for {}: {e:?}", target.name()));
         let has_spirv = bin.windows(spirv_magic.len()).any(|w| w == spirv_magic);
-        let has_msl = bin.windows(msl_header.len()).any(|w| w == msl_header);
+        let msl_header_count = bin
+            .windows(msl_header.len())
+            .filter(|w| *w == msl_header)
+            .count();
         if target.name().starts_with("macos") {
             assert!(
                 !has_spirv,
                 "{}: binary must strip unused SPIR-V shader blobs",
                 target.name()
             );
-            assert!(
-                has_msl,
-                "{}: binary must retain MSL shader blobs",
+            assert_eq!(
+                msl_header_count,
+                1,
+                "{}: binary must combine all unique MSL compute kernels into one library",
                 target.name()
             );
         } else if target.is_machine_code() && !target.is_freestanding() {
-            assert!(
-                !has_msl,
+            assert_eq!(
+                msl_header_count,
+                0,
                 "{}: binary must strip unused MSL shader blobs",
                 target.name()
             );
@@ -603,6 +625,40 @@ fn main() <Gpu> {
             );
         }
     }
+}
+
+fn transformer_titans_gpu_combined_msl_and_resident_ir() {
+    let source = std::fs::read("../measure/ml/smith/transformer_titans_gpu.smith")
+        .expect("read transformer_titans_gpu.smith");
+    let prog = lower(&source).expect("lower transformer_titans_gpu.smith");
+    let counts = count_gpu_ops(&prog);
+    assert!(
+        counts.resident_dispatches >= 125,
+        "expected transformer_titans_gpu to keep forward/NS intermediates resident, got {counts:?}"
+    );
+    assert!(
+        counts.inline_dispatches <= 27,
+        "expected transformer_titans_gpu to eliminate mid-step OUT_INLINE syncs, got {counts:?}"
+    );
+    assert!(
+        counts.frees + counts.free_after_downloads >= counts.resident_dispatches,
+        "expected every resident intermediate to be freed, got {counts:?}"
+    );
+
+    let bin = Target::MacosArm64.emit(&prog);
+    let spirv_magic: &[u8] = &[0x03, 0x02, 0x23, 0x07];
+    let msl_header: &[u8] = b"#include <metal_stdlib>";
+    assert!(
+        !bin.windows(spirv_magic.len()).any(|w| w == spirv_magic),
+        "MacosArm64 binary must strip SPIR-V blobs"
+    );
+    assert_eq!(
+        bin.windows(msl_header.len())
+            .filter(|w| *w == msl_header)
+            .count(),
+        1,
+        "MacosArm64 binary must emit exactly one combined MSL library"
+    );
 }
 
 fn fusion_and_residency_soundness_regressions() {
@@ -709,7 +765,9 @@ fn main() <Gpu> {
 "#;
     let _ = lower(nested_helpers_src.as_bytes()).expect("nested GPU helpers must lower");
 
-    // 5. A GPU `for` binding with multiple CPU reads must NOT stay GPU-resident.
+    // 5. A GPU `for` binding with multiple CPU reads stays GPU-resident and
+    //    caches its CPU download in `out.gpu_downloaded` so it is downloaded
+    //    only once (never twice).
     let multi_cpu_read_src = r#"use std.gpu
 fn run(x: [4]f32) -> f32 <Gpu> {
   with device(gpu)
@@ -723,16 +781,41 @@ fn main() <Gpu> {
 }
 "#;
     let mc_counts = count_gpu_ops(&lower(multi_cpu_read_src.as_bytes()).expect("lower multi cpu"));
-    // `a` has 2 CPU reads (`a[0]`, `a[3]`) so it must stay OUT_INLINE (never
-    // downloaded twice); only single-CPU-read `b` stays OUT_RESIDENT to batch
-    // with `c` before the final CPU expression.
     assert_eq!(
-        mc_counts.resident_dispatches, 1,
-        "only single-CPU-read `b` should stay GPU-resident (not multi-CPU-read `a`), got {mc_counts:?}"
+        mc_counts.resident_dispatches, 2,
+        "both `a` and `b` should stay GPU-resident to batch with `c`, got {mc_counts:?}"
     );
     assert_eq!(
-        mc_counts.downloads, 1,
-        "multi-CPU-read binding `a` must not incur repeated GPU downloads, got {mc_counts:?}"
+        mc_counts.downloads, 2,
+        "cached download must download `a` once (not twice) plus `b` once, got {mc_counts:?}"
+    );
+
+    // 5b. Counted loop carrying a GPU-resident `mut` matrix keeps both initial
+    //     value and loop-body update `OUT_RESIDENT` with zero mid-loop syncs.
+    let loop_carried_src = r#"use std.gpu
+fn run(x: [8, 8]f32, steps: Nat) -> [8, 8]f32 <Gpu> {
+  with device(gpu)
+  x0 = for i, j { x[i, j] * 2.0 }
+  mut cur = x0
+  loop _ in 0..steps {
+    cur = for i, j { cur[i, j] + 1.0 }
+  }
+  for i, j { cur[i, j] + x0[i, j] }
+}
+fn main() <Gpu, Alloc> {
+  m: [8, 8]f32 = for i, j { float(i + j) }
+  _ = run(m, 3)
+}
+"#;
+    let lc_mut_counts =
+        count_gpu_ops(&lower(loop_carried_src.as_bytes()).expect("lower loop carried mut"));
+    assert_eq!(
+        lc_mut_counts.resident_dispatches, 2,
+        "both `x0` and loop-carried `cur` must use OUT_RESIDENT, got {lc_mut_counts:?}"
+    );
+    assert_eq!(
+        lc_mut_counts.inline_dispatches, 1,
+        "only the final return kernel should flush inline, got {lc_mut_counts:?}"
     );
 
     // 6. Outer `mut` GPU array assigned inside `loop`/`if` must NOT become
@@ -824,8 +907,8 @@ fn native_gpu_resident_and_fused_kernels_match_cpu() {
     let lines: Vec<&str> = cpu_stdout.lines().collect();
     assert_eq!(
         lines.len(),
-        13,
-        "expected 13 output lines, got: {cpu_stdout}"
+        14,
+        "expected 14 output lines, got: {cpu_stdout}"
     );
     // c1[0] = ((1.0+0.5)*2 - 1)^2 + 0.5 = 2^2 + 0.5 = 4.5
     // c1[3] = ((4.0+2.0)*2 - 1)^2 + 0.5 = 11^2 + 0.5 = 121.5
@@ -851,6 +934,9 @@ fn native_gpu_resident_and_fused_kernels_match_cpu() {
     assert_eq!(lines[11], "12.0 21.0");
     // cg: 14.0 + (2.0+8.0) + 4.0 + (2.0+8.0) + 5.0 = 43.0
     assert_eq!(lines[12], "43.0");
+    // lm0: x0=[2,4,6,8], 0 steps => cur+x0 = [4,8,12,16]
+    // lm3: x0=[2,4,6,8], 3 steps => (x0+3)+x0 = [7,11,15,19]
+    assert_eq!(lines[13], "4.0 16.0 7.0 19.0");
 
     // Run on native GPU when available (Vulkan on Linux, Metal on macOS).
     let mut gpu_cmd = std::process::Command::new(&bin);
