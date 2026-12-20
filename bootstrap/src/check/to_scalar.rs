@@ -2755,6 +2755,60 @@ impl<'a> Lowering<'a> {
         );
     }
 
+    /// Defers freeing a replaced loop-carried GPU handle until the current
+    /// loop-body block exits, keeping any intra-iteration aliases valid.
+    fn defer_loop_carried_gpu_free(
+        &mut self,
+        out: &mut Out<'a>,
+        prev_h: form::Value,
+        prev_owns: form::Value,
+    ) {
+        let zero64 = out.int(form::Bits::B64, 0);
+        let free_prev = out.choose(prev_owns, prev_h, zero64);
+        if let Some(scope) = out.gpu_handle_scopes.last_mut() {
+            scope.push(free_prev);
+        } else {
+            let _ = self.call_runtime(out, runtime::Runtime::GpuFree, vec![free_prev], Vec::new());
+        }
+    }
+
+    /// Updates a `loop_gpu_carried` variable after a whole-variable assignment
+    /// (either GPU-resident `Some((h, borrowed))` or CPU fallback `None`).
+    #[allow(clippy::too_many_arguments)]
+    fn update_loop_carried_gpu_var(
+        &mut self,
+        out: &mut Out<'a>,
+        name: String,
+        prev_h: form::Value,
+        prev_owns: form::Value,
+        new_gpu: Option<(form::Value, bool)>,
+        fallback_ty: &Ty,
+        fallback_vals: &[form::Value],
+    ) {
+        if let Some((h, borrowed)) = new_gpu {
+            if prev_h == h {
+                out.loop_gpu_carried.insert(name.clone(), (h, prev_owns));
+            } else {
+                self.defer_loop_carried_gpu_free(out, prev_h, prev_owns);
+                let next_owns = if borrowed {
+                    out.int(form::Bits::B8, 0)
+                } else {
+                    out.int(form::Bits::B8, 1)
+                };
+                out.loop_gpu_carried.insert(name.clone(), (h, next_owns));
+            }
+            out.gpu_handle_owners.remove(name.as_str());
+        } else {
+            let uploaded = self.upload_gpu_values(out, fallback_ty, fallback_vals);
+            self.defer_loop_carried_gpu_free(out, prev_h, prev_owns);
+            let next_owns = out.int(form::Bits::B8, 1);
+            out.gpu_handles.insert(name.clone(), uploaded);
+            out.gpu_f16_handles.remove(name.as_str());
+            out.gpu_handle_owners.remove(name.as_str());
+            out.loop_gpu_carried.insert(name, (uploaded, next_owns));
+        }
+    }
+
     /// Lowers the statements of a block, and gives the values of the last
     /// if it is an expression.
     fn block(&mut self, out: &mut Out<'a>, stmts: &'a [Stmt], env: &[Ty]) -> Vec<form::Value> {
@@ -2768,19 +2822,18 @@ impl<'a> Lowering<'a> {
             let saved_handles = out.gpu_handles.clone();
             let saved_f16 = out.gpu_f16_handles.clone();
             let saved_owners = out.gpu_handle_owners.clone();
-            let saved_downloaded = out.gpu_downloaded.clone();
             let saved_fused = out.fused_producers.clone();
             out.gpu_handle_scopes.push(Vec::new());
-            Some((
-                saved_handles,
-                saved_f16,
-                saved_owners,
-                saved_downloaded,
-                saved_fused,
-            ))
+            Some((saved_handles, saved_f16, saved_owners, saved_fused))
         } else {
             None
         };
+        let saved_gpu_downloaded =
+            if track_gpu_scope || !out.gpu_handles.is_empty() || !out.gpu_downloaded.is_empty() {
+                Some(out.gpu_downloaded.clone())
+            } else {
+                None
+            };
         let saved_fused_scalars = if !out.fused_scalars.is_empty() {
             Some(out.fused_scalars.clone())
         } else {
@@ -2859,7 +2912,9 @@ impl<'a> Lowering<'a> {
                     );
                     let rhs_is_resident_name = matches!(
                         value,
-                        Expr::Name { name: src, .. } if out.gpu_handles.contains_key(src)
+                        Expr::Name { name: src, .. }
+                            if out.gpu_handles.contains_key(src)
+                                && !out.loop_gpu_carried.contains_key(src)
                     );
                     let loop_carried_prev = if existing.is_some() && !*var {
                         out.loop_gpu_carried.get(name.as_str()).copied()
@@ -2941,21 +2996,15 @@ impl<'a> Lowering<'a> {
                             out.gpu_f16_handles.remove(key.as_ref());
                         }
                         if let Some((prev_h, prev_owns)) = loop_carried_prev {
-                            let zero64 = out.int(form::Bits::B64, 0);
-                            let free_prev = out.choose(prev_owns, prev_h, zero64);
-                            let _ = self.call_runtime(
+                            self.update_loop_carried_gpu_var(
                                 out,
-                                runtime::Runtime::GpuFree,
-                                vec![free_prev],
-                                Vec::new(),
+                                key.to_string(),
+                                prev_h,
+                                prev_owns,
+                                Some((h, gpu_handle_borrowed)),
+                                &Ty::Nothing,
+                                &[],
                             );
-                            let next_owns = if gpu_handle_borrowed {
-                                out.int(form::Bits::B8, 0)
-                            } else {
-                                out.int(form::Bits::B8, 1)
-                            };
-                            out.loop_gpu_carried.insert(key.to_string(), (h, next_owns));
-                            out.gpu_handle_owners.remove(key.as_ref());
                         } else if track_gpu_scope && !gpu_handle_borrowed {
                             let owner = gpu_handle_owner.unwrap_or(h);
                             if let Some(scope) = out.gpu_handle_scopes.last_mut()
@@ -2967,6 +3016,19 @@ impl<'a> Lowering<'a> {
                         } else {
                             out.gpu_handle_owners.remove(key.as_ref());
                         }
+                    } else if let Some((prev_h, prev_owns)) = loop_carried_prev {
+                        let at = out.find(&key).expect("defined");
+                        let fallback_ty = out.names()[at].ty.clone();
+                        let fallback_vals = out.read(at);
+                        self.update_loop_carried_gpu_var(
+                            out,
+                            key.to_string(),
+                            prev_h,
+                            prev_owns,
+                            None,
+                            &fallback_ty,
+                            &fallback_vals,
+                        );
                     } else {
                         out.gpu_handles.remove(key.as_ref());
                         out.gpu_f16_handles.remove(key.as_ref());
@@ -3098,21 +3160,15 @@ impl<'a> Lowering<'a> {
                                 out.gpu_f16_handles.remove(name.as_str());
                             }
                             if let Some((prev_h, prev_owns)) = loop_carried_prev {
-                                let zero64 = out.int(form::Bits::B64, 0);
-                                let free_prev = out.choose(prev_owns, prev_h, zero64);
-                                let _ = self.call_runtime(
+                                self.update_loop_carried_gpu_var(
                                     out,
-                                    runtime::Runtime::GpuFree,
-                                    vec![free_prev],
-                                    Vec::new(),
+                                    name.clone(),
+                                    prev_h,
+                                    prev_owns,
+                                    Some((h, assign_gpu_borrowed)),
+                                    &val_ty,
+                                    &[],
                                 );
-                                let next_owns = if assign_gpu_borrowed {
-                                    out.int(form::Bits::B8, 0)
-                                } else {
-                                    out.int(form::Bits::B8, 1)
-                                };
-                                out.loop_gpu_carried.insert(name.clone(), (h, next_owns));
-                                out.gpu_handle_owners.remove(name.as_str());
                             } else if !assign_gpu_borrowed {
                                 let owner = assign_gpu_owner.unwrap_or(h);
                                 if let Some(scope) = out.gpu_handle_scopes.last_mut()
@@ -3124,6 +3180,17 @@ impl<'a> Lowering<'a> {
                             } else {
                                 out.gpu_handle_owners.remove(name.as_str());
                             }
+                        } else if let Some((prev_h, prev_owns)) = loop_carried_prev {
+                            let fallback_ty = out.names()[at].ty.clone();
+                            self.update_loop_carried_gpu_var(
+                                out,
+                                name.clone(),
+                                prev_h,
+                                prev_owns,
+                                None,
+                                &fallback_ty,
+                                &value,
+                            );
                         } else {
                             out.gpu_handles.remove(name.as_str());
                             out.gpu_f16_handles.remove(name.as_str());
@@ -3297,21 +3364,15 @@ impl<'a> Lowering<'a> {
                             out.gpu_f16_handles.remove(name.as_str());
                         }
                         if let Some((prev_h, prev_owns)) = loop_carried_prev {
-                            let zero64 = out.int(form::Bits::B64, 0);
-                            let free_prev = out.choose(prev_owns, prev_h, zero64);
-                            let _ = self.call_runtime(
+                            self.update_loop_carried_gpu_var(
                                 out,
-                                runtime::Runtime::GpuFree,
-                                vec![free_prev],
-                                Vec::new(),
+                                name.clone(),
+                                prev_h,
+                                prev_owns,
+                                Some((h, assign_gpu_borrowed)),
+                                &ty,
+                                &[],
                             );
-                            let next_owns = if assign_gpu_borrowed {
-                                out.int(form::Bits::B8, 0)
-                            } else {
-                                out.int(form::Bits::B8, 1)
-                            };
-                            out.loop_gpu_carried.insert(name.clone(), (h, next_owns));
-                            out.gpu_handle_owners.remove(name.as_str());
                         } else if !assign_gpu_borrowed {
                             let owner = assign_gpu_owner.unwrap_or(h);
                             if let Some(scope) = out.gpu_handle_scopes.last_mut()
@@ -3323,6 +3384,17 @@ impl<'a> Lowering<'a> {
                         } else {
                             out.gpu_handle_owners.remove(name.as_str());
                         }
+                    } else if let Some((prev_h, prev_owns)) = loop_carried_prev {
+                        let fallback_vals = out.read(at);
+                        self.update_loop_carried_gpu_var(
+                            out,
+                            name.clone(),
+                            prev_h,
+                            prev_owns,
+                            None,
+                            &ty,
+                            &fallback_vals,
+                        );
                     } else {
                         out.gpu_handles.remove(name.as_str());
                         out.gpu_f16_handles.remove(name.as_str());
@@ -3363,14 +3435,11 @@ impl<'a> Lowering<'a> {
         if track_gpu_scope {
             self.resident_for_addr = block_ret_resident;
         }
-        if let Some((saved_handles, saved_f16, saved_owners, saved_downloaded, saved_fused)) =
-            saved_gpu_scope
-        {
+        if let Some((saved_handles, saved_f16, saved_owners, saved_fused)) = saved_gpu_scope {
             let handles = out.gpu_handle_scopes.pop().unwrap_or_default();
             out.gpu_handles = saved_handles;
             out.gpu_f16_handles = saved_f16;
             out.gpu_handle_owners = saved_owners;
-            out.gpu_downloaded = saved_downloaded;
             out.fused_producers = saved_fused;
             let keep_owner = if !self.last_gpu_handle_borrowed {
                 self.last_gpu_handle_owner.or(self.last_gpu_handle)
@@ -3385,6 +3454,9 @@ impl<'a> Lowering<'a> {
                     }
                 }
             }
+        }
+        if let Some(prev) = saved_gpu_downloaded {
+            out.gpu_downloaded = prev;
         }
         if let Some(prev) = saved_fused_scalars {
             out.fused_scalars = prev;
@@ -3559,7 +3631,11 @@ impl<'a> Lowering<'a> {
                     if !self.in_gpu_kernel
                         && let Some(&handle) = out.gpu_handles.get(name)
                     {
-                        if self.resident_for_addr == Some(addr(expr)) {
+                        let owner_mismatch = out
+                            .gpu_handle_owners
+                            .get(name)
+                            .is_some_and(|&owner| owner != handle);
+                        if self.resident_for_addr == Some(addr(expr)) && !owner_mismatch {
                             self.last_gpu_handle = Some(handle);
                             self.last_gpu_handle_is_f16 = out.gpu_f16_handles.contains(name);
                             if let Some(&owner) = out.gpu_handle_owners.get(name)

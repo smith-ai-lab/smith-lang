@@ -1558,6 +1558,7 @@ impl<'a> Lowering<'a> {
             } else {
                 None
             };
+            let saved_gpu_downloaded = std::mem::take(&mut out.gpu_downloaded);
             self.in_device = 0;
             self.in_f16_device = 0;
             let (elem_ty, acc) = if let Some((_, eval_ty, eval_vals)) = temp_red_bound.take() {
@@ -1658,6 +1659,7 @@ impl<'a> Lowering<'a> {
                 out.gpu_handles = h;
                 out.gpu_f16_handles = f16;
             }
+            out.gpu_downloaded = saved_gpu_downloaded;
             self.in_device = saved_in_device;
             self.in_f16_device = saved_in_f16;
             self.gpu_kernels = saved_kernels;
@@ -3527,6 +3529,54 @@ impl<'a> Lowering<'a> {
         Some((gives.clone(), closed))
     }
 
+    /// Uploads `ty`'s host values into a persistent GPU buffer via
+    /// `Runtime::GpuUpload`, returning a `u64` handle (or `0` if unsupported).
+    pub(super) fn upload_gpu_values(
+        &mut self,
+        out: &mut Out<'a>,
+        ty: &Ty,
+        vals: &[form::Value],
+    ) -> form::Value {
+        if let Some((elem_ty, total)) = ty.elements()
+            && total > 0
+            && let Some(et) = element_type_of(elem_ty)
+        {
+            let stride = u64::from(et.byte_stride());
+            let byte_len = total * stride;
+            let frame_opt = if self.is_boxed_array(ty) && vals.len() == 1 {
+                let elem_scalars = self.scalars(elem_ty);
+                let (_, native_stride) = form::element(&elem_scalars);
+                let ptr = if native_stride == stride {
+                    vals[0]
+                } else {
+                    Self::copy_boxed_to_gpu_buf(
+                        out,
+                        vals[0],
+                        total,
+                        elem_scalars[0],
+                        native_stride,
+                        et,
+                    )
+                };
+                Some(ptr)
+            } else if vals.len() == total as usize {
+                Some(Self::store_gpu_values_to_frame(out, vals, et).0)
+            } else {
+                None
+            };
+            if let Some(frame) = frame_opt {
+                let blen = out.int(form::Bits::B64, i128::from(byte_len));
+                return self.call_runtime(
+                    out,
+                    Runtime::GpuUpload,
+                    vec![frame, blen],
+                    vec![form::Type::Int(form::Bits::B64)],
+                )[0];
+            }
+        }
+        out.int(form::Bits::B64, 0)
+    }
+
     /// Downloads `ty`'s elements from persistent GPU buffer `handle`, falling
     /// back cleanly to `host_vals` when `handle == 0` or IPC fails. When
     /// `free_after` is true, destroys the GPU buffer (`OP_DOWNLOAD`); otherwise
@@ -3846,6 +3896,7 @@ impl<'a> Lowering<'a> {
         let saved_names_len = out.names().len();
         let saved_gpu_handles = std::mem::take(&mut out.gpu_handles);
         let saved_gpu_f16_handles = std::mem::take(&mut out.gpu_f16_handles);
+        let saved_gpu_downloaded = std::mem::take(&mut out.gpu_downloaded);
         let prev_resident = self.resident_for_addr;
         let saved_temps = std::mem::take(&mut self.gpu_run_temp_handles);
 
@@ -3932,6 +3983,7 @@ impl<'a> Lowering<'a> {
                 out.names_mut().truncate(saved_names_len);
                 out.gpu_handles = saved_gpu_handles;
                 out.gpu_f16_handles = saved_gpu_f16_handles;
+                out.gpu_downloaded = saved_gpu_downloaded;
                 self.gpu_run_temp_handles = saved_temps;
                 return None;
             }
@@ -3974,51 +4026,14 @@ impl<'a> Lowering<'a> {
 
         let new_handle = if let Some(h) = kept_handle {
             h
-        } else if let Some((elem_ty, total)) = inner_ty.elements()
-            && total > 0
-            && let Some(et) = element_type_of(elem_ty)
-        {
-            let stride = u64::from(et.byte_stride());
-            let byte_len = total * stride;
-            let frame_opt = if self.is_boxed_array(&inner_ty) && next_vals.len() == 1 {
-                let elem_scalars = self.scalars(elem_ty);
-                let (_, native_stride) = form::element(&elem_scalars);
-                let ptr = if native_stride == stride {
-                    next_vals[0]
-                } else {
-                    Self::copy_boxed_to_gpu_buf(
-                        out,
-                        next_vals[0],
-                        total,
-                        elem_scalars[0],
-                        native_stride,
-                        et,
-                    )
-                };
-                Some(ptr)
-            } else if next_vals.len() == total as usize {
-                Some(Self::store_gpu_values_to_frame(out, &next_vals, et).0)
-            } else {
-                None
-            };
-            if let Some(frame) = frame_opt {
-                let blen = out.int(form::Bits::B64, i128::from(byte_len));
-                self.call_runtime(
-                    out,
-                    Runtime::GpuUpload,
-                    vec![frame, blen],
-                    vec![form::Type::Int(form::Bits::B64)],
-                )[0]
-            } else {
-                out.int(form::Bits::B64, 0)
-            }
         } else {
-            out.int(form::Bits::B64, 0)
+            self.upload_gpu_values(out, &inner_ty, &next_vals)
         };
 
         out.names_mut().truncate(saved_names_len);
         out.gpu_handles = saved_gpu_handles;
         out.gpu_f16_handles = saved_gpu_f16_handles;
+        out.gpu_downloaded = saved_gpu_downloaded;
 
         let mut new_buf_vals = Vec::with_capacity(1 + next_vals.len());
         new_buf_vals.push(new_handle);
@@ -4372,6 +4387,7 @@ impl<'a> Lowering<'a> {
         let saved_names_len = out.names().len();
         let saved_gpu_handles = std::mem::take(&mut out.gpu_handles);
         let saved_gpu_f16_handles = std::mem::take(&mut out.gpu_f16_handles);
+        let saved_gpu_downloaded = std::mem::take(&mut out.gpu_downloaded);
         let prev_resident = self.resident_for_addr;
         let saved_temps = std::mem::take(&mut self.gpu_run_temp_handles);
 
@@ -4470,6 +4486,7 @@ impl<'a> Lowering<'a> {
                 out.names_mut().truncate(saved_names_len);
                 out.gpu_handles = saved_gpu_handles;
                 out.gpu_f16_handles = saved_gpu_f16_handles;
+                out.gpu_downloaded = saved_gpu_downloaded;
                 self.gpu_run_temp_handles = saved_temps;
                 return None;
             }
@@ -4486,6 +4503,11 @@ impl<'a> Lowering<'a> {
         self.resident_for_addr = prev_resident;
         self.last_gpu_handle = None;
         self.last_gpu_handle_is_f16 = false;
+
+        out.names_mut().truncate(saved_names_len);
+        out.gpu_handles = saved_gpu_handles;
+        out.gpu_f16_handles = saved_gpu_f16_handles;
+        out.gpu_downloaded = saved_gpu_downloaded;
 
         let temps = std::mem::replace(&mut self.gpu_run_temp_handles, saved_temps);
         for h in temps {
@@ -4540,10 +4562,6 @@ impl<'a> Lowering<'a> {
             )[0];
             (uploaded, packed_vals)
         };
-
-        out.names_mut().truncate(saved_names_len);
-        out.gpu_handles = saved_gpu_handles;
-        out.gpu_f16_handles = saved_gpu_f16_handles;
 
         let mut new_buf_vals = Vec::with_capacity(1 + next_packed_vals.len());
         new_buf_vals.push(new_handle);
@@ -6346,8 +6364,8 @@ impl<'a> Lowering<'a> {
             return false;
         }
         if let Some(r) = &l.range
-            && (self.expr_has_unsafe_mut_use(name, &r.from, env)
-                || self.expr_has_unsafe_mut_use(name, &r.to, env)
+            && (self.expr_has_unsafe_mut_use(name, &r.from, env, false)
+                || self.expr_has_unsafe_mut_use(name, &r.to, env, false)
                 || r.name == name)
         {
             return false;
@@ -6361,7 +6379,7 @@ impl<'a> Lowering<'a> {
                     value,
                     ..
                 } => {
-                    if self.expr_has_unsafe_mut_use(name, value, env) {
+                    if self.expr_has_unsafe_mut_use(name, value, env, false) {
                         return false;
                     }
                     if d == name {
@@ -6382,12 +6400,12 @@ impl<'a> Lowering<'a> {
                     value,
                     ..
                 } => {
-                    if self.expr_has_unsafe_mut_use(name, value, env) {
+                    if self.expr_has_unsafe_mut_use(name, value, env, false) {
                         return false;
                     }
                     if let Some(boxed_at) = at
-                        && (self.expr_has_unsafe_mut_use(name, &boxed_at.0, env)
-                            || self.expr_has_unsafe_mut_use(name, &boxed_at.1, env))
+                        && (self.expr_has_unsafe_mut_use(name, &boxed_at.0, env, false)
+                            || self.expr_has_unsafe_mut_use(name, &boxed_at.1, env, false))
                     {
                         return false;
                     }
@@ -6404,14 +6422,14 @@ impl<'a> Lowering<'a> {
                     }
                 }
                 Stmt::Destructure { pattern, value, .. } => {
-                    if self.expr_has_unsafe_mut_use(name, value, env)
+                    if self.expr_has_unsafe_mut_use(name, value, env, false)
                         || pattern_names(pattern).iter().any(|(n, _)| *n == name)
                     {
                         return false;
                     }
                 }
                 Stmt::Expr(e) => {
-                    if self.expr_has_unsafe_mut_use(name, e, env) {
+                    if self.expr_has_unsafe_mut_use(name, e, env, false) {
                         return false;
                     }
                 }
@@ -6444,7 +6462,7 @@ impl<'a> Lowering<'a> {
                     value,
                     ..
                 } => {
-                    if self.expr_has_unsafe_mut_use(name, value, env) {
+                    if self.expr_has_unsafe_mut_use(name, value, env, true) {
                         return false;
                     }
                     let prev_c = cpu_uses;
@@ -6472,12 +6490,12 @@ impl<'a> Lowering<'a> {
                     value,
                     ..
                 } => {
-                    if self.expr_has_unsafe_mut_use(name, value, env) {
+                    if self.expr_has_unsafe_mut_use(name, value, env, true) {
                         return false;
                     }
                     if let Some(boxed_at) = at
-                        && (self.expr_has_unsafe_mut_use(name, &boxed_at.0, env)
-                            || self.expr_has_unsafe_mut_use(name, &boxed_at.1, env))
+                        && (self.expr_has_unsafe_mut_use(name, &boxed_at.0, env, false)
+                            || self.expr_has_unsafe_mut_use(name, &boxed_at.1, env, false))
                     {
                         return false;
                     }
@@ -6514,7 +6532,7 @@ impl<'a> Lowering<'a> {
                     }
                 }
                 Stmt::Destructure { pattern, value, .. } => {
-                    if self.expr_has_unsafe_mut_use(name, value, env) {
+                    if self.expr_has_unsafe_mut_use(name, value, env, true) {
                         return false;
                     }
                     let prev_c = cpu_uses;
@@ -6536,7 +6554,7 @@ impl<'a> Lowering<'a> {
                     }
                 }
                 Stmt::Expr(e) => {
-                    if self.expr_has_unsafe_mut_use(name, e, env) {
+                    if self.expr_has_unsafe_mut_use(name, e, env, true) {
                         return false;
                     }
                     let prev_c = cpu_uses;
@@ -6561,7 +6579,13 @@ impl<'a> Lowering<'a> {
 
     /// Returns whether `expr` mutates `name` inside a nested control-flow
     /// construct (`loop`, `match`, `lambda`) or passes `name` as a `mut` arg.
-    fn expr_has_unsafe_mut_use(&self, name: &str, expr: &'a Expr, env: &[Ty]) -> bool {
+    fn expr_has_unsafe_mut_use(
+        &self,
+        name: &str,
+        expr: &'a Expr,
+        env: &[Ty],
+        allow_carried_loop: bool,
+    ) -> bool {
         match expr {
             Expr::Call(c) => c.args.iter().any(|a| {
                 (a.given_back && {
@@ -6570,23 +6594,23 @@ impl<'a> Lowering<'a> {
                         root = of;
                     }
                     matches!(root, Expr::Name { name: n, .. } if n == name)
-                }) || self.expr_has_unsafe_mut_use(name, &a.value, env)
+                }) || self.expr_has_unsafe_mut_use(name, &a.value, env, false)
             }),
             Expr::Loop(l) => {
-                if self.loop_can_carry_gpu_mut(name, l, env) {
+                if allow_carried_loop && self.loop_can_carry_gpu_mut(name, l, env) {
                     return false;
                 }
                 l.range.as_ref().is_some_and(|r| {
-                    self.expr_has_unsafe_mut_use(name, &r.from, env)
-                        || self.expr_has_unsafe_mut_use(name, &r.to, env)
+                    self.expr_has_unsafe_mut_use(name, &r.from, env, false)
+                        || self.expr_has_unsafe_mut_use(name, &r.to, env, false)
                 }) || l
                     .over
                     .as_ref()
-                    .is_some_and(|o| self.expr_has_unsafe_mut_use(name, &o.value, env))
+                    .is_some_and(|o| self.expr_has_unsafe_mut_use(name, &o.value, env, false))
                     || self.stmts_mutate_var(name, &l.body, env)
             }
             Expr::Match(m) => {
-                self.expr_has_unsafe_mut_use(name, &m.of, env)
+                self.expr_has_unsafe_mut_use(name, &m.of, env, false)
                     || m.arms
                         .iter()
                         .any(|arm| self.stmts_mutate_var(name, &arm.body, env))
@@ -6596,32 +6620,34 @@ impl<'a> Lowering<'a> {
                     && self.stmts_mutate_var(name, &l.body, env)
             }
             Expr::Arith { left, right, .. } => {
-                self.expr_has_unsafe_mut_use(name, left, env)
-                    || self.expr_has_unsafe_mut_use(name, right, env)
+                self.expr_has_unsafe_mut_use(name, left, env, false)
+                    || self.expr_has_unsafe_mut_use(name, right, env, false)
             }
-            Expr::Field { of, .. } => self.expr_has_unsafe_mut_use(name, of, env),
+            Expr::Field { of, .. } => self.expr_has_unsafe_mut_use(name, of, env, false),
             Expr::Index { of, index, .. } => {
-                self.expr_has_unsafe_mut_use(name, of, env)
-                    || self.expr_has_unsafe_mut_use(name, index, env)
+                self.expr_has_unsafe_mut_use(name, of, env, false)
+                    || self.expr_has_unsafe_mut_use(name, index, env, false)
             }
             Expr::Slice { of, from, to, .. } => {
-                self.expr_has_unsafe_mut_use(name, of, env)
+                self.expr_has_unsafe_mut_use(name, of, env, false)
                     || from
                         .as_ref()
-                        .is_some_and(|f| self.expr_has_unsafe_mut_use(name, f, env))
+                        .is_some_and(|f| self.expr_has_unsafe_mut_use(name, f, env, false))
                     || to
                         .as_ref()
-                        .is_some_and(|t| self.expr_has_unsafe_mut_use(name, t, env))
+                        .is_some_and(|t| self.expr_has_unsafe_mut_use(name, t, env, false))
             }
             Expr::Tuple { items, .. } | Expr::List { items, .. } => items
                 .iter()
-                .any(|e| self.expr_has_unsafe_mut_use(name, e, env)),
+                .any(|e| self.expr_has_unsafe_mut_use(name, e, env, false)),
             Expr::Case {
                 payload: Some(p), ..
             }
-            | Expr::Return { value: Some(p), .. } => self.expr_has_unsafe_mut_use(name, p, env),
+            | Expr::Return { value: Some(p), .. } => {
+                self.expr_has_unsafe_mut_use(name, p, env, false)
+            }
             Expr::Interp { parts, .. } => parts.iter().any(|part| {
-                matches!(part, crate::parser::Part::Expr(e) if self.expr_has_unsafe_mut_use(name, e, env))
+                matches!(part, crate::parser::Part::Expr(e) if self.expr_has_unsafe_mut_use(name, e, env, false))
             }),
             _ => false,
         }
@@ -6631,7 +6657,7 @@ impl<'a> Lowering<'a> {
         for stmt in stmts {
             match stmt {
                 Stmt::Define { name: d, value, .. } => {
-                    if self.expr_has_unsafe_mut_use(name, value, env) {
+                    if self.expr_has_unsafe_mut_use(name, value, env, false) {
                         return true;
                     }
                     if d == name {
@@ -6641,18 +6667,18 @@ impl<'a> Lowering<'a> {
                 Stmt::Assign {
                     name: a, at, value, ..
                 } => {
-                    if a == name || self.expr_has_unsafe_mut_use(name, value, env) {
+                    if a == name || self.expr_has_unsafe_mut_use(name, value, env, false) {
                         return true;
                     }
                     if let Some(boxed_at) = at
-                        && (self.expr_has_unsafe_mut_use(name, &boxed_at.0, env)
-                            || self.expr_has_unsafe_mut_use(name, &boxed_at.1, env))
+                        && (self.expr_has_unsafe_mut_use(name, &boxed_at.0, env, false)
+                            || self.expr_has_unsafe_mut_use(name, &boxed_at.1, env, false))
                     {
                         return true;
                     }
                 }
                 Stmt::Destructure { pattern, value, .. } => {
-                    if self.expr_has_unsafe_mut_use(name, value, env) {
+                    if self.expr_has_unsafe_mut_use(name, value, env, false) {
                         return true;
                     }
                     if pattern_names(pattern).iter().any(|(n, _)| *n == name) {
@@ -6660,7 +6686,7 @@ impl<'a> Lowering<'a> {
                     }
                 }
                 Stmt::Expr(e) => {
-                    if self.expr_has_unsafe_mut_use(name, e, env) {
+                    if self.expr_has_unsafe_mut_use(name, e, env, false) {
                         return true;
                     }
                 }
