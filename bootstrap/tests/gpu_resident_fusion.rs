@@ -647,22 +647,24 @@ fn transformer_titans_gpu_combined_msl_and_resident_ir() {
 
     let spirv_magic: &[u8] = &[0x03, 0x02, 0x23, 0x07];
     let msl_header: &[u8] = b"#include <metal_stdlib>";
-    let macos_target = Target::ALL
+    let apple_target = Target::ALL
         .iter()
         .copied()
-        .find(|t| t.name() == "macos_arm64")
-        .expect("macos_arm64 target in Target::ALL");
-    let bin = macos_target.emit(&prog);
+        .find(|t| t.name().starts_with("macos"))
+        .expect("Apple target in Target::ALL");
+    let bin = apple_target.emit(&prog);
     assert!(
         !bin.windows(spirv_magic.len()).any(|w| w == spirv_magic),
-        "macos_arm64 binary must strip SPIR-V blobs"
+        "{}: binary must strip SPIR-V blobs",
+        apple_target.name()
     );
     assert_eq!(
         bin.windows(msl_header.len())
             .filter(|w| *w == msl_header)
             .count(),
         1,
-        "macos_arm64 binary must emit exactly one combined MSL library"
+        "{}: binary must emit exactly one combined MSL library",
+        apple_target.name()
     );
 }
 
