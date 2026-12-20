@@ -334,7 +334,8 @@ fn msl_tiled_gemm_simdgroup_matrix_and_f16_validate() {
 
     // Large tier (>= 128): 64x64 threadgroup tile, BK=16, 4 simdgroups (128 threads),
     // 4x4 = 16 simdgroup_float8x8 accumulators per simdgroup, double-buffered with
-    // float4 vectorized loads.
+    // L2 threadgroup swizzling, branch-free aligned interior fast path, register
+    // prefetch, and vectorized float4 global loads + threadgroup stores.
     let big_spec = make_f32_gemm_spec(256, 256, 256, false, false);
     let big_msl = msl::emit_kernel(&big_spec).expect("emit 256x256x256 MSL");
     let big_summary = msl::validate_msl(big_msl.source()).expect("validate 256x256x256 MSL");
@@ -347,7 +348,16 @@ fn msl_tiled_gemm_simdgroup_matrix_and_f16_validate() {
     assert!(big_msl.source().contains("acc_3_3"));
     assert!(!big_msl.source().contains("acc_4_0"));
     assert!(big_msl.source().contains("float s_acc[32];"));
-    assert!(big_msl.source().contains("if (full_tile) {"));
+    // Compile-time aligned fast path: no runtime `full_tile` branch or `_store_subtile`.
+    assert!(!big_msl.source().contains("full_tile"));
+    assert!(!big_msl.source().contains("_store_subtile"));
+    // L2 swizzling enabled for 4x4 grid, register prefetch + vectorized threadgroup stores.
+    assert!(big_msl.source().contains("const uint swizzled_y ="));
+    assert!(big_msl.source().contains("const uint swizzled_x ="));
+    assert!(big_msl.source().contains("float4 a_pf0 = *(device const float4*)(in_buf_0"));
+    assert!(big_msl.source().contains("float4 b_pf0 = *(device const float4*)(in_buf_1"));
+    assert!(big_msl.source().contains("*(threadgroup float4*)(tile_a["));
+    assert!(big_msl.source().contains("*(threadgroup float4*)(tile_b["));
     assert!(
         big_msl
             .source()
@@ -359,10 +369,72 @@ fn msl_tiled_gemm_simdgroup_matrix_and_f16_validate() {
             .contains("const float4 bv = *(device const float4*)(in_buf_1")
     );
 
-    // Transposed aligned 64x64 still uses float4 loads; unaligned strides stay scalar.
+    // 1024x1024 and 2048x2048 aligned GEMMs also get L2 swizzling + branch-free fast path.
+    for dim in [1024u32, 2048u32] {
+        let spec = make_f32_gemm_spec(dim, dim, dim, false, false);
+        let k = msl::emit_kernel(&spec).expect("emit large aligned MSL");
+        assert!(msl::validate_msl(k.source()).is_ok());
+        assert!(!k.source().contains("full_tile"));
+        assert!(k.source().contains("const uint swizzled_y ="));
+        assert!(k.source().contains("float4 a_pf0 ="));
+    }
+
+    // Non-multiple-of-8 grid_y (576x320 -> 5x9 grid) emits partial-strip `min(8u, 9u - first_m)`.
+    let non_mult_spec = make_f32_gemm_spec(576, 320, 64, false, false);
+    let non_mult_msl = msl::emit_kernel(&non_mult_spec).expect("emit 576x320x64 MSL");
+    assert!(msl::validate_msl(non_mult_msl.source()).is_ok());
+    assert_eq!(non_mult_msl.dispatch_groups(), (5, 9, 1));
+    assert!(
+        non_mult_msl
+            .source()
+            .contains("const uint cur_group_m = min(8u, 9u - first_m);")
+    );
+
+    // Verify L2 swizzle is a strict bijection over [0, grid_x) x [0, grid_y)
+    // across exact multiples and non-multiples of GROUP_M = 8.
+    for (gx, gy) in [
+        (1u32, 1u32),
+        (2, 2),
+        (3, 5),
+        (4, 4),
+        (4, 5),
+        (5, 7),
+        (5, 9),
+        (7, 11),
+        (6, 13),
+        (9, 17),
+        (16, 16),
+        (32, 32),
+    ] {
+        let mut seen = vec![false; (gx * gy) as usize];
+        for ty in 0..gy {
+            for tx in 0..gx {
+                let (sx, sy) = msl::swizzle_gemm_threadgroup(tx, ty, gx, gy);
+                assert!(
+                    sx < gx && sy < gy,
+                    "swizzle({tx}, {ty}, {gx}, {gy}) = ({sx}, {sy}) out of bounds"
+                );
+                let idx = (sy * gx + sx) as usize;
+                assert!(
+                    !seen[idx],
+                    "swizzle({tx}, {ty}, {gx}, {gy}) collided at ({sx}, {sy})"
+                );
+                seen[idx] = true;
+            }
+        }
+        assert!(
+            seen.into_iter().all(|v| v),
+            "swizzle for grid ({gx}, {gy}) missed coordinates"
+        );
+    }
+
+    // Transposed aligned 64x64 still uses float4 loads (no swizzle for 2x2 grid);
+    // unaligned shapes keep `full_tile` runtime guards and scalar edge loads.
     let big_tt = make_f32_gemm_spec(128, 128, 64, true, true);
     let big_tt_msl = msl::emit_kernel(&big_tt).expect("emit 128x128x64 TT MSL");
     assert!(msl::validate_msl(big_tt_msl.source()).is_ok());
+    assert!(!big_tt_msl.source().contains("swizzled_y"));
+    assert!(!big_tt_msl.source().contains("full_tile"));
     assert!(
         big_tt_msl
             .source()
@@ -376,6 +448,7 @@ fn msl_tiled_gemm_simdgroup_matrix_and_f16_validate() {
     let unaligned_big = make_f32_gemm_spec(129, 129, 65, false, false);
     let unaligned_msl = msl::emit_kernel(&unaligned_big).expect("emit 129x129x65 MSL");
     assert!(msl::validate_msl(unaligned_msl.source()).is_ok());
+    assert!(unaligned_msl.source().contains("if (full_tile) {"));
     assert!(!unaligned_msl.source().contains("float4"));
 
     // Native half-precision (`threadgroup half` + `simdgroup_half8x8` loads with
@@ -438,7 +511,11 @@ fn msl_tiled_gemm_simdgroup_matrix_and_f16_validate() {
         assert!(src.contains("simdgroup_half8x8 a_0;"));
         assert!(src.contains("simdgroup_half8x8 b_0;"));
         assert!(src.contains(&format!("simdgroup_float8x8 {acc_name}")));
-        assert!(src.contains("half(0.0f)"));
+        assert_eq!(
+            src.contains("half(0.0f)"),
+            !expect_half4,
+            "unexpected zero-pad half(0.0f) presence for {m}x{n}x{k}"
+        );
         assert!(src.contains("half(val)"));
         assert_eq!(
             src.contains("const half4 av = *(device const half4*)("),
@@ -1345,6 +1422,30 @@ fn metal_tiered_gemm_tiles_and_batched_dispatch_match_cpu() {
             64,
             true,
             true,
+        ),
+        (
+            "metal 256x256x64 NN (64x64 swizzled aligned)",
+            256,
+            256,
+            64,
+            false,
+            false,
+        ),
+        (
+            "metal 320x256x64 NT (64x64 swizzled non-multiple grid)",
+            320,
+            256,
+            64,
+            false,
+            true,
+        ),
+        (
+            "metal 257x257x65 TN (64x64 swizzled edge)",
+            257,
+            257,
+            65,
+            true,
+            false,
         ),
     ] {
         let ma = make_mat(m * k, 0.004);
