@@ -236,6 +236,8 @@ impl<'a> Lowering<'a> {
         let mut gpu_carried: Vec<(String, form::Value)> = Vec::new();
         if keep.is_none()
             && self.in_device > 0
+            && self.in_gpu_run == 0
+            && self.in_f16_device == 0
             && !self.in_gpu_kernel
             && !self.in_comptime
             && !can_stop(&l.body)

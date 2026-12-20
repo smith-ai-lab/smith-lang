@@ -911,6 +911,135 @@ fn main() <Gpu> {
         mi_res_counts.resident_dispatches, 0,
         "`mut` array passed via `mut acc[0]` must not stay OUT_RESIDENT, got {mi_res_counts:?}"
     );
+
+    // 8. Aliasing a loop-carried `mut` inside the loop body (`prev = cur;
+    //    cur = for ...; acc = for { acc + prev }`) must stay SSA-wellformed
+    //    and defer freeing the replaced handle until iteration end.
+    let alias_loop_carried_src = r#"use std.gpu
+fn run(x: [4]f32, steps: Nat) -> [4]f32 <Gpu> {
+  with device(gpu)
+  mut cur = for i { x[i] + 1.0 }
+  mut acc = for i { x[i] * 0.0 }
+  loop _ in 0..steps {
+    prev = cur
+    cur = for i { cur[i] + 1.0 }
+    acc = for i { acc[i] + prev[i] }
+  }
+  for i { acc[i] + cur[i] }
+}
+fn main() <Gpu> {
+  _ = run([1.0, 2.0, 3.0, 4.0], 3)
+}
+"#;
+    let alias_lc_prog =
+        lower(alias_loop_carried_src.as_bytes()).expect("lower aliased loop carried mut");
+    scalar::check(&alias_lc_prog).expect("wellformed aliased loop carried mut");
+    let alias_lc_counts = count_gpu_ops(&alias_lc_prog);
+    assert!(
+        alias_lc_counts.resident_dispatches >= 2 && alias_lc_counts.frees >= 2,
+        "aliased loop-carried mut should keep GPU residency with deferred frees, got {alias_lc_counts:?}"
+    );
+
+    // 9. `if`-wrapped loop and nested loop mutating a `mut` GPU variable must
+    //    NOT keep the outer `mut` GPU-resident.
+    let if_loop_mut_src = r#"use std.gpu
+fn run(x: [4]f32, cond: bool) -> [4]f32 <Gpu> {
+  with device(gpu)
+  mut cur = for i { x[i] + 1.0 }
+  if cond {
+    loop _ in 0..3 {
+      cur = for i { cur[i] + 1.0 }
+    }
+  }
+  for i { cur[i] * 2.0 }
+}
+fn main() <Gpu> {
+  _ = run([1.0, 2.0, 3.0, 4.0], true)
+}
+"#;
+    let if_loop_prog = lower(if_loop_mut_src.as_bytes()).expect("lower if-wrapped loop mut");
+    scalar::check(&if_loop_prog).expect("wellformed if-wrapped loop mut");
+    let if_loop_counts = count_gpu_ops(&if_loop_prog);
+    assert_eq!(
+        if_loop_counts.resident_dispatches, 0,
+        "mut updated in if-wrapped loop must not stay OUT_RESIDENT, got {if_loop_counts:?}"
+    );
+
+    let nested_loop_mut_src = r#"use std.gpu
+fn run(x: [4]f32) -> [4]f32 <Gpu> {
+  with device(gpu)
+  mut cur = for i { x[i] + 1.0 }
+  loop _ in 0..2 {
+    loop _ in 0..3 {
+      cur = for i { cur[i] + 1.0 }
+    }
+  }
+  for i { cur[i] * 2.0 }
+}
+fn main() <Gpu> {
+  _ = run([1.0, 2.0, 3.0, 4.0])
+}
+"#;
+    let nested_loop_prog = lower(nested_loop_mut_src.as_bytes()).expect("lower nested loop mut");
+    scalar::check(&nested_loop_prog).expect("wellformed nested loop mut");
+    let nested_loop_counts = count_gpu_ops(&nested_loop_prog);
+    assert_eq!(
+        nested_loop_counts.resident_dispatches, 0,
+        "mut updated in nested loop must not stay OUT_RESIDENT, got {nested_loop_counts:?}"
+    );
+
+    // 10. Returning a loop-carried `mut` from a single-arm `match` with 0
+    //     iterations must materialize on host so both `h_init` and `to_free`
+    //     are safely freed on match-arm scope exit.
+    let match_zero_iter_src = r#"use std.gpu
+fn run(x: [4]f32, steps: Nat) -> [4]f32 <Gpu> {
+  with device(gpu)
+  res = match 0 {
+    _ {
+      mut cur = for i { x[i] + 1.0 }
+      loop _ in 0..steps {
+        cur = for i { cur[i] + 1.0 }
+      }
+      cur
+    }
+  }
+  for i { res[i] * 2.0 }
+}
+fn main() <Gpu> {
+  _ = run([1.0, 2.0, 3.0, 4.0], 0)
+}
+"#;
+    let match_zero_prog =
+        lower(match_zero_iter_src.as_bytes()).expect("lower single-arm match loop carried mut");
+    scalar::check(&match_zero_prog).expect("wellformed single-arm match loop carried");
+    let match_zero_counts = count_gpu_ops(&match_zero_prog);
+    assert!(
+        match_zero_counts.downloads >= 1,
+        "returning loop-carried mut from single-arm match must materialize on host, got {match_zero_counts:?}"
+    );
+
+    // 11. `gpu.run` with a conditional branch reading a resident buffer must
+    //     save/restore `gpu_downloaded` across the branch block so SSA
+    //     dominance holds when the buffer is read again after the branch.
+    let gpu_run_branch_src = r#"use std.gpu
+fn run(init: [4]f32, flag: bool) -> ([4]f32, f32) <Gpu> {
+  mut buf: gpu.Buffer[[4]f32] = gpu.upload(init)
+  res = gpu.run(mut buf) { w ->
+    next = for i { w[i] + 1.0 }
+    a = if flag { next[0] } else { 0.0 }
+    b = next[1]
+    (next, a + b)
+  }
+  (gpu.download(take buf), res)
+}
+fn main() <Gpu> {
+  _ = run([1.0, 2.0, 3.0, 4.0], true)
+}
+"#;
+    let gpu_run_branch_prog =
+        lower(gpu_run_branch_src.as_bytes()).expect("lower gpu.run conditional branch");
+    scalar::check(&gpu_run_branch_prog)
+        .expect("gpu.run conditional branch reading resident buffer must be SSA-wellformed");
 }
 
 fn native_gpu_resident_and_fused_kernels_match_cpu() {

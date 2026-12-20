@@ -596,7 +596,14 @@ pub fn combine_msl_kernels(kernels: &[(&str, &str)]) -> (String, Vec<String>) {
                 &format!("kernel void {old_entry}("),
                 &format!("kernel void {new_entry}("),
             )
-            .replace(&format!("{old_entry}_"), &format!("{new_entry}_"));
+            .replace(
+                &format!("{old_entry}_load_tile("),
+                &format!("{new_entry}_load_tile("),
+            )
+            .replace(
+                &format!("{old_entry}_store_subtile("),
+                &format!("{new_entry}_store_subtile("),
+            );
         combined.push('\n');
         combined.push_str(&renamed);
         if !combined.ends_with('\n') {
