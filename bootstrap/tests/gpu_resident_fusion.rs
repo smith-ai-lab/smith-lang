@@ -824,6 +824,42 @@ fn main() <Gpu, Alloc> {
         lc_mut_counts.inline_dispatches, 1,
         "only the final return kernel should flush inline, got {lc_mut_counts:?}"
     );
+    assert_eq!(
+        lc_mut_counts.frees, 3,
+        "expected exactly 3 GpuFree sites (loop-prev, loop-final, x0) with no double-free, got {lc_mut_counts:?}"
+    );
+
+    // 5c. Small homed (`[4]f32`) loop-carried `mut` array must also carry its
+    //     GPU handle across the loop with no stale handle or double-free.
+    let loop_carried_homed_src = r#"use std.gpu
+fn run(x: [4]f32, steps: Nat) -> [4]f32 <Gpu> {
+  with device(gpu)
+  x0 = for i { x[i] * 2.0 }
+  mut cur = x0
+  loop _ in 0..steps {
+    cur = for i { cur[i] + 1.0 }
+  }
+  for i { cur[i] + x0[i] }
+}
+fn main() <Gpu, Alloc> {
+  _ = run([1.0, 2.0, 3.0, 4.0], 3)
+}
+"#;
+    let lc_homed_counts = count_gpu_ops(
+        &lower(loop_carried_homed_src.as_bytes()).expect("lower homed loop carried mut"),
+    );
+    assert_eq!(
+        lc_homed_counts.resident_dispatches, 2,
+        "homed `x0` and loop-carried `cur` must use OUT_RESIDENT, got {lc_homed_counts:?}"
+    );
+    assert_eq!(
+        lc_homed_counts.inline_dispatches, 1,
+        "only the final return kernel should flush inline for homed loop-carried mut, got {lc_homed_counts:?}"
+    );
+    assert_eq!(
+        lc_homed_counts.frees, 3,
+        "expected exactly 3 GpuFree sites (loop-prev, loop-final, x0) for homed mut, got {lc_homed_counts:?}"
+    );
 
     // 6. Outer `mut` GPU array assigned inside `loop`/`if` must NOT become
     //    `OUT_RESIDENT` (otherwise the inner block frees its handle and leaves
