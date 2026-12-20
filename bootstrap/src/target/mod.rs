@@ -559,9 +559,59 @@ impl Target {
     }
 }
 
+/// Strips the leading `#include` / `using namespace metal;` preamble from a
+/// single MSL compute kernel so multiple kernels can be concatenated into one
+/// combined Metal library without duplicate headers.
+fn strip_msl_preamble(src: &str) -> &str {
+    if let Some(pos) = src.find("using namespace metal;") {
+        src[pos + "using namespace metal;".len()..].trim_start_matches('\n')
+    } else {
+        src
+    }
+}
+
+/// Combines multiple `(entry_point, msl_source)` compute kernels into a single
+/// MSL library source with deduplicated headers and unique entry-point/helper
+/// names (`k_0`, `k_1`, ...), returning `(combined_source, new_entry_names)`.
+pub fn combine_msl_kernels(kernels: &[(&str, &str)]) -> (String, Vec<String>) {
+    let any_simdgroup = kernels
+        .iter()
+        .any(|(_, src)| src.contains("metal_simdgroup_matrix"));
+    let total_bytes: usize = kernels.iter().map(|(_, s)| s.len()).sum();
+    let mut combined = String::with_capacity(total_bytes + 128);
+    combined.push_str("#include <metal_stdlib>\n");
+    if any_simdgroup {
+        combined.push_str("#ifndef SMITH_NO_SIMDGROUP_MATRIX\n");
+        combined.push_str("#include <metal_simdgroup_matrix>\n");
+        combined.push_str("#endif\n");
+    }
+    combined.push_str("using namespace metal;\n");
+
+    let mut entries = Vec::with_capacity(kernels.len());
+    for (idx, &(old_entry, src)) in kernels.iter().enumerate() {
+        let new_entry = format!("k_{idx}");
+        let body = strip_msl_preamble(src);
+        let renamed = body
+            .replace(
+                &format!("kernel void {old_entry}("),
+                &format!("kernel void {new_entry}("),
+            )
+            .replace(&format!("{old_entry}_"), &format!("{new_entry}_"));
+        combined.push('\n');
+        combined.push_str(&renamed);
+        if !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        entries.push(new_entry);
+    }
+    (combined, entries)
+}
+
 /// Strips the unused shader backend payload from combined `[spirv_len][msl_len][spirv][msl]`
 /// compute kernel blobs referenced by `<gpu_dispatch>`:
-/// - macOS targets (`MacosArm64`, `MacosX64`) only run Metal/MSL, so SPIR-V bytes are stripped.
+/// - macOS targets (`MacosArm64`, `MacosX64`) strip SPIR-V bytes and combine all
+///   unique MSL compute kernels into one shared MSL library datum referenced by
+///   `<gpu_shared_msl>`, so Metal calls `newLibraryWithSource:` once per program.
 /// - Linux and Windows targets only run Vulkan/SPIR-V, so MSL bytes are stripped.
 fn strip_unused_gpu_blobs(program: &Program, target: Target) -> Option<Program> {
     let keep_msl = match target {
@@ -602,9 +652,97 @@ fn strip_unused_gpu_blobs(program: &Program, target: Target) -> Option<Program> 
     if blob_indices.is_empty() {
         return None;
     }
+    let mut sorted_blobs: Vec<usize> = blob_indices.into_iter().collect();
+    sorted_blobs.sort_unstable();
+
     let mut cloned = program.clone();
     let mut changed = false;
-    for d in blob_indices {
+
+    if keep_msl {
+        let shared_fn = cloned
+            .functions
+            .iter()
+            .position(|f| f.name == "<gpu_shared_msl>");
+        let mut parsed: Vec<(usize, [u8; 40], String, String)> = Vec::new();
+        if shared_fn.is_some() {
+            for &d in &sorted_blobs {
+                let Some(datum) = cloned.data.get(d) else {
+                    continue;
+                };
+                if !datum.addresses.is_empty() || datum.bytes.len() < 8 {
+                    continue;
+                }
+                let spirv_len = u32::from_le_bytes(datum.bytes[0..4].try_into().unwrap()) as usize;
+                let msl_len = u32::from_le_bytes(datum.bytes[4..8].try_into().unwrap()) as usize;
+                if 8 + spirv_len + msl_len != datum.bytes.len() || msl_len < 48 {
+                    continue;
+                }
+                let msl = &datum.bytes[8 + spirv_len..];
+                let entry_len = u32::from_le_bytes(msl[40..44].try_into().unwrap()) as usize;
+                let shader_len = u32::from_le_bytes(msl[44..48].try_into().unwrap()) as usize;
+                if 48 + entry_len + shader_len != msl.len() || shader_len == 0 {
+                    continue;
+                }
+                let Ok(entry_str) = std::str::from_utf8(&msl[48..48 + entry_len]) else {
+                    continue;
+                };
+                let Ok(src_str) =
+                    std::str::from_utf8(&msl[48 + entry_len..48 + entry_len + shader_len])
+                else {
+                    continue;
+                };
+                let mut hdr = [0u8; 40];
+                hdr.copy_from_slice(&msl[0..40]);
+                parsed.push((d, hdr, entry_str.to_string(), src_str.to_string()));
+            }
+        }
+
+        if !parsed.is_empty()
+            && let Some(shared_fn_idx) = shared_fn
+        {
+            let pairs: Vec<(&str, &str)> = parsed
+                .iter()
+                .map(|(_, _, e, s)| (e.as_str(), s.as_str()))
+                .collect();
+            let (combined_src, new_entries) = combine_msl_kernels(&pairs);
+            let combined_bytes = combined_src.as_bytes();
+            let mut lib_datum = Vec::with_capacity(4 + combined_bytes.len());
+            lib_datum.extend_from_slice(&(combined_bytes.len() as u32).to_le_bytes());
+            lib_datum.extend_from_slice(combined_bytes);
+            let combined_datum_idx = cloned.data.len();
+            cloned.data.push(crate::scalar::Datum::from(lib_datum));
+
+            for ((d, hdr, _, _), new_entry) in parsed.into_iter().zip(new_entries) {
+                let msl_len = 48 + new_entry.len();
+                let mut trimmed = Vec::with_capacity(8 + msl_len);
+                trimmed.extend_from_slice(&0u32.to_le_bytes());
+                trimmed.extend_from_slice(&(msl_len as u32).to_le_bytes());
+                trimmed.extend_from_slice(&hdr);
+                trimmed.extend_from_slice(&(new_entry.len() as u32).to_le_bytes());
+                trimmed.extend_from_slice(&0u32.to_le_bytes());
+                trimmed.extend_from_slice(new_entry.as_bytes());
+                cloned.data[d].bytes = trimmed;
+            }
+
+            if let Some(func) = cloned.functions.get_mut(shared_fn_idx) {
+                for blk in &mut func.blocks {
+                    for ins in &mut blk.instructions {
+                        if matches!(
+                            ins.op,
+                            crate::scalar::Op::Constant(crate::scalar::Constant::Null)
+                        ) {
+                            ins.op = crate::scalar::Op::Constant(crate::scalar::Constant::Data(
+                                combined_datum_idx,
+                            ));
+                        }
+                    }
+                }
+            }
+            return Some(cloned);
+        }
+    }
+
+    for d in sorted_blobs {
         let Some(datum) = cloned.data.get_mut(d) else {
             continue;
         };

@@ -180,6 +180,64 @@ impl<'a> Lowering<'a> {
     /// counter.
     pub(super) fn round(&mut self, out: &mut Out<'a>, l: &'a Loop, keep: Option<Keep>, env: &[Ty]) {
         let carried = self.carried_of(out, &l.body);
+        let carried_names: std::collections::HashSet<&str> = carried
+            .iter()
+            .map(|&(f, at)| out.frames[f][at].name.as_str())
+            .collect();
+        // Hoist CPU downloads of immutable/outer resident GPU handles that are
+        // read on CPU inside the loop body so each is downloaded once before
+        // entering the loop instead of on every iteration.
+        if !self.in_gpu_kernel && !out.gpu_handles.is_empty() {
+            let mut candidates: Vec<String> = out
+                .gpu_handles
+                .keys()
+                .filter(|n| {
+                    !out.gpu_downloaded.contains_key(n.as_str())
+                        && !carried_names.contains(n.as_str())
+                })
+                .cloned()
+                .collect();
+            candidates.sort();
+            for name in candidates {
+                let mut g = 0usize;
+                let mut c = 0usize;
+                self.count_gpu_vs_cpu_uses_in_stmts(&name, &l.body, env, false, &mut g, &mut c);
+                if c > 0
+                    && let Some(&handle) = out.gpu_handles.get(&name)
+                    && let Some(bound_at) = out.find(&name)
+                {
+                    let ty = out.names()[bound_at].ty.clone();
+                    let vals = out.read(bound_at);
+                    let is_f16 = out.gpu_f16_handles.contains(&name);
+                    let materialized =
+                        self.download_gpu_values(out, handle, &ty, &vals, false, is_f16);
+                    out.gpu_downloaded.insert(name, materialized);
+                }
+            }
+        }
+        // Identify carried `mut` variables that already hold a GPU-resident
+        // handle and are exclusively updated via top-level GPU-resident
+        // assignments in a non-exiting counted loop (e.g. Newton-Schulz in
+        // `muon.step`), threading `(handle: u64, owns: u8)` as loop params.
+        let mut gpu_carried: Vec<(String, form::Value)> = Vec::new();
+        if keep.is_none()
+            && self.in_device > 0
+            && !self.in_gpu_kernel
+            && !self.in_comptime
+            && !can_stop(&l.body)
+        {
+            for &(f, at) in &carried {
+                let name = out.frames[f][at].name.clone();
+                if out.frames[f][at].home.is_none()
+                    && let Some(&h_init) = out.gpu_handles.get(&name)
+                    && !out.gpu_f16_handles.contains(&name)
+                    && !out.loop_gpu_carried.contains_key(&name)
+                    && self.loop_can_carry_gpu_mut(&name, l, env)
+                {
+                    gpu_carried.push((name, h_init));
+                }
+            }
+        }
         let held = |out: &Out<'a>| -> Vec<form::Value> {
             (carried.iter())
                 .flat_map(|&(f, at)| out.frames[f][at].values.clone())
@@ -203,7 +261,11 @@ impl<'a> Lowering<'a> {
             }
             (None, _) => None,
         };
-        let start = held(out);
+        let mut start = held(out);
+        for &(_, h_init) in &gpu_carried {
+            start.push(h_init);
+            start.push(out.int(form::Bits::B8, 0));
+        }
         let mut types: Vec<form::Type> = start.iter().map(|v| out.types[v.0]).collect();
         let counter_types: Vec<form::Type> = match &range {
             Some((_, t, ..)) if t.wide() => {
@@ -233,6 +295,22 @@ impl<'a> Lowering<'a> {
             out.frames[f][at].values = params[at_param..at_param + size].to_vec();
             at_param += size;
         }
+        let saved_loop_gpu = if !gpu_carried.is_empty() {
+            let s_lgc = out.loop_gpu_carried.clone();
+            let s_gh = out.gpu_handles.clone();
+            let s_gd = out.gpu_downloaded.clone();
+            for (name, _) in &gpu_carried {
+                let h_cur = params[at_param];
+                let owns_cur = params[at_param + 1];
+                at_param += 2;
+                out.gpu_handles.insert(name.clone(), h_cur);
+                out.gpu_downloaded.remove(name.as_str());
+                out.loop_gpu_carried.insert(name.clone(), (h_cur, owns_cur));
+            }
+            Some((s_lgc, s_gh, s_gd))
+        } else {
+            None
+        };
         let mut round = Round {
             carried: carried.clone(),
             leaving: Vec::new(),
@@ -270,7 +348,13 @@ impl<'a> Lowering<'a> {
             // dropped where the range ends.
             out.current = leave;
             self.drop_at(out, Site::Done(addr(l)));
-            round.leaving.push((out.current, held(out)));
+            let mut leave_vals = held(out);
+            for (name, _) in &gpu_carried {
+                let (h, o) = out.loop_gpu_carried[name];
+                leave_vals.push(h);
+                leave_vals.push(o);
+            }
+            round.leaving.push((out.current, leave_vals));
             out.current = inside;
             match keep {
                 // Each index of a `for` is below its size.
@@ -298,6 +382,16 @@ impl<'a> Lowering<'a> {
         let round = out.loops.pop().expect("pushed");
         out.names_mut().truncate(names);
         let mut args = held(out);
+        for (name, _) in &gpu_carried {
+            let (h, o) = out.loop_gpu_carried[name];
+            args.push(h);
+            args.push(o);
+        }
+        if let Some((s_lgc, s_gh, s_gd)) = saved_loop_gpu {
+            out.loop_gpu_carried = s_lgc;
+            out.gpu_handles = s_gh;
+            out.gpu_downloaded = s_gd;
+        }
         if let Some((_, t, ..)) = &range {
             if t.wide() {
                 let one = out.int(form::Bits::B64, 1);
@@ -320,6 +414,19 @@ impl<'a> Lowering<'a> {
             let size = out.frames[f][at].values.len();
             out.frames[f][at].values = joined[at_param..at_param + size].to_vec();
             at_param += size;
+        }
+        for (name, _) in gpu_carried {
+            let h_final = joined[at_param];
+            let owns_final = joined[at_param + 1];
+            at_param += 2;
+            let zero64 = out.int(form::Bits::B64, 0);
+            let to_free = out.choose(owns_final, h_final, zero64);
+            if let Some(scope) = out.gpu_handle_scopes.last_mut() {
+                scope.push(to_free);
+            }
+            out.gpu_handles.insert(name.clone(), h_final);
+            out.gpu_handle_owners.insert(name.clone(), to_free);
+            out.gpu_downloaded.remove(name.as_str());
         }
     }
 
