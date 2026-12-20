@@ -205,6 +205,9 @@ pub enum Runtime {
     GpuDownload,
     /// Frees a persistent GPU device buffer.
     GpuFree,
+    /// Returns a pointer to the program's combined `[len: u32][msl_src]` datum
+    /// on macOS targets (or null when per-kernel shader blobs are used).
+    GpuSharedMsl,
     /// Dispatches an embedded GPU compute kernel (SPIR-V or MSL).
     GpuDispatch,
     /// Checks whether the native windowing runtime channel is enabled (`SMITH_WINDOW_FD=1`).
@@ -302,6 +305,7 @@ impl Runtime {
             Runtime::GpuUpload => "<gpu_upload>",
             Runtime::GpuDownload => "<gpu_download>",
             Runtime::GpuFree => "<gpu_free>",
+            Runtime::GpuSharedMsl => "<gpu_shared_msl>",
             Runtime::GpuDispatch => "<gpu_dispatch>",
             Runtime::WindowEnabled => "<window_enabled>",
             Runtime::WindowWriteAll => "<window_write_all>",
@@ -446,6 +450,7 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
             place(Runtime::Copy),
         ),
         Runtime::GpuFree => super::gpu::free(place(Runtime::GpuInit)),
+        Runtime::GpuSharedMsl => super::gpu::shared_msl(),
         Runtime::GpuDispatch => super::gpu::dispatch(
             place(Runtime::GpuInit),
             place(Runtime::GpuFailNoDevice),
@@ -455,6 +460,7 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
             place(Runtime::GpuDownload),
             place(Runtime::GpuFree),
             place(Runtime::Copy),
+            place(Runtime::GpuSharedMsl),
         ),
         Runtime::WindowEnabled => super::window::is_enabled(),
         Runtime::WindowWriteAll => super::window::write_all(),
