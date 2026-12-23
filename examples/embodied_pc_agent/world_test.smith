@@ -1,0 +1,186 @@
+use std.float (abs, is_finite, is_nan)
+use std.gpu
+use std.test (Failed, expect)
+use world (Action, WorldState, goal_distance, init_world, observation_l1_diff, observe, preferred_observation, reached_goal, render_observation, render_offscreen_frame, reset_beacon, set_phase, step_world, zero_action)
+
+fn obs_bounded(obs: [64]f32) -> bool {
+  mut ok = true
+  loop i in 0..64 {
+    v = obs[i]
+    if is_nan(v) or not is_finite(v) or v < 0.0 or v > 1.0 {
+      ok = false
+    }
+  }
+  ok
+}
+
+fn state_in_bounds(w: WorldState) -> bool {
+  limit = w.arena_half - 0.34
+  abs(w.x) <= limit and abs(w.y) <= limit and is_finite(w.heading) and is_finite(w.speed)
+}
+
+fn test_deterministic_physics_and_observations() -> Result[(), Failed] <Alloc> {
+  mut w1 = init_world(42)
+  mut w2 = init_world(42)
+  loop i in 0..25 {
+    act = if i % 3 == 0 {
+      Action(turn: 0.4, thrust: 0.8)
+    } else {
+      Action(turn: -0.25, thrust: 0.5)
+    }
+    w1 = step_world(w1, act)
+    w2 = step_world(w2, act)
+  }
+
+  try expect { w1.x == w2.x }
+  try expect { w1.y == w2.y }
+  try expect { w1.heading == w2.heading }
+  try expect { w1.step_count == 25 }
+  try expect { state_in_bounds(w1) }
+
+  (o1, o2) = gpu.cpu {
+    (observe(w1), observe(w2))
+  }
+  try expect { obs_bounded(o1) }
+  expect { observation_l1_diff(o1, o2) == 0.0 }
+}
+
+fn test_distinct_poses_produce_distinct_observations() -> Result[(), Failed] <Alloc> {
+  w0 = WorldState(
+    ..init_world(7),
+    x: -1.5,
+    y: 0.0,
+    heading: 0.0,
+    bx: 1.5,
+    by: 0.0,
+  )
+  w_turned = WorldState(..w0, heading: 1.57)
+  w_moved = step_world(w0, Action(turn: 0.0, thrust: 1.0))
+  w_goal = preferred_observation_state_check(w0)
+
+  (o0, o_turned, o_moved, o_pref) = gpu.cpu {
+    (
+      render_observation(w0),
+      render_observation(w_turned),
+      render_observation(w_moved),
+      preferred_observation(w0)
+    )
+  }
+
+  try expect { obs_bounded(o0) }
+  try expect { obs_bounded(o_turned) }
+  try expect { obs_bounded(o_moved) }
+  try expect { obs_bounded(o_pref) }
+  try expect { observation_l1_diff(o0, o_turned) > 0.5 }
+  try expect { observation_l1_diff(o0, o_moved) > 0.05 }
+  try expect { observation_l1_diff(o0, o_pref) > 0.2 }
+  expect { w_goal }
+}
+
+fn preferred_observation_state_check(w: WorldState) -> bool {
+  close_state = WorldState(..w, x: w.bx - 0.5, y: w.by)
+  reached_goal(close_state) and goal_distance(close_state) < 0.6
+}
+
+fn test_three_phase_curriculum_and_rule_shift() -> Result[(), Failed] <Alloc> {
+  w1 = init_world(101)
+  try expect { w1.phase == 1 }
+  try expect { not w1.obstacle_active }
+  try expect { not w1.steering_inverted }
+
+  // Phase 1: beacon stays static.
+  w1_next = step_world(w1, zero_action())
+  try expect { w1_next.bx == w1.bx }
+  try expect { w1_next.by == w1.by }
+
+  // Phase 2: moving beacon + obstacle, agent pose preserved.
+  w2 = set_phase(w1_next, 2)
+  try expect { w2.phase == 2 }
+  try expect { w2.obstacle_active }
+  try expect { not w2.steering_inverted }
+  try expect { w2.x == w1_next.x }
+  try expect { w2.y == w1_next.y }
+  w2_next = step_world(w2, Action(turn: 0.6, thrust: 0.5))
+  try expect { abs(w2_next.bx - w2.bx) + abs(w2_next.by - w2.by) > 0.01 }
+
+  // Phase 3: mid-life rule shift (color swap + steering inversion) without resetting agent.
+  w3 = set_phase(w2_next, 3)
+  try expect { w3.phase == 3 }
+  try expect { w3.steering_inverted }
+  try expect { w3.x == w2_next.x }
+  try expect { w3.y == w2_next.y }
+  try expect { w3.bb > w3.br }
+
+  // Steering inversion turns in the opposite direction of Phase 2.
+  turn_act = Action(turn: 0.8, thrust: 0.0)
+  p2_turned = step_world(WorldState(..w2_next, heading: 0.0), turn_act)
+  p3_turned = step_world(WorldState(..w3, heading: 0.0), turn_act)
+  try expect { p2_turned.heading > 0.1 }
+  try expect { p3_turned.heading < -0.1 }
+
+  // Beacon color swap changes the visual observation for the same pose.
+  same_pose_p2 = WorldState(..w2_next, x: -1.5, y: 0.0, heading: 0.0, bx: 1.5, by: 0.0)
+  same_pose_p3 = set_phase(same_pose_p2, 3)
+  (o_p2, o_p3) = gpu.cpu {
+    (observe(same_pose_p2), observe(same_pose_p3))
+  }
+  try expect { obs_bounded(o_p2) }
+  try expect { obs_bounded(o_p3) }
+  try expect { observation_l1_diff(o_p2, o_p3) > 0.2 }
+
+  // reset_beacon relocates the beacon without moving the agent.
+  w_reloc = reset_beacon(w3, 999)
+  try expect { w_reloc.x == w3.x }
+  expect { abs(w_reloc.bx - w3.bx) + abs(w_reloc.by - w3.by) > 0.01 }
+}
+
+fn test_gpu_and_cpu_offscreen_paths() -> Result[(), Failed] <Gpu, Alloc> {
+  w = WorldState(
+    ..init_world(19),
+    x: -1.2,
+    y: 0.0,
+    heading: 0.0,
+    bx: 1.4,
+    by: 0.2,
+  )
+
+  // Always exercise explicit cpu handler.
+  (cpu_obs, cpu_px_count) = gpu.cpu {
+    px = render_offscreen_frame(w)
+    (render_observation(w), px.size)
+  }
+  try expect { cpu_px_count == 16 }
+  try expect { obs_bounded(cpu_obs) }
+
+  // Exercise hardware GPU path when available, or gpu.cpu() fallback otherwise.
+  (hw_obs, hw_px_count) = if gpu.available() {
+    px = render_offscreen_frame(w)
+    (render_observation(w), px.size)
+  } else {
+    with gpu.cpu()
+    px = render_offscreen_frame(w)
+    (render_observation(w), px.size)
+  }
+  try expect { hw_px_count == 16 }
+  expect { obs_bounded(hw_obs) }
+}
+
+fn test_obstacle_collision_keeps_agent_outside_obstacle() -> Result[(), Failed] {
+  mut w = WorldState(
+    ..set_phase(init_world(55), 2),
+    x: -1.1,
+    y: 0.0,
+    heading: 0.0,
+    speed: 0.8,
+    ox: 0.0,
+    oy: 0.0,
+  )
+  loop _ in 0..15 {
+    w = step_world(w, Action(turn: 0.0, thrust: 1.0))
+  }
+  dx = w.x - w.ox
+  dy = w.y - w.oy
+  dist2 = dx * dx + dy * dy
+  try expect { state_in_bounds(w) }
+  expect { dist2 >= 0.80 }
+}
