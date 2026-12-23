@@ -1,5 +1,5 @@
 use cortex (init_cortex, perceive_and_learn)
-use policy (AgentTick, Policy, agent_step, agent_step_gpu, candidate_actions, epistemic_curiosity, init_policy, predict_next, update_transition)
+use policy (Policy, agent_step, agent_step_gpu, candidate_actions, epistemic_curiosity, init_policy, predict_next, update_transition)
 use std.float (abs, is_finite, is_nan)
 use std.gpu
 use std.random (seeded, uniform)

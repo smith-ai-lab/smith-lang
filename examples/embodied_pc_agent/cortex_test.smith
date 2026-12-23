@@ -1,4 +1,4 @@
-use cortex (Cortex, CortexStep, infer_latent, init_cortex, perceive_and_learn, perceive_and_learn_gpu)
+use cortex (infer_latent, init_cortex, perceive_and_learn, perceive_and_learn_gpu)
 use std.float (abs, is_finite, is_nan)
 use std.gpu
 use std.test (Failed, expect)
