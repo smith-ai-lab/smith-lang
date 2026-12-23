@@ -1,0 +1,193 @@
+use std.float (clamp)
+use std.nn (sigmoid)
+use std.nn.pc
+use std.nn.titans
+use std.optim
+use std.random (seeded, split)
+
+// Zero-backpropagation hierarchical Predictive Coding + surprise-gated Titans
+// continual-learning cortex for the embodied 3D agent.
+//
+// Architecture:
+//   - Sensory Predictive Coding hierarchy: `pc.PcNet[64, 32, 16]`
+//     taking the 64-dim 3D camera + depth/salience + proprioception vector.
+//   - Long-term fast-weight associative memory: `titans.Titans[16, 16]`
+//     attached to the 16-dim top latent `z^(top)`.
+//   - 100% local learning: `pc.settle_until` + `pc.updates` + `optim.sgd`
+//     with zero global backpropagation.
+pub struct Cortex {
+  pub pc: pc.PcNet[64, 32, 16]
+  pub memory: titans.Titans[16, 16]
+  pub last_latent: [16]f32
+  pub baseline_energy: f32
+  pub state_lr: f32
+  pub weight_lr: f32
+  pub settle_tol: f32
+  pub max_settle_steps: Nat
+  pub surprise_threshold: f32
+}
+
+// Output of a single perception + local learning step of the cortex.
+pub struct CortexStep {
+  pub cortex: Cortex
+  pub latent: [16]f32
+  pub memory_pred: [16]f32
+  pub free_energy: f32
+  pub settle_steps: Nat
+  pub surprise: f32
+  pub memory_gate: f32
+}
+
+// Deterministically initializes a `Cortex` with random `PcNet[64, 32, 16]` and
+// `Titans[16, 16]` weights and sensible adaptive-compute hyperparameters.
+pub fn init_cortex(seed: Nat) -> Cortex {
+  key = seeded(seed)
+  (k_pc, k_mem) = split(take key)
+  net: pc.PcNet[64, 32, 16] = pc.init(take k_pc)
+  mem: titans.Titans[16, 16] = titans.init(take k_mem)
+  zero_latent: [16]f32 = for _ { 0.0 }
+  Cortex(
+    pc: net,
+    memory: mem,
+    last_latent: zero_latent,
+    baseline_energy: 0.5,
+    state_lr: 0.15,
+    weight_lr: 0.025,
+    settle_tol: 0.04,
+    max_settle_steps: 24,
+    surprise_threshold: 1.0,
+  )
+}
+
+// Projects the 64-dim observation into a non-collapsing 16-dim sensory anchor
+// centered in [-1, 1]:
+//   [0..4]   column-averaged Red channel
+//   [4..8]   column-averaged Green channel
+//   [8..12]  column-averaged Blue channel
+//   [12]     mean inverse depth
+//   [13]     mean beacon salience
+//   [14]     pose proprioception summary (x, y, cos_h, sin_h)
+//   [15]     dynamics proprioception summary (speed, last_turn, last_thrust, wall_prox)
+fn sensory_anchor(obs: [64]f32) -> [16]f32 {
+  mut anchor: [16]f32 = for _ { 0.0 }
+  loop col in 0..4 {
+    r_avg = 0.25 * (obs[col * 3] + obs[(4 + col) * 3] + obs[(8 + col) * 3] + obs[(12 + col) * 3])
+    g_avg = 0.25 * (obs[col * 3 + 1] + obs[(4 + col) * 3 + 1] + obs[(8 + col) * 3 + 1] + obs[(12 + col) * 3 + 1])
+    b_avg = 0.25 * (obs[col * 3 + 2] + obs[(4 + col) * 3 + 2] + obs[(8 + col) * 3 + 2] + obs[(12 + col) * 3 + 2])
+    anchor[col] = 2.0 * r_avg - 1.0
+    anchor[4 + col] = 2.0 * g_avg - 1.0
+    anchor[8 + col] = 2.0 * b_avg - 1.0
+  }
+  depth_avg = 0.25 * (obs[48] + obs[49] + obs[50] + obs[51])
+  sal_avg = 0.25 * (obs[52] + obs[53] + obs[54] + obs[55])
+  pose_avg = 0.25 * (obs[56] + obs[57] + obs[58] + obs[59])
+  dyn_avg = 0.25 * (obs[60] + obs[61] + obs[62] + obs[63])
+  anchor[12] = 2.0 * depth_avg - 1.0
+  anchor[13] = 2.0 * sal_avg - 1.0
+  anchor[14] = 2.0 * pose_avg - 1.0
+  anchor[15] = 2.0 * dyn_avg - 1.0
+  anchor
+}
+
+// Blends the bottom-up sensory anchor with the top-down Titans memory prior.
+fn compose_target(anchor: [16]f32, memory_pred: [16]f32) -> [16]f32 {
+  for k { 0.75 * anchor[k] + 0.25 * clamp(memory_pred[k], -1.0, 1.0) }
+}
+
+// Computes relative surprise and a smooth surprise gate in (0, 1).
+fn compute_surprise_gate(
+  free_energy: f32,
+  baseline_energy: f32,
+  threshold: f32,
+) -> (f32, f32) {
+  surprise = free_energy / (baseline_energy + 0.01)
+  logit = clamp(3.0 * (surprise - threshold), -12.0, 12.0)
+  gate = sigmoid(logit)
+  (surprise, gate)
+}
+
+// Runs adaptive-compute predictive coding inference without modifying weights
+// or memory. Returns `(top_latent, free_energy, settle_steps)`.
+pub fn infer_latent(cortex: Cortex, obs: [64]f32) -> ([16]f32, f32, Nat) {
+  memory_pred = titans.query(cortex.memory, cortex.last_latent)
+  target = compose_target(sensory_anchor(obs), memory_pred)
+  init_st = pc.init_state(cortex.pc, obs)
+  settled = pc.settle_until(
+    cortex.pc,
+    init_st,
+    obs,
+    target,
+    state_lr: cortex.state_lr,
+    tol: cortex.settle_tol,
+    max_steps: cortex.max_settle_steps,
+  )
+  (settled.state.pred, settled.energy, settled.steps)
+}
+
+// Performs one full zero-backprop perception and continual learning step:
+// 1. Queries Titans memory from `last_latent` for top-down temporal prior.
+// 2. Settles `PcNet[64, 32, 16]` via `pc.settle_until` (variable compute).
+// 3. Computes normalized surprise and smooth `memory_gate` in (0, 1).
+// 4. Performs surprise-gated online update of `Titans[16, 16]` fast weights.
+// 5. Performs 100% local Hebbian update of `PcNet` via `pc.updates` + `optim.sgd`.
+// 6. Updates `baseline_energy` EMA and `last_latent`.
+pub fn perceive_and_learn(cortex: Cortex, obs: [64]f32) -> CortexStep {
+  memory_pred = titans.query(cortex.memory, cortex.last_latent)
+  target = compose_target(sensory_anchor(obs), memory_pred)
+
+  init_st = pc.init_state(cortex.pc, obs)
+  settled = pc.settle_until(
+    cortex.pc,
+    init_st,
+    obs,
+    target,
+    state_lr: cortex.state_lr,
+    tol: cortex.settle_tol,
+    max_steps: cortex.max_settle_steps,
+  )
+  latent = settled.state.pred
+  free_energy = settled.energy
+
+  (surprise, memory_gate) = compute_surprise_gate(
+    free_energy,
+    cortex.baseline_energy,
+    cortex.surprise_threshold,
+  )
+
+  next_memory = titans.update(
+    cortex.memory,
+    cortex.last_latent,
+    latent,
+    lr: 0.08 * memory_gate,
+    momentum: 0.8 * memory_gate,
+    decay: 0.01 * memory_gate,
+  )
+
+  grads = pc.updates(cortex.pc, settled.state, obs, target)
+  next_pc = optim.sgd(cortex.pc, grads, lr: cortex.weight_lr)
+
+  next_baseline = 0.85 * cortex.baseline_energy + 0.15 * free_energy
+  next_cortex = Cortex(
+    ..cortex,
+    pc: next_pc,
+    memory: next_memory,
+    last_latent: latent,
+    baseline_energy: next_baseline,
+  )
+
+  CortexStep(
+    cortex: next_cortex,
+    latent: latent,
+    memory_pred: memory_pred,
+    free_energy: free_energy,
+    settle_steps: settled.steps,
+    surprise: surprise,
+    memory_gate: memory_gate,
+  )
+}
+
+// GPU-capable wrapper running `perceive_and_learn` inside `with device(gpu)`.
+pub fn perceive_and_learn_gpu(cortex: Cortex, obs: [64]f32) -> CortexStep <Gpu> {
+  with device(gpu)
+  perceive_and_learn(cortex, obs)
+}
