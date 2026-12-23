@@ -118,7 +118,9 @@ const OFF_MTL_BATCH_COUNT: u64 = 672;
 const OFF_MTL_POOL_COUNT: u64 = 680;
 const OFF_MTL_PEND_COUNT: u64 = 688;
 const OFF_MTL_SHARED_LIB: u64 = 696;
+const OFF_SEL_SET_BYTES: u64 = 704;
 const MTL_BATCH_MAX: u64 = 256;
+const MTL_SET_BYTES_MAX: u64 = 4096;
 
 // Pipeline cache table: 256 entries * 80 bytes = 20480 bytes (1024..21504).
 const OFF_PIPE_TABLE: u64 = 1024;
@@ -760,10 +762,11 @@ pub(super) fn init_metal() -> Function {
             OFF_SEL_NEW_PSO,
             b"newComputePipelineStateWithFunction:error:\0",
         ),
-        (OFF_SEL_CMD_BUF, b"commandBuffer\0"),
+        (OFF_SEL_CMD_BUF, b"commandBufferWithUnretainedReferences\0"),
         (OFF_SEL_COMP_ENC, b"computeCommandEncoder\0"),
         (OFF_SEL_SET_PSO, b"setComputePipelineState:\0"),
         (OFF_SEL_SET_BUF, b"setBuffer:offset:atIndex:\0"),
+        (OFF_SEL_SET_BYTES, b"setBytes:length:atIndex:\0"),
         (
             OFF_SEL_DISPATCH,
             b"dispatchThreadgroups:threadsPerThreadgroup:\0",
@@ -846,6 +849,9 @@ pub(super) fn flush_metal(fail_metal_fn: usize) -> Function {
     store_off(&mut b, ctx, OFF_MTL_BATCH_COUNT, zero64);
 
     let arg_buf = frame(&mut b, 64);
+    let ar_push = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_PUSH);
+    let ar_pop = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_POP);
+    let flush_pool = call_c(&mut b, arg_buf, ar_push, &[]);
     let msg_send = load_off(&mut b, U64, ctx, OFF_OBJC_MSG_SEND);
     let sel_end = load_off(&mut b, U64, ctx, OFF_SEL_END_ENC);
     let sel_rel = load_off(&mut b, U64, ctx, OFF_SEL_RELEASE);
@@ -867,8 +873,6 @@ pub(super) fn flush_metal(fail_metal_fn: usize) -> Function {
     branch(&mut b, is_cmd_err, err_blk, vec![], rel_cmd_blk, vec![]);
 
     b.at(err_blk);
-    let ar_push = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_PUSH);
-    let _ = call_c(&mut b, arg_buf, ar_push, &[]);
     let cmd_err_obj = call_c(&mut b, arg_buf, msg_send, &[cmd, sel_error]);
     let err_exec = b.int(Bits::B64, MTL_ERR_CMD_EXEC);
     let _ = b.call(fail_metal_fn, vec![ctx, err_exec, cmd_err_obj], &[]);
@@ -892,11 +896,12 @@ pub(super) fn flush_metal(fail_metal_fn: usize) -> Function {
     let (drain_push, _) = b.block(&[]);
     let (drain_rel, _) = b.block(&[]);
     let (drain_next, _) = b.block(&[]);
+    let (pop_pool_blk, _) = b.block(&[]);
     b.jump(drain_loop, vec![zero64]);
 
     b.at(drain_loop);
     let d_more = b.compare(Compare::LessU, di, pend_cnt);
-    branch(&mut b, d_more, drain_body, vec![], done_blk, vec![]);
+    branch(&mut b, d_more, drain_body, vec![], pop_pool_blk, vec![]);
 
     b.at(drain_body);
     let p_ent = idx_addr(&mut b, pend_base, di, stride16);
@@ -921,6 +926,10 @@ pub(super) fn flush_metal(fail_metal_fn: usize) -> Function {
     b.at(drain_next);
     let next_di = b.binary(Binary::Add, di, one64);
     b.jump(drain_loop, vec![next_di]);
+
+    b.at(pop_pool_blk);
+    let _ = call_c(&mut b, arg_buf, ar_pop, &[flush_pool]);
+    b.jump(done_blk, vec![]);
 
     b.at(done_blk);
     b.ret(vec![]);
@@ -2040,7 +2049,7 @@ pub(super) fn download(
 }
 
 /// Frees persistent GPU buffer `handle` if non-zero.
-pub(super) fn free(init_fn: usize) -> Function {
+pub(super) fn free(init_fn: usize, flush_metal_fn: usize) -> Function {
     let mut b = Builder::new();
     let [handle] = b.params(&[U64])[..] else {
         unreachable!()
@@ -2095,8 +2104,10 @@ pub(super) fn free(init_fn: usize) -> Function {
     let cnt = b.load(U64, cnt_addr);
     let has_room = b.compare(Compare::LessU, cnt, cap);
     let (mtl_push, _) = b.block(&[]);
+    let (mtl_overflow, _) = b.block(&[]);
+    let (mtl_flush_pend, _) = b.block(&[]);
     let (mtl_rel, _) = b.block(&[]);
-    branch(&mut b, has_room, mtl_push, vec![], mtl_rel, vec![]);
+    branch(&mut b, has_room, mtl_push, vec![], mtl_overflow, vec![]);
 
     b.at(mtl_push);
     let tbl_base = b.binary(Binary::Add, ctx, tbl_off);
@@ -2107,6 +2118,15 @@ pub(super) fn free(init_fn: usize) -> Function {
     let next_cnt = b.binary(Binary::Add, cnt, one64);
     b.store(cnt_addr, next_cnt);
     b.jump(done_blk, vec![]);
+
+    b.at(mtl_overflow);
+    // When `OFF_MTL_PEND` is full during an active batch, flush the batch first
+    // so the unretained command buffer completes before releasing `handle`.
+    branch(&mut b, in_batch, mtl_flush_pend, vec![], mtl_rel, vec![]);
+
+    b.at(mtl_flush_pend);
+    let _ = b.call(flush_metal_fn, vec![ctx], &[]);
+    b.jump(mtl_rel, vec![]);
 
     b.at(mtl_rel);
     let sel_rel = load_off(&mut b, U64, ctx, OFF_SEL_RELEASE);
@@ -2653,6 +2673,9 @@ pub(super) fn dispatch(
 
     // 3. Prepare input buffer handles (uploading inline inputs as temps) and output buffer.
     b.at(have_pipe_blk);
+    let st_prep = b.load(U64, ctx);
+    let is_mtl_prep = b.compare(Compare::Equal, st_prep, one64);
+    let max_set_bytes = b.int(Bits::B64, MTL_SET_BYTES_MAX + 1);
     let c24_2 = b.int(Bits::B64, 24);
     let c8 = b.int(Bits::B64, 8);
     // Up to 32 input handles + 32 is_temp flags on stack.
@@ -2663,6 +2686,8 @@ pub(super) fn dispatch(
     let (prep_body, _) = b.block(&[]);
     let (prep_res, _) = b.block(&[]);
     let (prep_inl, _) = b.block(&[]);
+    let (prep_inl_bytes, _) = b.block(&[]);
+    let (prep_inl_upload, _) = b.block(&[]);
     let (prep_done, _) = b.block(&[]);
     b.jump(prep_loop, vec![zero64]);
 
@@ -2689,8 +2714,37 @@ pub(super) fn dispatch(
     }
 
     b.at(prep_inl);
-    let d_addr = load_off(&mut b, ADDR, b_ent, 8);
+    let d_u64 = load_off(&mut b, U64, b_ent, 8);
     let d_len = load_off(&mut b, U64, b_ent, 16);
+    // On Metal, inline inputs up to 4096 bytes bind directly via
+    // `setBytes:length:atIndex:` with zero MTLBuffer allocation or pooling.
+    let has_d_ptr = b.compare(Compare::LessU, zero64, d_u64);
+    let has_d_len = b.compare(Compare::LessU, zero64, d_len);
+    let fits_bytes = b.compare(Compare::LessU, d_len, max_set_bytes);
+    let ok_ptr_len = b.binary(Binary::And, has_d_ptr, has_d_len);
+    let ok_inline_sz = b.binary(Binary::And, ok_ptr_len, fits_bytes);
+    let use_set_bytes = b.binary(Binary::And, is_mtl_prep, ok_inline_sz);
+    branch(
+        &mut b,
+        use_set_bytes,
+        prep_inl_bytes,
+        vec![],
+        prep_inl_upload,
+        vec![],
+    );
+
+    b.at(prep_inl_bytes);
+    let h_slot_b = idx_addr(&mut b, in_handles, bi, c8);
+    let t_slot_b = idx_addr(&mut b, in_is_temp, bi, c8);
+    b.store(h_slot_b, zero64);
+    b.store(t_slot_b, zero64);
+    {
+        let _n = b.binary(Binary::Add, bi, one64);
+        b.jump(prep_loop, vec![_n]);
+    }
+
+    b.at(prep_inl_upload);
+    let d_addr = load_off(&mut b, ADDR, b_ent, 8);
     let th = b.call(upload_fn, vec![d_addr, d_len], &[U64])[0];
     let h_slot2 = idx_addr(&mut b, in_handles, bi, c8);
     let t_slot2 = idx_addr(&mut b, in_is_temp, bi, c8);
@@ -2706,20 +2760,21 @@ pub(super) fn dispatch(
     let null_a = null_addr(&mut b);
     let out_handle = b.call(upload_fn, vec![null_a, out_bytes], &[U64])[0];
 
-    let st2 = b.load(U64, ctx);
-    let is_mtl2 = b.compare(Compare::Equal, st2, one64);
     let (disp_mtl, _) = b.block(&[]);
     let (disp_vk, _) = b.block(&[]);
     let (cleanup_blk, cl_ok_p) = b.block(&[U8]);
     let [cl_ok] = cl_ok_p[..] else { unreachable!() };
-    branch(&mut b, is_mtl2, disp_mtl, vec![], disp_vk, vec![]);
+    branch(&mut b, is_mtl_prep, disp_mtl, vec![], disp_vk, vec![]);
 
     // === 4a. Metal dispatch (batched command buffer + compute encoder) ===
     b.at(disp_mtl);
     let arg_buf_m = frame(&mut b, 64);
     let msg_send_m = load_off(&mut b, U64, ctx, OFF_OBJC_MSG_SEND);
+    let ar_push_m = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_PUSH);
+    let ar_pop_m = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_POP);
     let sel_spso = load_off(&mut b, U64, ctx, OFF_SEL_SET_PSO);
     let sel_sbuf = load_off(&mut b, U64, ctx, OFF_SEL_SET_BUF);
+    let sel_sbytes = load_off(&mut b, U64, ctx, OFF_SEL_SET_BYTES);
     let sel_disp = load_off(&mut b, U64, ctx, OFF_SEL_DISPATCH);
 
     let out_null = b.compare(Compare::Equal, out_handle, zero64);
@@ -2761,12 +2816,10 @@ pub(super) fn dispatch(
 
     b.at(dm_open_batch);
     let queue_m = load_off(&mut b, U64, ctx, OFF_MTL_QUEUE);
-    let ar_push = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_PUSH);
-    let ar_pop = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_POP);
     let sel_cb = load_off(&mut b, U64, ctx, OFF_SEL_CMD_BUF);
     let sel_ce = load_off(&mut b, U64, ctx, OFF_SEL_COMP_ENC);
     let sel_ret = load_off(&mut b, U64, ctx, OFF_SEL_RETAIN);
-    let pool = call_c(&mut b, arg_buf_m, ar_push, &[]);
+    let pool = call_c(&mut b, arg_buf_m, ar_push_m, &[]);
     let cmd = call_c(&mut b, arg_buf_m, msg_send_m, &[queue_m, sel_cb]);
     let cmd_null = b.compare(Compare::Equal, cmd, zero64);
     branch(
@@ -2805,7 +2858,7 @@ pub(super) fn dispatch(
 
     b.at(dm_save_batch);
     let _ = call_c(&mut b, arg_buf_m, msg_send_m, &[dm_new_enc, sel_ret]);
-    let _ = call_c(&mut b, arg_buf_m, ar_pop, &[dm_pool]);
+    let _ = call_c(&mut b, arg_buf_m, ar_pop_m, &[dm_pool]);
     store_off(&mut b, ctx, OFF_MTL_BATCH_CMD, dm_cmd);
     store_off(&mut b, ctx, OFF_MTL_BATCH_ENC, dm_new_enc);
     store_off(&mut b, ctx, OFF_MTL_BATCH_COUNT, zero64);
@@ -2816,13 +2869,17 @@ pub(super) fn dispatch(
     b.jump(dm_bind_blk, vec![prev_enc]);
 
     b.at(dm_bind_blk);
+    let bind_pool = call_c(&mut b, arg_buf_m, ar_push_m, &[]);
     let pso_m = load_off(&mut b, U64, pipe_entry, 16);
     let _ = call_c(&mut b, arg_buf_m, msg_send_m, &[enc, sel_spso, pso_m]);
 
-    // Bind input buffers 0..binding_count.
+    // Bind input buffers 0..binding_count (inline <= 4096 B via setBytes).
     let (mb_loop, mbp) = b.block(&[U64]);
     let [mbi] = mbp[..] else { unreachable!() };
     let (mb_body, _) = b.block(&[]);
+    let (mb_bh_zero, _) = b.block(&[]);
+    let (mb_check_bytes, _) = b.block(&[]);
+    let (mb_set_bytes, _) = b.block(&[]);
     let (mb_bh_err, _) = b.block(&[]);
     let (mb_bh_ok, _) = b.block(&[]);
     let (mb_done, _) = b.block(&[]);
@@ -2838,9 +2895,39 @@ pub(super) fn dispatch(
         b.load(U64, _a)
     };
     let bh_null = b.compare(Compare::Equal, bh, zero64);
-    branch(&mut b, bh_null, mb_bh_err, vec![], mb_bh_ok, vec![]);
+    branch(&mut b, bh_null, mb_bh_zero, vec![], mb_bh_ok, vec![]);
+
+    b.at(mb_bh_zero);
+    let b_ent_m = idx_addr(&mut b, bindings_ptr, mbi, c24_2);
+    let b_kind_m = b.load(U32, b_ent_m);
+    let res_k_m = b.int(Bits::B32, u64::from(BINDING_RESIDENT));
+    let is_res_m = b.compare(Compare::Equal, b_kind_m, res_k_m);
+    branch(&mut b, is_res_m, mb_bh_err, vec![], mb_check_bytes, vec![]);
+
+    b.at(mb_check_bytes);
+    let d_u64_m = load_off(&mut b, U64, b_ent_m, 8);
+    let d_len_m = load_off(&mut b, U64, b_ent_m, 16);
+    let ok_p_m = b.compare(Compare::LessU, zero64, d_u64_m);
+    let ok_l1_m = b.compare(Compare::LessU, zero64, d_len_m);
+    let ok_l2_m = b.compare(Compare::LessU, d_len_m, max_set_bytes);
+    let ok_pl_m = b.binary(Binary::And, ok_p_m, ok_l1_m);
+    let ok_bytes_m = b.binary(Binary::And, ok_pl_m, ok_l2_m);
+    branch(&mut b, ok_bytes_m, mb_set_bytes, vec![], mb_bh_err, vec![]);
+
+    b.at(mb_set_bytes);
+    let _ = call_c(
+        &mut b,
+        arg_buf_m,
+        msg_send_m,
+        &[enc, sel_sbytes, d_u64_m, d_len_m, mbi],
+    );
+    {
+        let _n = b.binary(Binary::Add, mbi, one64);
+        b.jump(mb_loop, vec![_n]);
+    }
 
     b.at(mb_bh_err);
+    let _ = call_c(&mut b, arg_buf_m, ar_pop_m, &[bind_pool]);
     let err_in = b.int(Bits::B64, MTL_ERR_BUFFER_ALLOC);
     let _ = b.call(fail_metal_fn, vec![ctx, err_in, zero64], &[]);
     let zero8_m3 = b.int(Bits::B8, 0);
@@ -2920,6 +3007,7 @@ pub(super) fn dispatch(
     b.jump(dm_done_ok, vec![]);
 
     b.at(dm_done_ok);
+    let _ = call_c(&mut b, arg_buf_m, ar_pop_m, &[bind_pool]);
     let one8_m = b.int(Bits::B8, 1);
     b.jump(cleanup_blk, vec![one8_m]);
 

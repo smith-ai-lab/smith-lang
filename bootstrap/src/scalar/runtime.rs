@@ -449,7 +449,9 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
             place(Runtime::GpuFlushMetal),
             place(Runtime::Copy),
         ),
-        Runtime::GpuFree => super::gpu::free(place(Runtime::GpuInit)),
+        Runtime::GpuFree => {
+            super::gpu::free(place(Runtime::GpuInit), place(Runtime::GpuFlushMetal))
+        }
         Runtime::GpuSharedMsl => super::gpu::shared_msl(),
         Runtime::GpuDispatch => super::gpu::dispatch(
             place(Runtime::GpuInit),

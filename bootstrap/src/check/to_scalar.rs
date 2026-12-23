@@ -589,6 +589,9 @@ struct Lowering<'a> {
     /// Address of the specific `Expr::For` allowed to keep its output resident
     /// in device memory (`OUT_RESIDENT`) inside `std.gpu.run`.
     resident_for_addr: Option<usize>,
+    /// Address of a block's final `Stmt::Expr` allowed to transfer a loop-exit
+    /// conditional owner (`to_free != handle`) out of its exiting block scope.
+    resident_block_ret_addr: Option<usize>,
     /// Address of the RHS expression of an immutable `Stmt::Define` inside a
     /// GPU device scope, so `std.gpu.read` only takes the borrowed-handle fast
     /// path when directly bound to an immutable name.
@@ -665,6 +668,7 @@ impl<'a> Lowering<'a> {
             in_gpu_kernel: false,
             next_gpu_kernel_id: 0,
             resident_for_addr: None,
+            resident_block_ret_addr: None,
             gpu_read_bind_addr: None,
             last_gpu_handle: None,
             last_gpu_handle_is_f16: false,
@@ -2914,7 +2918,11 @@ impl<'a> Lowering<'a> {
                         value,
                         Expr::Name { name: src, .. }
                             if out.gpu_handles.contains_key(src)
-                                && !out.loop_gpu_carried.contains_key(src)
+                                && (!out.loop_gpu_carried.contains_key(src)
+                                    || (!*var
+                                        && existing.is_none()
+                                        && !for_match_return
+                                        && !self.stmts_mutate_var(src, rest, env)))
                     );
                     let loop_carried_prev = if existing.is_some() && !*var {
                         out.loop_gpu_carried.get(name.as_str()).copied()
@@ -3418,12 +3426,15 @@ impl<'a> Lowering<'a> {
                 }
                 Stmt::Expr(value) => {
                     let is_last = stmt_idx + 1 == stmts.len();
+                    let prev_ret_addr = self.resident_block_ret_addr;
                     if is_last && block_ret_resident == Some(addr(value)) {
                         self.resident_for_addr = block_ret_resident;
+                        self.resident_block_ret_addr = block_ret_resident;
                     }
                     let vals = self.expr(out, value, env).1;
                     if is_last && block_ret_resident == Some(addr(value)) {
                         self.resident_for_addr = None;
+                        self.resident_block_ret_addr = prev_ret_addr;
                     }
                     vals
                 }
@@ -3635,7 +3646,10 @@ impl<'a> Lowering<'a> {
                             .gpu_handle_owners
                             .get(name)
                             .is_some_and(|&owner| owner != handle);
-                        if self.resident_for_addr == Some(addr(expr)) && !owner_mismatch {
+                        let allow_owner_transfer = self.resident_block_ret_addr == Some(addr(expr));
+                        if self.resident_for_addr == Some(addr(expr))
+                            && (!owner_mismatch || allow_owner_transfer)
+                        {
                             self.last_gpu_handle = Some(handle);
                             self.last_gpu_handle_is_f16 = out.gpu_f16_handles.contains(name);
                             if let Some(&owner) = out.gpu_handle_owners.get(name)

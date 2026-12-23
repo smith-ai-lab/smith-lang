@@ -6653,7 +6653,7 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    fn stmts_mutate_var(&self, name: &str, stmts: &'a [Stmt], env: &[Ty]) -> bool {
+    pub(super) fn stmts_mutate_var(&self, name: &str, stmts: &'a [Stmt], env: &[Ty]) -> bool {
         for stmt in stmts {
             match stmt {
                 Stmt::Define { name: d, value, .. } => {
