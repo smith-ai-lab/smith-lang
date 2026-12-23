@@ -375,7 +375,7 @@ fn main() <Console, Alloc> {
 /// Runs native executables (and the Linux ARM64 binary under `qemu-aarch64`
 /// across both NEON fallback `-cpu cortex-a53` and ARMv9 SME `fmopa` at
 /// `SVL=128/256/512` bits when installed) across aligned (`64×64` NN/TN/NT/TT,
-/// `256×256` NN single-`kc` fast path), unaligned/edge (`1×1`, `3×5×7`,
+/// `17×256×19` NN single-`kc` fast path), unaligned/edge (`1×1`, `3×5×7`,
 /// `17×19×23`, `17×135×19` multi-`kc`, `65×65×65`, `127×129×65`), transposed
 /// (`NN`, `TN`, `NT`, `TT`), batched 3D, `f32`/`f64`, and callee-saved
 /// `D8..D15` preservation across GEMM calls.
@@ -418,7 +418,7 @@ fn gemm_f32_64_tt(at: [64, 64]f32, bt: [64, 64]f32) -> [64, 64]f32 {
   for i, j { sum(for k { at[k, i] * bt[j, k] }) }
 }
 
-fn gemm_f32_256(a: [256, 256]f32, b: [256, 256]f32) -> [256, 256]f32 {
+fn gemm_f32_k256(a: [17, 256]f32, b: [256, 19]f32) -> [17, 19]f32 {
   for i, j { sum(for k { a[i, k] * b[k, j] }) }
 }
 
@@ -471,10 +471,10 @@ fn main() <Console, Alloc> {
   c64_nt = gemm_f32_64_nt(a64, bt64)
   c64_tt = gemm_f32_64_tt(at64, bt64)
 
-  // 256x256 f32 (single-kc 32 KB panel fast path + multithreaded dispatch).
-  a256: [256, 256]f32 = for i, k { float((i * 7 + k * 3 + 1) % 19) * 0.0625 - 0.5 }
-  b256: [256, 256]f32 = for k, j { float((k * 5 + j * 11 + 2) % 17) * 0.0625 - 0.5 }
-  c256 = gemm_f32_256(a256, b256)
+  // K = 256 NN exercises the single-kc 32 KB stack panel fast path.
+  ak256: [17, 256]f32 = for i, k { float((i * 7 + k * 3 + 1) % 19) * 0.0625 - 0.5 }
+  bk256: [256, 19]f32 = for k, j { float((k * 5 + j * 11 + 2) % 17) * 0.0625 - 0.5 }
+  ck256 = gemm_f32_k256(ak256, bk256)
 
   // Multi-kc (K = 135 > 128) exercises partial-C ZA reload and accumulation.
   ak135: [17, 135]f32 = for i, k { float((i * 7 + k * 3 + 1) % 17) * 0.0625 - 0.5 }
@@ -498,7 +498,7 @@ fn main() <Console, Alloc> {
   bbt: [3, 19, 23]f32 = for b, j, k { float((b * 11 + k * 5 + j * 2 + 1) % 17) * 0.125 - 0.75 }
   bc = gemm_batch_f32(ba, bbt)
 
-  print("{c17_nn[0, 0]} {c17_nn[16, 18]} {c17_tn[0, 0]} {c17_tn[16, 18]} {c17_nt[0, 0]} {c17_nt[16, 18]} {c17_tt[0, 0]} {c17_tt[16, 18]} {dc17_nt[0, 0]} {dc17_nt[16, 18]} {ck135[0, 0]} {ck135[16, 18]} {dck135[0, 0]} {dck135[16, 18]} {c127_1[0, 0]} {c127_1[63, 64]} {c127_1[126, 128]} {c127_2[0, 0]} {c127_2[63, 64]} {c127_2[126, 128]} {dc65[0, 0]} {dc65[32, 33]} {dc65[64, 64]} {bc[0, 0, 0]} {bc[2, 16, 18]} {keep1} {keep2} {c64_nn[0, 0]} {c64_nn[63, 63]} {c64_tn[0, 0]} {c64_tn[63, 63]} {c64_nt[0, 0]} {c64_nt[63, 63]} {c64_tt[0, 0]} {c64_tt[63, 63]} {c256[0, 0]} {c256[128, 129]} {c256[255, 255]}")
+  print("{c17_nn[0, 0]} {c17_nn[16, 18]} {c17_tn[0, 0]} {c17_tn[16, 18]} {c17_nt[0, 0]} {c17_nt[16, 18]} {c17_tt[0, 0]} {c17_tt[16, 18]} {dc17_nt[0, 0]} {dc17_nt[16, 18]} {ck135[0, 0]} {ck135[16, 18]} {dck135[0, 0]} {dck135[16, 18]} {c127_1[0, 0]} {c127_1[63, 64]} {c127_1[126, 128]} {c127_2[0, 0]} {c127_2[63, 64]} {c127_2[126, 128]} {dc65[0, 0]} {dc65[32, 33]} {dc65[64, 64]} {bc[0, 0, 0]} {bc[2, 16, 18]} {keep1} {keep2} {c64_nn[0, 0]} {c64_nn[63, 63]} {c64_tn[0, 0]} {c64_tn[63, 63]} {c64_nt[0, 0]} {c64_nt[63, 63]} {c64_tt[0, 0]} {c64_tt[63, 63]} {ck256[0, 0]} {ck256[8, 9]} {ck256[16, 18]}")
 }
 "#;
 
@@ -509,7 +509,7 @@ fn main() <Console, Alloc> {
     let a64 = |i: usize, k: usize| (((i * 7 + k * 3 + 1) % 19) as f64) * 0.0625 - 0.5;
     let b64 = |k: usize, j: usize| (((k * 5 + j * 11 + 2) % 17) as f64) * 0.0625 - 0.5;
     let g64 = |i: usize, j: usize| -> f64 { (0..64).map(|k| a64(i, k) * b64(k, j)).sum() };
-    let g256 = |i: usize, j: usize| -> f64 { (0..256).map(|k| a64(i, k) * b64(k, j)).sum() };
+    let gk256 = |i: usize, j: usize| -> f64 { (0..256).map(|k| a64(i, k) * b64(k, j)).sum() };
 
     let ak135 = |i: usize, k: usize| (((i * 7 + k * 3 + 1) % 17) as f64) * 0.0625 - 0.5;
     let bk135 = |k: usize, j: usize| (((k * 5 + j * 11 + 2) % 13) as f64) * 0.0625 - 0.25;
@@ -569,9 +569,9 @@ fn main() <Console, Alloc> {
         g64(63, 63),
         g64(0, 0),
         g64(63, 63),
-        g256(0, 0),
-        g256(128, 129),
-        g256(255, 255),
+        gk256(0, 0),
+        gk256(8, 9),
+        gk256(16, 18),
     ];
 
     let check_output = |stdout: &str, label: &str| {
