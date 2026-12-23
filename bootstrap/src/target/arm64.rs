@@ -374,11 +374,6 @@ impl Asm {
         self.word(0x9100_0000 | offset << 10 | SP << 5 | rd);
     }
 
-    /// `add xd, sp, #offset`, for any stack offset below 2^24 (in 1 or 2 instructions).
-    pub fn stack_address_large(&mut self, rd: u32, offset: u32) {
-        self.add_immediate(0x9100_0000, rd, SP, offset);
-    }
-
     /// `mov xd, xn`.
     pub fn mov(&mut self, rd: u32, rn: u32) {
         self.word(0xaa00_03e0 | rn << 16 | rd);
@@ -640,8 +635,8 @@ impl Asm {
         // cmp w9, w22
         self.word(0x6b00_001f | (X22 << 16) | (X9 << 5));
         self.cond(NE, have_work);
-        // cmp x23, #4095
-        self.word(0xf100_001f | (4095 << 10) | (X23 << 5));
+        // cmp x23, #8, lsl #12 (32,768 yields before parking)
+        self.word(0xf140_001f | (8 << 10) | (X23 << 5));
         self.cond(HS, park);
         self.cpu_yield();
         self.add_or_sub_imm(false, X23, X23, 1);
