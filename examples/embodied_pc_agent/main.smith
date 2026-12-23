@@ -1,0 +1,249 @@
+use cortex (Cortex, init_cortex)
+use policy (AgentTick, Policy, agent_step, agent_step_gpu, init_policy)
+use std.alloc (arena)
+use std.console (Console, print)
+use std.gpu
+use std.int (wrapping_add, wrapping_mul)
+use world (WorldState, goal_distance, init_world, reset_beacon, set_phase)
+
+// Per-phase continual-learning summary collected during one unbroken lifetime.
+pub struct PhaseSummary {
+  pub phase: Nat
+  pub steps: Nat
+  pub early_energy: f32
+  pub late_energy: f32
+  pub avg_settle_steps: f32
+  pub peak_surprise: f32
+  pub avg_surprise: f32
+  pub avg_memory_gate: f32
+  pub early_transition_error: f32
+  pub late_transition_error: f32
+  pub goals_reached: Nat
+  pub avg_goal_dist: f32
+  pub min_goal_dist: f32
+}
+
+// End-to-end 3-phase continual-learning lifetime report with zero pre-training,
+// zero backpropagation, zero replay buffer, and zero weight resets.
+pub struct LifetimeReport {
+  pub phase1: PhaseSummary
+  pub phase2: PhaseSummary
+  pub phase3: PhaseSummary
+  pub shift_energy_spike: f32
+  pub shift_settle_steps: Nat
+  pub shift_memory_gate: f32
+}
+
+struct PhaseOutcome {
+  world: WorldState
+  cortex: Cortex
+  policy: Policy
+  summary: PhaseSummary
+  onset_energy: f32
+  onset_settle_steps: Nat
+  onset_memory_gate: f32
+}
+
+fn step_once(
+  w: WorldState,
+  cx: Cortex,
+  pol: Policy,
+  use_gpu_device: bool,
+) -> AgentTick <Gpu> {
+  with arena()
+  if use_gpu_device {
+    agent_step_gpu(w, cx, pol)
+  } else {
+    agent_step(w, cx, pol)
+  }
+}
+
+fn run_phase(
+  w: WorldState,
+  cx: Cortex,
+  pol: Policy,
+  phase: Nat,
+  steps: Nat,
+  seed: u64,
+  use_gpu_device: bool,
+) -> PhaseOutcome <Gpu> {
+  n: Nat = if steps < 4 { 4 } else { steps }
+  win: Nat = if n >= 16 { n / 4 } else if n >= 8 { 4 } else { 2 }
+  late_start: Nat = if n >= win { n - win } else { 0 }
+
+  mut cur_w = set_phase(w, phase)
+  mut cur_cx = cx
+  mut cur_pol = pol
+
+  mut early_energy_sum: f32 = 0.0
+  mut late_energy_sum: f32 = 0.0
+  mut settle_sum: f32 = 0.0
+  mut peak_surprise: f32 = 0.0
+  mut surprise_sum: f32 = 0.0
+  mut gate_sum: f32 = 0.0
+  mut early_trans_sum: f32 = 0.0
+  mut early_trans_count: f32 = 0.0
+  mut late_trans_sum: f32 = 0.0
+  mut late_trans_count: f32 = 0.0
+  mut goals_reached: Nat = 0
+  mut dist_sum: f32 = 0.0
+  mut min_dist: f32 = goal_distance(cur_w)
+  mut onset_energy: f32 = 0.0
+  mut onset_settle: Nat = 0
+  mut onset_gate: f32 = 0.0
+
+  loop i in 0..n {
+    had_prev = cur_pol.has_prev
+    tick = step_once(cur_w, cur_cx, cur_pol, use_gpu_device)
+
+    if i < win {
+      early_energy_sum = early_energy_sum + tick.free_energy
+      if tick.free_energy > onset_energy {
+        onset_energy = tick.free_energy
+      }
+      if tick.settle_steps > onset_settle {
+        onset_settle = tick.settle_steps
+      }
+      if tick.memory_gate > onset_gate {
+        onset_gate = tick.memory_gate
+      }
+    }
+    if i >= late_start {
+      late_energy_sum = late_energy_sum + tick.free_energy
+    }
+
+    settle_sum = settle_sum + float(tick.settle_steps)
+    surprise_sum = surprise_sum + tick.surprise
+    if tick.surprise > peak_surprise {
+      peak_surprise = tick.surprise
+    }
+    gate_sum = gate_sum + tick.memory_gate
+
+    if had_prev {
+      if i < win {
+        early_trans_sum = early_trans_sum + tick.transition_error
+        early_trans_count = early_trans_count + 1.0
+      }
+      if i >= late_start {
+        late_trans_sum = late_trans_sum + tick.transition_error
+        late_trans_count = late_trans_count + 1.0
+      }
+    }
+
+    dist_sum = dist_sum + tick.goal_dist
+    if tick.goal_dist < min_dist {
+      min_dist = tick.goal_dist
+    }
+
+    cur_w = tick.world
+    cur_cx = tick.cortex
+    cur_pol = tick.policy
+
+    if tick.reached {
+      goals_reached = wrapping_add(goals_reached, 1)
+      phase_offset: u64 = wrapping_mul(phase, 10000)
+      step_offset: u64 = wrapping_add(i, goals_reached)
+      beacon_seed: u64 = wrapping_add(seed, wrapping_add(phase_offset, step_offset))
+      cur_w = reset_beacon(cur_w, beacon_seed)
+      // Avoid treating a teleported beacon as a physical transition while keeping
+      // all cortex, Titans memory, and transition weights intact.
+      cur_pol = Policy(..cur_pol, has_prev: false)
+    }
+  }
+
+  summary = PhaseSummary(
+    phase: phase,
+    steps: n,
+    early_energy: early_energy_sum / float(win),
+    late_energy: late_energy_sum / float(win),
+    avg_settle_steps: settle_sum / float(n),
+    peak_surprise: peak_surprise,
+    avg_surprise: surprise_sum / float(n),
+    avg_memory_gate: gate_sum / float(n),
+    early_transition_error: if early_trans_count > 0.0 {
+      early_trans_sum / early_trans_count
+    } else {
+      0.0
+    },
+    late_transition_error: if late_trans_count > 0.0 {
+      late_trans_sum / late_trans_count
+    } else {
+      0.0
+    },
+    goals_reached: goals_reached,
+    avg_goal_dist: dist_sum / float(n),
+    min_goal_dist: min_dist,
+  )
+
+  PhaseOutcome(
+    world: cur_w,
+    cortex: cur_cx,
+    policy: cur_pol,
+    summary: summary,
+    onset_energy: onset_energy,
+    onset_settle_steps: onset_settle,
+    onset_memory_gate: onset_gate,
+  )
+}
+
+fn run_lifetime(
+  steps_per_phase: Nat,
+  seed: u64,
+  use_gpu_device: bool,
+) -> LifetimeReport <Gpu> {
+  w0 = init_world(seed)
+  cx0 = init_cortex(wrapping_add(seed, 101))
+  pol0 = init_policy(wrapping_add(seed, 202))
+
+  // Phase 1: static 3D beacon (learns from random weights with zero backprop).
+  p1 = run_phase(w0, cx0, pol0, 1, steps_per_phase, seed, use_gpu_device)
+
+  // Phase 2: moving 3D beacon + 3D obstacle (unbroken lifetime, no weight reset).
+  p2 = run_phase(p1.world, p1.cortex, p1.policy, 2, steps_per_phase, seed, use_gpu_device)
+
+  // Phase 3: mid-life rule shift (beacon color swap + steering inversion, no weight reset).
+  p3 = run_phase(p2.world, p2.cortex, p2.policy, 3, steps_per_phase, seed, use_gpu_device)
+
+  LifetimeReport(
+    phase1: p1.summary,
+    phase2: p2.summary,
+    phase3: p3.summary,
+    shift_energy_spike: p3.onset_energy,
+    shift_settle_steps: p3.onset_settle_steps,
+    shift_memory_gate: p3.onset_memory_gate,
+  )
+}
+
+// Runs the complete 3-phase unbroken lifetime on CPU (explicit `gpu.cpu()` handler).
+pub fn run_lifetime_cpu(steps_per_phase: Nat, seed: u64) -> LifetimeReport {
+  with gpu.cpu()
+  run_lifetime(steps_per_phase, seed, false)
+}
+
+// Runs the complete 3-phase unbroken lifetime through the GPU device path.
+pub fn run_lifetime_gpu(steps_per_phase: Nat, seed: u64) -> LifetimeReport <Gpu> {
+  run_lifetime(steps_per_phase, seed, true)
+}
+
+fn print_phase(label: str, s: PhaseSummary) <Console, Alloc> {
+  print("{label} | fe: {s.early_energy} -> {s.late_energy} | settle: {s.avg_settle_steps} | surprise(avg/peak): {s.avg_surprise}/{s.peak_surprise} | gate: {s.avg_memory_gate} | trans: {s.early_transition_error} -> {s.late_transition_error} | goals: {s.goals_reached} | dist(avg/min): {s.avg_goal_dist}/{s.min_goal_dist}")
+}
+
+pub fn main() <Gpu, Console, Alloc> {
+  steps_per_phase: Nat = 48
+  seed: u64 = 42
+  has_gpu = gpu.available()
+  device_label = if has_gpu { "gpu" } else { "cpu (fallback via gpu.cpu)" }
+
+  report = if has_gpu {
+    run_lifetime_gpu(steps_per_phase, seed)
+  } else {
+    run_lifetime_cpu(steps_per_phase, seed)
+  }
+
+  print("embodied_pc_agent | 3-phase unbroken lifetime (zero backprop, zero resets) | device={device_label} | steps/phase={steps_per_phase} | seed={seed}")
+  print_phase("Phase 1 (static beacon)         ", report.phase1)
+  print_phase("Phase 2 (moving + obstacle)     ", report.phase2)
+  print_phase("Phase 3 (color+steer rule shift)", report.phase3)
+  print("Shift onset (Phase 3 window)    | free_energy={report.shift_energy_spike} | settle_steps={report.shift_settle_steps} | titans_gate={report.shift_memory_gate}")
+}

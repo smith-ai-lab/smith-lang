@@ -1,0 +1,93 @@
+use main (PhaseSummary, run_lifetime_cpu, run_lifetime_gpu)
+use std.float (abs, is_finite)
+use std.gpu
+use std.test (Failed, expect)
+
+fn summary_finite(s: PhaseSummary) -> bool {
+  if not is_finite(s.early_energy) or not is_finite(s.late_energy) {
+    return false
+  }
+  if not is_finite(s.avg_settle_steps) or not is_finite(s.peak_surprise) {
+    return false
+  }
+  if not is_finite(s.avg_surprise) or not is_finite(s.avg_memory_gate) {
+    return false
+  }
+  if not is_finite(s.early_transition_error) or not is_finite(s.late_transition_error) {
+    return false
+  }
+  is_finite(s.avg_goal_dist) and is_finite(s.min_goal_dist)
+}
+
+fn summaries_close(a: PhaseSummary, b: PhaseSummary, tol: f32) -> bool {
+  if a.phase != b.phase or a.steps != b.steps or a.goals_reached != b.goals_reached {
+    return false
+  }
+  if abs(a.early_energy - b.early_energy) >= tol or abs(a.late_energy - b.late_energy) >= tol {
+    return false
+  }
+  if abs(a.avg_settle_steps - b.avg_settle_steps) >= tol or abs(a.peak_surprise - b.peak_surprise) >= tol {
+    return false
+  }
+  if abs(a.avg_surprise - b.avg_surprise) >= tol or abs(a.avg_memory_gate - b.avg_memory_gate) >= tol {
+    return false
+  }
+  if abs(a.early_transition_error - b.early_transition_error) >= tol or abs(a.late_transition_error - b.late_transition_error) >= tol {
+    return false
+  }
+  abs(a.avg_goal_dist - b.avg_goal_dist) < tol and abs(a.min_goal_dist - b.min_goal_dist) < tol
+}
+
+fn test_unbroken_three_phase_lifetime_and_rule_shift_recovery() -> Result[(), Failed] {
+  report = run_lifetime_cpu(48, 42)
+
+  try expect { summary_finite(report.phase1) }
+  try expect { summary_finite(report.phase2) }
+  try expect { summary_finite(report.phase3) }
+  try expect { is_finite(report.shift_energy_spike) }
+  try expect { is_finite(report.shift_memory_gate) }
+
+  // Phase 1: online free energy and transition error drop substantially from random init.
+  try expect { report.phase1.late_energy < report.phase1.early_energy * 0.25 }
+  try expect { report.phase1.late_transition_error < report.phase1.early_transition_error }
+
+  // Phase 2: adapts to moving beacon + obstacle without weight reset.
+  try expect { report.phase2.late_energy < report.phase1.early_energy * 0.1 }
+
+  // Phase 3: mid-life rule shift triggers measurable PC free energy, compute, and Titans gate spikes.
+  try expect { report.shift_energy_spike > report.phase1.late_energy }
+  try expect { report.shift_energy_spike > report.phase2.late_energy }
+  try expect { report.shift_settle_steps > 0 }
+  try expect { report.shift_memory_gate > 0.7 }
+  try expect { report.phase3.peak_surprise > 1.5 }
+
+  // Phase 3: recovers online after the shift without resetting weights.
+  try expect { report.phase3.late_energy < report.shift_energy_spike }
+  expect { report.phase3.late_transition_error < report.phase3.early_transition_error }
+}
+
+fn test_cpu_and_gpu_lifetime_reports_match() -> Result[(), Failed] <Gpu> {
+  cpu_rep = run_lifetime_cpu(6, 42)
+  gpu_cpu_rep = gpu.cpu { run_lifetime_gpu(6, 42) }
+
+  try expect { summaries_close(cpu_rep.phase1, gpu_cpu_rep.phase1, 0.0001) }
+  try expect { summaries_close(cpu_rep.phase2, gpu_cpu_rep.phase2, 0.0001) }
+  try expect { summaries_close(cpu_rep.phase3, gpu_cpu_rep.phase3, 0.0001) }
+  try expect { abs(cpu_rep.shift_energy_spike - gpu_cpu_rep.shift_energy_spike) < 0.0001 }
+  try expect { cpu_rep.shift_settle_steps == gpu_cpu_rep.shift_settle_steps }
+  try expect { abs(cpu_rep.shift_memory_gate - gpu_cpu_rep.shift_memory_gate) < 0.0001 }
+
+  // Exercise hardware GPU path when available, or explicit gpu.cpu() fallback otherwise.
+  hw_rep = if gpu.available() {
+    run_lifetime_gpu(6, 42)
+  } else {
+    with gpu.cpu()
+    run_lifetime_gpu(6, 42)
+  }
+  try expect { summary_finite(hw_rep.phase1) }
+  try expect { summary_finite(hw_rep.phase2) }
+  try expect { summary_finite(hw_rep.phase3) }
+  try expect { summaries_close(cpu_rep.phase1, hw_rep.phase1, 0.01) }
+  try expect { summaries_close(cpu_rep.phase2, hw_rep.phase2, 0.01) }
+  expect { summaries_close(cpu_rep.phase3, hw_rep.phase3, 0.01) }
+}
