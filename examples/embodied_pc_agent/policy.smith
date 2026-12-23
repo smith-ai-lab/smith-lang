@@ -11,7 +11,7 @@ use world (Action, WorldState, goal_distance, observe, preferred_observation, re
 //   u(z_t, a_t) = [turn, thrust, turn * lr_balance(z_t), thrust * (0.5 + 0.5 * z_t[13])] in R^4
 //   z_hat_{t+1} = clamp(z_t + W_z @ z_t + W_a @ u(z_t, a_t) + b, -1.5, 1.5)
 //
-// Updated online after every observed transition (z_t, a_t) -> z_{t+1} via the
+// Updated online after every observed transition (z_t, a_t) to z_{t+1} via the
 // normalized local delta rule (NLMS):
 //   err = z_{t+1} - z_hat_{t+1}
 //   W_z <- (1 - decay) * W_z + (lr_z / (1 + ||z_t||^2)) * err * z_t^T
@@ -155,7 +155,7 @@ pub fn predict_next(policy: Policy, latent: [16]f32, action: Action) -> [16]f32 
 }
 
 // Performs one 100% local online delta-rule update of the forward transition
-// model from the observed transition `(prev_latent, action) -> next_latent`.
+// model from the observed transition `(prev_latent, action) to next_latent`.
 // Returns `(updated_policy, transition_mse)`.
 pub fn update_transition(
   policy: Policy,
@@ -334,7 +334,7 @@ fn decide_step(
 // Closed-loop sensorimotor tick:
 //   1. Render current 3D observation and preferred goal observation.
 //   2. Settle Predictive Coding cortex + surprise-gated Titans update.
-//   3. Update local forward transition model from `(prev_latent, prev_action) -> z_t`.
+//   3. Update local forward transition model from `(prev_latent, prev_action) to z_t`.
 //   4. Encode preferred goal latent `z*` and select `action` minimizing `EFE(a)`.
 //   5. Step the 3D world with the chosen action.
 pub fn agent_step(
