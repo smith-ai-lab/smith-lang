@@ -1,0 +1,228 @@
+use cortex (init_cortex, perceive_and_learn)
+use policy (AgentTick, Policy, agent_step, agent_step_gpu, candidate_actions, epistemic_curiosity, init_policy, predict_next, update_transition)
+use std.float (abs, is_finite, is_nan)
+use std.gpu
+use std.random (seeded, uniform)
+use std.test (Failed, expect)
+use world (Action, WorldState, goal_distance, init_world, observe, reached_goal, step_world)
+
+fn vec16_finite(v: [16]f32) -> bool {
+  mut ok = true
+  loop i in 0..16 {
+    if is_nan(v[i]) or not is_finite(v[i]) {
+      ok = false
+    }
+  }
+  ok
+}
+
+fn vec16_l1_diff(a: [16]f32, b: [16]f32) -> f32 {
+  mut diff: f32 = 0.0
+  loop i in 0..16 {
+    diff = diff + abs(a[i] - b[i])
+  }
+  diff
+}
+
+fn test_transition_model_prediction_error_decreases_online() -> Result[(), Failed] <Alloc> {
+  // Generate a smooth trajectory of real 3D world observations and cortex latents,
+  // then verify that the local NLMS forward transition model reduces prediction
+  // error online from random initialization with zero backprop.
+  actions = candidate_actions()
+  mut w = WorldState(
+    ..init_world(17),
+    x: -2.0,
+    y: -0.6,
+    heading: 0.15,
+    bx: 1.8,
+    by: 0.4,
+  )
+  mut cx = init_cortex(31)
+  mut pol = init_policy(73)
+
+  first_obs = gpu.cpu { observe(w) }
+  first_cx = perceive_and_learn(cx, first_obs)
+  cx = first_cx.cortex
+  mut prev_z = first_cx.latent
+
+  mut early_err: f32 = 0.0
+  mut late_err: f32 = 0.0
+
+  loop step in 0..48 {
+    act = actions[step % 3]
+    w = step_world(w, act)
+    obs = gpu.cpu { observe(w) }
+    c_step = perceive_and_learn(cx, obs)
+    cx = c_step.cortex
+    (next_pol, err) = update_transition(pol, prev_z, act, c_step.latent)
+    pol = next_pol
+    prev_z = c_step.latent
+
+    if step < 8 {
+      early_err = early_err + err
+    }
+    if step >= 40 {
+      late_err = late_err + err
+    }
+  }
+
+  early_mean = early_err / 8.0
+  late_mean = late_err / 8.0
+  pred = predict_next(pol, prev_z, actions[0])
+
+  try expect { is_finite(early_mean) and early_mean > 0.001 }
+  try expect { is_finite(late_mean) and late_mean >= 0.0 }
+  try expect { vec16_finite(pred) }
+  try expect { late_mean < early_mean * 0.5 }
+
+  // Epistemic curiosity is lower for heavily visited actions than unvisited ones.
+  visited_curiosity = epistemic_curiosity(pol, prev_z, actions[0])
+  unvisited_curiosity = epistemic_curiosity(pol, prev_z, actions[8])
+  expect { visited_curiosity < unvisited_curiosity }
+}
+
+fn run_random_baseline(start_world: WorldState, seed: Nat, horizon: Nat) -> (f32, f32) {
+  u: [128]f32 = uniform(seeded(seed))
+  mut w = start_world
+  mut min_dist = goal_distance(w)
+  loop step in 0..horizon {
+    base = (step * 2) % 126
+    turn = u[base] * 2.0 - 1.0
+    thrust = u[base + 1] * 2.0 - 1.0
+    w = step_world(w, Action(turn: turn, thrust: thrust))
+    d = goal_distance(w)
+    if d < min_dist {
+      min_dist = d
+    }
+    if reached_goal(w) {
+      break
+    }
+  }
+  (goal_distance(w), min_dist)
+}
+
+fn test_active_inference_approaches_beacon_and_beats_random_baseline() -> Result[(), Failed] <Alloc> {
+  // Run closed-loop Active Inference across 3 distinct beacon approaches with a
+  // continual-learning cortex + policy (zero backprop) and compare against an
+  // unbiased deterministic random-action baseline in [-1, 1] x [-1, 1].
+  mut cx = init_cortex(42)
+  mut pol = init_policy(84)
+
+  mut efe_final_sum: f32 = 0.0
+  mut efe_min_sum: f32 = 0.0
+  mut rand_final_sum: f32 = 0.0
+  mut rand_min_sum: f32 = 0.0
+  mut start_dist_sum: f32 = 0.0
+
+  loop trial in 0..3 {
+    start_w = if trial == 0 {
+      WorldState(
+        ..init_world(101),
+        x: -2.0,
+        y: -0.4,
+        heading: 0.15,
+        bx: 1.4,
+        by: 0.2,
+      )
+    } else if trial == 1 {
+      WorldState(
+        ..init_world(202),
+        x: -1.8,
+        y: -0.5,
+        heading: -0.15,
+        bx: 1.4,
+        by: 0.6,
+      )
+    } else {
+      WorldState(
+        ..init_world(303),
+        x: -1.8,
+        y: 0.5,
+        heading: 0.15,
+        bx: 1.4,
+        by: -0.6,
+      )
+    }
+
+    start_dist = goal_distance(start_w)
+    start_dist_sum = start_dist_sum + start_dist
+
+    mut w = start_w
+    mut min_d = start_dist
+    // Clear previous transition across teleportation to a new trial start pose.
+    pol = Policy(..pol, has_prev: false)
+
+    loop _ in 0..45 {
+      tick = gpu.cpu { agent_step(w, cx, pol) }
+      w = tick.world
+      cx = tick.cortex
+      pol = tick.policy
+      if tick.goal_dist < min_d {
+        min_d = tick.goal_dist
+      }
+      if tick.reached {
+        break
+      }
+    }
+
+    efe_final_sum = efe_final_sum + goal_distance(w)
+    efe_min_sum = efe_min_sum + min_d
+
+    (r_final, r_min) = run_random_baseline(start_w, 500 + trial, 45)
+    rand_final_sum = rand_final_sum + r_final
+    rand_min_sum = rand_min_sum + r_min
+  }
+
+  // Active Inference must substantially close distance to the 3D beacon
+  // and outperform the random-action baseline on both closest and final distance.
+  try expect { efe_min_sum < start_dist_sum * 0.55 }
+  try expect { efe_final_sum < start_dist_sum * 0.65 }
+  try expect { efe_min_sum < rand_min_sum * 0.70 }
+  expect { efe_final_sum < rand_final_sum * 0.70 }
+}
+
+fn test_cpu_and_gpu_agent_step_paths_match() -> Result[(), Failed] <Gpu, Alloc> {
+  w0 = WorldState(
+    ..init_world(77),
+    x: -1.4,
+    y: 0.3,
+    heading: -0.15,
+    bx: 1.5,
+    by: -0.2,
+  )
+  cx0 = init_cortex(123)
+  pol0 = init_policy(456)
+
+  // Two ticks on CPU (so tick 2 also exercises the local transition update path).
+  cpu_t1 = gpu.cpu { agent_step(w0, cx0, pol0) }
+  cpu_t2 = gpu.cpu { agent_step(cpu_t1.world, cpu_t1.cortex, cpu_t1.policy) }
+
+  // Matching two ticks via agent_step_gpu under explicit gpu.cpu() handler.
+  gpu_cpu_t1 = gpu.cpu { agent_step_gpu(w0, cx0, pol0) }
+  gpu_cpu_t2 = gpu.cpu { agent_step_gpu(gpu_cpu_t1.world, gpu_cpu_t1.cortex, gpu_cpu_t1.policy) }
+
+  try expect { is_finite(cpu_t2.free_energy) }
+  try expect { is_finite(cpu_t2.transition_error) }
+  try expect { is_finite(cpu_t2.goal_dist) }
+  try expect { vec16_finite(cpu_t2.policy.prev_latent) }
+  try expect { abs(cpu_t2.free_energy - gpu_cpu_t2.free_energy) < 0.0001 }
+  try expect { abs(cpu_t2.transition_error - gpu_cpu_t2.transition_error) < 0.0001 }
+  try expect { abs(cpu_t2.goal_dist - gpu_cpu_t2.goal_dist) < 0.0001 }
+  try expect { abs(cpu_t2.action.turn - gpu_cpu_t2.action.turn) < 0.0001 }
+  try expect { abs(cpu_t2.action.thrust - gpu_cpu_t2.action.thrust) < 0.0001 }
+  try expect { vec16_l1_diff(cpu_t2.policy.prev_latent, gpu_cpu_t2.policy.prev_latent) < 0.0001 }
+
+  // Hardware GPU path when available, or explicit gpu.cpu() fallback otherwise.
+  hw_t2 = if gpu.available() {
+    t1 = agent_step_gpu(w0, cx0, pol0)
+    agent_step_gpu(t1.world, t1.cortex, t1.policy)
+  } else {
+    with gpu.cpu()
+    t1 = agent_step_gpu(w0, cx0, pol0)
+    agent_step_gpu(t1.world, t1.cortex, t1.policy)
+  }
+  try expect { is_finite(hw_t2.free_energy) }
+  try expect { is_finite(hw_t2.transition_error) }
+  try expect { abs(cpu_t2.free_energy - hw_t2.free_energy) < 0.001 }
+  expect { abs(cpu_t2.transition_error - hw_t2.transition_error) < 0.001 }
+}
