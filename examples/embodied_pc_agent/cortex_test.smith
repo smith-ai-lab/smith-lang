@@ -1,0 +1,150 @@
+use cortex (Cortex, CortexStep, infer_latent, init_cortex, perceive_and_learn, perceive_and_learn_gpu)
+use std.float (abs, is_finite, is_nan)
+use std.gpu
+use std.test (Failed, expect)
+use world (WorldState, init_world, observe, set_phase)
+
+fn vec16_finite(v: [16]f32) -> bool {
+  mut ok = true
+  loop i in 0..16 {
+    if is_nan(v[i]) or not is_finite(v[i]) {
+      ok = false
+    }
+  }
+  ok
+}
+
+fn vec16_l1_diff(a: [16]f32, b: [16]f32) -> f32 {
+  mut diff: f32 = 0.0
+  loop i in 0..16 {
+    diff = diff + abs(a[i] - b[i])
+  }
+  diff
+}
+
+fn test_online_free_energy_decreases_from_random_init() -> Result[(), Failed] <Alloc> {
+  pose_a = WorldState(
+    ..init_world(11),
+    x: -1.6,
+    y: -0.3,
+    heading: 0.1,
+    bx: 1.8,
+    by: 0.2,
+  )
+  obs_a = gpu.cpu { observe(pose_a) }
+
+  mut cx = init_cortex(42)
+  first_step = perceive_and_learn(cx, obs_a)
+  cx = first_step.cortex
+  initial_energy = first_step.free_energy
+
+  mut last_step = first_step
+  loop _ in 0..35 {
+    last_step = perceive_and_learn(cx, obs_a)
+    cx = last_step.cortex
+  }
+
+  try expect { is_finite(initial_energy) and initial_energy > 0.1 }
+  try expect { is_finite(last_step.free_energy) and last_step.free_energy >= 0.0 }
+  try expect { vec16_finite(last_step.latent) }
+  try expect { vec16_finite(last_step.memory_pred) }
+  try expect { last_step.free_energy < initial_energy * 0.25 }
+
+  // Inference-only query on the adapted pose also reports low energy and finite latent.
+  (inf_latent, inf_energy, inf_steps) = infer_latent(cx, obs_a)
+  try expect { vec16_finite(inf_latent) }
+  try expect { inf_energy < initial_energy * 0.25 }
+  expect { inf_steps <= first_step.settle_steps }
+}
+
+fn test_variable_compute_and_surprise_gating_on_novel_pose_and_rule_shift() -> Result[(), Failed] <Alloc> {
+  pose_a = WorldState(
+    ..init_world(23),
+    x: -1.8,
+    y: 0.0,
+    heading: 0.0,
+    bx: 1.6,
+    by: 0.0,
+  )
+  pose_b = WorldState(
+    ..pose_a,
+    x: 1.5,
+    y: 1.4,
+    heading: 2.35,
+    bx: -1.6,
+    by: -1.2,
+  )
+  pose_a_phase3 = set_phase(pose_a, 3)
+
+  (obs_a, obs_b, obs_p3) = gpu.cpu {
+    (observe(pose_a), observe(pose_b), observe(pose_a_phase3))
+  }
+
+  // Adapt cortex online to Pose A until familiar.
+  mut cx = init_cortex(99)
+  mut familiar_step = perceive_and_learn(cx, obs_a)
+  cx = familiar_step.cortex
+  loop _ in 0..45 {
+    familiar_step = perceive_and_learn(cx, obs_a)
+    cx = familiar_step.cortex
+  }
+
+  // Novel Pose B triggers higher free energy, more settling steps, and higher memory gate.
+  novel_step = perceive_and_learn(cx, obs_b)
+  try expect { familiar_step.settle_steps <= 2 }
+  try expect { novel_step.free_energy > familiar_step.free_energy * 2.0 }
+  try expect { novel_step.settle_steps > familiar_step.settle_steps }
+  try expect { novel_step.surprise > familiar_step.surprise }
+  try expect { novel_step.memory_gate > familiar_step.memory_gate }
+  try expect { novel_step.memory_gate > 0.5 }
+
+  // Phase 3 beacon color swap on the exact same Pose A also triggers surprise and extra settling.
+  shift_step = perceive_and_learn(cx, obs_p3)
+  try expect { shift_step.free_energy > familiar_step.free_energy * 2.0 }
+  try expect { shift_step.settle_steps > familiar_step.settle_steps }
+  expect { shift_step.memory_gate > familiar_step.memory_gate }
+}
+
+fn test_cpu_and_gpu_paths_match() -> Result[(), Failed] <Gpu, Alloc> {
+  pose = WorldState(
+    ..init_world(77),
+    x: -1.0,
+    y: 0.4,
+    heading: -0.25,
+    bx: 1.5,
+    by: -0.3,
+  )
+  obs = gpu.cpu { observe(pose) }
+
+  cx0 = init_cortex(123)
+  cx1 = init_cortex(123)
+  cpu_step = perceive_and_learn(cx0, obs)
+  cpu_repeat = perceive_and_learn(cx1, obs)
+
+  // Deterministic initialization and step on CPU.
+  try expect { vec16_l1_diff(cpu_step.latent, cpu_repeat.latent) == 0.0 }
+  try expect { cpu_step.free_energy == cpu_repeat.free_energy }
+  try expect { cpu_step.settle_steps == cpu_repeat.settle_steps }
+
+  // Explicit gpu.cpu() handler matches CPU.
+  gpu_cpu_step = gpu.cpu { perceive_and_learn_gpu(cx0, obs) }
+  try expect { vec16_finite(cpu_step.latent) }
+  try expect { vec16_finite(gpu_cpu_step.latent) }
+  try expect { vec16_l1_diff(cpu_step.latent, gpu_cpu_step.latent) < 0.0001 }
+  try expect { vec16_l1_diff(cpu_step.memory_pred, gpu_cpu_step.memory_pred) < 0.0001 }
+  try expect { abs(cpu_step.free_energy - gpu_cpu_step.free_energy) < 0.0001 }
+  try expect { cpu_step.settle_steps == gpu_cpu_step.settle_steps }
+  try expect { abs(cpu_step.surprise - gpu_cpu_step.surprise) < 0.0001 }
+  try expect { abs(cpu_step.memory_gate - gpu_cpu_step.memory_gate) < 0.0001 }
+
+  // Hardware GPU path when available, or explicit gpu.cpu() fallback otherwise.
+  hw_step = if gpu.available() {
+    perceive_and_learn_gpu(cx0, obs)
+  } else {
+    with gpu.cpu()
+    perceive_and_learn_gpu(cx0, obs)
+  }
+  try expect { vec16_finite(hw_step.latent) }
+  try expect { vec16_l1_diff(cpu_step.latent, hw_step.latent) < 0.001 }
+  expect { abs(cpu_step.free_energy - hw_step.free_energy) < 0.001 }
+}
