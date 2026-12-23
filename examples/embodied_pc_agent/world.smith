@@ -176,8 +176,8 @@ pub fn reset_beacon(state: WorldState, seed: u64) -> WorldState {
   dx = bx - state.x
   dy = by - state.y
   if dx * dx + dy * dy < 3.0 {
-    bx = clamp(-state.x, -limit, limit)
-    by = clamp(-state.y, -limit, limit)
+    bx = if state.x >= 0.0 { -limit * 0.7 } else { limit * 0.7 }
+    by = if state.y >= 0.0 { -limit * 0.7 } else { limit * 0.7 }
   }
   WorldState(..state, bx: bx, by: by)
 }
@@ -272,8 +272,7 @@ fn world_vertex_shader(v: Vertex3D, u: CameraUniforms) -> (Vec4, Inter3D) {
   cam_right = dx * u.cam_pose.w - dy * u.cam_pose.z
   cam_up = wz - 0.65
 
-  depth = if cam_fwd > 0.1 { cam_fwd } else { 0.1 }
-  clip = vec4(cam_right * 1.15, cam_up * 1.15, depth * 0.08, depth)
+  clip = vec4(cam_right * 1.15, cam_up * 1.15, cam_fwd - 0.1, cam_fwd)
   shaded = vec3(
     v.color.x * u.tint.x,
     v.color.y * u.tint.y,
@@ -333,7 +332,11 @@ pub fn render_offscreen_frame(state: WorldState) -> List[Vec4] <Gpu, Alloc> {
   obs_mesh = make_pillar_mesh()
   pipe = make_world_pipeline()
 
-  cam = vec4(state.x, state.y, cos(state.heading), sin(state.heading))
+  c = cos(state.heading)
+  s = sin(state.heading)
+  cam = vec4(state.x, state.y, c, s)
+  beacon_fwd = (state.bx - state.x) * c + (state.by - state.y) * s
+  obs_fwd = (state.ox - state.x) * c + (state.oy - state.y) * s
   ground_u = CameraUniforms(
     cam_pose: cam,
     obj_pose: vec4(0.0, 0.0, 1.0, 0.0),
@@ -354,9 +357,16 @@ pub fn render_offscreen_frame(state: WorldState) -> List[Vec4] <Gpu, Alloc> {
     gpu.clear(mut frame, vec4(0.08, 0.11, 0.16, 1.0))
     gpu.draw(mut frame, pipe, ground, ground_u)
     if state.obstacle_active {
-      gpu.draw(mut frame, pipe, obs_mesh, obs_u)
+      if obs_fwd < beacon_fwd {
+        gpu.draw(mut frame, pipe, beacon_mesh, beacon_u)
+        gpu.draw(mut frame, pipe, obs_mesh, obs_u)
+      } else {
+        gpu.draw(mut frame, pipe, obs_mesh, obs_u)
+        gpu.draw(mut frame, pipe, beacon_mesh, beacon_u)
+      }
+    } else {
+      gpu.draw(mut frame, pipe, beacon_mesh, beacon_u)
     }
-    gpu.draw(mut frame, pipe, beacon_mesh, beacon_u)
   }
 }
 

@@ -45,6 +45,14 @@ fn test_deterministic_physics_and_observations() -> Result[(), Failed] <Alloc> {
   expect { observation_l1_diff(o1, o2) == 0.0 }
 }
 
+fn visual_l1_diff(a: [64]f32, b: [64]f32) -> f32 {
+  mut diff: f32 = 0.0
+  loop i in 0..48 {
+    diff = diff + abs(a[i] - b[i])
+  }
+  diff
+}
+
 fn test_distinct_poses_produce_distinct_observations() -> Result[(), Failed] <Alloc> {
   w0 = WorldState(
     ..init_world(7),
@@ -72,8 +80,11 @@ fn test_distinct_poses_produce_distinct_observations() -> Result[(), Failed] <Al
   try expect { obs_bounded(o_moved) }
   try expect { obs_bounded(o_pref) }
   try expect { observation_l1_diff(o0, o_turned) > 0.5 }
+  try expect { visual_l1_diff(o0, o_turned) > 0.1 }
   try expect { observation_l1_diff(o0, o_moved) > 0.05 }
+  try expect { visual_l1_diff(o0, o_moved) > 0.01 }
   try expect { observation_l1_diff(o0, o_pref) > 0.2 }
+  try expect { visual_l1_diff(o0, o_pref) > 0.1 }
   expect { w_goal }
 }
 
