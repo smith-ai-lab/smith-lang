@@ -763,6 +763,9 @@ struct Out<'a> {
     gpu_downloaded: HashMap<String, Vec<form::Value>>,
     /// Active loop-carried GPU-resident `mut` variables: `name -> (handle, owns_u8)`.
     loop_gpu_carried: HashMap<String, (form::Value, form::Value)>,
+    /// Aliases of active `loop_gpu_carried` variables (`alias_name -> root_carried_name`)
+    /// so transitive aliases and block-return escapes cannot outlive a loop mutation.
+    loop_gpu_aliases: HashMap<String, String>,
     /// Stack of resident GPU buffer handles allocated in each active block
     /// scope inside `with device(gpu)` to be freed on block exit, `break`, or `return`.
     gpu_handle_scopes: Vec<Vec<form::Value>>,
@@ -1131,6 +1134,7 @@ impl<'a> Out<'a> {
             gpu_handle_owners: HashMap::new(),
             gpu_downloaded: HashMap::new(),
             loop_gpu_carried: HashMap::new(),
+            loop_gpu_aliases: HashMap::new(),
             gpu_handle_scopes: Vec::new(),
             fused_producers: HashMap::new(),
             fused_scalars: HashMap::new(),
@@ -2826,9 +2830,16 @@ impl<'a> Lowering<'a> {
             let saved_handles = out.gpu_handles.clone();
             let saved_f16 = out.gpu_f16_handles.clone();
             let saved_owners = out.gpu_handle_owners.clone();
+            let saved_aliases = out.loop_gpu_aliases.clone();
             let saved_fused = out.fused_producers.clone();
             out.gpu_handle_scopes.push(Vec::new());
-            Some((saved_handles, saved_f16, saved_owners, saved_fused))
+            Some((
+                saved_handles,
+                saved_f16,
+                saved_owners,
+                saved_aliases,
+                saved_fused,
+            ))
         } else {
             None
         };
@@ -2890,6 +2901,7 @@ impl<'a> Lowering<'a> {
                         out.fused_producers.insert(name.clone(), prod);
                         out.gpu_handles.remove(name.as_str());
                         out.gpu_f16_handles.remove(name.as_str());
+                        out.loop_gpu_aliases.remove(name.as_str());
                         let temps = out.temp_drops.pop().unwrap_or_default();
                         self.drain_temps(out, temps);
                         out.place = outer;
@@ -2914,15 +2926,29 @@ impl<'a> Lowering<'a> {
                         [Stmt::Expr(ret_e @ Expr::Name { name: ret_n, .. })]
                             if ret_n == name && block_ret_resident == Some(addr(ret_e))
                     );
+                    let rhs_carried_root = match value {
+                        Expr::Name { name: src, .. } if out.gpu_handles.contains_key(src) => {
+                            if out.loop_gpu_carried.contains_key(src) {
+                                Some(src.clone())
+                            } else {
+                                out.loop_gpu_aliases.get(src).cloned()
+                            }
+                        }
+                        _ => None,
+                    };
                     let rhs_is_resident_name = matches!(
                         value,
                         Expr::Name { name: src, .. }
                             if out.gpu_handles.contains_key(src)
-                                && (!out.loop_gpu_carried.contains_key(src)
-                                    || (!*var
-                                        && existing.is_none()
-                                        && !for_match_return
-                                        && !self.stmts_mutate_var(src, rest, env)))
+                                && match rhs_carried_root.as_deref() {
+                                    Some(root) => {
+                                        !*var
+                                            && existing.is_none()
+                                            && !for_match_return
+                                            && !self.stmts_mutate_var(root, rest, env)
+                                    }
+                                    None => true,
+                                }
                     );
                     let loop_carried_prev = if existing.is_some() && !*var {
                         out.loop_gpu_carried.get(name.as_str()).copied()
@@ -2996,8 +3022,12 @@ impl<'a> Lowering<'a> {
                     out.fused_producers.remove(key.as_ref());
                     out.fused_scalars.remove(key.as_ref());
                     out.gpu_downloaded.remove(key.as_ref());
+                    out.loop_gpu_aliases.remove(key.as_ref());
                     if let Some(h) = gpu_handle {
                         out.gpu_handles.insert(key.to_string(), h);
+                        if rhs_is_resident_name && let Some(root) = rhs_carried_root {
+                            out.loop_gpu_aliases.insert(key.to_string(), root);
+                        }
                         if gpu_handle_is_f16 {
                             out.gpu_f16_handles.insert(key.to_string());
                         } else {
@@ -3160,6 +3190,7 @@ impl<'a> Lowering<'a> {
                             }
                         }
                         out.gpu_downloaded.remove(name.as_str());
+                        out.loop_gpu_aliases.remove(name.as_str());
                         if let Some(h) = assign_gpu_handle {
                             out.gpu_handles.insert(name.clone(), h);
                             if assign_gpu_is_f16 {
@@ -3221,6 +3252,7 @@ impl<'a> Lowering<'a> {
                         out.gpu_handles.remove(name.as_str());
                         out.gpu_f16_handles.remove(name.as_str());
                         out.gpu_handle_owners.remove(name.as_str());
+                        out.loop_gpu_aliases.remove(name.as_str());
                         out.fused_scalars.remove(name.as_str());
                         let temps = out.temp_drops.pop().unwrap_or_default();
                         self.drain_temps(out, temps);
@@ -3364,6 +3396,7 @@ impl<'a> Lowering<'a> {
                         .values
                         .splice(start..start + size, value);
                     out.gpu_downloaded.remove(name.as_str());
+                    out.loop_gpu_aliases.remove(name.as_str());
                     if let Some(h) = assign_gpu_handle {
                         out.gpu_handles.insert(name.clone(), h);
                         if assign_gpu_is_f16 {
@@ -3419,6 +3452,7 @@ impl<'a> Lowering<'a> {
                         out.gpu_f16_handles.remove(n);
                         out.gpu_handle_owners.remove(n);
                         out.gpu_downloaded.remove(n);
+                        out.loop_gpu_aliases.remove(n);
                         out.fused_producers.remove(n);
                         out.fused_scalars.remove(n);
                     }
@@ -3446,11 +3480,14 @@ impl<'a> Lowering<'a> {
         if track_gpu_scope {
             self.resident_for_addr = block_ret_resident;
         }
-        if let Some((saved_handles, saved_f16, saved_owners, saved_fused)) = saved_gpu_scope {
+        if let Some((saved_handles, saved_f16, saved_owners, saved_aliases, saved_fused)) =
+            saved_gpu_scope
+        {
             let handles = out.gpu_handle_scopes.pop().unwrap_or_default();
             out.gpu_handles = saved_handles;
             out.gpu_f16_handles = saved_f16;
             out.gpu_handle_owners = saved_owners;
+            out.loop_gpu_aliases = saved_aliases;
             out.fused_producers = saved_fused;
             let keep_owner = if !self.last_gpu_handle_borrowed {
                 self.last_gpu_handle_owner.or(self.last_gpu_handle)
@@ -3458,10 +3495,36 @@ impl<'a> Lowering<'a> {
                 None
             };
             if !out.dead.contains(&out.current) {
-                for h in handles {
-                    if Some(h) != keep_owner {
-                        let _ =
-                            self.call_runtime(out, runtime::Runtime::GpuFree, vec![h], Vec::new());
+                if !self.last_gpu_handle_borrowed
+                    && let (Some(ret_h), Some(mut promoted_owner)) =
+                        (self.last_gpu_handle, self.last_gpu_handle_owner)
+                    && promoted_owner != ret_h
+                {
+                    for h in handles {
+                        if Some(h) != keep_owner {
+                            let matches_ret = out.compare(form::Compare::Equal, h, ret_h);
+                            let zero64 = out.int(form::Bits::B64, 0);
+                            let free_h = out.choose(matches_ret, zero64, h);
+                            let _ = self.call_runtime(
+                                out,
+                                runtime::Runtime::GpuFree,
+                                vec![free_h],
+                                Vec::new(),
+                            );
+                            promoted_owner = out.choose(matches_ret, h, promoted_owner);
+                        }
+                    }
+                    self.last_gpu_handle_owner = Some(promoted_owner);
+                } else {
+                    for h in handles {
+                        if Some(h) != keep_owner {
+                            let _ = self.call_runtime(
+                                out,
+                                runtime::Runtime::GpuFree,
+                                vec![h],
+                                Vec::new(),
+                            );
+                        }
                     }
                 }
             }
@@ -3647,8 +3710,12 @@ impl<'a> Lowering<'a> {
                             .get(name)
                             .is_some_and(|&owner| owner != handle);
                         let allow_owner_transfer = self.resident_block_ret_addr == Some(addr(expr));
+                        let blocks_loop_escape = self.resident_block_ret_addr == Some(addr(expr))
+                            && (out.loop_gpu_carried.contains_key(name)
+                                || out.loop_gpu_aliases.contains_key(name));
                         if self.resident_for_addr == Some(addr(expr))
                             && (!owner_mismatch || allow_owner_transfer)
+                            && !blocks_loop_escape
                         {
                             self.last_gpu_handle = Some(handle);
                             self.last_gpu_handle_is_f16 = out.gpu_f16_handles.contains(name);

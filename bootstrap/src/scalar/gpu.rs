@@ -110,7 +110,7 @@ const OFF_VK_CMD_DISPATCH: u64 = 624;
 const OFF_VK_QUEUE_SUBMIT: u64 = 632;
 const OFF_VK_QUEUE_WAIT_IDLE: u64 = 640;
 
-// Metal command-buffer batching & buffer-pool metadata in GpuCtx (648..696, before OFF_PIPE_TABLE = 1024).
+// Metal command-buffer batching & buffer-pool metadata in GpuCtx (648..712, before OFF_PIPE_TABLE = 1024).
 const OFF_SEL_RETAIN: u64 = 648;
 const OFF_MTL_BATCH_CMD: u64 = 656;
 const OFF_MTL_BATCH_ENC: u64 = 664;

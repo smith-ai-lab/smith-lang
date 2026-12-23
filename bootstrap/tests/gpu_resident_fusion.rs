@@ -264,6 +264,41 @@ fn loop_carried_gpu_mut(x: [4]f32, steps: Nat) -> [4]f32 <Gpu> {
   for i { cur[i] + x0[i] }
 }
 
+fn block_return_loop_carried_gpu_mut(x: [4]f32, steps: Nat) -> (f32, f32) <Gpu> {
+  with device(gpu)
+  res = match () {
+    _ {
+      mut cur = for i { x[i] + 1.0 }
+      loop _ in 0..steps {
+        cur = for i { cur[i] + 1.0 }
+      }
+      cur
+    }
+  }
+  doubled = for i { res[i] * 2.0 }
+  (doubled[0] + res[0], doubled[3] + res[3])
+}
+
+fn loop_carried_alias_escape_in_match(x: [4]f32) -> (f32, f32) <Gpu> {
+  with device(gpu)
+  mut cur = for i { x[i] + 1.0 }
+  mut acc0: f32 = 0.0
+  mut acc3: f32 = 0.0
+  loop _ in 0..3 {
+    snap = match () {
+      _ {
+        alias = cur
+        z = alias
+        z
+      }
+    }
+    cur = for i { cur[i] * 2.0 }
+    acc0 = acc0 + snap[0]
+    acc3 = acc3 + snap[3]
+  }
+  (acc0 + cur[0], acc3 + cur[3])
+}
+
 fn run_all() <Gpu, Console, Alloc> {
   x: [4]f32 = [1.0, 2.0, 3.0, 4.0]
   y: [4]f32 = [0.5, -1.0, 1.5, 2.0]
@@ -285,6 +320,9 @@ fn run_all() <Gpu, Console, Alloc> {
   cg = coerced_gpu_bindings_and_struct_fields(x)
   lm0 = loop_carried_gpu_mut(x, 0)
   lm3 = loop_carried_gpu_mut(x, 3)
+  (br0_a, br0_b) = block_return_loop_carried_gpu_mut(x, 0)
+  (br3_a, br3_b) = block_return_loop_carried_gpu_mut(x, 3)
+  (ae_a, ae_b) = loop_carried_alias_escape_in_match(x)
   print("{c1[0]} {c1[3]}")
   print("{m_val}")
   print("{c3[0, 0, 0]} {c3[1, 1, 1]}")
@@ -299,6 +337,8 @@ fn run_all() <Gpu, Console, Alloc> {
   print("{om[0]} {om[3]}")
   print("{cg}")
   print("{lm0[0]} {lm0[3]} {lm3[0]} {lm3[3]}")
+  print("{br0_a} {br0_b} {br3_a} {br3_b}")
+  print("{ae_a} {ae_b}")
 }
 
 fn main() <Gpu, Console, Alloc> {
@@ -1121,6 +1161,97 @@ fn main() <Gpu> {
         lower(gpu_run_branch_src.as_bytes()).expect("lower gpu.run conditional branch");
     scalar::check(&gpu_run_branch_prog)
         .expect("gpu.run conditional branch reading resident buffer must be SSA-wellformed");
+
+    // 12. Returning a loop-carried GPU `mut` variable initialized inside a
+    //     `match ()` block must promote ownership on 0 iterations and preserve
+    //     exact values for both `n == 0` and `n == 3` across downstream GPU
+    //     ops and CPU reads.
+    let block_return_zero_and_three_src = r#"use std.console (Console, print)
+use std.gpu
+fn run(x: [4]f32, steps: Nat) -> (f32, f32) <Gpu> {
+  with device(gpu)
+  res = match () {
+    _ {
+      mut cur = for i { x[i] + 1.0 }
+      loop _ in 0..steps {
+        cur = for i { cur[i] + 1.0 }
+      }
+      cur
+    }
+  }
+  doubled = for i { res[i] * 2.0 }
+  (doubled[0] + res[0], doubled[3] + res[3])
+}
+fn main() <Gpu, Console, Alloc> {
+  with gpu.cpu()
+  x: [4]f32 = [1.0, 2.0, 3.0, 4.0]
+  (a0, b0) = run(x, 0)
+  (a3, b3) = run(x, 3)
+  print("{a0} {b0} {a3} {b3}")
+}
+"#;
+    let block_ret_prog = lower(block_return_zero_and_three_src.as_bytes())
+        .expect("lower match() block return of loop-carried mut");
+    scalar::check(&block_ret_prog)
+        .expect("match() block return of loop-carried mut must be SSA-wellformed");
+    let block_ret_eval = scalar::run(&block_ret_prog);
+    assert_eq!(
+        block_ret_eval.status, 0,
+        "evaluator failed on block_return_loop_carried_gpu_mut"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&block_ret_eval.stdout),
+        "6.0 15.0 15.0 24.0\n"
+    );
+
+    // 13. Transitive alias of a loop-carried GPU `mut` escaping an inner
+    //     `match ()` block before mutation must materialize instead of
+    //     escaping a dangling GPU handle across iterations.
+    let alias_escape_src = r#"use std.console (Console, print)
+use std.gpu
+fn run(x: [4]f32) -> (f32, f32) <Gpu> {
+  with device(gpu)
+  mut cur = for i { x[i] + 1.0 }
+  mut acc0: f32 = 0.0
+  mut acc3: f32 = 0.0
+  loop _ in 0..3 {
+    snap = match () {
+      _ {
+        alias = cur
+        z = alias
+        z
+      }
+    }
+    cur = for i { cur[i] * 2.0 }
+    acc0 = acc0 + snap[0]
+    acc3 = acc3 + snap[3]
+  }
+  (acc0 + cur[0], acc3 + cur[3])
+}
+fn main() <Gpu, Console, Alloc> {
+  with gpu.cpu()
+  (a, b) = run([1.0, 2.0, 3.0, 4.0])
+  print("{a} {b}")
+}
+"#;
+    let alias_escape_prog =
+        lower(alias_escape_src.as_bytes()).expect("lower loop-carried alias escape");
+    scalar::check(&alias_escape_prog)
+        .expect("loop-carried alias escape in match() must be SSA-wellformed");
+    let alias_escape_counts = count_gpu_ops(&alias_escape_prog);
+    assert!(
+        alias_escape_counts.downloads >= 1,
+        "escaping transitive alias of loop-carried mut must materialize on host, got {alias_escape_counts:?}"
+    );
+    let alias_escape_eval = scalar::run(&alias_escape_prog);
+    assert_eq!(
+        alias_escape_eval.status, 0,
+        "evaluator failed on loop_carried_alias_escape_in_match"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&alias_escape_eval.stdout),
+        "30.0 75.0\n"
+    );
 }
 
 fn native_gpu_resident_and_fused_kernels_match_cpu() {
@@ -1160,8 +1291,8 @@ fn native_gpu_resident_and_fused_kernels_match_cpu() {
     let lines: Vec<&str> = cpu_stdout.lines().collect();
     assert_eq!(
         lines.len(),
-        14,
-        "expected 14 output lines, got: {cpu_stdout}"
+        16,
+        "expected 16 output lines, got: {cpu_stdout}"
     );
     // c1[0] = ((1.0+0.5)*2 - 1)^2 + 0.5 = 2^2 + 0.5 = 4.5
     // c1[3] = ((4.0+2.0)*2 - 1)^2 + 0.5 = 11^2 + 0.5 = 121.5
@@ -1190,6 +1321,12 @@ fn native_gpu_resident_and_fused_kernels_match_cpu() {
     // lm0: x0=[2,4,6,8], 0 steps => cur+x0 = [4,8,12,16]
     // lm3: x0=[2,4,6,8], 3 steps => (x0+3)+x0 = [7,11,15,19]
     assert_eq!(lines[13], "4.0 16.0 7.0 19.0");
+    // br0: res=[2,3,4,5], out=[4,6,8,10] => (6.0, 15.0)
+    // br3: res=[5,6,7,8], out=[10,12,14,16] => (15.0, 24.0)
+    assert_eq!(lines[14], "6.0 15.0 15.0 24.0");
+    // ae: snap0=[2,3,4,5], snap1=[4,6,8,10], snap2=[8,12,16,20], final cur=[16,24,32,40]
+    // acc0+cur[0] = (2+4+8)+16 = 30.0, acc3+cur[3] = (5+10+20)+40 = 75.0
+    assert_eq!(lines[15], "30.0 75.0");
 
     // Run on native GPU when available (Vulkan on Linux, Metal on macOS).
     let mut gpu_cmd = std::process::Command::new(&bin);
