@@ -292,6 +292,7 @@ fn main() <Console, Alloc> {
     const FMOPA_ZA0_D: u32 = 0x80c2_4000;
     const ST1W_ZA0V_S: u32 = 0xe0bf_8020;
     const ST1D_ZA0V_D: u32 = 0xe0ff_8020;
+    const SUB_SP_X15: u32 = 0xcb2f_63ff;
 
     for &target in Target::ALL {
         let name = target.name();
@@ -336,6 +337,10 @@ fn main() <Console, Alloc> {
                 contains_u32_le(&bytes, ST1D_ZA0V_D),
                 "{target:?} missing vectorized st1d za0v.d transpose pack"
             );
+            assert!(
+                contains_u32_le(&bytes, SUB_SP_X15),
+                "{target:?} missing dynamic stack-resident SME pack reservation"
+            );
             if name.starts_with("macos") {
                 assert!(
                     contains_bytes(&bytes, b"_sysctlbyname\0"),
@@ -369,10 +374,11 @@ fn main() <Console, Alloc> {
 
 /// Runs native executables (and the Linux ARM64 binary under `qemu-aarch64`
 /// across both NEON fallback `-cpu cortex-a53` and ARMv9 SME `fmopa` at
-/// `SVL=128/256/512` bits when installed) across aligned, unaligned/edge
-/// (`1×1`, `3×5×7`, `17×19×23`, `17×135×19` multi-`kc`, `65×65×65`,
-/// `127×129×65`), transposed (`NN`, `TN`, `NT`, `TT`), batched 3D, `f32`/`f64`,
-/// and callee-saved `D8..D15` preservation across GEMM calls.
+/// `SVL=128/256/512` bits when installed) across aligned (`64×64` NN/TN/NT/TT,
+/// `256×256` NN single-`kc` fast path), unaligned/edge (`1×1`, `3×5×7`,
+/// `17×19×23`, `17×135×19` multi-`kc`, `65×65×65`, `127×129×65`), transposed
+/// (`NN`, `TN`, `NT`, `TT`), batched 3D, `f32`/`f64`, and callee-saved
+/// `D8..D15` preservation across GEMM calls.
 fn cpu_gemm_simd_microkernels_match_reference_across_shapes_and_transposes() {
     let source = r#"use std.console (Console, print)
 
@@ -394,6 +400,26 @@ fn gemm_f32_17_tt(at: [23, 17]f32, bt: [19, 23]f32) -> [17, 19]f32 {
 
 fn gemm_f64_17_nt(a: [17, 23]f64, bt: [19, 23]f64) -> [17, 19]f64 {
   for i, j { sum(for k { a[i, k] * bt[j, k] }) }
+}
+
+fn gemm_f32_64_nn(a: [64, 64]f32, b: [64, 64]f32) -> [64, 64]f32 {
+  for i, j { sum(for k { a[i, k] * b[k, j] }) }
+}
+
+fn gemm_f32_64_tn(at: [64, 64]f32, b: [64, 64]f32) -> [64, 64]f32 {
+  for i, j { sum(for k { at[k, i] * b[k, j] }) }
+}
+
+fn gemm_f32_64_nt(a: [64, 64]f32, bt: [64, 64]f32) -> [64, 64]f32 {
+  for i, j { sum(for k { a[i, k] * bt[j, k] }) }
+}
+
+fn gemm_f32_64_tt(at: [64, 64]f32, bt: [64, 64]f32) -> [64, 64]f32 {
+  for i, j { sum(for k { at[k, i] * bt[j, k] }) }
+}
+
+fn gemm_f32_256(a: [256, 256]f32, b: [256, 256]f32) -> [256, 256]f32 {
+  for i, j { sum(for k { a[i, k] * b[k, j] }) }
 }
 
 fn gemm_f32_k135(a: [17, 135]f32, b: [135, 19]f32) -> [17, 19]f32 {
@@ -435,6 +461,21 @@ fn main() <Console, Alloc> {
   dbt17: [19, 23]f64 = for j, k { float((k * 7 + j * 3 + 1) % 17) * 0.125 - 0.75 }
   dc17_nt = gemm_f64_17_nt(da17, dbt17)
 
+  // 64x64 f32 across all 4 transpose combinations (L1-resident small fast path).
+  a64: [64, 64]f32 = for i, k { float((i * 7 + k * 3 + 1) % 19) * 0.0625 - 0.5 }
+  at64: [64, 64]f32 = for k, i { float((i * 7 + k * 3 + 1) % 19) * 0.0625 - 0.5 }
+  b64: [64, 64]f32 = for k, j { float((k * 5 + j * 11 + 2) % 17) * 0.0625 - 0.5 }
+  bt64: [64, 64]f32 = for j, k { float((k * 5 + j * 11 + 2) % 17) * 0.0625 - 0.5 }
+  c64_nn = gemm_f32_64_nn(a64, b64)
+  c64_tn = gemm_f32_64_tn(at64, b64)
+  c64_nt = gemm_f32_64_nt(a64, bt64)
+  c64_tt = gemm_f32_64_tt(at64, bt64)
+
+  // 256x256 f32 (single-kc 32 KB panel fast path + multithreaded dispatch).
+  a256: [256, 256]f32 = for i, k { float((i * 7 + k * 3 + 1) % 19) * 0.0625 - 0.5 }
+  b256: [256, 256]f32 = for k, j { float((k * 5 + j * 11 + 2) % 17) * 0.0625 - 0.5 }
+  c256 = gemm_f32_256(a256, b256)
+
   // Multi-kc (K = 135 > 128) exercises partial-C ZA reload and accumulation.
   ak135: [17, 135]f32 = for i, k { float((i * 7 + k * 3 + 1) % 17) * 0.0625 - 0.5 }
   bk135: [135, 19]f32 = for k, j { float((k * 5 + j * 11 + 2) % 13) * 0.0625 - 0.25 }
@@ -457,13 +498,18 @@ fn main() <Console, Alloc> {
   bbt: [3, 19, 23]f32 = for b, j, k { float((b * 11 + k * 5 + j * 2 + 1) % 17) * 0.125 - 0.75 }
   bc = gemm_batch_f32(ba, bbt)
 
-  print("{c17_nn[0, 0]} {c17_nn[16, 18]} {c17_tn[0, 0]} {c17_tn[16, 18]} {c17_nt[0, 0]} {c17_nt[16, 18]} {c17_tt[0, 0]} {c17_tt[16, 18]} {dc17_nt[0, 0]} {dc17_nt[16, 18]} {ck135[0, 0]} {ck135[16, 18]} {dck135[0, 0]} {dck135[16, 18]} {c127_1[0, 0]} {c127_1[63, 64]} {c127_1[126, 128]} {c127_2[0, 0]} {c127_2[63, 64]} {c127_2[126, 128]} {dc65[0, 0]} {dc65[32, 33]} {dc65[64, 64]} {bc[0, 0, 0]} {bc[2, 16, 18]} {keep1} {keep2}")
+  print("{c17_nn[0, 0]} {c17_nn[16, 18]} {c17_tn[0, 0]} {c17_tn[16, 18]} {c17_nt[0, 0]} {c17_nt[16, 18]} {c17_tt[0, 0]} {c17_tt[16, 18]} {dc17_nt[0, 0]} {dc17_nt[16, 18]} {ck135[0, 0]} {ck135[16, 18]} {dck135[0, 0]} {dck135[16, 18]} {c127_1[0, 0]} {c127_1[63, 64]} {c127_1[126, 128]} {c127_2[0, 0]} {c127_2[63, 64]} {c127_2[126, 128]} {dc65[0, 0]} {dc65[32, 33]} {dc65[64, 64]} {bc[0, 0, 0]} {bc[2, 16, 18]} {keep1} {keep2} {c64_nn[0, 0]} {c64_nn[63, 63]} {c64_tn[0, 0]} {c64_tn[63, 63]} {c64_nt[0, 0]} {c64_nt[63, 63]} {c64_tt[0, 0]} {c64_tt[63, 63]} {c256[0, 0]} {c256[128, 129]} {c256[255, 255]}")
 }
 "#;
 
     let a17 = |i: usize, k: usize| (((i * 11 + k * 5 + 3) % 19) as f64) * 0.125 - 1.0;
     let b17 = |k: usize, j: usize| (((k * 7 + j * 3 + 1) % 17) as f64) * 0.125 - 0.75;
     let g17 = |i: usize, j: usize| -> f64 { (0..23).map(|k| a17(i, k) * b17(k, j)).sum() };
+
+    let a64 = |i: usize, k: usize| (((i * 7 + k * 3 + 1) % 19) as f64) * 0.0625 - 0.5;
+    let b64 = |k: usize, j: usize| (((k * 5 + j * 11 + 2) % 17) as f64) * 0.0625 - 0.5;
+    let g64 = |i: usize, j: usize| -> f64 { (0..64).map(|k| a64(i, k) * b64(k, j)).sum() };
+    let g256 = |i: usize, j: usize| -> f64 { (0..256).map(|k| a64(i, k) * b64(k, j)).sum() };
 
     let ak135 = |i: usize, k: usize| (((i * 7 + k * 3 + 1) % 17) as f64) * 0.0625 - 0.5;
     let bk135 = |k: usize, j: usize| (((k * 5 + j * 11 + 2) % 13) as f64) * 0.0625 - 0.25;
@@ -515,6 +561,17 @@ fn main() <Console, Alloc> {
         gbatch(2, 16, 18),
         123.456,
         -789.125,
+        g64(0, 0),
+        g64(63, 63),
+        g64(0, 0),
+        g64(63, 63),
+        g64(0, 0),
+        g64(63, 63),
+        g64(0, 0),
+        g64(63, 63),
+        g256(0, 0),
+        g256(128, 129),
+        g256(255, 255),
     ];
 
     let check_output = |stdout: &str, label: &str| {
@@ -546,6 +603,10 @@ fn main() <Console, Alloc> {
         assert_eq!(actual[14], actual[17], "{label}: repeat 127x129 (0,0)");
         assert_eq!(actual[15], actual[18], "{label}: repeat 127x129 (63,64)");
         assert_eq!(actual[16], actual[19], "{label}: repeat 127x129 (126,128)");
+        // All 4 transpose variants of 64x64 must agree.
+        assert_close(&actual[27..29], &actual[29..31], 1e-5, &format!("{label} 64x64 NN vs TN"));
+        assert_close(&actual[27..29], &actual[31..33], 1e-5, &format!("{label} 64x64 NN vs NT"));
+        assert_close(&actual[27..29], &actual[33..35], 1e-5, &format!("{label} 64x64 NN vs TT"));
     };
 
     for target in runnable() {

@@ -16,7 +16,7 @@ const V2F64: Type = Type::Vector(Lane::Float(FloatBits::F64));
 
 const MAX_THREADS: u64 = 64;
 const POOL_STATE_BYTES: u64 = 8192;
-const MAIN_SPIN_ITERS: u64 = 4096;
+const MAIN_SPIN_ITERS: u64 = 32768;
 const GEMM_NC: u64 = 64;
 const GEMM_KC: u64 = 64;
 
