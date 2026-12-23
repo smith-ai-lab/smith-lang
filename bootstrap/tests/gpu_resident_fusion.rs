@@ -641,8 +641,64 @@ fn transformer_titans_gpu_combined_msl_and_resident_ir() {
         "expected transformer_titans_gpu to eliminate mid-step OUT_INLINE syncs, got {counts:?}"
     );
     assert!(
+        counts.downloads <= 69,
+        "expected transformer_titans_gpu to eliminate muon.step Newton-Schulz DOWNLOAD syncs, got {counts:?}"
+    );
+    assert!(
         counts.frees + counts.free_after_downloads >= counts.resident_dispatches,
         "expected every resident intermediate to be freed, got {counts:?}"
+    );
+
+    // Verify zero mid-step `<gpu_download>` flushes between dispatches in `main.train_step_gpu`
+    // (previously 14 static / 28 dynamic flushes inside `muon.step`'s Newton-Schulz loops).
+    let disp_fn = prog
+        .functions
+        .iter()
+        .position(|f| f.name == "<gpu_dispatch>")
+        .expect("<gpu_dispatch>");
+    let dl_fn = prog
+        .functions
+        .iter()
+        .position(|f| f.name == "<gpu_download>")
+        .expect("<gpu_download>");
+    let train_step = prog
+        .functions
+        .iter()
+        .find(|f| f.name == "main.train_step_gpu")
+        .expect("main.train_step_gpu");
+    let mut const_ints = HashMap::new();
+    for blk in &train_step.blocks {
+        for ins in &blk.instructions {
+            if let scalar::Op::Constant(scalar::Constant::Int(v)) = ins.op
+                && let Some(&r) = ins.results.first()
+            {
+                const_ints.insert(r, v);
+            }
+        }
+    }
+    let mut batch_open = false;
+    let mut download_flushes = 0usize;
+    for blk in &train_step.blocks {
+        for ins in &blk.instructions {
+            if let scalar::Op::Call { function, args } = &ins.op {
+                if *function == disp_fn {
+                    let omode = args
+                        .len()
+                        .checked_sub(3)
+                        .and_then(|i| args.get(i))
+                        .and_then(|v| const_ints.get(v))
+                        .copied();
+                    batch_open = omode == Some(1);
+                } else if *function == dl_fn && batch_open {
+                    download_flushes += 1;
+                    batch_open = false;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        download_flushes, 0,
+        "expected zero mid-step GpuDownload flushes in main.train_step_gpu, got {download_flushes}"
     );
 
     let spirv_magic: &[u8] = &[0x03, 0x02, 0x23, 0x07];
@@ -665,6 +721,31 @@ fn transformer_titans_gpu_combined_msl_and_resident_ir() {
         1,
         "{}: binary must emit exactly one combined MSL library",
         apple_target.name()
+    );
+
+    // `store_bytes` lowers Metal selector strings as 64-bit integer chunks in `<gpu_init>`.
+    let set_bytes_chunk = u64::from_le_bytes(*b"setBytes");
+    let unretained_chunk = u64::from_le_bytes(*b"hUnretai");
+    let has_const = |want: u64| {
+        prog.functions.iter().any(|f| {
+            f.name.starts_with("<gpu_")
+                && f.blocks.iter().any(|b| {
+                    b.instructions.iter().any(|ins| {
+                        matches!(
+                            ins.op,
+                            scalar::Op::Constant(scalar::Constant::Int(v)) if v == want
+                        )
+                    })
+                })
+        })
+    };
+    assert!(
+        has_const(set_bytes_chunk),
+        "GPU runtime must bind small inline Metal inputs via setBytes:length:atIndex:"
+    );
+    assert!(
+        has_const(unretained_chunk),
+        "GPU runtime must use commandBufferWithUnretainedReferences"
     );
 }
 
