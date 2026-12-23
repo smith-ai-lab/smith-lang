@@ -1,0 +1,564 @@
+use std.float (abs, clamp, cos, exp, sin, sqrt)
+use std.gpu as gpu (Mesh, Pipeline, Vec3, Vec4, vec3, vec4)
+use std.int (wrapping_add)
+use std.random (seeded, uniform)
+
+// Continuous 3D embodied arena state for the zero-backprop continual-learning agent.
+// Phase 1: static colored 3D beacon.
+// Phase 2: moving beacon + 3D obstacle.
+// Phase 3: mid-life rule shift (beacon color swap + steering inversion) without resetting the agent.
+pub struct WorldState {
+  pub x: f32
+  pub y: f32
+  pub heading: f32
+  pub speed: f32
+  pub bx: f32
+  pub by: f32
+  pub bvx: f32
+  pub bvy: f32
+  pub br: f32
+  pub bg: f32
+  pub bb: f32
+  pub ox: f32
+  pub oy: f32
+  pub obstacle_active: bool
+  pub steering_inverted: bool
+  pub phase: Nat
+  pub step_count: Nat
+  pub arena_half: f32
+  pub last_turn: f32
+  pub last_thrust: f32
+}
+
+// Continuous agent motor action in [-1, 1] x [-1, 1].
+pub struct Action {
+  pub turn: f32
+  pub thrust: f32
+}
+
+// 3D vertex for offscreen std.gpu rendering.
+pub struct Vertex3D {
+  pub pos: Vec3
+  pub color: Vec3
+}
+
+// Camera and object transform uniforms packed as 16-byte-aligned Vec4s.
+pub struct CameraUniforms {
+  pub cam_pose: Vec4
+  pub obj_pose: Vec4
+  pub tint: Vec4
+}
+
+// Fragment interpolant carrying shaded RGB color.
+pub struct Inter3D {
+  pub color: Vec3
+}
+
+pub fn zero_action() -> Action {
+  Action(turn: 0.0, thrust: 0.0)
+}
+
+fn pi() -> f32 {
+  3.14159265
+}
+
+fn two_pi() -> f32 {
+  6.2831853
+}
+
+fn wrap_angle(angle: f32) -> f32 {
+  mut a = angle
+  if a > pi() {
+    a = a - two_pi()
+  }
+  if a < -pi() {
+    a = a + two_pi()
+  }
+  a
+}
+
+fn agent_radius() -> f32 {
+  0.35
+}
+
+fn obstacle_radius() -> f32 {
+  0.55
+}
+
+fn beacon_radius() -> f32 {
+  0.45
+}
+
+pub fn init_world(seed: u64) -> WorldState {
+  u: [6]f32 = uniform(seeded(seed))
+  arena_half: f32 = 4.0
+  ax: f32 = -2.4 + 1.4 * u[0]
+  ay: f32 = -1.6 + 3.2 * u[1]
+  heading: f32 = (u[2] - 0.5) * 1.6
+  bx: f32 = 1.2 + 1.8 * u[3]
+  by: f32 = -1.8 + 3.6 * u[4]
+  oy: f32 = -0.8 + 1.6 * u[5]
+  WorldState(
+    x: ax,
+    y: ay,
+    heading: wrap_angle(heading),
+    speed: 0.0,
+    bx: bx,
+    by: by,
+    bvx: 0.0,
+    bvy: 0.0,
+    br: 0.95,
+    bg: 0.25,
+    bb: 0.15,
+    ox: 0.0,
+    oy: oy,
+    obstacle_active: false,
+    steering_inverted: false,
+    phase: 1,
+    step_count: 0,
+    arena_half: arena_half,
+    last_turn: 0.0,
+    last_thrust: 0.0,
+  )
+}
+
+// Switches curriculum phase without resetting agent pose or learned weights.
+pub fn set_phase(state: WorldState, phase: Nat) -> WorldState {
+  if phase <= 1 {
+    WorldState(
+      ..state,
+      bvx: 0.0,
+      bvy: 0.0,
+      br: 0.95,
+      bg: 0.25,
+      bb: 0.15,
+      obstacle_active: false,
+      steering_inverted: false,
+      phase: 1,
+    )
+  } else if phase == 2 {
+    vx: f32 = if abs(state.bvx) < 0.01 { 0.42 } else { state.bvx }
+    vy: f32 = if abs(state.bvy) < 0.01 { 0.31 } else { state.bvy }
+    WorldState(
+      ..state,
+      bvx: vx,
+      bvy: vy,
+      br: 0.95,
+      bg: 0.25,
+      bb: 0.15,
+      obstacle_active: true,
+      steering_inverted: false,
+      phase: 2,
+    )
+  } else {
+    vx: f32 = if abs(state.bvx) < 0.01 { 0.42 } else { state.bvx }
+    vy: f32 = if abs(state.bvy) < 0.01 { -0.34 } else { state.bvy }
+    WorldState(
+      ..state,
+      bvx: vx,
+      bvy: vy,
+      br: 0.15,
+      bg: 0.45,
+      bb: 0.95,
+      obstacle_active: true,
+      steering_inverted: true,
+      phase: 3,
+    )
+  }
+}
+
+// Relocates the beacon deterministically after a goal reach without resetting the agent.
+pub fn reset_beacon(state: WorldState, seed: u64) -> WorldState {
+  u: [2]f32 = uniform(seeded(seed))
+  limit = state.arena_half - 0.9
+  mut bx: f32 = -limit + 2.0 * limit * u[0]
+  mut by: f32 = -limit + 2.0 * limit * u[1]
+  dx = bx - state.x
+  dy = by - state.y
+  if dx * dx + dy * dy < 3.0 {
+    bx = clamp(-state.x, -limit, limit)
+    by = clamp(-state.y, -limit, limit)
+  }
+  WorldState(..state, bx: bx, by: by)
+}
+
+pub fn goal_distance(state: WorldState) -> f32 {
+  dx = state.bx - state.x
+  dy = state.by - state.y
+  sqrt(dx * dx + dy * dy)
+}
+
+pub fn reached_goal(state: WorldState) -> bool {
+  goal_distance(state) <= 0.95
+}
+
+pub fn step_world(state: WorldState, action: Action) -> WorldState {
+  dt: f32 = 0.18
+  turn_in = clamp(action.turn, -1.0, 1.0)
+  thrust_in = clamp(action.thrust, -1.0, 1.0)
+  eff_turn = if state.steering_inverted { -turn_in } else { turn_in }
+
+  next_heading = wrap_angle(state.heading + eff_turn * 0.42)
+  mut next_speed = clamp(state.speed * 0.78 + thrust_in * 0.48, -0.45, 1.35)
+
+  limit = state.arena_half - agent_radius()
+  mut nx = clamp(state.x + cos(next_heading) * next_speed * dt, -limit, limit)
+  mut ny = clamp(state.y + sin(next_heading) * next_speed * dt, -limit, limit)
+
+  if state.obstacle_active {
+    odx = nx - state.ox
+    ody = ny - state.oy
+    min_sep = agent_radius() + obstacle_radius()
+    d2 = odx * odx + ody * ody
+    if d2 < min_sep * min_sep {
+      dist = if d2 > 0.000001 { sqrt(d2) } else { 0.001 }
+      push_x = if d2 > 0.000001 { odx / dist } else { 1.0 }
+      push_y = if d2 > 0.000001 { ody / dist } else { 0.0 }
+      nx = clamp(state.ox + push_x * min_sep, -limit, limit)
+      ny = clamp(state.oy + push_y * min_sep, -limit, limit)
+      next_speed = next_speed * 0.25
+    }
+  }
+
+  mut nbx = state.bx
+  mut nby = state.by
+  mut nbvx = state.bvx
+  mut nbvy = state.bvy
+
+  if state.phase >= 2 {
+    b_limit = state.arena_half - beacon_radius() - 0.25
+    nbx = nbx + nbvx * dt
+    nby = nby + nbvy * dt
+    if nbx < -b_limit {
+      nbx = -b_limit
+      nbvx = abs(nbvx)
+    } else if nbx > b_limit {
+      nbx = b_limit
+      nbvx = -abs(nbvx)
+    }
+    if nby < -b_limit {
+      nby = -b_limit
+      nbvy = abs(nbvy)
+    } else if nby > b_limit {
+      nby = b_limit
+      nbvy = -abs(nbvy)
+    }
+  }
+
+  WorldState(
+    ..state,
+    x: nx,
+    y: ny,
+    heading: next_heading,
+    speed: next_speed,
+    bx: nbx,
+    by: nby,
+    bvx: nbvx,
+    bvy: nbvy,
+    step_count: wrapping_add(state.step_count, 1),
+    last_turn: turn_in,
+    last_thrust: thrust_in,
+  )
+}
+
+fn world_vertex_shader(v: Vertex3D, u: CameraUniforms) -> (Vec4, Inter3D) {
+  wx = v.pos.x * u.obj_pose.z + u.obj_pose.x
+  wy = v.pos.y * u.obj_pose.z + u.obj_pose.y
+  wz = v.pos.z * u.obj_pose.z
+
+  dx = wx - u.cam_pose.x
+  dy = wy - u.cam_pose.y
+  cam_fwd = dx * u.cam_pose.z + dy * u.cam_pose.w
+  cam_right = dx * u.cam_pose.w - dy * u.cam_pose.z
+  cam_up = wz - 0.65
+
+  depth = if cam_fwd > 0.1 { cam_fwd } else { 0.1 }
+  clip = vec4(cam_right * 1.15, cam_up * 1.15, depth * 0.08, depth)
+  shaded = vec3(
+    v.color.x * u.tint.x,
+    v.color.y * u.tint.y,
+    v.color.z * u.tint.z,
+  )
+  (clip, Inter3D(color: shaded))
+}
+
+fn world_fragment_shader(inter: Inter3D, _u: CameraUniforms) -> Vec4 {
+  gpu.vec4_xyz(inter.color, 1.0)
+}
+
+fn make_ground_mesh() -> Mesh[Vertex3D] <Gpu> {
+  c = vec3(0.22, 0.26, 0.30)
+  verts: [6]Vertex3D = [
+    Vertex3D(pos: vec3(-4.0, -4.0, 0.0), color: c),
+    Vertex3D(pos: vec3(4.0, -4.0, 0.0), color: c),
+    Vertex3D(pos: vec3(4.0, 4.0, 0.0), color: c),
+    Vertex3D(pos: vec3(-4.0, -4.0, 0.0), color: c),
+    Vertex3D(pos: vec3(4.0, 4.0, 0.0), color: c),
+    Vertex3D(pos: vec3(-4.0, 4.0, 0.0), color: c),
+  ]
+  gpu.mesh(verts)
+}
+
+fn make_pillar_mesh() -> Mesh[Vertex3D] <Gpu> {
+  top = vec3(1.0, 1.0, 1.0)
+  base = vec3(0.65, 0.65, 0.65)
+  verts: [12]Vertex3D = [
+    Vertex3D(pos: vec3(0.0, 0.0, 1.5), color: top),
+    Vertex3D(pos: vec3(-0.5, -0.5, 0.0), color: base),
+    Vertex3D(pos: vec3(0.5, -0.5, 0.0), color: base),
+    Vertex3D(pos: vec3(0.0, 0.0, 1.5), color: top),
+    Vertex3D(pos: vec3(0.5, -0.5, 0.0), color: base),
+    Vertex3D(pos: vec3(0.5, 0.5, 0.0), color: base),
+    Vertex3D(pos: vec3(0.0, 0.0, 1.5), color: top),
+    Vertex3D(pos: vec3(0.5, 0.5, 0.0), color: base),
+    Vertex3D(pos: vec3(-0.5, 0.5, 0.0), color: base),
+    Vertex3D(pos: vec3(0.0, 0.0, 1.5), color: top),
+    Vertex3D(pos: vec3(-0.5, 0.5, 0.0), color: base),
+    Vertex3D(pos: vec3(-0.5, -0.5, 0.0), color: base),
+  ]
+  gpu.mesh(verts)
+}
+
+fn make_world_pipeline() -> Pipeline[Vertex3D, CameraUniforms] <Gpu> {
+  gpu.pipeline(
+    vertex: world_vertex_shader,
+    fragment: world_fragment_shader,
+  )
+}
+
+// Renders a 4x4 first-person 3D frame through std.gpu.offscreen.
+pub fn render_offscreen_frame(state: WorldState) -> List[Vec4] <Gpu, Alloc> {
+  ground = make_ground_mesh()
+  beacon_mesh = make_pillar_mesh()
+  obs_mesh = make_pillar_mesh()
+  pipe = make_world_pipeline()
+
+  cam = vec4(state.x, state.y, cos(state.heading), sin(state.heading))
+  ground_u = CameraUniforms(
+    cam_pose: cam,
+    obj_pose: vec4(0.0, 0.0, 1.0, 0.0),
+    tint: vec4(1.0, 1.0, 1.0, 1.0),
+  )
+  beacon_u = CameraUniforms(
+    cam_pose: cam,
+    obj_pose: vec4(state.bx, state.by, 0.9, 0.0),
+    tint: vec4(state.br, state.bg, state.bb, 1.0),
+  )
+  obs_u = CameraUniforms(
+    cam_pose: cam,
+    obj_pose: vec4(state.ox, state.oy, 1.1, 0.0),
+    tint: vec4(0.42, 0.16, 0.52, 1.0),
+  )
+
+  gpu.offscreen(4, 4) { frame: mut gpu.Frame ->
+    gpu.clear(mut frame, vec4(0.08, 0.11, 0.16, 1.0))
+    gpu.draw(mut frame, pipe, ground, ground_u)
+    if state.obstacle_active {
+      gpu.draw(mut frame, pipe, obs_mesh, obs_u)
+    }
+    gpu.draw(mut frame, pipe, beacon_mesh, beacon_u)
+  }
+}
+
+fn pixels_have_variance(pixels: List[Vec4]) -> bool {
+  if pixels.size < 2 {
+    return false
+  }
+  p0 = pixels[0]
+  mut diff: f32 = 0.0
+  loop i in 1..pixels.size {
+    p = pixels[i]
+    diff = diff + abs(p.x - p0.x) + abs(p.y - p0.y) + abs(p.z - p0.z)
+  }
+  diff > 0.01
+}
+
+// Perspective pinhole projection of a 3D pillar at (tx, ty) for pixel (u, v) in [-1, 1] x [-1, 1].
+// Returns (alpha, inv_depth) where alpha is soft silhouette coverage in [0, 1].
+fn project_pillar(
+  cam_x: f32,
+  cam_y: f32,
+  cam_cos: f32,
+  cam_sin: f32,
+  tx: f32,
+  ty: f32,
+  radius: f32,
+  height: f32,
+  u: f32,
+  v: f32,
+) -> (f32, f32) {
+  dx = tx - cam_x
+  dy = ty - cam_y
+  fwd = dx * cam_cos + dy * cam_sin
+  right = dx * cam_sin - dy * cam_cos
+  if fwd <= 0.15 {
+    return (0.0, 0.0)
+  }
+  proj_u = (right * 1.15) / fwd
+  half_w = clamp((radius * 1.15) / fwd, 0.08, 1.2)
+  proj_v_bot = (-0.65 * 1.15) / fwd
+  proj_v_top = ((height - 0.65) * 1.15) / fwd
+  proj_v_mid = 0.5 * (proj_v_bot + proj_v_top)
+  half_h = clamp(0.5 * (proj_v_top - proj_v_bot), 0.12, 1.2)
+
+  du = (u - proj_u) / half_w
+  dv = (v - proj_v_mid) / half_h
+  alpha = exp(-0.85 * (du * du + dv * dv))
+  inv_depth = clamp(1.0 / (0.65 + fwd), 0.0, 1.0)
+  (clamp(alpha, 0.0, 1.0), inv_depth)
+}
+
+fn project_pixel(state: WorldState, row: Nat, col: Nat) -> (Vec3, f32, f32) {
+  u: f32 = ((float(col) + 0.5) / 4.0) * 2.0 - 1.0
+  v: f32 = 1.0 - ((float(row) + 0.5) / 4.0) * 2.0
+  c = cos(state.heading)
+  s = sin(state.heading)
+
+  // Sky / ground background gradient with subtle arena-wall cue.
+  mut r: f32 = if v >= 0.0 { 0.08 + 0.06 * (1.0 - v) } else { 0.16 + 0.10 * (-v) }
+  mut g: f32 = if v >= 0.0 { 0.11 + 0.08 * (1.0 - v) } else { 0.20 + 0.08 * (-v) }
+  mut b: f32 = if v >= 0.0 { 0.18 + 0.12 * (1.0 - v) } else { 0.24 + 0.06 * (-v) }
+  mut depth_val: f32 = if v < 0.0 { clamp(0.18 * (-v), 0.0, 0.4) } else { 0.0 }
+
+  (b_alpha, b_depth) = project_pillar(
+    state.x,
+    state.y,
+    c,
+    s,
+    state.bx,
+    state.by,
+    beacon_radius(),
+    1.35,
+    u,
+    v,
+  )
+
+  mut o_alpha: f32 = 0.0
+  mut o_depth: f32 = 0.0
+  if state.obstacle_active {
+    (oa, od) = project_pillar(
+      state.x,
+      state.y,
+      c,
+      s,
+      state.ox,
+      state.oy,
+      obstacle_radius(),
+      1.5,
+      u,
+      v,
+    )
+    o_alpha = oa
+    o_depth = od
+  }
+
+  // Depth-ordered compositing of beacon and obstacle.
+  if o_depth > b_depth {
+    r = r * (1.0 - b_alpha) + state.br * b_alpha
+    g = g * (1.0 - b_alpha) + state.bg * b_alpha
+    b = b * (1.0 - b_alpha) + state.bb * b_alpha
+    r = r * (1.0 - o_alpha) + 0.42 * o_alpha
+    g = g * (1.0 - o_alpha) + 0.16 * o_alpha
+    b = b * (1.0 - o_alpha) + 0.52 * o_alpha
+  } else {
+    r = r * (1.0 - o_alpha) + 0.42 * o_alpha
+    g = g * (1.0 - o_alpha) + 0.16 * o_alpha
+    b = b * (1.0 - o_alpha) + 0.52 * o_alpha
+    r = r * (1.0 - b_alpha) + state.br * b_alpha
+    g = g * (1.0 - b_alpha) + state.bg * b_alpha
+    b = b * (1.0 - b_alpha) + state.bb * b_alpha
+  }
+
+  obj_depth = if b_depth > o_depth { b_depth * b_alpha } else { o_depth * o_alpha }
+  if obj_depth > depth_val {
+    depth_val = obj_depth
+  }
+
+  salience = clamp(b_alpha * (0.4 + 0.6 * b_depth), 0.0, 1.0)
+  (
+    vec3(clamp(r, 0.0, 1.0), clamp(g, 0.0, 1.0), clamp(b, 0.0, 1.0)),
+    clamp(depth_val, 0.0, 1.0),
+    salience
+  )
+}
+
+// Renders the 3D offscreen camera observation + depth/salience strips + proprioception as [64]f32 in [0, 1].
+// Layout:
+//   [0..48]  4x4 RGB camera frame (row-major, 3 channels per pixel)
+//   [48..52] 4 horizontal inverse-depth column sensors
+//   [52..56] 4 horizontal beacon-salience column sensors
+//   [56..64] 8 proprioception scalars (x, y, cos_h, sin_h, speed, last_turn, last_thrust, wall_prox)
+pub fn render_observation(state: WorldState) -> [64]f32 <Gpu, Alloc> {
+  gpu_pixels = render_offscreen_frame(state)
+  use_gpu_rgb = pixels_have_variance(gpu_pixels)
+
+  mut obs: [64]f32 = for _i { 0.0 }
+  mut col_depth: [4]f32 = for _c { 0.0 }
+  mut col_sal: [4]f32 = for _c { 0.0 }
+
+  loop row in 0..4 {
+    loop col in 0..4 {
+      (proj_rgb, depth_v, sal_v) = project_pixel(state, row, col)
+      px_idx = row * 4 + col
+      rgb = if use_gpu_rgb and px_idx < gpu_pixels.size {
+        p = gpu_pixels[px_idx]
+        vec3(clamp(p.x, 0.0, 1.0), clamp(p.y, 0.0, 1.0), clamp(p.z, 0.0, 1.0))
+      } else {
+        proj_rgb
+      }
+      base = px_idx * 3
+      obs[base] = rgb.x
+      obs[base + 1] = rgb.y
+      obs[base + 2] = rgb.z
+      col_depth[col] = col_depth[col] + depth_v * 0.25
+      col_sal[col] = col_sal[col] + sal_v * 0.25
+    }
+  }
+
+  loop col in 0..4 {
+    obs[48 + col] = clamp(col_depth[col], 0.0, 1.0)
+    obs[52 + col] = clamp(col_sal[col], 0.0, 1.0)
+  }
+
+  // Proprioception in [0, 1].
+  inv_span = 1.0 / (2.0 * state.arena_half)
+  obs[56] = clamp((state.x + state.arena_half) * inv_span, 0.0, 1.0)
+  obs[57] = clamp((state.y + state.arena_half) * inv_span, 0.0, 1.0)
+  obs[58] = clamp((cos(state.heading) + 1.0) * 0.5, 0.0, 1.0)
+  obs[59] = clamp((sin(state.heading) + 1.0) * 0.5, 0.0, 1.0)
+  obs[60] = clamp((state.speed + 0.45) / 1.80, 0.0, 1.0)
+  obs[61] = clamp((state.last_turn + 1.0) * 0.5, 0.0, 1.0)
+  obs[62] = clamp((state.last_thrust + 1.0) * 0.5, 0.0, 1.0)
+
+  wx_dist = state.arena_half - abs(state.x)
+  wy_dist = state.arena_half - abs(state.y)
+  min_wall = if wx_dist < wy_dist { wx_dist } else { wy_dist }
+  obs[63] = clamp(min_wall / state.arena_half, 0.0, 1.0)
+
+  obs
+}
+
+// Alias for downstream cortex/policy modules.
+pub fn observe(state: WorldState) -> [64]f32 <Gpu, Alloc> {
+  render_observation(state)
+}
+
+// Target goal observation z* (agent close to and facing the current beacon).
+pub fn preferred_observation(state: WorldState) -> [64]f32 <Gpu, Alloc> {
+  limit = state.arena_half - agent_radius()
+  goal_x = clamp(state.bx - 0.75, -limit, limit)
+  goal_state = WorldState(
+    ..state,
+    x: goal_x,
+    y: state.by,
+    heading: 0.0,
+    speed: 0.0,
+    last_turn: 0.0,
+    last_thrust: 0.0,
+  )
+  render_observation(goal_state)
+}
+
+pub fn observation_l1_diff(a: [64]f32, b: [64]f32) -> f32 {
+  sum(for i { abs(a[i] - b[i]) })
+}
