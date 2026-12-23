@@ -229,13 +229,31 @@ fn print_phase(label: str, s: PhaseSummary) <Console, Alloc> {
   print("{label} | fe: {s.early_energy} -> {s.late_energy} | settle: {s.avg_settle_steps} | surprise(avg/peak): {s.avg_surprise}/{s.peak_surprise} | gate: {s.avg_memory_gate} | trans: {s.early_transition_error} -> {s.late_transition_error} | goals: {s.goals_reached} | dist(avg/min): {s.avg_goal_dist}/{s.min_goal_dist}")
 }
 
-pub fn main() <Gpu, Console, Alloc> {
-  steps_per_phase: Nat = 48
-  seed: u64 = 42
-  has_gpu = gpu.available()
-  device_label = if has_gpu { "gpu" } else { "cpu (fallback via gpu.cpu)" }
+fn has_cpu_flag(args: List[str]) -> bool {
+  mut force_cpu = false
+  loop arg in args {
+    if arg == "--cpu" {
+      force_cpu = true
+    }
+  }
+  force_cpu
+}
 
-  report = if has_gpu {
+pub fn main(args: List[str]) <Gpu, Console, Alloc> {
+  steps_per_phase: Nat = 52
+  seed: u64 = 42
+  force_cpu = has_cpu_flag(args)
+  has_gpu = gpu.available()
+  use_gpu = has_gpu and not force_cpu
+  device_label = if force_cpu {
+    "cpu"
+  } else if has_gpu {
+    "gpu"
+  } else {
+    "cpu (fallback via gpu.cpu)"
+  }
+
+  report = if use_gpu {
     run_lifetime_gpu(steps_per_phase, seed)
   } else {
     run_lifetime_cpu(steps_per_phase, seed)

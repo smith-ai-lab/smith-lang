@@ -1,5 +1,6 @@
 //! CI verification of every project under `examples/`:
-//! `web`, `triangle`, `linear-regression`, `cli`, `os`, `mcp`, and `continual_world`.
+//! `web`, `triangle`, `linear-regression`, `cli`, `os`, `mcp`, `continual_world`,
+//! and `embodied_pc_agent`.
 //!
 //! Each example is copied into a scratch folder and verified with `smith check`,
 //! `smith build`, and `smith test` (plus live QEMU boot for `examples/os` when
@@ -33,6 +34,10 @@ pub const ONCE: &[Test] = &[
     (
         "example_continual_world_checks_builds_and_passes_tests",
         example_continual_world,
+    ),
+    (
+        "example_embodied_pc_agent_checks_builds_and_passes_tests",
+        example_embodied_pc_agent,
     ),
 ];
 
@@ -375,6 +380,55 @@ fn example_continual_world() {
             String::from_utf8_lossy(&ran_bad.stderr).contains("error:"),
             "unexpected --bogus stderr:\n{}",
             String::from_utf8_lossy(&ran_bad.stderr)
+        );
+    }
+}
+
+fn example_embodied_pc_agent() {
+    let dir = copy_example("embodied_pc_agent");
+    assert_smith_ok(&dir, &["check"]);
+    assert_smith_ok(&dir, &["build"]);
+    let test_out = assert_smith_ok(&dir, &["test"]);
+    for expected in [
+        "passed world_test.smith test_deterministic_physics_and_observations",
+        "passed world_test.smith test_distinct_poses_produce_distinct_observations",
+        "passed world_test.smith test_three_phase_curriculum_and_rule_shift",
+        "passed world_test.smith test_gpu_and_cpu_offscreen_paths",
+        "passed world_test.smith test_obstacle_collision_keeps_agent_outside_obstacle",
+        "passed cortex_test.smith test_online_free_energy_decreases_from_random_init",
+        "passed cortex_test.smith test_variable_compute_and_surprise_gating_on_novel_pose_and_rule_shift",
+        "passed cortex_test.smith test_cpu_and_gpu_paths_match",
+        "passed policy_test.smith test_transition_model_prediction_error_decreases_online",
+        "passed policy_test.smith test_active_inference_approaches_beacon_and_beats_random_baseline",
+        "passed policy_test.smith test_cpu_and_gpu_agent_step_paths_match",
+        "passed main_test.smith test_unbroken_three_phase_lifetime_and_rule_shift_recovery",
+        "passed main_test.smith test_cpu_and_gpu_lifetime_reports_match",
+    ] {
+        assert!(
+            test_out.contains(expected),
+            "expected `{expected}` in test output:\n{test_out}"
+        );
+    }
+
+    if let Some(target) = Target::host() {
+        let exe = dir.join(target.executable_name("embodied_pc_agent"));
+        let mut cmd = Command::new(&exe);
+        cmd.arg("--cpu");
+        let ran = clock::output_within(&mut cmd, true).unwrap();
+        assert!(
+            ran.status.success(),
+            "embodied_pc_agent binary failed: {}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&ran.stdout);
+        assert!(
+            stdout.contains("embodied_pc_agent | 3-phase unbroken lifetime")
+                && stdout.contains("device=cpu |")
+                && stdout.contains("Phase 1 (static beacon)")
+                && stdout.contains("Phase 2 (moving + obstacle)")
+                && stdout.contains("Phase 3 (color+steer rule shift)")
+                && stdout.contains("Shift onset (Phase 3 window)"),
+            "unexpected stdout:\n{stdout}"
         );
     }
 }

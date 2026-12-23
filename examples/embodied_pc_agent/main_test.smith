@@ -39,7 +39,7 @@ fn summaries_close(a: PhaseSummary, b: PhaseSummary, tol: f32) -> bool {
 }
 
 fn test_unbroken_three_phase_lifetime_and_rule_shift_recovery() -> Result[(), Failed] {
-  report = run_lifetime_cpu(48, 42)
+  report = run_lifetime_cpu(52, 42)
 
   try expect { summary_finite(report.phase1) }
   try expect { summary_finite(report.phase2) }
@@ -62,6 +62,7 @@ fn test_unbroken_three_phase_lifetime_and_rule_shift_recovery() -> Result[(), Fa
   try expect { report.phase3.peak_surprise > 1.5 }
 
   // Phase 3: recovers online after the shift without resetting weights.
+  try expect { report.phase3.late_energy < report.phase3.early_energy }
   try expect { report.phase3.late_energy < report.shift_energy_spike }
   expect { report.phase3.late_transition_error < report.phase3.early_transition_error }
 }
@@ -87,7 +88,12 @@ fn test_cpu_and_gpu_lifetime_reports_match() -> Result[(), Failed] <Gpu> {
   try expect { summary_finite(hw_rep.phase1) }
   try expect { summary_finite(hw_rep.phase2) }
   try expect { summary_finite(hw_rep.phase3) }
+  try expect { is_finite(hw_rep.shift_energy_spike) }
+  try expect { is_finite(hw_rep.shift_memory_gate) }
   try expect { summaries_close(cpu_rep.phase1, hw_rep.phase1, 0.01) }
   try expect { summaries_close(cpu_rep.phase2, hw_rep.phase2, 0.01) }
-  expect { summaries_close(cpu_rep.phase3, hw_rep.phase3, 0.01) }
+  try expect { summaries_close(cpu_rep.phase3, hw_rep.phase3, 0.01) }
+  try expect { abs(cpu_rep.shift_energy_spike - hw_rep.shift_energy_spike) < 0.01 }
+  try expect { cpu_rep.shift_settle_steps == hw_rep.shift_settle_steps }
+  expect { abs(cpu_rep.shift_memory_gate - hw_rep.shift_memory_gate) < 0.01 }
 }
