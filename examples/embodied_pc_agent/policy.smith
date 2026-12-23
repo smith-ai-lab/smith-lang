@@ -1,0 +1,395 @@
+use cortex (Cortex, infer_latent, perceive_and_learn)
+use std.float (abs, clamp, sqrt)
+use std.int (wrapping_add)
+use std.random (seeded, split, uniform)
+use world (Action, WorldState, goal_distance, observe, preferred_observation, reached_goal, step_world, zero_action)
+
+// Zero-backpropagation Active Inference policy using a locally-trained
+// bilinear forward transition model and Expected Free Energy (EFE) scoring.
+//
+// Transition model:
+//   u(z_t, a_t) = [turn, thrust, turn * lr_balance(z_t), thrust * (0.5 + 0.5 * z_t[13])] in R^4
+//   z_hat_{t+1} = clamp(z_t + W_z @ z_t + W_a @ u(z_t, a_t) + b, -1.5, 1.5)
+//
+// Updated online after every observed transition (z_t, a_t) -> z_{t+1} via the
+// normalized local delta rule (NLMS):
+//   err = z_{t+1} - z_hat_{t+1}
+//   W_z <- (1 - decay) * W_z + (lr_z / (1 + ||z_t||^2)) * err * z_t^T
+//   W_a <- (1 - decay) * W_a + (lr_a / (1 + ||u||^2))   * err * u^T
+//   b   <- (1 - decay) * b   + (lr_z / (1 + ||z_t||^2)) * err
+//
+// Zero std.autodiff, zero backpropagation through time, zero replay buffer.
+pub struct TransitionModel {
+  pub w_z: [16, 16]f32
+  pub w_a: [16, 4]f32
+  pub b: [16]f32
+  pub lr_z: f32
+  pub lr_a: f32
+  pub decay: f32
+}
+
+// Active Inference policy state combining the local forward transition model
+// with per-action epistemic uncertainty tracking.
+pub struct Policy {
+  pub transition: TransitionModel
+  pub beta: f32
+  pub error_ema: f32
+  pub action_err_ema: [9]f32
+  pub action_visits: [9]f32
+  pub prev_latent: [16]f32
+  pub prev_action: Action
+  pub prev_action_idx: Nat
+  pub has_prev: bool
+  pub steps: Nat
+}
+
+// Output of a single closed-loop sensorimotor tick.
+pub struct AgentTick {
+  pub world: WorldState
+  pub cortex: Cortex
+  pub policy: Policy
+  pub action: Action
+  pub free_energy: f32
+  pub settle_steps: Nat
+  pub surprise: f32
+  pub memory_gate: f32
+  pub transition_error: f32
+  pub goal_dist: f32
+  pub reached: bool
+}
+
+// Discrete set of 9 continuous motor primitives spanning left/straight/right
+// steering and forward/pivot/reverse thrust.
+pub fn candidate_actions() -> [9]Action {
+  [
+    Action(turn: 0.0, thrust: 1.0),
+    Action(turn: 0.45, thrust: 0.9),
+    Action(turn: -0.45, thrust: 0.9),
+    Action(turn: 0.9, thrust: 0.55),
+    Action(turn: -0.9, thrust: 0.55),
+    Action(turn: 1.0, thrust: 0.0),
+    Action(turn: -1.0, thrust: 0.0),
+    Action(turn: 0.0, thrust: 0.35),
+    Action(turn: 0.0, thrust: -0.5),
+  ]
+}
+
+// Deterministically initializes a `Policy` with small random transition weights
+// and uniform initial epistemic uncertainty across candidate actions.
+pub fn init_policy(seed: Nat) -> Policy {
+  (k_z, k_a) = split(seeded(seed))
+  uz: [16, 16]f32 = uniform(take k_z)
+  ua: [16, 4]f32 = uniform(take k_a)
+  w_z: [16, 16]f32 = for i, j { (uz[i, j] - 0.5) * 0.03 }
+  w_a: [16, 4]f32 = for i, j { (ua[i, j] - 0.5) * 0.14 }
+  b: [16]f32 = for _ { 0.0 }
+  model = TransitionModel(
+    w_z: w_z,
+    w_a: w_a,
+    b: b,
+    lr_z: 0.06,
+    lr_a: 0.55,
+    decay: 0.002,
+  )
+  init_err: [9]f32 = for _ { 0.05 }
+  init_visits: [9]f32 = for _ { 0.0 }
+  zero_latent: [16]f32 = for _ { 0.0 }
+  Policy(
+    transition: model,
+    beta: 0.05,
+    error_ema: 0.05,
+    action_err_ema: init_err,
+    action_visits: init_visits,
+    prev_latent: zero_latent,
+    prev_action: zero_action(),
+    prev_action_idx: 0,
+    has_prev: false,
+    steps: 0,
+  )
+}
+
+// Builds the 4-dim bilinear action-context feature vector from `(z_t, a_t)`:
+//   [0] turn
+//   [1] thrust
+//   [2] turn * left-right visual balance of z_t
+//   [3] thrust * (0.5 + 0.5 * z_t[13])  (salience-modulated thrust)
+fn action_features(latent: [16]f32, action: Action) -> [4]f32 {
+  turn = clamp(action.turn, -1.0, 1.0)
+  thrust = clamp(action.thrust, -1.0, 1.0)
+  left_vis = latent[0] + latent[1] + latent[4] + latent[5] + latent[8] + latent[9]
+  right_vis = latent[2] + latent[3] + latent[6] + latent[7] + latent[10] + latent[11]
+  lr_diff = left_vis - right_vis
+  lr_balance = clamp(lr_diff / (abs(lr_diff) + 0.12), -1.0, 1.0)
+  sal_gate = clamp((latent[13] + 1.0) * 2.5, 0.0, 1.0)
+  [turn, thrust, turn * lr_balance, thrust * sal_gate]
+}
+
+fn nearest_action_index(action: Action) -> Nat {
+  actions = candidate_actions()
+  mut best_idx: Nat = 0
+  mut best_dist: f32 = 1000000.0
+  loop i in 0..9 {
+    a = actions[i]
+    dt = action.turn - a.turn
+    df = action.thrust - a.thrust
+    d = dt * dt + df * df
+    if d < best_dist {
+      best_dist = d
+      best_idx = i
+    }
+  }
+  best_idx
+}
+
+// Predicts the next 16-dim latent state `z_hat_{t+1}` from `(z_t, a_t)`.
+pub fn predict_next(policy: Policy, latent: [16]f32, action: Action) -> [16]f32 {
+  u = action_features(latent, action)
+  w_z = policy.transition.w_z
+  w_a = policy.transition.w_a
+  b = policy.transition.b
+  for i {
+    dz = sum(for j { w_z[i, j] * latent[j] })
+    da = sum(for k { w_a[i, k] * u[k] })
+    clamp(latent[i] + dz + da + b[i], -1.5, 1.5)
+  }
+}
+
+// Performs one 100% local online delta-rule update of the forward transition
+// model from the observed transition `(prev_latent, action) -> next_latent`.
+// Returns `(updated_policy, transition_mse)`.
+pub fn update_transition(
+  policy: Policy,
+  prev_latent: [16]f32,
+  action: Action,
+  next_latent: [16]f32,
+) -> (Policy, f32) {
+  u = action_features(prev_latent, action)
+  pred = predict_next(policy, prev_latent, action)
+  err: [16]f32 = for i { next_latent[i] - pred[i] }
+  mse = mean(for i { err[i] * err[i] })
+
+  z_norm2 = sum(for j { prev_latent[j] * prev_latent[j] })
+  u_norm2 = sum(for k { u[k] * u[k] })
+  step_z = policy.transition.lr_z / (1.0 + z_norm2)
+  step_a = policy.transition.lr_a / (1.0 + u_norm2)
+  keep = 1.0 - policy.transition.decay
+
+  w_z = policy.transition.w_z
+  w_a = policy.transition.w_a
+  b = policy.transition.b
+  next_w_z: [16, 16]f32 = for i, j {
+    clamp(w_z[i, j] * keep + step_z * err[i] * prev_latent[j], -2.0, 2.0)
+  }
+  next_w_a: [16, 4]f32 = for i, k {
+    clamp(w_a[i, k] * keep + step_a * err[i] * u[k], -2.0, 2.0)
+  }
+  next_b: [16]f32 = for i {
+    clamp(b[i] * keep + step_z * err[i], -2.0, 2.0)
+  }
+  next_model = TransitionModel(
+    ..policy.transition,
+    w_z: next_w_z,
+    w_a: next_w_a,
+    b: next_b,
+  )
+
+  idx = nearest_action_index(action)
+  mut next_err_ema = policy.action_err_ema
+  mut next_visits = policy.action_visits
+  loop k in 0..9 {
+    if k == idx {
+      next_err_ema[k] = 0.65 * next_err_ema[k] + 0.35 * mse
+      next_visits[k] = next_visits[k] + 1.0
+    }
+  }
+  next_global_ema = 0.80 * policy.error_ema + 0.20 * mse
+
+  next_policy = Policy(
+    ..policy,
+    transition: next_model,
+    error_ema: next_global_ema,
+    action_err_ema: next_err_ema,
+    action_visits: next_visits,
+  )
+  (next_policy, mse)
+}
+
+// Epistemic curiosity (predicted information gain) for taking `action` from `latent`.
+// High for untried or high-prediction-error actions; decays smoothly as the
+// transition model becomes accurate, and rises automatically after a rule shift.
+pub fn epistemic_curiosity(policy: Policy, latent: [16]f32, action: Action) -> f32 {
+  idx = nearest_action_index(action)
+  mut act_err: f32 = policy.error_ema
+  mut visits: f32 = 0.0
+  loop k in 0..9 {
+    if k == idx {
+      act_err = policy.action_err_ema[k]
+      visits = policy.action_visits[k]
+    }
+  }
+  visit_bonus = 1.0 / sqrt(1.0 + 1.5 * visits)
+  state_scale = 0.8 + 0.2 * clamp(mean(for i { abs(latent[i]) }), 0.0, 1.0)
+  (0.65 * act_err + 0.35 * policy.error_ema) * visit_bonus * state_scale
+}
+
+// Precision-weighted pragmatic cost against preferred sensory latent `z*`.
+// Prioritizes exteroceptive vision/depth/salience channels (`0..14`) and pose (`14`),
+// while down-weighting motor efference copy (`15`) so thrusting is not penalized.
+fn pragmatic_cost(z_hat: [16]f32, preferred_latent: [16]f32) -> f32 {
+  prec: [16]f32 = [
+    1.0, 1.0, 1.0, 1.0,
+    1.0, 1.0, 1.0, 1.0,
+    1.0, 1.0, 1.0, 1.0,
+    2.5, 3.5, 1.0, 0.05,
+  ]
+  sum(for i {
+    d = z_hat[i] - preferred_latent[i]
+    prec[i] * d * d
+  }) / 19.05
+}
+
+// Expected Free Energy over a 3-step imagined rollout:
+//   EFE(a) = (0.2 * C(z_1, z*) + 0.3 * C(z_2, z*) + 0.5 * C(z_3, z*)) - beta * curiosity
+pub fn expected_free_energy(
+  policy: Policy,
+  latent: [16]f32,
+  preferred_latent: [16]f32,
+  action: Action,
+) -> f32 {
+  z_hat_1 = predict_next(policy, latent, action)
+  z_hat_2 = predict_next(policy, z_hat_1, action)
+  z_hat_3 = predict_next(policy, z_hat_2, action)
+  c1 = pragmatic_cost(z_hat_1, preferred_latent)
+  c2 = pragmatic_cost(z_hat_2, preferred_latent)
+  c3 = pragmatic_cost(z_hat_3, preferred_latent)
+  pragmatic = 0.2 * c1 + 0.3 * c2 + 0.5 * c3
+  epistemic = epistemic_curiosity(policy, latent, action)
+  pragmatic - policy.beta * epistemic
+}
+
+// Evaluates all 9 candidate actions and returns `(best_action, best_idx, best_efe)`.
+pub fn select_action(
+  policy: Policy,
+  latent: [16]f32,
+  preferred_latent: [16]f32,
+) -> (Action, Nat, f32) {
+  actions = candidate_actions()
+  mut best_idx: Nat = 0
+  mut best_action = actions[0]
+  mut best_efe = expected_free_energy(policy, latent, preferred_latent, actions[0])
+
+  loop i in 1..9 {
+    cand = actions[i]
+    efe = expected_free_energy(policy, latent, preferred_latent, cand)
+    if efe < best_efe {
+      best_efe = efe
+      best_idx = i
+      best_action = cand
+    }
+  }
+
+  (best_action, best_idx, best_efe)
+}
+
+// Pure fixed-size perception + local learning + Active Inference decision core
+// shared by CPU (`agent_step`) and GPU (`agent_step_gpu`) paths.
+fn decide_step(
+  cortex: Cortex,
+  policy: Policy,
+  obs: [64]f32,
+  pref_obs: [64]f32,
+) -> (Cortex, Policy, Action, f32, Nat, f32, f32, f32) {
+  c_step = perceive_and_learn(cortex, obs)
+
+  (pol1, trans_err) = if policy.has_prev {
+    update_transition(policy, policy.prev_latent, policy.prev_action, c_step.latent)
+  } else {
+    (policy, 0.0)
+  }
+
+  (z_star, _pref_fe, _pref_steps) = infer_latent(c_step.cortex, pref_obs)
+  (act, act_idx, _best_efe) = select_action(pol1, c_step.latent, z_star)
+
+  pol2 = Policy(
+    ..pol1,
+    prev_latent: c_step.latent,
+    prev_action: act,
+    prev_action_idx: act_idx,
+    has_prev: true,
+    steps: wrapping_add(pol1.steps, 1),
+  )
+
+  (
+    c_step.cortex,
+    pol2,
+    act,
+    c_step.free_energy,
+    c_step.settle_steps,
+    c_step.surprise,
+    c_step.memory_gate,
+    trans_err
+  )
+}
+
+// Closed-loop sensorimotor tick:
+//   1. Render current 3D observation and preferred goal observation.
+//   2. Settle Predictive Coding cortex + surprise-gated Titans update.
+//   3. Update local forward transition model from `(prev_latent, prev_action) -> z_t`.
+//   4. Encode preferred goal latent `z*` and select `action` minimizing `EFE(a)`.
+//   5. Step the 3D world with the chosen action.
+pub fn agent_step(
+  world: WorldState,
+  cortex: Cortex,
+  policy: Policy,
+) -> AgentTick <Gpu, Alloc> {
+  obs = observe(world)
+  pref_obs = preferred_observation(world)
+  (next_cortex, next_policy, act, fe, settle_steps, surprise, mem_gate, trans_err) = decide_step(
+    cortex,
+    policy,
+    obs,
+    pref_obs,
+  )
+  next_world = step_world(world, act)
+  AgentTick(
+    world: next_world,
+    cortex: next_cortex,
+    policy: next_policy,
+    action: act,
+    free_energy: fe,
+    settle_steps: settle_steps,
+    surprise: surprise,
+    memory_gate: mem_gate,
+    transition_error: trans_err,
+    goal_dist: goal_distance(next_world),
+    reached: reached_goal(next_world),
+  )
+}
+
+// GPU-capable closed-loop sensorimotor tick running the cortex + policy core
+// inside `device(gpu) { ... }`.
+pub fn agent_step_gpu(
+  world: WorldState,
+  cortex: Cortex,
+  policy: Policy,
+) -> AgentTick <Gpu, Alloc> {
+  obs = observe(world)
+  pref_obs = preferred_observation(world)
+  (next_cortex, next_policy, act, fe, settle_steps, surprise, mem_gate, trans_err) = device(gpu) {
+    decide_step(cortex, policy, obs, pref_obs)
+  }
+  next_world = step_world(world, act)
+  AgentTick(
+    world: next_world,
+    cortex: next_cortex,
+    policy: next_policy,
+    action: act,
+    free_energy: fe,
+    settle_steps: settle_steps,
+    surprise: surprise,
+    memory_gate: mem_gate,
+    transition_error: trans_err,
+    goal_dist: goal_distance(next_world),
+    reached: reached_goal(next_world),
+  )
+}
