@@ -1,0 +1,525 @@
+use cortex (Cortex, init_cortex)
+use policy (AgentTick, Policy, agent_step, agent_step_gpu, init_policy)
+use std.alloc (arena)
+use std.console (Console, print)
+use std.float (abs, clamp, cos, sin)
+use std.gpu as gpu (Mesh, Pipeline, Vec2, Vec3, Vec4, vec2, vec3, vec4)
+use std.int (wrapping_add, wrapping_mul)
+use std.list (push)
+use std.window
+use world (WorldState, init_world, reset_beacon, set_phase)
+
+// 2D NDC vertex carrying position and linear RGB color for the live visualizer.
+pub struct VizVertex {
+  pub pos: Vec2
+  pub color: Vec3
+}
+
+// Uniform block for the 2D visualizer shader pipeline.
+pub struct VizUniforms {
+  pub dummy: f32
+}
+
+// Interpolated vertex color passed from vertex to fragment stage.
+pub struct VizInter {
+  pub color: Vec3
+}
+
+fn clamp_pos(p: Vec2) -> Vec2 {
+  vec2(clamp(p.x, -1.0, 1.0), clamp(p.y, -1.0, 1.0))
+}
+
+fn clamp_color(c: Vec3) -> Vec3 {
+  vec3(clamp(c.x, 0.0, 1.0), clamp(c.y, 0.0, 1.0), clamp(c.z, 0.0, 1.0))
+}
+
+fn push_tri(
+  verts: mut List[VizVertex],
+  p0: Vec2,
+  p1: Vec2,
+  p2: Vec2,
+  color: Vec3,
+) <Alloc> {
+  c = clamp_color(color)
+  push(mut verts, VizVertex(pos: clamp_pos(p0), color: c))
+  push(mut verts, VizVertex(pos: clamp_pos(p1), color: c))
+  push(mut verts, VizVertex(pos: clamp_pos(p2), color: c))
+}
+
+fn push_rect(
+  verts: mut List[VizVertex],
+  x0: f32,
+  y0: f32,
+  x1: f32,
+  y1: f32,
+  color: Vec3,
+) <Alloc> {
+  bl = vec2(x0, y0)
+  br = vec2(x1, y0)
+  tr = vec2(x1, y1)
+  tl = vec2(x0, y1)
+  push_tri(mut verts, bl, br, tr, color)
+  push_tri(mut verts, bl, tr, tl, color)
+}
+
+fn push_box(
+  verts: mut List[VizVertex],
+  x0: f32,
+  y0: f32,
+  x1: f32,
+  y1: f32,
+  pad_x: f32,
+  pad_y: f32,
+  border: Vec3,
+  fill: Vec3,
+) <Alloc> {
+  push_rect(mut verts, x0, y0, x1, y1, border)
+  push_rect(mut verts, x0 + pad_x, y0 + pad_y, x1 - pad_x, y1 - pad_y, fill)
+}
+
+fn push_diamond(
+  verts: mut List[VizVertex],
+  cx: f32,
+  cy: f32,
+  rx: f32,
+  ry: f32,
+  color: Vec3,
+) <Alloc> {
+  top = vec2(cx, cy + ry)
+  right = vec2(cx + rx, cy)
+  bot = vec2(cx, cy - ry)
+  left = vec2(cx - rx, cy)
+  push_tri(mut verts, top, right, bot, color)
+  push_tri(mut verts, top, bot, left, color)
+}
+
+// Maps a normalized surprise magnitude in [0, 1] to dark-blue, yellow, and hot-red.
+fn heat_color(level: f32) -> Vec3 {
+  t = clamp(level, 0.0, 1.0)
+  if t < 0.5 {
+    s = t * 2.0
+    vec3(
+      0.06 + (0.98 - 0.06) * s,
+      0.12 + (0.85 - 0.12) * s,
+      0.36 + (0.18 - 0.36) * s,
+    )
+  } else {
+    s = (t - 0.5) * 2.0
+    vec3(
+      0.98,
+      0.85 + (0.14 - 0.85) * s,
+      0.18 + (0.10 - 0.18) * s,
+    )
+  }
+}
+
+fn push_rgb_grid(
+  verts: mut List[VizVertex],
+  x0: f32,
+  y0: f32,
+  x1: f32,
+  y1: f32,
+  obs: [64]f32,
+) <Alloc> {
+  cw = (x1 - x0) / 4.0
+  ch = (y1 - y0) / 4.0
+  gx = cw * 0.06
+  gy = ch * 0.06
+  loop row in 0..4 {
+    loop col in 0..4 {
+      px0 = x0 + float(col) * cw + gx
+      px1 = x0 + float(col + 1) * cw - gx
+      py1 = y1 - float(row) * ch - gy
+      py0 = y1 - float(row + 1) * ch + gy
+      base = (row * 4 + col) * 3
+      c = vec3(
+        clamp(obs[base], 0.0, 1.0),
+        clamp(obs[base + 1], 0.0, 1.0),
+        clamp(obs[base + 2], 0.0, 1.0),
+      )
+      push_rect(mut verts, px0, py0, px1, py1, c)
+    }
+  }
+}
+
+fn push_surprise_grid(
+  verts: mut List[VizVertex],
+  x0: f32,
+  y0: f32,
+  x1: f32,
+  y1: f32,
+  obs: [64]f32,
+  prev_pred_obs: [64]f32,
+  has_prev: bool,
+) <Alloc> {
+  cw = (x1 - x0) / 4.0
+  ch = (y1 - y0) / 4.0
+  gx = cw * 0.06
+  gy = ch * 0.06
+  loop row in 0..4 {
+    loop col in 0..4 {
+      px0 = x0 + float(col) * cw + gx
+      px1 = x0 + float(col + 1) * cw - gx
+      py1 = y1 - float(row) * ch - gy
+      py0 = y1 - float(row + 1) * ch + gy
+      base = (row * 4 + col) * 3
+      err = if has_prev {
+        dr = abs(obs[base] - prev_pred_obs[base])
+        dg = abs(obs[base + 1] - prev_pred_obs[base + 1])
+        db = abs(obs[base + 2] - prev_pred_obs[base + 2])
+        (dr + dg + db) / 3.0
+      } else {
+        0.0
+      }
+      push_rect(mut verts, px0, py0, px1, py1, heat_color(err * 2.5))
+    }
+  }
+}
+
+fn push_minimap(
+  verts: mut List[VizVertex],
+  x0: f32,
+  y0: f32,
+  x1: f32,
+  y1: f32,
+  world: WorldState,
+) <Alloc> {
+  push_box(
+    mut verts,
+    x0,
+    y0,
+    x1,
+    y1,
+    0.012,
+    0.022,
+    vec3(0.26, 0.32, 0.42),
+    vec3(0.08, 0.10, 0.14),
+  )
+
+  mx = 0.5 * (x0 + x1)
+  my = 0.5 * (y0 + y1)
+  mw = 0.5 * (x1 - x0) - 0.032
+  mh = 0.5 * (y1 - y0) - 0.055
+  inv_half = if world.arena_half > 0.01 { 1.0 / world.arena_half } else { 0.25 }
+
+  // Phase 2 and 3 obstacle square.
+  if world.obstacle_active {
+    ox = mx + clamp(world.ox * inv_half, -1.0, 1.0) * mw
+    oy = my + clamp(world.oy * inv_half, -1.0, 1.0) * mh
+    push_rect(
+      mut verts,
+      ox - 0.028,
+      oy - 0.050,
+      ox + 0.028,
+      oy + 0.050,
+      vec3(0.56, 0.24, 0.72),
+    )
+  }
+
+  // Colored 3D beacon diamond reflecting current Phase 1/2 or Phase 3 RGB color.
+  bx = mx + clamp(world.bx * inv_half, -1.0, 1.0) * mw
+  by = my + clamp(world.by * inv_half, -1.0, 1.0) * mh
+  beacon_c = vec3(
+    clamp(world.br, 0.0, 1.0),
+    clamp(world.bg, 0.0, 1.0),
+    clamp(world.bb, 0.0, 1.0),
+  )
+  push_diamond(mut verts, bx, by, 0.032, 0.058, beacon_c)
+
+  // Oriented agent triangle pointing along world.heading.
+  ax = mx + clamp(world.x * inv_half, -1.0, 1.0) * mw
+  ay = my + clamp(world.y * inv_half, -1.0, 1.0) * mh
+  c = cos(world.heading)
+  s = sin(world.heading)
+  rx: f32 = 0.034
+  ry: f32 = 0.062
+  tip = vec2(ax + c * rx, ay + s * ry)
+  bl = vec2(ax + (-0.75 * c - 0.58 * s) * rx, ay + (-0.75 * s + 0.58 * c) * ry)
+  br = vec2(ax + (-0.75 * c + 0.58 * s) * rx, ay + (-0.75 * s - 0.58 * c) * ry)
+  push_tri(mut verts, tip, bl, br, vec3(0.28, 0.96, 0.90))
+}
+
+fn push_bar(
+  verts: mut List[VizVertex],
+  x0: f32,
+  y0: f32,
+  x1: f32,
+  y1: f32,
+  ratio: f32,
+  fill_color: Vec3,
+) <Alloc> {
+  push_box(
+    mut verts,
+    x0,
+    y0,
+    x1,
+    y1,
+    0.008,
+    0.015,
+    vec3(0.22, 0.27, 0.36),
+    vec3(0.09, 0.11, 0.16),
+  )
+  r = clamp(ratio, 0.0, 1.0)
+  inner_x0 = x0 + 0.012
+  inner_x1 = x1 - 0.012
+  fill_x1 = inner_x0 + (inner_x1 - inner_x0) * r
+  if fill_x1 > inner_x0 + 0.002 {
+    push_rect(mut verts, inner_x0, y0 + 0.020, fill_x1, y1 - 0.020, fill_color)
+  }
+}
+
+// Builds bounded 2D NDC triangle vertices for the 3 side-by-side visualizer panels:
+//   Left   (x in [-0.96, -0.34]): True 4x4 RGB camera frame + 2D arena minimap.
+//   Middle (x in [-0.30, +0.30]): Predicted next 4x4 RGB frame + phase and pause indicators.
+//   Right  (x in [+0.34, +0.96]): Pixel-wise surprise heatmap + 4 live telemetry bars.
+pub fn build_scene_vertices(
+  world: WorldState,
+  obs: [64]f32,
+  pred_obs: [64]f32,
+  prev_pred_obs: [64]f32,
+  has_prev: bool,
+  free_energy: f32,
+  settle_steps: Nat,
+  memory_gate: f32,
+  goals: Nat,
+  paused: bool,
+) -> List[VizVertex] <Alloc> {
+  mut verts: List[VizVertex] = []
+
+  panel_border = vec3(0.20, 0.25, 0.34)
+  panel_bg = vec3(0.07, 0.09, 0.13)
+  sub_border = vec3(0.24, 0.30, 0.40)
+  sub_bg = vec3(0.05, 0.06, 0.09)
+
+  // Left Panel: True Environment (camera grid + 2D arena minimap).
+  push_box(mut verts, -0.96, -0.92, -0.34, 0.92, 0.010, 0.018, panel_border, panel_bg)
+  push_box(mut verts, -0.92, 0.06, -0.38, 0.88, 0.008, 0.015, sub_border, sub_bg)
+  push_rgb_grid(mut verts, -0.90, 0.09, -0.40, 0.85, obs)
+  push_minimap(mut verts, -0.92, -0.88, -0.38, -0.02, world)
+
+  // Middle Panel: Agent's Predicted Next Frame ("Dream") + phase/pause strip.
+  push_box(mut verts, -0.30, -0.92, 0.30, 0.92, 0.010, 0.018, panel_border, panel_bg)
+  push_box(mut verts, -0.26, 0.06, 0.26, 0.88, 0.008, 0.015, sub_border, sub_bg)
+  push_rgb_grid(mut verts, -0.24, 0.09, 0.24, 0.85, pred_obs)
+
+  // Phase indicator blocks (Phase 1, 2, 3) and paused status indicator.
+  push_box(mut verts, -0.26, -0.88, 0.26, -0.02, 0.008, 0.015, sub_border, sub_bg)
+  p1_color = if world.phase <= 1 { vec3(0.22, 0.88, 0.48) } else { vec3(0.14, 0.18, 0.24) }
+  p2_color = if world.phase == 2 { vec3(0.95, 0.72, 0.18) } else { vec3(0.14, 0.18, 0.24) }
+  p3_color = if world.phase >= 3 { vec3(0.24, 0.62, 0.98) } else { vec3(0.14, 0.18, 0.24) }
+  push_rect(mut verts, -0.23, -0.36, -0.09, -0.09, p1_color)
+  push_rect(mut verts, -0.07, -0.36, 0.07, -0.09, p2_color)
+  push_rect(mut verts, 0.09, -0.36, 0.23, -0.09, p3_color)
+
+  steer_color = if world.steering_inverted {
+    vec3(0.92, 0.30, 0.78)
+  } else {
+    vec3(0.14, 0.18, 0.24)
+  }
+  push_rect(mut verts, -0.23, -0.58, 0.23, -0.43, steer_color)
+
+  pause_color = if paused {
+    vec3(0.96, 0.28, 0.24)
+  } else {
+    vec3(0.18, 0.62, 0.56)
+  }
+  push_rect(mut verts, -0.23, -0.83, 0.23, -0.65, pause_color)
+
+  // Right Panel: Surprise Heatmap + Live Telemetry Bars.
+  push_box(mut verts, 0.34, -0.92, 0.96, 0.92, 0.010, 0.018, panel_border, panel_bg)
+  push_box(mut verts, 0.38, 0.06, 0.92, 0.88, 0.008, 0.015, sub_border, sub_bg)
+  push_surprise_grid(mut verts, 0.40, 0.09, 0.90, 0.85, obs, prev_pred_obs, has_prev)
+
+  push_box(mut verts, 0.38, -0.88, 0.92, -0.02, 0.008, 0.015, sub_border, sub_bg)
+  push_bar(mut verts, 0.41, -0.22, 0.89, -0.07, free_energy / 3.0, vec3(0.95, 0.32, 0.20))
+  push_bar(mut verts, 0.41, -0.43, 0.89, -0.28, float(settle_steps) / 24.0, vec3(0.96, 0.78, 0.18))
+  push_bar(mut verts, 0.41, -0.64, 0.89, -0.49, memory_gate, vec3(0.32, 0.78, 0.96))
+  push_bar(mut verts, 0.41, -0.85, 0.89, -0.70, float(goals) / 10.0, vec3(0.24, 0.88, 0.44))
+
+  verts
+}
+
+// Maps platform keycodes for '1', '2', '3' (Linux evdev, macOS virtual keycodes,
+// and Win32/ASCII) to curriculum phase 1, 2, or 3 (or 0 for other keys).
+pub fn key_to_phase(code: u32) -> Nat {
+  if code == 2 or code == 18 or code == 49 {
+    1
+  } else if code == 3 or code == 19 or code == 50 {
+    2
+  } else if code == 4 or code == 20 or code == 51 {
+    3
+  } else {
+    0
+  }
+}
+
+fn viz_vertex_shader(v: VizVertex, _u: VizUniforms) -> (Vec4, VizInter) {
+  (gpu.vec4_xy(v.pos, 0.0, 1.0), VizInter(color: v.color))
+}
+
+fn viz_fragment_shader(inter: VizInter, _u: VizUniforms) -> Vec4 {
+  gpu.vec4_xyz(inter.color, 1.0)
+}
+
+fn run_agent_tick(
+  w: WorldState,
+  cx: Cortex,
+  pol: Policy,
+  use_gpu_device: bool,
+) -> AgentTick <Gpu> {
+  with arena()
+  if use_gpu_device {
+    agent_step_gpu(w, cx, pol)
+  } else {
+    agent_step(w, cx, pol)
+  }
+}
+
+fn build_scene_mesh(
+  world: WorldState,
+  obs: [64]f32,
+  pred_obs: [64]f32,
+  prev_pred_obs: [64]f32,
+  has_prev: bool,
+  free_energy: f32,
+  settle_steps: Nat,
+  memory_gate: f32,
+  goals: Nat,
+  paused: bool,
+) -> Mesh[VizVertex] <Gpu> {
+  with arena()
+  verts = build_scene_vertices(
+    world,
+    obs,
+    pred_obs,
+    prev_pred_obs,
+    has_prev,
+    free_energy,
+    settle_steps,
+    memory_gate,
+    goals,
+    paused,
+  )
+  gpu.mesh(verts)
+}
+
+fn render_scene_frame(
+  win: mut window.Win,
+  pipe: Pipeline[VizVertex, VizUniforms],
+  world: WorldState,
+  obs: [64]f32,
+  pred_obs: [64]f32,
+  prev_pred_obs: [64]f32,
+  has_prev: bool,
+  free_energy: f32,
+  settle_steps: Nat,
+  memory_gate: f32,
+  goals: Nat,
+  paused: bool,
+) <window.Window, Gpu> {
+  scene = build_scene_mesh(
+    world,
+    obs,
+    pred_obs,
+    prev_pred_obs,
+    has_prev,
+    free_energy,
+    settle_steps,
+    memory_gate,
+    goals,
+    paused,
+  )
+  window.render(mut win) { frame: mut gpu.Frame ->
+    gpu.clear(mut frame, vec4(0.04, 0.05, 0.08, 1.0))
+    gpu.draw(mut frame, pipe, scene, VizUniforms(dummy: 0.0))
+  }
+}
+
+// Opens a live native window rendering True View, Predicted Next Frame, and
+// Surprise Heatmap + Telemetry Bars with interactive keyboard controls.
+pub fn run_window(seed: u64) <window.Window, Gpu, Console, Diverge> {
+  print("embodied_pc_agent --window | [1/2/3] Phase  [Space] Pause  [Esc] Quit")
+  pipe = gpu.pipeline(
+    vertex: viz_vertex_shader,
+    fragment: viz_fragment_shader,
+  )
+
+  use_gpu = gpu.available()
+  mut cur_w = init_world(seed)
+  mut cur_cx = init_cortex(wrapping_add(seed, 101))
+  mut cur_pol = init_policy(wrapping_add(seed, 202))
+  mut cur_obs: [64]f32 = for _ { 0.0 }
+  mut cur_pred: [64]f32 = for _ { 0.5 }
+  mut prev_pred: [64]f32 = for _ { 0.5 }
+  mut has_prev = false
+  mut cur_fe: f32 = 0.0
+  mut cur_settle: Nat = 0
+  mut cur_gate: f32 = 0.0
+  mut goals: Nat = 0
+  mut paused = false
+  mut step_idx: u64 = 0
+
+  window.open("Smith Embodied PC Agent — True | Predicted Next | Surprise", 1200, 520) { win: mut window.Win ->
+    loop {
+      ev = window.next_event(mut win)
+      match ev {
+        .close { break }
+        .key_down(.escape) { break }
+        .key_down(.space) {
+          paused = not paused
+          window.request_redraw(mut win)
+        }
+        .key_down(.code(c)) {
+          next_phase = key_to_phase(c)
+          if next_phase >= 1 {
+            cur_w = set_phase(cur_w, next_phase)
+            window.request_redraw(mut win)
+          }
+        }
+        .redraw {
+          if not paused {
+            prev_pred = cur_pol.prev_predicted_obs
+            had_prev = cur_pol.has_prev
+            tick = run_agent_tick(cur_w, cur_cx, cur_pol, use_gpu)
+            cur_obs = tick.obs
+            cur_pred = tick.predicted_next_obs
+            has_prev = had_prev
+            cur_fe = tick.free_energy
+            cur_settle = tick.settle_steps
+            cur_gate = tick.memory_gate
+            cur_w = tick.world
+            cur_cx = tick.cortex
+            cur_pol = tick.policy
+            step_idx = wrapping_add(step_idx, 1)
+            if tick.reached {
+              goals = wrapping_add(goals, 1)
+              phase_offset: u64 = wrapping_mul(cur_w.phase, 10000)
+              step_offset: u64 = wrapping_add(step_idx, goals)
+              beacon_seed: u64 = wrapping_add(seed, wrapping_add(phase_offset, step_offset))
+              cur_w = reset_beacon(cur_w, beacon_seed)
+              cur_pol = Policy(..cur_pol, has_prev: false)
+            }
+          }
+          render_scene_frame(
+            mut win,
+            pipe,
+            cur_w,
+            cur_obs,
+            cur_pred,
+            prev_pred,
+            has_prev,
+            cur_fe,
+            cur_settle,
+            cur_gate,
+            goals,
+            paused,
+          )
+          if not paused {
+            window.request_redraw(mut win)
+          }
+        }
+        _ {}
+      }
+    }
+  }
+}
