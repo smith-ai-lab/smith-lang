@@ -18,6 +18,8 @@ pub struct PhaseSummary {
   pub avg_memory_gate: f32
   pub early_transition_error: f32
   pub late_transition_error: f32
+  pub early_pixel_error: f32
+  pub late_pixel_error: f32
   pub goals_reached: Nat
   pub avg_goal_dist: f32
   pub min_goal_dist: f32
@@ -85,6 +87,8 @@ fn run_phase(
   mut early_trans_count: f32 = 0.0
   mut late_trans_sum: f32 = 0.0
   mut late_trans_count: f32 = 0.0
+  mut early_pix_sum: f32 = 0.0
+  mut late_pix_sum: f32 = 0.0
   mut goals_reached: Nat = 0
   mut dist_sum: f32 = 0.0
   mut min_dist: f32 = goal_distance(cur_w)
@@ -122,10 +126,12 @@ fn run_phase(
     if had_prev {
       if i < win {
         early_trans_sum = early_trans_sum + tick.transition_error
+        early_pix_sum = early_pix_sum + tick.pixel_pred_error
         early_trans_count = early_trans_count + 1.0
       }
       if i >= late_start {
         late_trans_sum = late_trans_sum + tick.transition_error
+        late_pix_sum = late_pix_sum + tick.pixel_pred_error
         late_trans_count = late_trans_count + 1.0
       }
     }
@@ -167,6 +173,16 @@ fn run_phase(
     },
     late_transition_error: if late_trans_count > 0.0 {
       late_trans_sum / late_trans_count
+    } else {
+      0.0
+    },
+    early_pixel_error: if early_trans_count > 0.0 {
+      early_pix_sum / early_trans_count
+    } else {
+      0.0
+    },
+    late_pixel_error: if late_trans_count > 0.0 {
+      late_pix_sum / late_trans_count
     } else {
       0.0
     },
@@ -226,7 +242,7 @@ pub fn run_lifetime_gpu(steps_per_phase: Nat, seed: u64) -> LifetimeReport <Gpu>
 }
 
 fn print_phase(label: str, s: PhaseSummary) <Console, Alloc> {
-  print("{label} | fe: {s.early_energy} -> {s.late_energy} | settle: {s.avg_settle_steps} | surprise(avg/peak): {s.avg_surprise}/{s.peak_surprise} | gate: {s.avg_memory_gate} | trans: {s.early_transition_error} -> {s.late_transition_error} | goals: {s.goals_reached} | dist(avg/min): {s.avg_goal_dist}/{s.min_goal_dist}")
+  print("{label} | fe: {s.early_energy} -> {s.late_energy} | settle: {s.avg_settle_steps} | surprise(avg/peak): {s.avg_surprise}/{s.peak_surprise} | gate: {s.avg_memory_gate} | trans: {s.early_transition_error} -> {s.late_transition_error} | px: {s.early_pixel_error} -> {s.late_pixel_error} | goals: {s.goals_reached} | dist(avg/min): {s.avg_goal_dist}/{s.min_goal_dist}")
 }
 
 fn has_cpu_flag(args: List[str]) -> bool {
@@ -240,7 +256,7 @@ fn has_cpu_flag(args: List[str]) -> bool {
 }
 
 pub fn main(args: List[str]) <Gpu, Console, Alloc> {
-  steps_per_phase: Nat = 52
+  steps_per_phase: Nat = 64
   seed: u64 = 42
   force_cpu = has_cpu_flag(args)
   has_gpu = gpu.available()
