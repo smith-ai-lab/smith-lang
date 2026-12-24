@@ -193,13 +193,13 @@ pub fn reached_goal(state: WorldState) -> bool {
 }
 
 pub fn step_world(state: WorldState, action: Action) -> WorldState {
-  dt: f32 = 0.18
+  dt: f32 = 0.22
   turn_in = clamp(action.turn, -1.0, 1.0)
   thrust_in = clamp(action.thrust, -1.0, 1.0)
   eff_turn = if state.steering_inverted { -turn_in } else { turn_in }
 
   next_heading = wrap_angle(state.heading + eff_turn * 0.42)
-  mut next_speed = clamp(state.speed * 0.78 + thrust_in * 0.48, -0.45, 1.35)
+  mut next_speed = clamp(state.speed * 0.78 + thrust_in * 0.58, -0.50, 1.60)
 
   limit = state.arena_half - agent_radius()
   mut nx = clamp(state.x + cos(next_heading) * next_speed * dt, -limit, limit)
@@ -405,11 +405,13 @@ fn project_pillar(
     return (0.0, 0.0)
   }
   proj_u = (right * 1.15) / fwd
-  half_w = clamp((radius * 1.15) / fwd, 0.08, 1.2)
+  raw_w = (radius * 1.15) / fwd
+  half_w = clamp(sqrt(raw_w * raw_w + 0.03), 0.12, 1.2)
   proj_v_bot = (-0.65 * 1.15) / fwd
   proj_v_top = ((height - 0.65) * 1.15) / fwd
   proj_v_mid = 0.5 * (proj_v_bot + proj_v_top)
-  half_h = clamp(0.5 * (proj_v_top - proj_v_bot), 0.12, 1.2)
+  raw_h = 0.5 * (proj_v_top - proj_v_bot)
+  half_h = clamp(sqrt(raw_h * raw_h + 0.03), 0.14, 1.2)
 
   du = (u - proj_u) / half_w
   dv = (v - proj_v_mid) / half_h

@@ -398,9 +398,11 @@ fn example_embodied_pc_agent() {
         "passed cortex_test.smith test_online_free_energy_decreases_from_random_init",
         "passed cortex_test.smith test_variable_compute_and_surprise_gating_on_novel_pose_and_rule_shift",
         "passed cortex_test.smith test_cpu_and_gpu_paths_match",
+        "passed cortex_test.smith test_top_down_predict_observation_reduces_pixel_mse_online",
         "passed policy_test.smith test_transition_model_prediction_error_decreases_online",
         "passed policy_test.smith test_active_inference_approaches_beacon_and_beats_random_baseline",
         "passed policy_test.smith test_cpu_and_gpu_agent_step_paths_match",
+        "passed policy_test.smith test_closed_loop_pixel_prediction_error_decreases_online",
         "passed main_test.smith test_unbroken_three_phase_lifetime_and_rule_shift_recovery",
         "passed main_test.smith test_cpu_and_gpu_lifetime_reports_match",
     ] {
@@ -424,6 +426,7 @@ fn example_embodied_pc_agent() {
         assert!(
             stdout.contains("embodied_pc_agent | 3-phase unbroken lifetime")
                 && stdout.contains("device=cpu |")
+                && stdout.contains("px:")
                 && stdout.contains("Phase 1 (static beacon)")
                 && stdout.contains("Phase 2 (moving + obstacle)")
                 && stdout.contains("Phase 3 (color+steer rule shift)")

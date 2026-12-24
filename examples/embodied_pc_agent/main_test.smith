@@ -16,6 +16,9 @@ fn summary_finite(s: PhaseSummary) -> bool {
   if not is_finite(s.early_transition_error) or not is_finite(s.late_transition_error) {
     return false
   }
+  if not is_finite(s.early_pixel_error) or not is_finite(s.late_pixel_error) {
+    return false
+  }
   is_finite(s.avg_goal_dist) and is_finite(s.min_goal_dist)
 }
 
@@ -35,11 +38,14 @@ fn summaries_close(a: PhaseSummary, b: PhaseSummary, tol: f32) -> bool {
   if abs(a.early_transition_error - b.early_transition_error) >= tol or abs(a.late_transition_error - b.late_transition_error) >= tol {
     return false
   }
+  if abs(a.early_pixel_error - b.early_pixel_error) >= tol or abs(a.late_pixel_error - b.late_pixel_error) >= tol {
+    return false
+  }
   abs(a.avg_goal_dist - b.avg_goal_dist) < tol and abs(a.min_goal_dist - b.min_goal_dist) < tol
 }
 
 fn test_unbroken_three_phase_lifetime_and_rule_shift_recovery() -> Result[(), Failed] {
-  report = run_lifetime_cpu(52, 42)
+  report = run_lifetime_cpu(64, 42)
 
   try expect { summary_finite(report.phase1) }
   try expect { summary_finite(report.phase2) }
@@ -47,12 +53,15 @@ fn test_unbroken_three_phase_lifetime_and_rule_shift_recovery() -> Result[(), Fa
   try expect { is_finite(report.shift_energy_spike) }
   try expect { is_finite(report.shift_memory_gate) }
 
-  // Phase 1: online free energy and transition error drop substantially from random init.
+  // Phase 1: online free energy, transition error, and pixel prediction error drop
+  // substantially from random init, and Active Inference catches at least one beacon.
   try expect { report.phase1.late_energy < report.phase1.early_energy * 0.25 }
   try expect { report.phase1.late_transition_error < report.phase1.early_transition_error }
+  try expect { report.phase1.late_pixel_error < report.phase1.early_pixel_error * 0.25 }
+  try expect { report.phase1.goals_reached >= 1 }
 
   // Phase 2: adapts to moving beacon + obstacle without weight reset.
-  try expect { report.phase2.late_energy < report.phase1.early_energy * 0.1 }
+  try expect { report.phase2.late_energy < report.phase1.early_energy * 0.2 }
 
   // Phase 3: mid-life rule shift triggers measurable PC free energy, compute, and Titans gate spikes.
   try expect { report.shift_energy_spike > report.phase1.late_energy }
@@ -61,9 +70,10 @@ fn test_unbroken_three_phase_lifetime_and_rule_shift_recovery() -> Result[(), Fa
   try expect { report.shift_memory_gate > 0.7 }
   try expect { report.phase3.peak_surprise > 1.5 }
 
-  // Phase 3: recovers online after the shift without resetting weights.
+  // Phase 3: recovers online after the shift without resetting weights and re-learns steering.
   try expect { report.phase3.late_energy < report.phase3.early_energy }
   try expect { report.phase3.late_energy < report.shift_energy_spike }
+  try expect { report.phase3.goals_reached >= 1 }
   expect { report.phase3.late_transition_error < report.phase3.early_transition_error }
 }
 

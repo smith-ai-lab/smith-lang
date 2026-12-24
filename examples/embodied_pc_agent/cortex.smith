@@ -1,5 +1,5 @@
 use std.float (clamp)
-use std.nn (sigmoid)
+use std.nn (sigmoid, tanh)
 use std.nn.pc
 use std.nn.titans
 use std.optim
@@ -124,12 +124,38 @@ pub fn infer_latent(cortex: Cortex, obs: [64]f32) -> ([16]f32, f32, Nat) {
   (settled.state.pred, settled.energy, settled.steps)
 }
 
+// Top-down generative pass: clamps the top layer to `latent` and propagates
+// through `cortex.pc`'s learned generative weights (`w2^T`, `tanh`, `w1^T`)
+// down to `[64]f32` observation space clamped to `[0.0, 1.0]`.
+pub fn predict_observation(cortex: Cortex, latent: [16]f32) -> [64]f32 {
+  h_pre: [32]f32 = for r {
+    sum(for k { cortex.pc.w2[k, r] * (latent[k] - cortex.pc.b2[k]) })
+  }
+  h_act: [32]f32 = for r { tanh(h_pre[r]) }
+  for c {
+    raw = 2.0 * sum(for r { cortex.pc.w1[r, c] * h_act[r] })
+    clamp(0.5 + raw, 0.0, 1.0)
+  }
+}
+
+// Computes mean squared error over the 48 visual RGB channels (`0..48`).
+pub fn pixel_mse(a: [64]f32, b: [64]f32) -> f32 {
+  mut acc: f32 = 0.0
+  loop i in 0..48 {
+    d = a[i] - b[i]
+    acc = acc + d * d
+  }
+  acc / 48.0
+}
+
 // Performs one full zero-backprop perception and continual learning step:
 // 1. Queries Titans memory from `last_latent` for top-down temporal prior.
 // 2. Settles `PcNet[64, 32, 16]` via `pc.settle_until` (variable compute).
 // 3. Computes normalized surprise and smooth `memory_gate` in (0, 1).
 // 4. Performs surprise-gated online update of `Titans[16, 16]` fast weights.
-// 5. Performs 100% local Hebbian update of `PcNet` via `pc.updates` + `optim.sgd`.
+// 5. Performs 100% local Hebbian update of `PcNet` via `pc.updates` + `optim.sgd`
+//    plus local top-down generative refinement on `w1` with `b1` invariance
+//    (zero separate decoder, zero perturbation to bottom-up PC energy).
 // 6. Updates `baseline_energy` EMA and `last_latent`.
 pub fn perceive_and_learn(cortex: Cortex, obs: [64]f32) -> CortexStep {
   memory_pred = titans.query(cortex.memory, cortex.last_latent)
@@ -164,7 +190,32 @@ pub fn perceive_and_learn(cortex: Cortex, obs: [64]f32) -> CortexStep {
   )
 
   grads = pc.updates(cortex.pc, settled.state, obs, target)
-  next_pc = optim.sgd(cortex.pc, grads, lr: cortex.weight_lr)
+  pc_bu = optim.sgd(cortex.pc, grads, lr: cortex.weight_lr)
+
+  h_gen_pre: [32]f32 = for r {
+    sum(for k { pc_bu.w2[k, r] * (latent[k] - pc_bu.b2[k]) })
+  }
+  h_gen: [32]f32 = for r { tanh(h_gen_pre[r]) }
+  obs_hat: [64]f32 = for c {
+    clamp(0.5 + 2.0 * sum(for r { pc_bu.w1[r, c] * h_gen[r] }), 0.0, 1.0)
+  }
+  h_gen_norm2 = sum(for r { h_gen[r] * h_gen[r] })
+  gen_step = 0.06 / (1.0 + h_gen_norm2)
+  dw1: [32, 64]f32 = for r, c {
+    gen_step * h_gen[r] * (obs[c] - obs_hat[c])
+  }
+  gen_w1: [32, 64]f32 = for r, c {
+    pc_bu.w1[r, c] + dw1[r, c]
+  }
+  gen_b1: [32]f32 = for r {
+    pc_bu.b1[r] - sum(for c { dw1[r, c] * obs[c] })
+  }
+  next_pc: pc.PcNet[64, 32, 16] = pc.PcNet(
+    w1: gen_w1,
+    b1: gen_b1,
+    w2: pc_bu.w2,
+    b2: pc_bu.b2,
+  )
 
   next_baseline = 0.85 * cortex.baseline_energy + 0.15 * free_energy
   next_cortex = Cortex(
