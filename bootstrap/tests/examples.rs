@@ -405,6 +405,9 @@ fn example_embodied_pc_agent() {
         "passed policy_test.smith test_closed_loop_pixel_prediction_error_decreases_online",
         "passed main_test.smith test_unbroken_three_phase_lifetime_and_rule_shift_recovery",
         "passed main_test.smith test_cpu_and_gpu_lifetime_reports_match",
+        "passed viz_test.smith test_scene_vertices_bounded_and_non_empty",
+        "passed viz_test.smith test_distinct_inputs_produce_distinct_scene_geometry_and_colors",
+        "passed viz_test.smith test_run_window_handles_redraw_pause_phase_keys_and_escape",
     ] {
         assert!(
             test_out.contains(expected),
