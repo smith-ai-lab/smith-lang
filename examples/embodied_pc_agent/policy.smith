@@ -8,7 +8,7 @@ use world (Action, WorldState, goal_distance, observe, preferred_observation, re
 // bilinear forward transition model and Expected Free Energy (EFE) scoring.
 //
 // Transition model:
-//   u(z_t, a_t) = [turn, thrust, turn * lr_balance(z_t), thrust * center_gate(z_t)] in R^4
+//   u(z_t, a_t) = [0.5 * turn, 0.2 * thrust, turn * lr_r(z_t), turn * lr_g(z_t), turn * lr_b(z_t), thrust * center_gate(z_t)] in R^6
 //   z_hat_{t+1} = clamp(z_t + W_z @ z_t + W_a @ u(z_t, a_t) + b, -1.5, 1.5)
 //
 // Updated online after every observed transition (z_t, a_t) to z_{t+1} via the

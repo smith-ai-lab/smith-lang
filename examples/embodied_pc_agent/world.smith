@@ -108,7 +108,7 @@ fn predator_radius() -> f32 {
   0.45
 }
 
-fn food_touch_radius() -> f32 {
+pub fn food_touch_radius() -> f32 {
   0.85
 }
 
@@ -150,7 +150,7 @@ fn pick_food_position(
   arena_half: f32,
   seed: u64,
 ) -> (f32, f32) {
-  u: [4]f32 = uniform(seeded(seed))
+  u: [2]f32 = uniform(seeded(seed))
   limit = arena_half - 0.9
   mut bx: f32 = -limit + 2.0 * limit * u[0]
   mut by: f32 = -limit + 2.0 * limit * u[1]
@@ -166,8 +166,8 @@ fn pick_food_position(
     odx = bx - ox
     ody = by - oy
     if odx * odx + ody * ody < 1.44 {
-      bx = if u[2] >= 0.5 { limit * 0.72 } else { -limit * 0.72 }
-      by = if u[3] >= 0.5 { limit * 0.72 } else { -limit * 0.72 }
+      bx = if ax >= 0.0 { -limit * 0.72 } else { limit * 0.72 }
+      by = if ay >= 0.0 { -limit * 0.72 } else { limit * 0.72 }
     }
   }
   (clamp(bx, -limit, limit), clamp(by, -limit, limit))
@@ -329,7 +329,7 @@ pub fn predator_distance(state: WorldState) -> f32 {
 }
 
 pub fn reached_goal(state: WorldState) -> bool {
-  goal_distance(state) <= 0.95
+  goal_distance(state) <= food_touch_radius()
 }
 
 pub fn step_world(state: WorldState, action: Action) -> WorldState {
@@ -683,14 +683,16 @@ pub fn render_offscreen_frame(state: WorldState) -> List[Vec4] <Gpu, Alloc> {
     tint: vec4(0.42, 0.16, 0.52, 1.0),
   )
 
-  // Sort entities back-to-front by camera-forward depth (largest fwd first).
+  // Sort entities back-to-front by camera-forward depth (largest fwd first),
+  // culling entities behind the near plane (fwd <= 0.15) to match project_pillar.
   // Kinds: 0 = food, 1 = predator, 2 = pillar, 3 = none.
-  mut d0 = food_fwd
-  mut k0: Nat = 0
-  mut d1 = pred_fwd
-  mut k1: Nat = 1
-  mut d2 = if state.obstacle_active { obs_fwd } else { -1000.0 }
-  mut k2: Nat = if state.obstacle_active { 2 } else { 3 }
+  mut d0 = if food_fwd > 0.15 { food_fwd } else { -1000.0 }
+  mut k0: Nat = if food_fwd > 0.15 { 0 } else { 3 }
+  mut d1 = if pred_fwd > 0.15 { pred_fwd } else { -1000.0 }
+  mut k1: Nat = if pred_fwd > 0.15 { 1 } else { 3 }
+  obs_visible = state.obstacle_active and obs_fwd > 0.15
+  mut d2 = if obs_visible { obs_fwd } else { -1000.0 }
+  mut k2: Nat = if obs_visible { 2 } else { 3 }
 
   if d0 < d1 {
     td = d0
