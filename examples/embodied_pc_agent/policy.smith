@@ -1,7 +1,8 @@
-use cortex (Cortex, infer_latent, perceive_and_learn, pixel_mse, predict_observation)
+use cortex (Cortex, CortexStep, infer_latent, perceive_and_learn, perceive_and_learn_budgeted, pixel_mse, predict_observation)
 use std.float (abs, clamp)
 use std.int (wrapping_add)
 use std.random (seeded, split, uniform)
+use std.time (Time)
 use world (Action, WorldState, goal_distance, observe, preferred_observation, reached_goal, step_world, zero_action)
 
 // Zero-backpropagation Active Inference policy using a locally-trained
@@ -55,6 +56,8 @@ pub struct AgentTick {
   pub pixel_pred_error: f32
   pub free_energy: f32
   pub settle_steps: Nat
+  pub settle_ms: Nat
+  pub budget_hit: bool
   pub surprise: f32
   pub memory_gate: f32
   pub transition_error: f32
@@ -387,21 +390,34 @@ pub fn select_action(
   (best_action, best_idx, best_efe)
 }
 
-// Pure fixed-size perception + local learning + Active Inference decision core
-// shared by CPU (`agent_step`) and GPU (`agent_step_gpu`) paths.
-fn decide_step(
-  cortex: Cortex,
+struct StepDecision {
+  cortex: Cortex
+  policy: Policy
+  action: Action
+  predicted_next_obs: [200]f32
+  pixel_pred_error: f32
+  free_energy: f32
+  settle_steps: Nat
+  settle_ms: Nat
+  budget_hit: bool
+  surprise: f32
+  memory_gate: f32
+  transition_error: f32
+}
+
+// Pure Active Inference transition update and action selection from a settled
+// `CortexStep`, shared by fixed-cap CPU/GPU ticks and budgeted real-time ticks.
+fn decide_from_cortex_step(
+  c_step: CortexStep,
   policy: Policy,
   obs: [200]f32,
   pref_obs: [200]f32,
-) -> (Cortex, Policy, Action, [200]f32, f32, f32, Nat, f32, f32, f32) {
+) -> StepDecision {
   pixel_err = if policy.has_prev {
     pixel_mse(policy.prev_predicted_obs, obs)
   } else {
     0.0
   }
-
-  c_step = perceive_and_learn(cortex, obs)
 
   (pol1, trans_err) = if policy.has_prev {
     prec_w = 1.0 / (1.0 + 6.0 * c_step.free_energy * c_step.free_energy)
@@ -452,17 +468,56 @@ fn decide_step(
     steps: wrapping_add(pol1.steps, 1),
   )
 
-  (
-    c_step.cortex,
-    pol2,
-    act,
-    pred_next_obs,
-    pixel_err,
-    c_step.free_energy,
-    c_step.settle_steps,
-    c_step.surprise,
-    c_step.memory_gate,
-    trans_err
+  StepDecision(
+    cortex: c_step.cortex,
+    policy: pol2,
+    action: act,
+    predicted_next_obs: pred_next_obs,
+    pixel_pred_error: pixel_err,
+    free_energy: c_step.free_energy,
+    settle_steps: c_step.settle_steps,
+    settle_ms: c_step.settle_ms,
+    budget_hit: c_step.budget_hit,
+    surprise: c_step.surprise,
+    memory_gate: c_step.memory_gate,
+    transition_error: trans_err,
+  )
+}
+
+// Pure fixed-size perception + local learning + Active Inference decision core
+// shared by CPU (`agent_step`) and GPU (`agent_step_gpu`) paths.
+fn decide_step(
+  cortex: Cortex,
+  policy: Policy,
+  obs: [200]f32,
+  pref_obs: [200]f32,
+) -> StepDecision {
+  c_step = perceive_and_learn(cortex, obs)
+  decide_from_cortex_step(c_step, policy, obs, pref_obs)
+}
+
+fn finish_tick(world: WorldState, obs: [200]f32, dec: StepDecision) -> AgentTick {
+  next_world = step_world(world, dec.action)
+  foraged = next_world.foraged_count > world.foraged_count
+  reached = foraged or reached_goal(next_world)
+  dist: f32 = if foraged { 0.0 } else { goal_distance(next_world) }
+  AgentTick(
+    world: next_world,
+    cortex: dec.cortex,
+    policy: dec.policy,
+    action: dec.action,
+    obs: obs,
+    predicted_next_obs: dec.predicted_next_obs,
+    pixel_pred_error: dec.pixel_pred_error,
+    free_energy: dec.free_energy,
+    settle_steps: dec.settle_steps,
+    settle_ms: dec.settle_ms,
+    budget_hit: dec.budget_hit,
+    surprise: dec.surprise,
+    memory_gate: dec.memory_gate,
+    transition_error: dec.transition_error,
+    goal_dist: dist,
+    reached: reached,
   )
 }
 
@@ -479,32 +534,8 @@ pub fn agent_step(
 ) -> AgentTick <Gpu, Alloc> {
   obs = observe(world)
   pref_obs = preferred_observation(world)
-  (next_cortex, next_policy, act, pred_next_obs, pixel_err, fe, settle_steps, surprise, mem_gate, trans_err) = decide_step(
-    cortex,
-    policy,
-    obs,
-    pref_obs,
-  )
-  next_world = step_world(world, act)
-  foraged = next_world.foraged_count > world.foraged_count
-  reached = foraged or reached_goal(next_world)
-  dist: f32 = if foraged { 0.0 } else { goal_distance(next_world) }
-  AgentTick(
-    world: next_world,
-    cortex: next_cortex,
-    policy: next_policy,
-    action: act,
-    obs: obs,
-    predicted_next_obs: pred_next_obs,
-    pixel_pred_error: pixel_err,
-    free_energy: fe,
-    settle_steps: settle_steps,
-    surprise: surprise,
-    memory_gate: mem_gate,
-    transition_error: trans_err,
-    goal_dist: dist,
-    reached: reached,
-  )
+  dec = decide_step(cortex, policy, obs, pref_obs)
+  finish_tick(world, obs, dec)
 }
 
 // GPU-capable closed-loop sensorimotor tick running the cortex + policy core
@@ -516,27 +547,24 @@ pub fn agent_step_gpu(
 ) -> AgentTick <Gpu, Alloc> {
   obs = observe(world)
   pref_obs = preferred_observation(world)
-  (next_cortex, next_policy, act, pred_next_obs, pixel_err, fe, settle_steps, surprise, mem_gate, trans_err) = device(gpu) {
+  dec = device(gpu) {
     decide_step(cortex, policy, obs, pref_obs)
   }
-  next_world = step_world(world, act)
-  foraged = next_world.foraged_count > world.foraged_count
-  reached = foraged or reached_goal(next_world)
-  dist: f32 = if foraged { 0.0 } else { goal_distance(next_world) }
-  AgentTick(
-    world: next_world,
-    cortex: next_cortex,
-    policy: next_policy,
-    action: act,
-    obs: obs,
-    predicted_next_obs: pred_next_obs,
-    pixel_pred_error: pixel_err,
-    free_energy: fe,
-    settle_steps: settle_steps,
-    surprise: surprise,
-    memory_gate: mem_gate,
-    transition_error: trans_err,
-    goal_dist: dist,
-    reached: reached,
-  )
+  finish_tick(world, obs, dec)
+}
+
+// Real-time wall-clock budgeted closed-loop sensorimotor tick using `std.time.Time`.
+// Runs budgeted cortex settling under `budget_ms` on the host so live 60 FPS
+// loops stay responsive even during high-surprise rule shifts.
+pub fn agent_step_budgeted(
+  world: WorldState,
+  cortex: Cortex,
+  policy: Policy,
+  budget_ms: Nat,
+) -> AgentTick <Gpu, Alloc, Time> {
+  obs = observe(world)
+  pref_obs = preferred_observation(world)
+  c_step = perceive_and_learn_budgeted(cortex, obs, budget_ms)
+  dec = decide_from_cortex_step(c_step, policy, obs, pref_obs)
+  finish_tick(world, obs, dec)
 }

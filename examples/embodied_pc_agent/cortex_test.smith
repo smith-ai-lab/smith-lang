@@ -1,7 +1,8 @@
-use cortex (infer_latent, init_cortex, perceive_and_learn, perceive_and_learn_gpu, pixel_mse, predict_observation)
+use cortex (infer_latent, init_cortex, perceive_and_learn, perceive_and_learn_budgeted, perceive_and_learn_gpu, pixel_mse, predict_observation, settle_within_budget)
 use std.float (abs, is_finite, is_nan)
 use std.gpu
 use std.test (Failed, expect)
+use std.time (Time, instant)
 use world (WorldState, init_world, observe, set_phase)
 
 fn vec20_finite(v: [20]f32) -> bool {
@@ -191,4 +192,99 @@ fn test_top_down_predict_observation_reduces_pixel_mse_online() -> Result[(), Fa
   try expect { is_finite(final_mse) and final_mse >= 0.0 }
   try expect { final_mse < initial_mse * 0.25 }
   expect { final_mse < 0.02 }
+}
+
+fn stepping_clock[T](step_ms: 0..1000000, body: fn() -> T <Time>) -> T {
+  mut now_ms: 0..4611686018427387904 = 0
+  Time(
+    now: {
+      cur = now_ms
+      if cur < 4611686018427387904 - step_ms {
+        now_ms = cur + step_ms
+      }
+      instant(cur)
+    },
+    sleep: fn(_d) { },
+    body: body,
+  )
+}
+
+fn test_settle_within_budget_early_convergence() -> Result[(), Failed] <Alloc> {
+  pose_a = WorldState(
+    ..init_world(31),
+    x: -1.6,
+    y: -0.2,
+    heading: 0.05,
+    bx: 1.6,
+    by: 0.1,
+  )
+  obs_a = gpu.cpu { observe(pose_a) }
+
+  mut cx = init_cortex(61)
+  loop _ in 0..45 {
+    step = perceive_and_learn(cx, obs_a)
+    cx = step.cortex
+  }
+
+  res = stepping_clock(1) { settle_within_budget(cx, obs_a, 100, 32) }
+  try expect { not res.budget_hit }
+  try expect { res.settle_steps < 32 }
+  try expect { res.settle_steps <= 2 }
+  try expect { is_finite(res.free_energy) and res.free_energy <= cx.settle_tol }
+  try expect { res.settle_ms < 100 }
+  expect { vec20_finite(res.latent) }
+}
+
+fn test_settle_within_budget_deadline_expiration() -> Result[(), Failed] <Alloc> {
+  pose_a = WorldState(
+    ..init_world(37),
+    x: -1.5,
+    y: 0.2,
+    heading: -0.1,
+    bx: 1.7,
+    by: -0.2,
+  )
+  obs_a = gpu.cpu { observe(pose_a) }
+
+  cx = init_cortex(71)
+  // Clock advances 3 ms per `now()` call: start=0, after step 1 -> 3 ms (< 5),
+  // after step 2 -> 6 ms (>= 5), so settling stops immediately at step 2.
+  res = stepping_clock(3) { settle_within_budget(cx, obs_a, 5, 32) }
+  try expect { res.budget_hit }
+  try expect { res.settle_steps == 2 }
+  try expect { res.settle_steps < 32 }
+  try expect { res.settle_ms >= 5 }
+  try expect { is_finite(res.free_energy) and res.free_energy >= 0.0 }
+  expect { vec20_finite(res.latent) }
+}
+
+fn test_perceive_and_learn_budgeted_decreases_free_energy_online() -> Result[(), Failed] <Alloc> {
+  pose_a = WorldState(
+    ..init_world(41),
+    x: -1.6,
+    y: -0.3,
+    heading: 0.1,
+    bx: 1.8,
+    by: 0.2,
+  )
+  obs_a = gpu.cpu { observe(pose_a) }
+
+  mut cx = init_cortex(83)
+  first_step = stepping_clock(1) { perceive_and_learn_budgeted(cx, obs_a, 20) }
+  cx = first_step.cortex
+  initial_energy = first_step.free_energy
+
+  mut last_step = first_step
+  loop _ in 0..35 {
+    last_step = stepping_clock(1) { perceive_and_learn_budgeted(cx, obs_a, 20) }
+    cx = last_step.cortex
+  }
+
+  try expect { is_finite(initial_energy) and initial_energy > 0.1 }
+  try expect { is_finite(last_step.free_energy) and last_step.free_energy >= 0.0 }
+  try expect { vec20_finite(last_step.latent) }
+  try expect { vec20_finite(last_step.memory_pred) }
+  try expect { last_step.free_energy < initial_energy * 0.25 }
+  try expect { not last_step.budget_hit }
+  expect { last_step.settle_ms < 20 }
 }

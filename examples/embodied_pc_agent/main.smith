@@ -4,6 +4,7 @@ use std.alloc (arena)
 use std.console (Console, print)
 use std.gpu
 use std.int (wrapping_add, wrapping_mul)
+use std.time (Time)
 use std.window
 use viz (run_window)
 use world (WorldState, goal_distance, init_world, reset_beacon, set_phase)
@@ -260,7 +261,7 @@ fn has_flag(args: List[str], flag: str) -> bool {
   found
 }
 
-pub fn main(args: List[str]) <window.Window, Gpu, Console, Alloc, Diverge> {
+pub fn main(args: List[str]) <window.Window, Gpu, Console, Time, Alloc, Diverge> {
   seed: u64 = 42
   if has_flag(args, "--window") {
     run_window(seed)

@@ -4,6 +4,8 @@ use std.nn.pc
 use std.nn.titans
 use std.optim
 use std.random (seeded, split)
+use std.time
+use std.time (Time)
 
 // Zero-backpropagation hierarchical Predictive Coding + surprise-gated Titans
 // continual-learning cortex for the embodied 3D survival agent.
@@ -27,6 +29,15 @@ pub struct Cortex {
   pub surprise_threshold: f32
 }
 
+// Output of bounded or real-time-budgeted predictive coding settling.
+pub struct SettleResult {
+  pub latent: [20]f32
+  pub free_energy: f32
+  pub settle_steps: Nat
+  pub settle_ms: Nat
+  pub budget_hit: bool
+}
+
 // Output of a single perception + local learning step of the cortex.
 pub struct CortexStep {
   pub cortex: Cortex
@@ -34,8 +45,17 @@ pub struct CortexStep {
   pub memory_pred: [20]f32
   pub free_energy: f32
   pub settle_steps: Nat
+  pub settle_ms: Nat
+  pub budget_hit: bool
   pub surprise: f32
   pub memory_gate: f32
+}
+
+struct SettledBudget {
+  state: pc.PcState[48, 20]
+  memory_pred: [20]f32
+  target: [20]f32
+  result: SettleResult
 }
 
 // Deterministically initializes a `Cortex` with random `PcNet[200, 48, 20]` and
@@ -156,31 +176,91 @@ pub fn pixel_mse(a: [200]f32, b: [200]f32) -> f32 {
   acc / 192.0
 }
 
-// Performs one full zero-backprop perception and continual learning step:
-// 1. Queries Titans memory from `last_latent` for top-down temporal prior.
-// 2. Settles `PcNet[200, 48, 20]` via `pc.settle_until` (variable compute).
-// 3. Computes normalized surprise and smooth `memory_gate` in (0, 1).
-// 4. Performs surprise-gated online update of `Titans[20, 20]` fast weights.
-// 5. Performs 100% local Hebbian update of `PcNet` via `pc.updates` + `optim.sgd`
-//    plus local top-down generative refinement on `w1` with `b1` invariance
-//    (zero separate decoder, zero perturbation to bottom-up PC energy).
-// 6. Updates `baseline_energy` EMA and `last_latent`.
-pub fn perceive_and_learn(cortex: Cortex, obs: [200]f32) -> CortexStep {
+fn settle_state_within_budget(
+  cortex: Cortex,
+  obs: [200]f32,
+  budget_ms: Nat,
+  max_safety_steps: Nat,
+) -> SettledBudget <Time> {
   memory_pred = titans.query(cortex.memory, cortex.last_latent)
   target = compose_target(sensory_anchor(obs), memory_pred)
+  start = time.now()
+  mut state = pc.init_state(cortex.pc, obs)
+  mut cur_energy = pc.total_energy(cortex.pc, state, obs, target)
+  mut steps_taken: Nat = 0
+  mut elapsed: Nat = 0
+  mut hit_budget = false
 
-  init_st = pc.init_state(cortex.pc, obs)
-  settled = pc.settle_until(
-    cortex.pc,
-    init_st,
-    obs,
-    target,
-    state_lr: cortex.state_lr,
-    tol: cortex.settle_tol,
-    max_steps: cortex.max_settle_steps,
+  loop k in 0..max_safety_steps {
+    if cur_energy <= cortex.settle_tol {
+      break
+    }
+    step_out = pc.settle_until(
+      cortex.pc,
+      state,
+      obs,
+      target,
+      state_lr: cortex.state_lr,
+      tol: cortex.settle_tol,
+      max_steps: 1,
+    )
+    state = step_out.state
+    cur_energy = step_out.energy
+    steps_taken = k + 1
+    elapsed = time.elapsed_ms(start)
+    if cur_energy <= cortex.settle_tol {
+      break
+    }
+    if elapsed >= budget_ms {
+      hit_budget = true
+      break
+    }
+  }
+
+  if cur_energy > cortex.settle_tol {
+    hit_budget = true
+  }
+
+  SettledBudget(
+    state: state,
+    memory_pred: memory_pred,
+    target: target,
+    result: SettleResult(
+      latent: state.pred,
+      free_energy: cur_energy,
+      settle_steps: steps_taken,
+      settle_ms: elapsed,
+      budget_hit: hit_budget,
+    ),
   )
-  latent = settled.state.pred
-  free_energy = settled.energy
+}
+
+// Runs iterative predictive coding settling under a real-time wall-clock
+// deadline (`budget_ms`) via `std.time.Time`, bounded by `max_safety_steps`.
+// Stops immediately when `free_energy <= cortex.settle_tol` (early convergence),
+// when `elapsed_ms >= budget_ms` (`budget_hit = true`), or at `max_safety_steps`.
+pub fn settle_within_budget(
+  cortex: Cortex,
+  obs: [200]f32,
+  budget_ms: Nat,
+  max_safety_steps: Nat,
+) -> SettleResult <Time> {
+  settle_state_within_budget(cortex, obs, budget_ms, max_safety_steps).result
+}
+
+// Shared local learning update applied after predictive coding settling:
+// computes surprise-gated Titans fast-weight update, 100% local Hebbian
+// `PcNet` update, and local top-down generative refinement on `w1`/`b1`.
+fn learn_from_settled(
+  cortex: Cortex,
+  obs: [200]f32,
+  memory_pred: [20]f32,
+  target: [20]f32,
+  settled_state: pc.PcState[48, 20],
+  settled: SettleResult,
+) -> CortexStep {
+  latent = settled.latent
+  free_energy = settled.free_energy
 
   (surprise, memory_gate) = compute_surprise_gate(
     free_energy,
@@ -197,7 +277,7 @@ pub fn perceive_and_learn(cortex: Cortex, obs: [200]f32) -> CortexStep {
     decay: 0.01 * memory_gate,
   )
 
-  grads = pc.updates(cortex.pc, settled.state, obs, target)
+  grads = pc.updates(cortex.pc, settled_state, obs, target)
   pc_bu = optim.sgd(cortex.pc, grads, lr: cortex.weight_lr)
 
   h_gen_pre: [48]f32 = for r {
@@ -239,9 +319,63 @@ pub fn perceive_and_learn(cortex: Cortex, obs: [200]f32) -> CortexStep {
     latent: latent,
     memory_pred: memory_pred,
     free_energy: free_energy,
-    settle_steps: settled.steps,
+    settle_steps: settled.settle_steps,
+    settle_ms: settled.settle_ms,
+    budget_hit: settled.budget_hit,
     surprise: surprise,
     memory_gate: memory_gate,
+  )
+}
+
+// Performs one full zero-backprop perception and continual learning step:
+// 1. Queries Titans memory from `last_latent` for top-down temporal prior.
+// 2. Settles `PcNet[200, 48, 20]` via `pc.settle_until` (variable compute).
+// 3. Computes normalized surprise and smooth `memory_gate` in (0, 1).
+// 4. Performs surprise-gated online update of `Titans[20, 20]` fast weights.
+// 5. Performs 100% local Hebbian update of `PcNet` via `pc.updates` + `optim.sgd`
+//    plus local top-down generative refinement on `w1` with `b1` invariance
+//    (zero separate decoder, zero perturbation to bottom-up PC energy).
+// 6. Updates `baseline_energy` EMA and `last_latent`.
+pub fn perceive_and_learn(cortex: Cortex, obs: [200]f32) -> CortexStep {
+  memory_pred = titans.query(cortex.memory, cortex.last_latent)
+  target = compose_target(sensory_anchor(obs), memory_pred)
+
+  init_st = pc.init_state(cortex.pc, obs)
+  settled = pc.settle_until(
+    cortex.pc,
+    init_st,
+    obs,
+    target,
+    state_lr: cortex.state_lr,
+    tol: cortex.settle_tol,
+    max_steps: cortex.max_settle_steps,
+  )
+  res = SettleResult(
+    latent: settled.state.pred,
+    free_energy: settled.energy,
+    settle_steps: settled.steps,
+    settle_ms: 0,
+    budget_hit: false,
+  )
+  learn_from_settled(cortex, obs, memory_pred, target, settled.state, res)
+}
+
+// Real-time wall-clock budgeted perception and continual learning step using
+// `std.time.Time`. Settles until convergence or `budget_ms` expires, then
+// applies the shared local Hebbian and surprise-gated Titans updates.
+pub fn perceive_and_learn_budgeted(
+  cortex: Cortex,
+  obs: [200]f32,
+  budget_ms: Nat,
+) -> CortexStep <Time> {
+  settled = settle_state_within_budget(cortex, obs, budget_ms, 64)
+  learn_from_settled(
+    cortex,
+    obs,
+    settled.memory_pred,
+    settled.target,
+    settled.state,
+    settled.result,
   )
 }
 
