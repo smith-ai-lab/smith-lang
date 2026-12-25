@@ -93,7 +93,7 @@ A program that does not carry `Window` links none of these windowing shims.
 | `Win` | `struct Win` (`without Copy`) | Scoped linear handle to an open native window |
 | `Size` | `struct Size { pub width: u32, pub height: u32 }` | Window dimensions in pixels |
 | `Point` | `struct Point { pub x: f32, pub y: f32 }` | Pointer position in window coordinates |
-| `Key` | `enum Key { escape, enter, space, backspace, tab, left, right, up, down, code: u32 }` | Keyboard key |
+| `Key` | `enum Key { escape, enter, space, backspace, tab, left, right, up, down, char: u32, code: u32 }` | Keyboard key: portable digits (`'0'..'9'`) and lowercase letters (`'a'..'z'`) arrive as `.char`, unmapped hardware keys fall back to `.code` |
 | `Button` | `enum Button { left, right, middle, other: u32 }` | Pointer button |
 | `PointerButton` | `struct PointerButton { pub button: Button, pub pressed: bool }` | Pointer button press or release |
 | `Event` | `enum Event { close, resize: Size, key_down: Key, key_up: Key, pointer_move: Point, pointer_button: PointerButton, redraw }` | OS window or input event |

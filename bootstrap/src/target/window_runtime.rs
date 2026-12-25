@@ -194,7 +194,8 @@ fn encode_key(key: WindowKey) -> (u32, u32) {
         WindowKey::Right => (6, 0),
         WindowKey::Up => (7, 0),
         WindowKey::Down => (8, 0),
-        WindowKey::Code(c) => (9, c),
+        WindowKey::Char(c) => (9, c),
+        WindowKey::Code(c) => (10, c),
     }
 }
 
@@ -209,6 +210,7 @@ fn decode_key(tag: u32, code: u32) -> WindowKey {
         6 => WindowKey::Right,
         7 => WindowKey::Up,
         8 => WindowKey::Down,
+        9 => WindowKey::Char(code),
         _ => WindowKey::Code(code),
     }
 }

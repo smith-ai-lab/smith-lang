@@ -197,6 +197,8 @@ fn scripted_window[T](body: fn() -> T <Window, Gpu, Diverge>) -> T <Console, All
           3 { Event.redraw }
           4 { Event.key_down(.space) }
           5 { Event.key_up(.space) }
+          6 { Event.key_down(.char('1')) }
+          7 { Event.key_down(.char('m')) }
           _ { Event.key_down(.escape) }
         }
       }
@@ -235,6 +237,8 @@ fn main() <Console, Alloc, Gpu, Diverge> {
         }
         .key_down(.space) { print("space_down") }
         .key_up(.space) { print("space_up") }
+        .key_down(.char('1')) { print("char_1") }
+        .key_down(.char('m')) { print("char_m") }
         .key_down(.escape) {
           print("escape")
           break
@@ -249,7 +253,7 @@ fn main() <Console, Alloc, Gpu, Diverge> {
     let out = String::from_utf8(scalar::run(&program).stdout).unwrap();
     assert_eq!(
         out,
-        "open:Demo:640x480\nresize:1024x768\nmove\ndown\nrender\nrender\nspace_down\nspace_up\nescape\nclosed\n"
+        "open:Demo:640x480\nresize:1024x768\nmove\ndown\nrender\nrender\nspace_down\nspace_up\nchar_1\nchar_m\nescape\nclosed\n"
     );
 
     // 3. `Win` is `without Copy`: duplicating it inside `window.open` is refused.
@@ -814,8 +818,11 @@ fn window_runtime_event_codec_and_uses_window() {
         WindowEvent::KeyDown(WindowKey::Right),
         WindowEvent::KeyDown(WindowKey::Up),
         WindowEvent::KeyDown(WindowKey::Down),
+        WindowEvent::KeyDown(WindowKey::Char(u32::from(b'1'))),
+        WindowEvent::KeyDown(WindowKey::Char(u32::from(b'm'))),
         WindowEvent::KeyDown(WindowKey::Code(42)),
         WindowEvent::KeyUp(WindowKey::Space),
+        WindowEvent::KeyUp(WindowKey::Char(u32::from(b'a'))),
         WindowEvent::KeyUp(WindowKey::Code(99)),
         WindowEvent::PointerMove { x: 123.5, y: 456.25 },
         WindowEvent::PointerButton {
@@ -1286,8 +1293,11 @@ fn main() <Window, Gpu, Console, Alloc, Diverge> {
         .resize(sz) { print("resize:{sz.width}x{sz.height}") }
         .key_down(.escape) { print("kd:esc") }
         .key_down(.enter) { print("kd:enter") }
+        .key_down(.char('1')) { print("kd:char:1") }
+        .key_down(.char('m')) { print("kd:char:m") }
         .key_down(.code(c)) { print("kd:code:{c}") }
         .key_up(.space) { print("ku:space") }
+        .key_up(.char('a')) { print("ku:char:a") }
         .pointer_move(pt) { print("move:{pt.x},{pt.y}") }
         .pointer_button(pb) {
           match pb.button {
@@ -1357,8 +1367,11 @@ fn main() <Window, Gpu, Console, Alloc, Diverge> {
             },
             WindowEvent::KeyDown(WindowKey::Escape),
             WindowEvent::KeyDown(WindowKey::Enter),
+            WindowEvent::KeyDown(WindowKey::Char(u32::from(b'1'))),
+            WindowEvent::KeyDown(WindowKey::Char(u32::from(b'm'))),
             WindowEvent::KeyDown(WindowKey::Code(42)),
             WindowEvent::KeyUp(WindowKey::Space),
+            WindowEvent::KeyUp(WindowKey::Char(u32::from(b'a'))),
             WindowEvent::PointerMove { x: 12.5, y: 24.0 },
             WindowEvent::PointerButton {
                 button: PointerButton::Left,
@@ -1381,7 +1394,7 @@ fn main() <Window, Gpu, Console, Alloc, Diverge> {
         let stdout = String::from_utf8(out.stdout).expect("UTF-8 stdout");
         assert_eq!(
             stdout,
-            "resize:1024x768\nkd:esc\nkd:enter\nkd:code:42\nku:space\nmove:12.5,24.0\nbtn:left:down\nbtn:other:5:up\nrendered\nclose\n"
+            "resize:1024x768\nkd:esc\nkd:enter\nkd:char:1\nkd:char:m\nkd:code:42\nku:space\nku:char:a\nmove:12.5,24.0\nbtn:left:down\nbtn:other:5:up\nrendered\nclose\n"
         );
         assert_eq!(
             backend.created,
