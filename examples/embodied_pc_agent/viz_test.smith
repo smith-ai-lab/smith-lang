@@ -57,9 +57,9 @@ fn test_scene_vertices_bounded_and_non_empty() -> Result[(), Failed] <Alloc> {
   w2 = set_phase(w1, 2)
   w3 = set_phase(w2, 3)
 
-  obs: [64]f32 = for i { float(i % 16) / 15.0 }
-  pred: [64]f32 = for i { 1.0 - float(i % 16) / 15.0 }
-  prev_pred: [64]f32 = for _ { 0.25 }
+  obs: [200]f32 = for i { float(i % 16) / 15.0 }
+  pred: [200]f32 = for i { 1.0 - float(i % 16) / 15.0 }
+  prev_pred: [200]f32 = for _ { 0.25 }
 
   v1 = build_scene_vertices(w1, obs, pred, prev_pred, false, 0.8, 10, 0.4, 1, false)
   v2 = build_scene_vertices(w2, obs, pred, prev_pred, true, 1.9, 18, 0.85, 3, false)
@@ -77,11 +77,11 @@ fn test_distinct_inputs_produce_distinct_scene_geometry_and_colors() -> Result[(
   w1 = init_world(17)
   w3 = set_phase(w1, 3)
 
-  obs_a: [64]f32 = for _ { 0.1 }
-  obs_b: [64]f32 = for _ { 0.9 }
-  pred_a: [64]f32 = for _ { 0.2 }
-  pred_b: [64]f32 = for _ { 0.8 }
-  prev_a: [64]f32 = for _ { 0.1 }
+  obs_a: [200]f32 = for _ { 0.1 }
+  obs_b: [200]f32 = for _ { 0.9 }
+  pred_a: [200]f32 = for _ { 0.2 }
+  pred_b: [200]f32 = for _ { 0.8 }
+  prev_a: [200]f32 = for _ { 0.1 }
 
   base = build_scene_vertices(w1, obs_a, pred_a, prev_a, true, 0.5, 4, 0.2, 1, false)
   diff_obs = build_scene_vertices(w1, obs_b, pred_a, prev_a, true, 0.5, 4, 0.2, 1, false)

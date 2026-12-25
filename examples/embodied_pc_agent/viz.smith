@@ -119,19 +119,19 @@ fn push_rgb_grid(
   y0: f32,
   x1: f32,
   y1: f32,
-  obs: [64]f32,
+  obs: [200]f32,
 ) <Alloc> {
-  cw = (x1 - x0) / 4.0
-  ch = (y1 - y0) / 4.0
-  gx = cw * 0.06
-  gy = ch * 0.06
-  loop row in 0..4 {
-    loop col in 0..4 {
+  cw = (x1 - x0) / 8.0
+  ch = (y1 - y0) / 8.0
+  gx = cw * 0.05
+  gy = ch * 0.05
+  loop row in 0..8 {
+    loop col in 0..8 {
       px0 = x0 + float(col) * cw + gx
       px1 = x0 + float(col + 1) * cw - gx
       py1 = y1 - float(row) * ch - gy
       py0 = y1 - float(row + 1) * ch + gy
-      base = (row * 4 + col) * 3
+      base = (row * 8 + col) * 3
       c = vec3(
         clamp(obs[base], 0.0, 1.0),
         clamp(obs[base + 1], 0.0, 1.0),
@@ -148,21 +148,21 @@ fn push_surprise_grid(
   y0: f32,
   x1: f32,
   y1: f32,
-  obs: [64]f32,
-  prev_pred_obs: [64]f32,
+  obs: [200]f32,
+  prev_pred_obs: [200]f32,
   has_prev: bool,
 ) <Alloc> {
-  cw = (x1 - x0) / 4.0
-  ch = (y1 - y0) / 4.0
-  gx = cw * 0.06
-  gy = ch * 0.06
-  loop row in 0..4 {
-    loop col in 0..4 {
+  cw = (x1 - x0) / 8.0
+  ch = (y1 - y0) / 8.0
+  gx = cw * 0.05
+  gy = ch * 0.05
+  loop row in 0..8 {
+    loop col in 0..8 {
       px0 = x0 + float(col) * cw + gx
       px1 = x0 + float(col + 1) * cw - gx
       py1 = y1 - float(row) * ch - gy
       py0 = y1 - float(row + 1) * ch + gy
-      base = (row * 4 + col) * 3
+      base = (row * 8 + col) * 3
       err = if has_prev {
         dr = abs(obs[base] - prev_pred_obs[base])
         dg = abs(obs[base + 1] - prev_pred_obs[base + 1])
@@ -202,7 +202,7 @@ fn push_minimap(
   mh = 0.5 * (y1 - y0) - 0.055
   inv_half = if world.arena_half > 0.01 { 1.0 / world.arena_half } else { 0.25 }
 
-  // Phase 2 and 3 obstacle square.
+  // Phase 2 and 3 obstacle pillar square.
   if world.obstacle_active {
     ox = mx + clamp(world.ox * inv_half, -1.0, 1.0) * mw
     oy = my + clamp(world.oy * inv_half, -1.0, 1.0) * mh
@@ -216,7 +216,7 @@ fn push_minimap(
     )
   }
 
-  // Colored 3D beacon diamond reflecting current Phase 1/2 or Phase 3 RGB color.
+  // Colored food orb diamond reflecting current Phase 1/2 (green) or Phase 3 (blue) RGB color.
   bx = mx + clamp(world.bx * inv_half, -1.0, 1.0) * mw
   by = my + clamp(world.by * inv_half, -1.0, 1.0) * mh
   beacon_c = vec3(
@@ -225,6 +225,16 @@ fn push_minimap(
     clamp(world.bb, 0.0, 1.0),
   )
   push_diamond(mut verts, bx, by, 0.032, 0.058, beacon_c)
+
+  // Colored predator marker reflecting current Phase 1/2 (red) or Phase 3 (green toxic) RGB color.
+  px = mx + clamp(world.px * inv_half, -1.0, 1.0) * mw
+  py = my + clamp(world.py * inv_half, -1.0, 1.0) * mh
+  pred_c = vec3(
+    clamp(world.pr, 0.0, 1.0),
+    clamp(world.pg, 0.0, 1.0),
+    clamp(world.pb, 0.0, 1.0),
+  )
+  push_rect(mut verts, px - 0.026, py - 0.046, px + 0.026, py + 0.046, pred_c)
 
   // Oriented agent triangle pointing along world.heading.
   ax = mx + clamp(world.x * inv_half, -1.0, 1.0) * mw
@@ -269,14 +279,14 @@ fn push_bar(
 }
 
 // Builds bounded 2D NDC triangle vertices for the 3 side-by-side visualizer panels:
-//   Left   (x in [-0.96, -0.34]): True 4x4 RGB camera frame + 2D arena minimap.
-//   Middle (x in [-0.30, +0.30]): Predicted next 4x4 RGB frame + phase and pause indicators.
+//   Left   (x in [-0.96, -0.34]): True 8x8 RGB camera frame + 2D arena minimap.
+//   Middle (x in [-0.30, +0.30]): Predicted next 8x8 RGB frame + phase and pause indicators.
 //   Right  (x in [+0.34, +0.96]): Pixel-wise surprise heatmap + 4 live telemetry bars.
 pub fn build_scene_vertices(
   world: WorldState,
-  obs: [64]f32,
-  pred_obs: [64]f32,
-  prev_pred_obs: [64]f32,
+  obs: [200]f32,
+  pred_obs: [200]f32,
+  prev_pred_obs: [200]f32,
   has_prev: bool,
   free_energy: f32,
   settle_steps: Nat,
@@ -377,9 +387,9 @@ fn run_agent_tick(
 
 fn build_scene_mesh(
   world: WorldState,
-  obs: [64]f32,
-  pred_obs: [64]f32,
-  prev_pred_obs: [64]f32,
+  obs: [200]f32,
+  pred_obs: [200]f32,
+  prev_pred_obs: [200]f32,
   has_prev: bool,
   free_energy: f32,
   settle_steps: Nat,
@@ -407,9 +417,9 @@ fn render_scene_frame(
   win: mut window.Win,
   pipe: Pipeline[VizVertex, VizUniforms],
   world: WorldState,
-  obs: [64]f32,
-  pred_obs: [64]f32,
-  prev_pred_obs: [64]f32,
+  obs: [200]f32,
+  pred_obs: [200]f32,
+  prev_pred_obs: [200]f32,
   has_prev: bool,
   free_energy: f32,
   settle_steps: Nat,
@@ -448,9 +458,9 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Diverge> {
   mut cur_w = init_world(seed)
   mut cur_cx = init_cortex(wrapping_add(seed, 101))
   mut cur_pol = init_policy(wrapping_add(seed, 202))
-  mut cur_obs: [64]f32 = for _ { 0.0 }
-  mut cur_pred: [64]f32 = for _ { 0.5 }
-  mut prev_pred: [64]f32 = for _ { 0.5 }
+  mut cur_obs: [200]f32 = for _ { 0.0 }
+  mut cur_pred: [200]f32 = for _ { 0.5 }
+  mut prev_pred: [200]f32 = for _ { 0.5 }
   mut has_prev = false
   mut cur_fe: f32 = 0.0
   mut cur_settle: Nat = 0
@@ -480,6 +490,7 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Diverge> {
           if not paused {
             prev_pred = cur_pol.prev_predicted_obs
             had_prev = cur_pol.has_prev
+            prev_foraged = cur_w.foraged_count
             tick = run_agent_tick(cur_w, cur_cx, cur_pol, use_gpu)
             cur_obs = tick.obs
             cur_pred = tick.predicted_next_obs
@@ -493,10 +504,12 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Diverge> {
             step_idx = wrapping_add(step_idx, 1)
             if tick.reached {
               goals = wrapping_add(goals, 1)
-              phase_offset: u64 = wrapping_mul(cur_w.phase, 10000)
-              step_offset: u64 = wrapping_add(step_idx, goals)
-              beacon_seed: u64 = wrapping_add(seed, wrapping_add(phase_offset, step_offset))
-              cur_w = reset_beacon(cur_w, beacon_seed)
+              if cur_w.foraged_count == prev_foraged {
+                phase_offset: u64 = wrapping_mul(cur_w.phase, 10000)
+                step_offset: u64 = wrapping_add(step_idx, goals)
+                beacon_seed: u64 = wrapping_add(seed, wrapping_add(phase_offset, step_offset))
+                cur_w = reset_beacon(cur_w, beacon_seed)
+              }
               cur_pol = Policy(..cur_pol, has_prev: false)
             }
           }

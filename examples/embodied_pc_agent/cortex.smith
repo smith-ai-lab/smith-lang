@@ -6,19 +6,19 @@ use std.optim
 use std.random (seeded, split)
 
 // Zero-backpropagation hierarchical Predictive Coding + surprise-gated Titans
-// continual-learning cortex for the embodied 3D agent.
+// continual-learning cortex for the embodied 3D survival agent.
 //
 // Architecture:
-//   - Sensory Predictive Coding hierarchy: `pc.PcNet[64, 32, 16]`
-//     taking the 64-dim 3D camera + depth/salience + proprioception vector.
-//   - Long-term fast-weight associative memory: `titans.Titans[16, 16]`
-//     attached to the 16-dim top latent `z^(top)`.
+//   - Sensory Predictive Coding hierarchy: `pc.PcNet[200, 48, 20]`
+//     taking the 200-dim 8x8 RGB camera + 3 whiskers + 3 vitals + 2 efference vector.
+//   - Long-term fast-weight associative memory: `titans.Titans[20, 20]`
+//     attached to the 20-dim top latent `z^(top)`.
 //   - 100% local learning: `pc.settle_until` + `pc.updates` + `optim.sgd`
 //     with zero global backpropagation.
 pub struct Cortex {
-  pub pc: pc.PcNet[64, 32, 16]
-  pub memory: titans.Titans[16, 16]
-  pub last_latent: [16]f32
+  pub pc: pc.PcNet[200, 48, 20]
+  pub memory: titans.Titans[20, 20]
+  pub last_latent: [20]f32
   pub baseline_energy: f32
   pub state_lr: f32
   pub weight_lr: f32
@@ -30,22 +30,22 @@ pub struct Cortex {
 // Output of a single perception + local learning step of the cortex.
 pub struct CortexStep {
   pub cortex: Cortex
-  pub latent: [16]f32
-  pub memory_pred: [16]f32
+  pub latent: [20]f32
+  pub memory_pred: [20]f32
   pub free_energy: f32
   pub settle_steps: Nat
   pub surprise: f32
   pub memory_gate: f32
 }
 
-// Deterministically initializes a `Cortex` with random `PcNet[64, 32, 16]` and
-// `Titans[16, 16]` weights and sensible adaptive-compute hyperparameters.
+// Deterministically initializes a `Cortex` with random `PcNet[200, 48, 20]` and
+// `Titans[20, 20]` weights and sensible adaptive-compute hyperparameters.
 pub fn init_cortex(seed: Nat) -> Cortex {
   key = seeded(seed)
   (k_pc, k_mem) = split(take key)
-  net: pc.PcNet[64, 32, 16] = pc.init(take k_pc)
-  mem: titans.Titans[16, 16] = titans.init(take k_mem)
-  zero_latent: [16]f32 = for _ { 0.0 }
+  net: pc.PcNet[200, 48, 20] = pc.init(take k_pc)
+  mem: titans.Titans[20, 20] = titans.init(take k_mem)
+  zero_latent: [20]f32 = for _ { 0.0 }
   Cortex(
     pc: net,
     memory: mem,
@@ -59,38 +59,46 @@ pub fn init_cortex(seed: Nat) -> Cortex {
   )
 }
 
-// Projects the 64-dim observation into a non-collapsing 16-dim sensory anchor
+// Projects the 200-dim observation into a non-collapsing 20-dim sensory anchor
 // centered in [-1, 1]:
-//   [0..4]   column-averaged Red channel
-//   [4..8]   column-averaged Green channel
-//   [8..12]  column-averaged Blue channel
-//   [12]     mean inverse depth
-//   [13]     mean beacon salience
-//   [14]     pose proprioception summary (x, y, cos_h, sin_h)
-//   [15]     dynamics proprioception summary (speed, last_turn, last_thrust, wall_prox)
-fn sensory_anchor(obs: [64]f32) -> [16]f32 {
-  mut anchor: [16]f32 = for _ { 0.0 }
-  loop col in 0..4 {
-    r_avg = 0.25 * (obs[col * 3] + obs[(4 + col) * 3] + obs[(8 + col) * 3] + obs[(12 + col) * 3])
-    g_avg = 0.25 * (obs[col * 3 + 1] + obs[(4 + col) * 3 + 1] + obs[(8 + col) * 3 + 1] + obs[(12 + col) * 3 + 1])
-    b_avg = 0.25 * (obs[col * 3 + 2] + obs[(4 + col) * 3 + 2] + obs[(8 + col) * 3 + 2] + obs[(12 + col) * 3 + 2])
-    anchor[col] = 2.0 * r_avg - 1.0
-    anchor[4 + col] = 2.0 * g_avg - 1.0
-    anchor[8 + col] = 2.0 * b_avg - 1.0
+//   [0..4]   4 horizontal band averages of Red channel across 8x8 frame
+//   [4..8]   4 horizontal band averages of Green channel across 8x8 frame
+//   [8..12]  4 horizontal band averages of Blue channel across 8x8 frame
+//   [12..15] 3 wall/obstacle proximity whiskers (left, center, right)
+//   [15..18] 3 internal homeostatic vitals (energy, health, shock)
+//   [18..20] 2 motor efference copy channels (prev_turn, prev_thrust)
+fn sensory_anchor(obs: [200]f32) -> [20]f32 {
+  mut anchor: [20]f32 = for _ { 0.0 }
+  loop band in 0..4 {
+    mut r_sum: f32 = 0.0
+    mut g_sum: f32 = 0.0
+    mut b_sum: f32 = 0.0
+    col0 = band * 2
+    col1 = col0 + 1
+    loop row in 3..5 {
+      base0 = (row * 8 + col0) * 3
+      base1 = (row * 8 + col1) * 3
+      r_sum = r_sum + obs[base0] + obs[base1]
+      g_sum = g_sum + obs[base0 + 1] + obs[base1 + 1]
+      b_sum = b_sum + obs[base0 + 2] + obs[base1 + 2]
+    }
+    anchor[band] = 2.0 * (r_sum * 0.25) - 1.0
+    anchor[4 + band] = 2.0 * (g_sum * 0.25) - 1.0
+    anchor[8 + band] = 2.0 * (b_sum * 0.25) - 1.0
   }
-  depth_avg = 0.25 * (obs[48] + obs[49] + obs[50] + obs[51])
-  sal_avg = 0.25 * (obs[52] + obs[53] + obs[54] + obs[55])
-  pose_avg = 0.25 * (obs[56] + obs[57] + obs[58] + obs[59])
-  dyn_avg = 0.25 * (obs[60] + obs[61] + obs[62] + obs[63])
-  anchor[12] = 2.0 * depth_avg - 1.0
-  anchor[13] = 2.0 * sal_avg - 1.0
-  anchor[14] = 2.0 * pose_avg - 1.0
-  anchor[15] = 2.0 * dyn_avg - 1.0
+  anchor[12] = 2.0 * obs[192] - 1.0
+  anchor[13] = 2.0 * obs[193] - 1.0
+  anchor[14] = 2.0 * obs[194] - 1.0
+  anchor[15] = 2.0 * obs[195] - 1.0
+  anchor[16] = 2.0 * obs[196] - 1.0
+  anchor[17] = 2.0 * obs[197] - 1.0
+  anchor[18] = 2.0 * obs[198] - 1.0
+  anchor[19] = 2.0 * obs[199] - 1.0
   anchor
 }
 
 // Blends the bottom-up sensory anchor with the top-down Titans memory prior.
-fn compose_target(anchor: [16]f32, memory_pred: [16]f32) -> [16]f32 {
+fn compose_target(anchor: [20]f32, memory_pred: [20]f32) -> [20]f32 {
   for k { 0.75 * anchor[k] + 0.25 * clamp(memory_pred[k], -1.0, 1.0) }
 }
 
@@ -108,7 +116,7 @@ fn compute_surprise_gate(
 
 // Runs adaptive-compute predictive coding inference without modifying weights
 // or memory. Returns `(top_latent, free_energy, settle_steps)`.
-pub fn infer_latent(cortex: Cortex, obs: [64]f32) -> ([16]f32, f32, Nat) {
+pub fn infer_latent(cortex: Cortex, obs: [200]f32) -> ([20]f32, f32, Nat) {
   memory_pred = titans.query(cortex.memory, cortex.last_latent)
   target = compose_target(sensory_anchor(obs), memory_pred)
   init_st = pc.init_state(cortex.pc, obs)
@@ -126,38 +134,38 @@ pub fn infer_latent(cortex: Cortex, obs: [64]f32) -> ([16]f32, f32, Nat) {
 
 // Top-down generative pass: clamps the top layer to `latent` and propagates
 // through `cortex.pc`'s learned generative weights (`w2^T`, `tanh`, `w1^T`)
-// down to `[64]f32` observation space clamped to `[0.0, 1.0]`.
-pub fn predict_observation(cortex: Cortex, latent: [16]f32) -> [64]f32 {
-  h_pre: [32]f32 = for r {
+// down to `[200]f32` observation space clamped to `[0.0, 1.0]`.
+pub fn predict_observation(cortex: Cortex, latent: [20]f32) -> [200]f32 {
+  h_pre: [48]f32 = for r {
     sum(for k { cortex.pc.w2[k, r] * (latent[k] - cortex.pc.b2[k]) })
   }
-  h_act: [32]f32 = for r { tanh(h_pre[r]) }
+  h_act: [48]f32 = for r { tanh(h_pre[r]) }
   for c {
     raw = 2.0 * sum(for r { cortex.pc.w1[r, c] * h_act[r] })
     clamp(0.5 + raw, 0.0, 1.0)
   }
 }
 
-// Computes mean squared error over the 48 visual RGB channels (`0..48`).
-pub fn pixel_mse(a: [64]f32, b: [64]f32) -> f32 {
+// Computes mean squared error over the 192 visual RGB channels (`0..192`).
+pub fn pixel_mse(a: [200]f32, b: [200]f32) -> f32 {
   mut acc: f32 = 0.0
-  loop i in 0..48 {
+  loop i in 0..192 {
     d = a[i] - b[i]
     acc = acc + d * d
   }
-  acc / 48.0
+  acc / 192.0
 }
 
 // Performs one full zero-backprop perception and continual learning step:
 // 1. Queries Titans memory from `last_latent` for top-down temporal prior.
-// 2. Settles `PcNet[64, 32, 16]` via `pc.settle_until` (variable compute).
+// 2. Settles `PcNet[200, 48, 20]` via `pc.settle_until` (variable compute).
 // 3. Computes normalized surprise and smooth `memory_gate` in (0, 1).
-// 4. Performs surprise-gated online update of `Titans[16, 16]` fast weights.
+// 4. Performs surprise-gated online update of `Titans[20, 20]` fast weights.
 // 5. Performs 100% local Hebbian update of `PcNet` via `pc.updates` + `optim.sgd`
 //    plus local top-down generative refinement on `w1` with `b1` invariance
 //    (zero separate decoder, zero perturbation to bottom-up PC energy).
 // 6. Updates `baseline_energy` EMA and `last_latent`.
-pub fn perceive_and_learn(cortex: Cortex, obs: [64]f32) -> CortexStep {
+pub fn perceive_and_learn(cortex: Cortex, obs: [200]f32) -> CortexStep {
   memory_pred = titans.query(cortex.memory, cortex.last_latent)
   target = compose_target(sensory_anchor(obs), memory_pred)
 
@@ -192,25 +200,25 @@ pub fn perceive_and_learn(cortex: Cortex, obs: [64]f32) -> CortexStep {
   grads = pc.updates(cortex.pc, settled.state, obs, target)
   pc_bu = optim.sgd(cortex.pc, grads, lr: cortex.weight_lr)
 
-  h_gen_pre: [32]f32 = for r {
+  h_gen_pre: [48]f32 = for r {
     sum(for k { pc_bu.w2[k, r] * (latent[k] - pc_bu.b2[k]) })
   }
-  h_gen: [32]f32 = for r { tanh(h_gen_pre[r]) }
-  obs_hat: [64]f32 = for c {
+  h_gen: [48]f32 = for r { tanh(h_gen_pre[r]) }
+  obs_hat: [200]f32 = for c {
     clamp(0.5 + 2.0 * sum(for r { pc_bu.w1[r, c] * h_gen[r] }), 0.0, 1.0)
   }
   h_gen_norm2 = sum(for r { h_gen[r] * h_gen[r] })
-  gen_step = 0.06 / (1.0 + h_gen_norm2)
-  dw1: [32, 64]f32 = for r, c {
+  gen_step = 0.08 / (1.0 + h_gen_norm2)
+  dw1: [48, 200]f32 = for r, c {
     gen_step * h_gen[r] * (obs[c] - obs_hat[c])
   }
-  gen_w1: [32, 64]f32 = for r, c {
+  gen_w1: [48, 200]f32 = for r, c {
     pc_bu.w1[r, c] + dw1[r, c]
   }
-  gen_b1: [32]f32 = for r {
+  gen_b1: [48]f32 = for r {
     pc_bu.b1[r] - sum(for c { dw1[r, c] * obs[c] })
   }
-  next_pc: pc.PcNet[64, 32, 16] = pc.PcNet(
+  next_pc: pc.PcNet[200, 48, 20] = pc.PcNet(
     w1: gen_w1,
     b1: gen_b1,
     w2: pc_bu.w2,
@@ -238,7 +246,7 @@ pub fn perceive_and_learn(cortex: Cortex, obs: [64]f32) -> CortexStep {
 }
 
 // GPU-capable wrapper running `perceive_and_learn` inside `with device(gpu)`.
-pub fn perceive_and_learn_gpu(cortex: Cortex, obs: [64]f32) -> CortexStep <Gpu> {
+pub fn perceive_and_learn_gpu(cortex: Cortex, obs: [200]f32) -> CortexStep <Gpu> {
   with device(gpu)
   perceive_and_learn(cortex, obs)
 }

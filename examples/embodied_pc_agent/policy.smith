@@ -8,7 +8,7 @@ use world (Action, WorldState, goal_distance, observe, preferred_observation, re
 // bilinear forward transition model and Expected Free Energy (EFE) scoring.
 //
 // Transition model:
-//   u(z_t, a_t) = [turn, thrust, turn * lr_balance(z_t), thrust * sal_gate(z_t)] in R^4
+//   u(z_t, a_t) = [turn, thrust, turn * lr_balance(z_t), thrust * center_gate(z_t)] in R^4
 //   z_hat_{t+1} = clamp(z_t + W_z @ z_t + W_a @ u(z_t, a_t) + b, -1.5, 1.5)
 //
 // Updated online after every observed transition (z_t, a_t) to z_{t+1} via the
@@ -20,9 +20,9 @@ use world (Action, WorldState, goal_distance, observe, preferred_observation, re
 //
 // Zero std.autodiff, zero backpropagation through time, zero replay buffer.
 pub struct TransitionModel {
-  pub w_z: [16, 16]f32
-  pub w_a: [16, 4]f32
-  pub b: [16]f32
+  pub w_z: [20, 20]f32
+  pub w_a: [20, 6]f32
+  pub b: [20]f32
   pub lr_z: f32
   pub lr_a: f32
   pub decay: f32
@@ -36,8 +36,8 @@ pub struct Policy {
   pub error_ema: f32
   pub action_err_ema: [9]f32
   pub action_visits: [9]f32
-  pub prev_latent: [16]f32
-  pub prev_predicted_obs: [64]f32
+  pub prev_latent: [20]f32
+  pub prev_predicted_obs: [200]f32
   pub prev_action: Action
   pub prev_action_idx: Nat
   pub has_prev: bool
@@ -50,8 +50,8 @@ pub struct AgentTick {
   pub cortex: Cortex
   pub policy: Policy
   pub action: Action
-  pub obs: [64]f32
-  pub predicted_next_obs: [64]f32
+  pub obs: [200]f32
+  pub predicted_next_obs: [200]f32
   pub pixel_pred_error: f32
   pub free_energy: f32
   pub settle_steps: Nat
@@ -82,11 +82,11 @@ pub fn candidate_actions() -> [9]Action {
 // and uniform initial epistemic uncertainty across candidate actions.
 pub fn init_policy(seed: Nat) -> Policy {
   (k_z, k_a) = split(seeded(seed))
-  uz: [16, 16]f32 = uniform(take k_z)
-  ua: [16, 4]f32 = uniform(take k_a)
-  w_z: [16, 16]f32 = for i, j { (uz[i, j] - 0.5) * 0.02 }
-  w_a: [16, 4]f32 = for i, j { (ua[i, j] - 0.5) * 0.06 }
-  b: [16]f32 = for _ { 0.0 }
+  uz: [20, 20]f32 = uniform(take k_z)
+  ua: [20, 6]f32 = uniform(take k_a)
+  w_z: [20, 20]f32 = for i, j { (uz[i, j] - 0.5) * 0.005 }
+  w_a: [20, 6]f32 = for i, j { (ua[i, j] - 0.5) * 0.002 }
+  b: [20]f32 = for _ { 0.0 }
   model = TransitionModel(
     w_z: w_z,
     w_a: w_a,
@@ -95,14 +95,14 @@ pub fn init_policy(seed: Nat) -> Policy {
     lr_a: 1.0,
     decay: 0.002,
   )
-  init_err: [9]f32 = for _ { 0.05 }
+  init_err: [9]f32 = for _ { 0.15 }
   init_visits: [9]f32 = for _ { 0.0 }
-  zero_latent: [16]f32 = for _ { 0.0 }
-  mid_obs: [64]f32 = for _ { 0.5 }
+  zero_latent: [20]f32 = for _ { 0.0 }
+  mid_obs: [200]f32 = for _ { 0.5 }
   Policy(
     transition: model,
-    beta: 0.06,
-    error_ema: 0.05,
+    beta: 0.12,
+    error_ema: 0.15,
     action_err_ema: init_err,
     action_visits: init_visits,
     prev_latent: zero_latent,
@@ -114,10 +114,10 @@ pub fn init_policy(seed: Nat) -> Policy {
   )
 }
 
-// Estimates whether a salient 3D target is currently visible in the 4-column
-// visual cortex latent (`[0..12]` RGB contrast + `[13]` salience).
+// Estimates whether a salient 3D entity is currently visible in the 4-band
+// visual cortex latent (`[0..12]` RGB contrast).
 // Strictly latent-only (zero world coordinates).
-fn visual_gate(latent: [16]f32) -> f32 {
+fn visual_gate(latent: [20]f32) -> f32 {
   c0 = latent[0] + latent[4] + latent[8]
   c1 = latent[1] + latent[5] + latent[9]
   c2 = latent[2] + latent[6] + latent[10]
@@ -143,25 +143,67 @@ fn visual_gate(latent: [16]f32) -> f32 {
     lo = c3
   }
   contrast = hi - lo
-  near_sal = clamp((latent[13] + 0.35) * 2.0, 0.0, 1.0)
-  clamp((contrast - 0.06) * 4.5 + near_sal, 0.0, 1.0)
+  mean_vis = 0.25 * (c0 + c1 + c2 + c3)
+  near_vis = clamp((mean_vis + 1.65) * 1.5, 0.0, 1.0)
+  clamp((contrast - 0.015) * 6.0 + near_vis, 0.0, 1.0)
 }
 
-// Builds the 4-dim bilinear action-context feature vector from `(z_t, a_t)`:
-//   [0] 0.6 * turn
-//   [1] 0.6 * thrust
-//   [2] turn * left-right visual balance of z_t
-//   [3] thrust * center_gate(z_t)  (centered visibility-modulated thrust)
-fn action_features(latent: [16]f32, action: Action) -> [4]f32 {
+// Measures whether the preferred target hue from `pref_obs` is currently
+// visible in the 8x8 camera frame `obs` (purely from pixels, zero world state).
+fn obs_target_visibility(obs: [200]f32, pref_obs: [200]f32) -> f32 {
+  mut pr: f32 = 0.0
+  mut pg: f32 = 0.0
+  mut pb: f32 = 0.0
+  loop row in 2..6 {
+    loop col in 2..6 {
+      b = (row * 8 + col) * 3
+      pr = pr + pref_obs[b]
+      pg = pg + pref_obs[b + 1]
+      pb = pb + pref_obs[b + 2]
+    }
+  }
+  pref_g_ex = pg - 0.5 * (pr + pb)
+  pref_b_ex = pb - 0.5 * (pr + pg)
+  want_green = pref_g_ex >= pref_b_ex
+
+  mut max_ex: f32 = 0.0
+  loop i in 0..64 {
+    b = i * 3
+    r = obs[b]
+    g = obs[b + 1]
+    bl = obs[b + 2]
+    ex = if want_green {
+      g - 0.5 * (r + bl)
+    } else {
+      bl - 0.5 * (r + g) - 0.15
+    }
+    if ex > max_ex {
+      max_ex = ex
+    }
+  }
+  max_ex
+}
+
+// Builds the 6-dim bilinear action-context feature vector from `(z_t, a_t)`:
+//   [0] 0.5 * turn
+//   [1] 0.5 * thrust
+//   [2] turn * left-right Red visual balance
+//   [3] turn * left-right Green visual balance
+//   [4] turn * left-right Blue visual balance
+//   [5] thrust * visual_gate(z_t)
+fn action_features(latent: [20]f32, action: Action) -> [6]f32 {
   turn = clamp(action.turn, -1.0, 1.0)
   thrust = clamp(action.thrust, -1.0, 1.0)
-  left_vis = latent[0] + latent[1] + latent[4] + latent[5] + latent[8] + latent[9]
-  right_vis = latent[2] + latent[3] + latent[6] + latent[7] + latent[10] + latent[11]
-  lr_diff = left_vis - right_vis
-  lr_balance = clamp(lr_diff / (abs(lr_diff) + 0.05), -1.0, 1.0)
+  r_diff = (latent[0] + latent[1]) - (latent[2] + latent[3])
+  g_diff = (latent[4] + latent[5]) - (latent[6] + latent[7])
+  b_diff = (latent[8] + latent[9]) - (latent[10] + latent[11])
+  lr_r = clamp(r_diff / (abs(r_diff) + 0.04), -1.0, 1.0)
+  lr_g = clamp(g_diff / (abs(g_diff) + 0.04), -1.0, 1.0)
+  lr_b = clamp(b_diff / (abs(b_diff) + 0.04), -1.0, 1.0)
   sal_gate = visual_gate(latent)
-  center_gate = sal_gate * (1.0 - 0.7 * abs(lr_balance))
-  [0.6 * turn, 0.6 * thrust, turn * lr_balance, thrust * center_gate]
+  max_lr = if abs(lr_g) > abs(lr_b) { abs(lr_g) } else { abs(lr_b) }
+  center_gate = sal_gate * (1.0 - 0.7 * max_lr)
+  [0.5 * turn, 0.2 * thrust, turn * lr_r, turn * lr_g, turn * lr_b, thrust * center_gate]
 }
 
 fn nearest_action_index(action: Action) -> Nat {
@@ -181,8 +223,8 @@ fn nearest_action_index(action: Action) -> Nat {
   best_idx
 }
 
-// Predicts the next 16-dim latent state `z_hat_{t+1}` from `(z_t, a_t)`.
-pub fn predict_next(policy: Policy, latent: [16]f32, action: Action) -> [16]f32 {
+// Predicts the next 20-dim latent state `z_hat_{t+1}` from `(z_t, a_t)`.
+pub fn predict_next(policy: Policy, latent: [20]f32, action: Action) -> [20]f32 {
   u = action_features(latent, action)
   w_z = policy.transition.w_z
   w_a = policy.transition.w_a
@@ -199,13 +241,13 @@ pub fn predict_next(policy: Policy, latent: [16]f32, action: Action) -> [16]f32 
 // Returns `(updated_policy, transition_mse)`.
 pub fn update_transition(
   policy: Policy,
-  prev_latent: [16]f32,
+  prev_latent: [20]f32,
   action: Action,
-  next_latent: [16]f32,
+  next_latent: [20]f32,
 ) -> (Policy, f32) {
   u = action_features(prev_latent, action)
   pred = predict_next(policy, prev_latent, action)
-  err: [16]f32 = for i { next_latent[i] - pred[i] }
+  err: [20]f32 = for i { next_latent[i] - pred[i] }
   mse = mean(for i { err[i] * err[i] })
 
   z_norm2 = sum(for j { prev_latent[j] * prev_latent[j] })
@@ -217,13 +259,13 @@ pub fn update_transition(
   w_z = policy.transition.w_z
   w_a = policy.transition.w_a
   b = policy.transition.b
-  next_w_z: [16, 16]f32 = for i, j {
+  next_w_z: [20, 20]f32 = for i, j {
     clamp(w_z[i, j] * keep + step_z * err[i] * prev_latent[j], -2.0, 2.0)
   }
-  next_w_a: [16, 4]f32 = for i, k {
+  next_w_a: [20, 6]f32 = for i, k {
     clamp(w_a[i, k] * keep + step_a * err[i] * u[k], -2.0, 2.0)
   }
-  next_b: [16]f32 = for i {
+  next_b: [20]f32 = for i {
     clamp(b[i] * keep + step_z * err[i], -2.0, 2.0)
   }
   next_model = TransitionModel(
@@ -256,9 +298,8 @@ pub fn update_transition(
 
 // Epistemic curiosity (predicted information gain) for taking `action` from `latent`.
 // High for untried or high-prediction-error actions; decays smoothly as the
-// transition model becomes accurate, and adds active visual scanning when
-// beacon salience is near zero (out of camera view).
-pub fn epistemic_curiosity(policy: Policy, latent: [16]f32, action: Action) -> f32 {
+// transition model becomes accurate.
+pub fn epistemic_curiosity(policy: Policy, latent: [20]f32, action: Action) -> f32 {
   idx = nearest_action_index(action)
   mut act_err: f32 = policy.error_ema
   mut visits: f32 = 0.0
@@ -274,27 +315,41 @@ pub fn epistemic_curiosity(policy: Policy, latent: [16]f32, action: Action) -> f
 }
 
 // Precision-weighted pragmatic cost against preferred sensory latent `z*`.
-// Prioritizes exteroceptive vision/depth/salience channels (`0..14`) and pose (`14`),
-// while down-weighting motor efference copy (`15`) so thrusting is not penalized.
-fn pragmatic_cost(z_hat: [16]f32, preferred_latent: [16]f32) -> f32 {
-  prec: [16]f32 = [
-    1.0, 1.0, 1.0, 1.0,
-    1.0, 1.0, 1.0, 1.0,
-    1.0, 1.0, 1.0, 1.0,
-    2.5, 3.5, 1.0, 0.05,
-  ]
-  sum(for i {
+// Combines per-band visual matching (centering the food orb) with a
+// shift-invariant mean RGB proximity term (monotonically shrinking as the
+// agent approaches the food orb's color in Phase 1/2 or Phase 3).
+fn pragmatic_cost(z_hat: [20]f32, preferred_latent: [20]f32) -> f32 {
+  mut weighted_err: f32 = 0.0
+  mut total_prec: f32 = 0.0
+  loop i in 0..20 {
+    p: f32 = if i < 12 {
+      sal = clamp(preferred_latent[i] + 0.55, 0.0, 1.6)
+      0.5 + 3.0 * sal * sal
+    } else if i < 15 {
+      0.15
+    } else {
+      0.05
+    }
     d = z_hat[i] - preferred_latent[i]
-    prec[i] * d * d
-  }) / 19.05
+    weighted_err = weighted_err + p * d * d
+    total_prec = total_prec + p
+  }
+  zr = 0.25 * (z_hat[0] + z_hat[1] + z_hat[2] + z_hat[3])
+  zg = 0.25 * (z_hat[4] + z_hat[5] + z_hat[6] + z_hat[7])
+  zb = 0.25 * (z_hat[8] + z_hat[9] + z_hat[10] + z_hat[11])
+  pr = 0.25 * (preferred_latent[0] + preferred_latent[1] + preferred_latent[2] + preferred_latent[3])
+  pg = 0.25 * (preferred_latent[4] + preferred_latent[5] + preferred_latent[6] + preferred_latent[7])
+  pb = 0.25 * (preferred_latent[8] + preferred_latent[9] + preferred_latent[10] + preferred_latent[11])
+  global_rgb = (zr - pr) * (zr - pr) + (zg - pg) * (zg - pg) + (zb - pb) * (zb - pb)
+  (weighted_err + 12.0 * global_rgb) / (total_prec + 36.0)
 }
 
 // Expected Free Energy over a 3-step imagined rollout:
 //   EFE(a) = (0.2 * C(z_1, z*) + 0.3 * C(z_2, z*) + 0.5 * C(z_3, z*)) - beta * curiosity
 pub fn expected_free_energy(
   policy: Policy,
-  latent: [16]f32,
-  preferred_latent: [16]f32,
+  latent: [20]f32,
+  preferred_latent: [20]f32,
   action: Action,
 ) -> f32 {
   z_hat_1 = predict_next(policy, latent, action)
@@ -311,8 +366,8 @@ pub fn expected_free_energy(
 // Evaluates all 9 candidate actions and returns `(best_action, best_idx, best_efe)`.
 pub fn select_action(
   policy: Policy,
-  latent: [16]f32,
-  preferred_latent: [16]f32,
+  latent: [20]f32,
+  preferred_latent: [20]f32,
 ) -> (Action, Nat, f32) {
   actions = candidate_actions()
   mut best_idx: Nat = 0
@@ -337,9 +392,9 @@ pub fn select_action(
 fn decide_step(
   cortex: Cortex,
   policy: Policy,
-  obs: [64]f32,
-  pref_obs: [64]f32,
-) -> (Cortex, Policy, Action, [64]f32, f32, f32, Nat, f32, f32, f32) {
+  obs: [200]f32,
+  pref_obs: [200]f32,
+) -> (Cortex, Policy, Action, [200]f32, f32, f32, Nat, f32, f32, f32) {
   pixel_err = if policy.has_prev {
     pixel_mse(policy.prev_predicted_obs, obs)
   } else {
@@ -349,11 +404,12 @@ fn decide_step(
   c_step = perceive_and_learn(cortex, obs)
 
   (pol1, trans_err) = if policy.has_prev {
-    prec_w = 1.0 / (1.0 + 2.0 * c_step.free_energy)
+    prec_w = 1.0 / (1.0 + 6.0 * c_step.free_energy * c_step.free_energy)
     scaled_tr = TransitionModel(
       ..policy.transition,
       lr_z: policy.transition.lr_z * prec_w,
       lr_a: policy.transition.lr_a * prec_w,
+      decay: policy.transition.decay + 0.06 * c_step.memory_gate,
     )
     (upd, err) = update_transition(
       Policy(..policy, transition: scaled_tr),
@@ -365,6 +421,7 @@ fn decide_step(
       ..upd.transition,
       lr_z: policy.transition.lr_z,
       lr_a: policy.transition.lr_a,
+      decay: policy.transition.decay,
     )
     (Policy(..upd, transition: restored_tr), err)
   } else {
@@ -372,10 +429,9 @@ fn decide_step(
   }
 
   (z_star, _pref_fe, _pref_steps) = infer_latent(c_step.cortex, pref_obs)
-  obs_sal = 0.25 * (obs[52] + obs[53] + obs[54] + obs[55])
-  (act, act_idx) = if obs_sal < 0.005 {
-    // Active visual search: when camera salience is zero (target outside FOV),
-    // pivot to sweep the 3D scene instead of driving blind.
+  vis_target = obs_target_visibility(obs, pref_obs)
+  (act, act_idx) = if vis_target < 0.02 {
+    // Active visual search: when preferred target hue is outside FOV, pivot to sweep the scene.
     scan_idx: Nat = 5
     (Action(turn: 1.0, thrust: 0.0), scan_idx)
   } else {
@@ -430,6 +486,9 @@ pub fn agent_step(
     pref_obs,
   )
   next_world = step_world(world, act)
+  foraged = next_world.foraged_count > world.foraged_count
+  reached = foraged or reached_goal(next_world)
+  dist: f32 = if foraged { 0.0 } else { goal_distance(next_world) }
   AgentTick(
     world: next_world,
     cortex: next_cortex,
@@ -443,8 +502,8 @@ pub fn agent_step(
     surprise: surprise,
     memory_gate: mem_gate,
     transition_error: trans_err,
-    goal_dist: goal_distance(next_world),
-    reached: reached_goal(next_world),
+    goal_dist: dist,
+    reached: reached,
   )
 }
 
@@ -461,6 +520,9 @@ pub fn agent_step_gpu(
     decide_step(cortex, policy, obs, pref_obs)
   }
   next_world = step_world(world, act)
+  foraged = next_world.foraged_count > world.foraged_count
+  reached = foraged or reached_goal(next_world)
+  dist: f32 = if foraged { 0.0 } else { goal_distance(next_world) }
   AgentTick(
     world: next_world,
     cortex: next_cortex,
@@ -474,7 +536,7 @@ pub fn agent_step_gpu(
     surprise: surprise,
     memory_gate: mem_gate,
     transition_error: trans_err,
-    goal_dist: goal_distance(next_world),
-    reached: reached_goal(next_world),
+    goal_dist: dist,
+    reached: reached,
   )
 }
