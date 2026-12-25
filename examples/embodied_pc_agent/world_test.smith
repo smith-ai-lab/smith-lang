@@ -1,7 +1,7 @@
 use std.float (abs, is_finite, is_nan, sqrt)
 use std.gpu
 use std.test (Failed, expect)
-use world (Action, WorldState, goal_distance, init_world, observation_l1_diff, observe, predator_distance, preferred_observation, reached_goal, render_observation, render_offscreen_frame, reset_beacon, set_phase, step_world, whisker_proximity, zero_action)
+use world (Action, WorldState, food_touch_radius, goal_distance, init_world, observation_l1_diff, observe, predator_distance, preferred_observation, reached_goal, render_observation, render_offscreen_frame, reset_beacon, set_phase, step_world, whisker_proximity, zero_action)
 
 fn obs_bounded(obs: [200]f32) -> bool {
   mut ok = true
@@ -356,3 +356,91 @@ fn test_wall_and_pillar_whiskers_and_vitals_channels() -> Result[(), Failed] <Al
   try expect { abs(obs[198] - 0.25) < 0.001 }
   expect { abs(obs[199] - 0.90) < 0.001 }
 }
+
+fn test_food_touch_radius_safe_corner_respawn_and_near_plane_culling() -> Result[(), Failed] <Alloc> {
+  base = init_world(77)
+  r = food_touch_radius()
+
+  // (a) reached_goal matches food_touch_radius() exactly (no 0.85..0.95 mismatch annulus).
+  w_inside = WorldState(..base, x: 0.0, y: 0.0, bx: r - 0.01, by: 0.0)
+  w_annulus = WorldState(..base, x: 0.0, y: 0.0, bx: r + 0.05, by: 0.0)
+  try expect { reached_goal(w_inside) }
+  try expect { not reached_goal(w_annulus) }
+
+  // (b) pick_food_position (via reset_beacon) with obstacle_active never respawns
+  // inside food_touch_radius() when the agent is sitting in any arena corner.
+  limit = base.arena_half - 0.9
+  corner = limit * 0.72
+  p2 = set_phase(base, 2)
+  mut min_respawn_dist: f32 = 100.0
+  mut min_pillar_dist: f32 = 100.0
+  loop s in 0..40 {
+    seed: u64 = 500 + s
+    w_tr = reset_beacon(WorldState(..p2, x: corner, y: corner, ox: 0.0, oy: 0.0), seed)
+    w_tl = reset_beacon(WorldState(..p2, x: -corner, y: corner, ox: 0.0, oy: 0.0), seed)
+    w_br = reset_beacon(WorldState(..p2, x: corner, y: -corner, ox: 0.0, oy: 0.0), seed)
+    w_bl = reset_beacon(WorldState(..p2, x: -corner, y: -corner, ox: 0.0, oy: 0.0), seed)
+    d_tr = goal_distance(w_tr)
+    d_tl = goal_distance(w_tl)
+    d_br = goal_distance(w_br)
+    d_bl = goal_distance(w_bl)
+    if d_tr < min_respawn_dist {
+      min_respawn_dist = d_tr
+    }
+    if d_tl < min_respawn_dist {
+      min_respawn_dist = d_tl
+    }
+    if d_br < min_respawn_dist {
+      min_respawn_dist = d_br
+    }
+    if d_bl < min_respawn_dist {
+      min_respawn_dist = d_bl
+    }
+    p_tr = sqrt(w_tr.bx * w_tr.bx + w_tr.by * w_tr.by)
+    if p_tr < min_pillar_dist {
+      min_pillar_dist = p_tr
+    }
+  }
+  try expect { min_respawn_dist > r }
+  try expect { min_pillar_dist >= 1.1 }
+
+  // (c) Entities behind the near plane (fwd <= 0.15) are culled in render_offscreen_frame
+  // and do not rasterize on top of the view.
+  w_behind_a = WorldState(
+    ..base,
+    x: 0.0,
+    y: 0.0,
+    heading: 0.0,
+    bx: -1.2,
+    by: 0.0,
+    px: -2.0,
+    py: 0.0,
+    obstacle_active: false,
+  )
+  w_behind_b = WorldState(
+    ..w_behind_a,
+    bx: 0.10,
+    by: 0.0,
+    br: 1.0,
+    bg: 0.1,
+    bb: 0.9,
+    px: -3.0,
+    py: -1.0,
+    ox: -1.0,
+    oy: 0.0,
+    obstacle_active: true,
+  )
+  (px_a, px_b) = gpu.cpu {
+    (render_offscreen_frame(w_behind_a), render_offscreen_frame(w_behind_b))
+  }
+  try expect { px_a.size == 64 }
+  try expect { px_b.size == 64 }
+  mut frame_diff: f32 = 0.0
+  loop i in 0..64 {
+    a = px_a[i]
+    b = px_b[i]
+    frame_diff = frame_diff + abs(a.x - b.x) + abs(a.y - b.y) + abs(a.z - b.z)
+  }
+  expect { frame_diff == 0.0 }
+}
+

@@ -398,6 +398,7 @@ fn example_embodied_pc_agent() {
         "passed world_test.smith test_energy_drain_and_food_foraging_respawn",
         "passed world_test.smith test_predator_damage_shock_and_endless_respawn",
         "passed world_test.smith test_wall_and_pillar_whiskers_and_vitals_channels",
+        "passed world_test.smith test_food_touch_radius_safe_corner_respawn_and_near_plane_culling",
         "passed cortex_test.smith test_online_free_energy_decreases_from_random_init",
         "passed cortex_test.smith test_variable_compute_and_surprise_gating_on_novel_pose_and_rule_shift",
         "passed cortex_test.smith test_cpu_and_gpu_paths_match",
