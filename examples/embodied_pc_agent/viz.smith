@@ -1,11 +1,12 @@
 use cortex (Cortex, init_cortex)
-use policy (AgentTick, Policy, agent_step, agent_step_gpu, init_policy)
+use policy (AgentTick, Policy, agent_step_budgeted, agent_step_gpu, init_policy)
 use std.alloc (arena)
 use std.console (Console, print)
 use std.float (abs, clamp, cos, sin)
 use std.gpu as gpu (Mesh, Pipeline, Vec2, Vec3, Vec4, vec2, vec3, vec4)
 use std.int (wrapping_add, wrapping_mul)
 use std.list (push)
+use std.time (Time)
 use std.window
 use world (WorldState, init_world, reset_beacon, set_phase)
 
@@ -376,12 +377,12 @@ fn run_agent_tick(
   cx: Cortex,
   pol: Policy,
   use_gpu_device: bool,
-) -> AgentTick <Gpu> {
+) -> AgentTick <Gpu, Time> {
   with arena()
   if use_gpu_device {
     agent_step_gpu(w, cx, pol)
   } else {
-    agent_step(w, cx, pol)
+    agent_step_budgeted(w, cx, pol, 10)
   }
 }
 
@@ -447,7 +448,7 @@ fn render_scene_frame(
 
 // Opens a live native window rendering True View, Predicted Next Frame, and
 // Surprise Heatmap + Telemetry Bars with interactive keyboard controls.
-pub fn run_window(seed: u64) <window.Window, Gpu, Console, Diverge> {
+pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
   print("embodied_pc_agent --window | [1/2/3] Phase  [Space] Pause  [Esc] Quit")
   pipe = gpu.pipeline(
     vertex: viz_vertex_shader,

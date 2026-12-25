@@ -3,6 +3,7 @@ use std.float (abs, is_finite, is_nan)
 use std.gpu
 use std.int (wrapping_add)
 use std.test (Failed, expect)
+use std.time (Time, instant)
 use std.window
 use viz (VizVertex, build_scene_vertices, key_to_phase, run_window)
 use world (init_world, set_phase)
@@ -146,7 +147,13 @@ fn test_run_window_handles_redraw_pause_phase_keys_and_escape() -> Result[(), Fa
         render: fn(_win: mut window.Win, _draw) {
           rendered = wrapping_add(rendered, 1)
         },
-        body: { run_window(42) },
+        body: {
+          Time(
+            now: { instant(0) },
+            sleep: fn(_d) { },
+            body: { run_window(42) },
+          )
+        },
       )
     }
   }

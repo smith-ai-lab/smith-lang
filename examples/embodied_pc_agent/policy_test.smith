@@ -1,9 +1,10 @@
 use cortex (init_cortex, perceive_and_learn)
-use policy (Policy, agent_step, agent_step_gpu, candidate_actions, epistemic_curiosity, init_policy, predict_next, update_transition)
+use policy (Policy, agent_step, agent_step_budgeted, agent_step_gpu, candidate_actions, epistemic_curiosity, init_policy, predict_next, update_transition)
 use std.float (abs, is_finite, is_nan)
 use std.gpu
 use std.random (seeded, uniform)
 use std.test (Failed, expect)
+use std.time (Time, instant)
 use world (Action, WorldState, goal_distance, init_world, observe, reached_goal, step_world)
 
 fn vec20_finite(v: [20]f32) -> bool {
@@ -284,4 +285,38 @@ fn test_closed_loop_pixel_prediction_error_decreases_online() -> Result[(), Fail
   try expect { is_finite(early_mean) and early_mean > 0.01 }
   try expect { is_finite(late_mean) and late_mean >= 0.0 }
   expect { late_mean < early_mean * 0.5 }
+}
+
+fn test_agent_step_budgeted_propagates_time_budget_to_tick() -> Result[(), Failed] <Alloc> {
+  w0 = WorldState(
+    ..init_world(53),
+    x: -1.5,
+    y: 0.1,
+    heading: 0.0,
+    bx: 1.6,
+    by: 0.0,
+  )
+  cx0 = init_cortex(101)
+  pol0 = init_policy(131)
+
+  mut now_ms: 0..4611686018427387904 = 0
+  tick = gpu.cpu {
+    Time(
+      now: {
+        cur = now_ms
+        if cur < 4611686018427387901 {
+          now_ms = cur + 3
+        }
+        instant(cur)
+      },
+      sleep: fn(_d) { },
+      body: { agent_step_budgeted(w0, cx0, pol0, 5) },
+    )
+  }
+
+  try expect { tick.budget_hit }
+  try expect { tick.settle_steps == 2 }
+  try expect { tick.settle_ms >= 5 }
+  try expect { is_finite(tick.free_energy) and tick.free_energy >= 0.0 }
+  expect { vec200_bounded(tick.predicted_next_obs) }
 }
