@@ -2557,7 +2557,10 @@ mod platform {
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::ptr;
 
-    use super::{PointerButton, WindowConfig, WindowEvent, WindowFrame, WindowKey};
+    use super::{
+        EventPump, PointerButton, WindowConfig, WindowEvent, WindowFrame, WindowKey,
+        pump_next_event,
+    };
     use crate::target::metal::{MetalContext, MslOffscreenDraw};
 
     type Id = *mut c_void;
@@ -3134,49 +3137,83 @@ mod platform {
             }
         }
 
-        /// Returns the next [`WindowEvent`], blocking via
-        /// `nextEventMatchingMask:untilDate:distantFuture:` with 0% CPU usage
-        /// whenever no event or redraw is pending.
-        pub fn next_event(&mut self) -> Result<WindowEvent, String> {
-            loop {
-                if let Some(ev) = self.events.pop_front() {
-                    return Ok(ev);
-                }
-                if self.redraw_requested {
-                    self.redraw_requested = false;
-                    return Ok(WindowEvent::Redraw);
-                }
-                if self.closed {
-                    return Ok(WindowEvent::Close);
-                }
+        /// Drains all already-queued Cocoa events without blocking
+        /// (`NSDate.distantPast`), dispatching each to AppKit and synchronizing
+        /// window visibility and size state.
+        fn drain_pending_events(&mut self) -> Result<(), String> {
+            const MAX_DRAIN_PER_TICK: usize = 256;
 
-                let _pool = AutoreleasePool::new(&self.libs);
-                let mode = self.libs.ns_string("kCFRunLoopDefaultMode")?;
-                let date_cls = self.libs.cls(c"NSDate");
-                let distant_future =
-                    unsafe { self.libs.msg_id(date_cls, self.libs.sel(c"distantFuture")) };
-                let sel_next = self
-                    .libs
-                    .sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:");
-                let sel_send = self.libs.sel(c"sendEvent:");
+            let _pool = AutoreleasePool::new(&self.libs);
+            let mode = self.libs.ns_string("kCFRunLoopDefaultMode")?;
+            let date_cls = self.libs.cls(c"NSDate");
+            let distant_past = unsafe { self.libs.msg_id(date_cls, self.libs.sel(c"distantPast")) };
+            let sel_next = self
+                .libs
+                .sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:");
+            let sel_send = self.libs.sel(c"sendEvent:");
+
+            for _ in 0..MAX_DRAIN_PER_TICK {
                 let ev = unsafe {
                     self.libs.msg_next_event(
                         self.app,
                         sel_next,
                         NS_EVENT_MASK_ANY,
-                        distant_future,
+                        distant_past,
                         mode,
                         1,
                     )
                 };
-                if !ev.is_null() {
-                    self.translate_ns_event(ev);
-                    unsafe {
-                        self.libs.msg_void_id(self.app, sel_send, ev);
-                    }
+                if ev.is_null() {
+                    break;
                 }
-                self.sync_window_state();
+                self.translate_ns_event(ev);
+                unsafe {
+                    self.libs.msg_void_id(self.app, sel_send, ev);
+                }
             }
+            self.sync_window_state();
+            Ok(())
+        }
+
+        /// Blocks in Cocoa's run loop (`NSDate.distantFuture`) until an event
+        /// arrives (0% CPU while idle), dispatches it, and synchronizes window
+        /// state.
+        fn wait_for_event(&mut self) -> Result<(), String> {
+            let _pool = AutoreleasePool::new(&self.libs);
+            let mode = self.libs.ns_string("kCFRunLoopDefaultMode")?;
+            let date_cls = self.libs.cls(c"NSDate");
+            let distant_future =
+                unsafe { self.libs.msg_id(date_cls, self.libs.sel(c"distantFuture")) };
+            let sel_next = self
+                .libs
+                .sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:");
+            let sel_send = self.libs.sel(c"sendEvent:");
+            let ev = unsafe {
+                self.libs.msg_next_event(
+                    self.app,
+                    sel_next,
+                    NS_EVENT_MASK_ANY,
+                    distant_future,
+                    mode,
+                    1,
+                )
+            };
+            if !ev.is_null() {
+                self.translate_ns_event(ev);
+                unsafe {
+                    self.libs.msg_void_id(self.app, sel_send, ev);
+                }
+            }
+            self.sync_window_state();
+            Ok(())
+        }
+
+        /// Returns the next [`WindowEvent`], draining pending Cocoa events with
+        /// `NSDate.distantPast` before returning a requested redraw, and
+        /// blocking via `NSDate.distantFuture` with 0% CPU usage whenever no
+        /// event or redraw is pending.
+        pub fn next_event(&mut self) -> Result<WindowEvent, String> {
+            pump_next_event(self)
         }
 
         pub fn render<F>(&mut self, body: F) -> Result<(), String>
@@ -3207,6 +3244,32 @@ mod platform {
                 }
             }
             Ok(())
+        }
+    }
+
+    impl EventPump for NativeWindow {
+        fn pop_queued(&mut self) -> Option<WindowEvent> {
+            self.events.pop_front()
+        }
+
+        fn is_closed(&self) -> bool {
+            self.closed
+        }
+
+        fn redraw_requested(&self) -> bool {
+            self.redraw_requested
+        }
+
+        fn clear_redraw_requested(&mut self) {
+            self.redraw_requested = false;
+        }
+
+        fn drain_nonblocking(&mut self) -> Result<(), String> {
+            self.drain_pending_events()
+        }
+
+        fn wait_blocking(&mut self) -> Result<(), String> {
+            self.wait_for_event()
         }
     }
 
@@ -3287,4 +3350,216 @@ where
     let res = body(&mut win);
     drop(win);
     res
+}
+
+#[cfg(any(target_os = "macos", test))]
+trait EventPump {
+    fn pop_queued(&mut self) -> Option<WindowEvent>;
+    fn is_closed(&self) -> bool;
+    fn redraw_requested(&self) -> bool;
+    fn clear_redraw_requested(&mut self);
+    fn drain_nonblocking(&mut self) -> Result<(), String>;
+    fn wait_blocking(&mut self) -> Result<(), String>;
+}
+
+/// Shared drain-before-redraw scheduling loop used by the macOS backend and
+/// verified cross-platform by unit tests.
+///
+/// Priority order:
+/// 1. Already-queued OS events (`pop_queued`).
+/// 2. `WindowEvent::Close` if the window is already closed.
+/// 3. When `redraw_requested` is set: drain pending OS events non-blockingly
+///    first, return any newly queued event (keeping `redraw_requested` intact)
+///    or `WindowEvent::Close`, and only if nothing else is pending clear
+///    `redraw_requested` and return `WindowEvent::Redraw`.
+/// 4. Blocking wait (`wait_blocking`) when idle (`redraw_requested == false`).
+#[cfg(any(target_os = "macos", test))]
+fn pump_next_event<P: EventPump>(pump: &mut P) -> Result<WindowEvent, String> {
+    loop {
+        if let Some(ev) = pump.pop_queued() {
+            return Ok(ev);
+        }
+        if pump.is_closed() {
+            return Ok(WindowEvent::Close);
+        }
+        if pump.redraw_requested() {
+            pump.drain_nonblocking()?;
+            if let Some(ev) = pump.pop_queued() {
+                return Ok(ev);
+            }
+            if pump.is_closed() {
+                return Ok(WindowEvent::Close);
+            }
+            pump.clear_redraw_requested();
+            return Ok(WindowEvent::Redraw);
+        }
+        pump.wait_blocking()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::{EventPump, WindowEvent, WindowKey, pump_next_event};
+
+    struct FakePump {
+        events: VecDeque<WindowEvent>,
+        redraw_requested: bool,
+        closed: bool,
+        os_pending: VecDeque<Vec<WindowEvent>>,
+        os_close_on_drain: bool,
+        blocking_events: VecDeque<Option<WindowEvent>>,
+        drain_calls: usize,
+        wait_calls: usize,
+    }
+
+    impl FakePump {
+        fn new(redraw_requested: bool) -> Self {
+            Self {
+                events: VecDeque::new(),
+                redraw_requested,
+                closed: false,
+                os_pending: VecDeque::new(),
+                os_close_on_drain: false,
+                blocking_events: VecDeque::new(),
+                drain_calls: 0,
+                wait_calls: 0,
+            }
+        }
+    }
+
+    impl EventPump for FakePump {
+        fn pop_queued(&mut self) -> Option<WindowEvent> {
+            self.events.pop_front()
+        }
+
+        fn is_closed(&self) -> bool {
+            self.closed
+        }
+
+        fn redraw_requested(&self) -> bool {
+            self.redraw_requested
+        }
+
+        fn clear_redraw_requested(&mut self) {
+            self.redraw_requested = false;
+        }
+
+        fn drain_nonblocking(&mut self) -> Result<(), String> {
+            self.drain_calls += 1;
+            if let Some(batch) = self.os_pending.pop_front() {
+                self.events.extend(batch);
+            }
+            if self.os_close_on_drain {
+                self.os_close_on_drain = false;
+                self.closed = true;
+                self.events.push_back(WindowEvent::Close);
+            }
+            Ok(())
+        }
+
+        fn wait_blocking(&mut self) -> Result<(), String> {
+            self.wait_calls += 1;
+            match self.blocking_events.pop_front() {
+                Some(Some(ev)) => {
+                    if matches!(ev, WindowEvent::Close) {
+                        self.closed = true;
+                    }
+                    self.events.push_back(ev);
+                    Ok(())
+                }
+                Some(None) => Ok(()),
+                None => Err("unexpected blocking wait with empty test queue".to_string()),
+            }
+        }
+    }
+
+    #[test]
+    fn drains_pending_os_events_before_redraw_and_preserves_redraw_flag() {
+        let mut pump = FakePump::new(true);
+        pump.os_pending.push_back(vec![
+            WindowEvent::KeyDown(WindowKey::Escape),
+            WindowEvent::Resize {
+                width: 800,
+                height: 600,
+            },
+        ]);
+
+        assert_eq!(
+            pump_next_event(&mut pump).unwrap(),
+            WindowEvent::KeyDown(WindowKey::Escape)
+        );
+        assert!(pump.redraw_requested);
+        assert_eq!(pump.drain_calls, 1);
+        assert_eq!(pump.wait_calls, 0);
+
+        assert_eq!(
+            pump_next_event(&mut pump).unwrap(),
+            WindowEvent::Resize {
+                width: 800,
+                height: 600,
+            }
+        );
+        assert!(pump.redraw_requested);
+        assert_eq!(pump.drain_calls, 1);
+
+        assert_eq!(pump_next_event(&mut pump).unwrap(), WindowEvent::Redraw);
+        assert!(!pump.redraw_requested);
+        assert_eq!(pump.drain_calls, 2);
+        assert_eq!(pump.wait_calls, 0);
+    }
+
+    #[test]
+    fn close_is_prioritized_over_redraw() {
+        let mut pump = FakePump::new(true);
+        pump.os_close_on_drain = true;
+
+        assert_eq!(pump_next_event(&mut pump).unwrap(), WindowEvent::Close);
+        assert!(pump.closed);
+        assert_eq!(pump.wait_calls, 0);
+
+        // Even if redraw_requested is still true after close, subsequent calls
+        // return Close immediately without polling or delivering Redraw.
+        let drains_after_close = pump.drain_calls;
+        assert_eq!(pump_next_event(&mut pump).unwrap(), WindowEvent::Close);
+        assert_eq!(pump.drain_calls, drains_after_close);
+        assert_eq!(pump.wait_calls, 0);
+    }
+
+    #[test]
+    fn continuous_animation_never_starves_input_events() {
+        let mut pump = FakePump::new(true);
+        // Frame 1: no OS events yet -> delivers Redraw.
+        assert_eq!(pump_next_event(&mut pump).unwrap(), WindowEvent::Redraw);
+        // App schedules another redraw inside its .redraw handler.
+        pump.redraw_requested = true;
+        // User presses Space during the frame.
+        pump.os_pending
+            .push_back(vec![WindowEvent::KeyDown(WindowKey::Space)]);
+
+        // Next call drains Space before returning Redraw.
+        assert_eq!(
+            pump_next_event(&mut pump).unwrap(),
+            WindowEvent::KeyDown(WindowKey::Space)
+        );
+        assert_eq!(pump_next_event(&mut pump).unwrap(), WindowEvent::Redraw);
+        assert_eq!(pump.wait_calls, 0);
+    }
+
+    #[test]
+    fn idle_window_blocks_when_redraw_not_requested() {
+        let mut pump = FakePump::new(false);
+        // First wakeup delivers an unhandled OS event (None), second delivers Enter.
+        pump.blocking_events.push_back(None);
+        pump.blocking_events
+            .push_back(Some(WindowEvent::KeyDown(WindowKey::Enter)));
+
+        assert_eq!(
+            pump_next_event(&mut pump).unwrap(),
+            WindowEvent::KeyDown(WindowKey::Enter)
+        );
+        assert_eq!(pump.drain_calls, 0);
+        assert_eq!(pump.wait_calls, 2);
+    }
 }
