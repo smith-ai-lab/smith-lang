@@ -143,17 +143,20 @@ fn run_phase(
       min_dist = tick.goal_dist
     }
 
+    prev_foraged = cur_w.foraged_count
     cur_w = tick.world
     cur_cx = tick.cortex
     cur_pol = tick.policy
 
     if tick.reached {
       goals_reached = wrapping_add(goals_reached, 1)
-      phase_offset: u64 = wrapping_mul(phase, 10000)
-      step_offset: u64 = wrapping_add(i, goals_reached)
-      beacon_seed: u64 = wrapping_add(seed, wrapping_add(phase_offset, step_offset))
-      cur_w = reset_beacon(cur_w, beacon_seed)
-      // Avoid treating a teleported beacon as a physical transition while keeping
+      if cur_w.foraged_count == prev_foraged {
+        phase_offset: u64 = wrapping_mul(phase, 10000)
+        step_offset: u64 = wrapping_add(i, goals_reached)
+        beacon_seed: u64 = wrapping_add(seed, wrapping_add(phase_offset, step_offset))
+        cur_w = reset_beacon(cur_w, beacon_seed)
+      }
+      // Avoid treating a teleported food orb as a physical transition while keeping
       // all cortex, Titans memory, and transition weights intact.
       cur_pol = Policy(..cur_pol, has_prev: false)
     }

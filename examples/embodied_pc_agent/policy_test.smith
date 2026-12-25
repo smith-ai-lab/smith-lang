@@ -6,9 +6,9 @@ use std.random (seeded, uniform)
 use std.test (Failed, expect)
 use world (Action, WorldState, goal_distance, init_world, observe, reached_goal, step_world)
 
-fn vec16_finite(v: [16]f32) -> bool {
+fn vec20_finite(v: [20]f32) -> bool {
   mut ok = true
-  loop i in 0..16 {
+  loop i in 0..20 {
     if is_nan(v[i]) or not is_finite(v[i]) {
       ok = false
     }
@@ -16,9 +16,9 @@ fn vec16_finite(v: [16]f32) -> bool {
   ok
 }
 
-fn vec64_bounded(v: [64]f32) -> bool {
+fn vec200_bounded(v: [200]f32) -> bool {
   mut ok = true
-  loop i in 0..64 {
+  loop i in 0..200 {
     if is_nan(v[i]) or not is_finite(v[i]) or v[i] < 0.0 or v[i] > 1.0 {
       ok = false
     }
@@ -26,9 +26,9 @@ fn vec64_bounded(v: [64]f32) -> bool {
   ok
 }
 
-fn vec16_l1_diff(a: [16]f32, b: [16]f32) -> f32 {
+fn vec20_l1_diff(a: [20]f32, b: [20]f32) -> f32 {
   mut diff: f32 = 0.0
-  loop i in 0..16 {
+  loop i in 0..20 {
     diff = diff + abs(a[i] - b[i])
   }
   diff
@@ -82,7 +82,7 @@ fn test_transition_model_prediction_error_decreases_online() -> Result[(), Faile
 
   try expect { is_finite(early_mean) and early_mean > 0.001 }
   try expect { is_finite(late_mean) and late_mean >= 0.0 }
-  try expect { vec16_finite(pred) }
+  try expect { vec20_finite(pred) }
   try expect { late_mean < early_mean * 0.5 }
 
   // Epistemic curiosity is lower for heavily visited actions than unvisited ones.
@@ -95,20 +95,24 @@ fn run_random_baseline(start_world: WorldState, seed: Nat, horizon: Nat) -> (f32
   u: [128]f32 = uniform(seeded(seed))
   mut w = start_world
   mut min_dist = goal_distance(w)
+  mut final_dist = min_dist
   loop step in 0..horizon {
     base = (step * 2) % 126
     turn = u[base] * 2.0 - 1.0
     thrust = u[base + 1] * 2.0 - 1.0
+    prev_foraged = w.foraged_count
     w = step_world(w, Action(turn: turn, thrust: thrust))
-    d = goal_distance(w)
+    foraged = w.foraged_count > prev_foraged
+    d: f32 = if foraged { 0.0 } else { goal_distance(w) }
+    final_dist = d
     if d < min_dist {
       min_dist = d
     }
-    if reached_goal(w) {
+    if foraged or reached_goal(w) {
       break
     }
   }
-  (goal_distance(w), min_dist)
+  (final_dist, min_dist)
 }
 
 fn test_active_inference_approaches_beacon_and_beats_random_baseline() -> Result[(), Failed] <Alloc> {
@@ -159,6 +163,7 @@ fn test_active_inference_approaches_beacon_and_beats_random_baseline() -> Result
 
     mut w = start_w
     mut min_d = start_dist
+    mut final_d = start_dist
     // Clear previous transition across teleportation to a new trial start pose.
     pol = Policy(..pol, has_prev: false)
 
@@ -167,6 +172,7 @@ fn test_active_inference_approaches_beacon_and_beats_random_baseline() -> Result
       w = tick.world
       cx = tick.cortex
       pol = tick.policy
+      final_d = tick.goal_dist
       if tick.goal_dist < min_d {
         min_d = tick.goal_dist
       }
@@ -175,7 +181,7 @@ fn test_active_inference_approaches_beacon_and_beats_random_baseline() -> Result
       }
     }
 
-    efe_final_sum = efe_final_sum + goal_distance(w)
+    efe_final_sum = efe_final_sum + final_d
     efe_min_sum = efe_min_sum + min_d
 
     (r_final, r_min) = run_random_baseline(start_w, 500 + trial, 45)
@@ -215,16 +221,16 @@ fn test_cpu_and_gpu_agent_step_paths_match() -> Result[(), Failed] <Gpu, Alloc> 
   try expect { is_finite(cpu_t2.transition_error) }
   try expect { is_finite(cpu_t2.pixel_pred_error) and cpu_t2.pixel_pred_error >= 0.0 }
   try expect { is_finite(cpu_t2.goal_dist) }
-  try expect { vec16_finite(cpu_t2.policy.prev_latent) }
-  try expect { vec64_bounded(cpu_t2.obs) }
-  try expect { vec64_bounded(cpu_t2.predicted_next_obs) }
+  try expect { vec20_finite(cpu_t2.policy.prev_latent) }
+  try expect { vec200_bounded(cpu_t2.obs) }
+  try expect { vec200_bounded(cpu_t2.predicted_next_obs) }
   try expect { abs(cpu_t2.free_energy - gpu_cpu_t2.free_energy) < 0.0001 }
   try expect { abs(cpu_t2.transition_error - gpu_cpu_t2.transition_error) < 0.0001 }
   try expect { abs(cpu_t2.pixel_pred_error - gpu_cpu_t2.pixel_pred_error) < 0.0001 }
   try expect { abs(cpu_t2.goal_dist - gpu_cpu_t2.goal_dist) < 0.0001 }
   try expect { abs(cpu_t2.action.turn - gpu_cpu_t2.action.turn) < 0.0001 }
   try expect { abs(cpu_t2.action.thrust - gpu_cpu_t2.action.thrust) < 0.0001 }
-  try expect { vec16_l1_diff(cpu_t2.policy.prev_latent, gpu_cpu_t2.policy.prev_latent) < 0.0001 }
+  try expect { vec20_l1_diff(cpu_t2.policy.prev_latent, gpu_cpu_t2.policy.prev_latent) < 0.0001 }
 
   // Hardware GPU path when available, or explicit gpu.cpu() fallback otherwise.
   hw_t2 = if gpu.available() {
@@ -260,8 +266,8 @@ fn test_closed_loop_pixel_prediction_error_decreases_online() -> Result[(), Fail
 
   loop step in 0..32 {
     tick = gpu.cpu { agent_step(w, cx, pol) }
-    try expect { vec64_bounded(tick.obs) }
-    try expect { vec64_bounded(tick.predicted_next_obs) }
+    try expect { vec200_bounded(tick.obs) }
+    try expect { vec200_bounded(tick.predicted_next_obs) }
     if step >= 1 and step < 7 {
       early_px = early_px + tick.pixel_pred_error
     }

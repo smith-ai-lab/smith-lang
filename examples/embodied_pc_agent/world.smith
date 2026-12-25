@@ -1,12 +1,14 @@
 use std.float (abs, clamp, cos, exp, sin, sqrt)
 use std.gpu as gpu (Mesh, Pipeline, Vec3, Vec4, vec3, vec4)
-use std.int (wrapping_add)
+use std.int (wrapping_add, wrapping_mul)
 use std.random (seeded, uniform)
 
-// Continuous 3D embodied arena state for the zero-backprop continual-learning agent.
-// Phase 1: static colored 3D beacon.
-// Phase 2: moving beacon + 3D obstacle.
-// Phase 3: mid-life rule shift (beacon color swap + steering inversion) without resetting the agent.
+// Continuous 3D Homeostatic Survival Arena ("Forage & Survive") for the
+// zero-backprop continual-learning agent.
+// Phase 1: static green food orb + patrolling red predator.
+// Phase 2: orbiting green food orb + gently chasing red predator + central 3D pillar.
+// Phase 3: mid-life ecology & motor shift (blue food orb + green toxic predator + steering inversion)
+//          without ever resetting the agent's learned brain weights.
 pub struct WorldState {
   pub x: f32
   pub y: f32
@@ -19,6 +21,13 @@ pub struct WorldState {
   pub br: f32
   pub bg: f32
   pub bb: f32
+  pub px: f32
+  pub py: f32
+  pub pvx: f32
+  pub pvy: f32
+  pub pr: f32
+  pub pg: f32
+  pub pb: f32
   pub ox: f32
   pub oy: f32
   pub obstacle_active: bool
@@ -28,6 +37,12 @@ pub struct WorldState {
   pub arena_half: f32
   pub last_turn: f32
   pub last_thrust: f32
+  pub energy: f32
+  pub health: f32
+  pub shock: f32
+  pub alive_steps: Nat
+  pub deaths: Nat
+  pub foraged_count: Nat
 }
 
 // Continuous agent motor action in [-1, 1] x [-1, 1].
@@ -89,15 +104,113 @@ fn beacon_radius() -> f32 {
   0.45
 }
 
+fn predator_radius() -> f32 {
+  0.45
+}
+
+fn food_touch_radius() -> f32 {
+  0.85
+}
+
+fn predator_touch_radius() -> f32 {
+  0.82
+}
+
+fn push_out_of_pillar(
+  x: f32,
+  y: f32,
+  ox: f32,
+  oy: f32,
+  min_sep: f32,
+  limit: f32,
+) -> (f32, f32, bool) {
+  odx = x - ox
+  ody = y - oy
+  d2 = odx * odx + ody * ody
+  if d2 < min_sep * min_sep {
+    dist = if d2 > 0.000001 { sqrt(d2) } else { 0.001 }
+    push_x = if d2 > 0.000001 { odx / dist } else { 1.0 }
+    push_y = if d2 > 0.000001 { ody / dist } else { 0.0 }
+    (
+      clamp(ox + push_x * min_sep, -limit, limit),
+      clamp(oy + push_y * min_sep, -limit, limit),
+      true
+    )
+  } else {
+    (x, y, false)
+  }
+}
+
+fn pick_food_position(
+  ax: f32,
+  ay: f32,
+  ox: f32,
+  oy: f32,
+  obstacle_active: bool,
+  arena_half: f32,
+  seed: u64,
+) -> (f32, f32) {
+  u: [4]f32 = uniform(seeded(seed))
+  limit = arena_half - 0.9
+  mut bx: f32 = -limit + 2.0 * limit * u[0]
+  mut by: f32 = -limit + 2.0 * limit * u[1]
+
+  dx = bx - ax
+  dy = by - ay
+  if dx * dx + dy * dy < 3.24 {
+    bx = if ax >= 0.0 { -limit * 0.72 } else { limit * 0.72 }
+    by = if ay >= 0.0 { -limit * 0.72 } else { limit * 0.72 }
+  }
+
+  if obstacle_active {
+    odx = bx - ox
+    ody = by - oy
+    if odx * odx + ody * ody < 1.44 {
+      bx = if u[2] >= 0.5 { limit * 0.72 } else { -limit * 0.72 }
+      by = if u[3] >= 0.5 { limit * 0.72 } else { -limit * 0.72 }
+    }
+  }
+  (clamp(bx, -limit, limit), clamp(by, -limit, limit))
+}
+
+fn pick_safe_agent_pose(
+  px: f32,
+  py: f32,
+  ox: f32,
+  oy: f32,
+  obstacle_active: bool,
+  arena_half: f32,
+  seed: u64,
+) -> (f32, f32, f32) {
+  u: [3]f32 = uniform(seeded(seed))
+  limit = arena_half - 1.0
+  mut ax: f32 = if px >= 0.0 { -limit * (0.55 + 0.35 * u[0]) } else { limit * (0.55 + 0.35 * u[0]) }
+  mut ay: f32 = if py >= 0.0 { -limit * (0.45 + 0.40 * u[1]) } else { limit * (0.45 + 0.40 * u[1]) }
+
+  if obstacle_active {
+    (cx, cy, _hit) = push_out_of_pillar(ax, ay, ox, oy, 1.35, limit)
+    ax = cx
+    ay = cy
+  }
+
+  heading = wrap_angle((u[2] - 0.5) * 1.6)
+  (clamp(ax, -limit, limit), clamp(ay, -limit, limit), heading)
+}
+
 pub fn init_world(seed: u64) -> WorldState {
-  u: [6]f32 = uniform(seeded(seed))
+  u: [8]f32 = uniform(seeded(seed))
   arena_half: f32 = 4.0
-  ax: f32 = -2.4 + 1.4 * u[0]
-  ay: f32 = -1.6 + 3.2 * u[1]
-  heading: f32 = (u[2] - 0.5) * 1.6
-  bx: f32 = 1.2 + 1.8 * u[3]
-  by: f32 = -1.8 + 3.6 * u[4]
-  oy: f32 = -0.8 + 1.6 * u[5]
+  ax: f32 = -2.0 + 1.2 * u[0]
+  ay: f32 = -1.0 + 2.0 * u[1]
+  heading: f32 = (u[2] - 0.5) * 0.8
+  bx: f32 = 0.8 + 1.4 * u[3]
+  by: f32 = -1.2 + 2.4 * u[4]
+  oy: f32 = -0.35 + 0.70 * u[5]
+
+  // Place predator away from initial agent-to-food sightline.
+  px: f32 = -0.4 + 2.2 * u[6]
+  py: f32 = if ay >= 0.0 { -2.4 - 0.8 * u[7] } else { 2.4 + 0.8 * u[7] }
+
   WorldState(
     x: ax,
     y: ay,
@@ -107,9 +220,16 @@ pub fn init_world(seed: u64) -> WorldState {
     by: by,
     bvx: 0.0,
     bvy: 0.0,
-    br: 0.95,
-    bg: 0.25,
-    bb: 0.15,
+    br: 0.15,
+    bg: 0.92,
+    bb: 0.28,
+    px: px,
+    py: py,
+    pvx: 0.32,
+    pvy: -0.24,
+    pr: 0.95,
+    pg: 0.18,
+    pb: 0.16,
     ox: 0.0,
     oy: oy,
     obstacle_active: false,
@@ -119,47 +239,62 @@ pub fn init_world(seed: u64) -> WorldState {
     arena_half: arena_half,
     last_turn: 0.0,
     last_thrust: 0.0,
+    energy: 0.85,
+    health: 1.0,
+    shock: 0.0,
+    alive_steps: 0,
+    deaths: 0,
+    foraged_count: 0,
   )
 }
 
-// Switches curriculum phase without resetting agent pose or learned weights.
+// Switches curriculum phase without resetting agent pose, vitals, or learned weights.
 pub fn set_phase(state: WorldState, phase: Nat) -> WorldState {
   if phase <= 1 {
     WorldState(
       ..state,
       bvx: 0.0,
       bvy: 0.0,
-      br: 0.95,
-      bg: 0.25,
-      bb: 0.15,
+      br: 0.15,
+      bg: 0.92,
+      bb: 0.28,
+      pr: 0.95,
+      pg: 0.18,
+      pb: 0.16,
       obstacle_active: false,
       steering_inverted: false,
       phase: 1,
     )
   } else if phase == 2 {
-    vx: f32 = if abs(state.bvx) < 0.01 { 0.42 } else { state.bvx }
-    vy: f32 = if abs(state.bvy) < 0.01 { 0.31 } else { state.bvy }
-    WorldState(
-      ..state,
-      bvx: vx,
-      bvy: vy,
-      br: 0.95,
-      bg: 0.25,
-      bb: 0.15,
-      obstacle_active: true,
-      steering_inverted: false,
-      phase: 2,
-    )
-  } else {
-    vx: f32 = if abs(state.bvx) < 0.01 { 0.42 } else { state.bvx }
-    vy: f32 = if abs(state.bvy) < 0.01 { -0.34 } else { state.bvy }
+    vx: f32 = if abs(state.bvx) < 0.01 { 0.36 } else { state.bvx }
+    vy: f32 = if abs(state.bvy) < 0.01 { 0.28 } else { state.bvy }
     WorldState(
       ..state,
       bvx: vx,
       bvy: vy,
       br: 0.15,
-      bg: 0.45,
-      bb: 0.95,
+      bg: 0.92,
+      bb: 0.28,
+      pr: 0.95,
+      pg: 0.18,
+      pb: 0.16,
+      obstacle_active: true,
+      steering_inverted: false,
+      phase: 2,
+    )
+  } else {
+    vx: f32 = if abs(state.bvx) < 0.01 { 0.36 } else { state.bvx }
+    vy: f32 = if abs(state.bvy) < 0.01 { -0.28 } else { state.bvy }
+    WorldState(
+      ..state,
+      bvx: vx,
+      bvy: vy,
+      br: 0.18,
+      bg: 0.52,
+      bb: 0.98,
+      pr: 0.15,
+      pg: 0.92,
+      pb: 0.28,
       obstacle_active: true,
       steering_inverted: true,
       phase: 3,
@@ -167,24 +302,29 @@ pub fn set_phase(state: WorldState, phase: Nat) -> WorldState {
   }
 }
 
-// Relocates the beacon deterministically after a goal reach without resetting the agent.
+// Relocates the food orb deterministically away from agent and pillar without resetting the agent.
 pub fn reset_beacon(state: WorldState, seed: u64) -> WorldState {
-  u: [2]f32 = uniform(seeded(seed))
-  limit = state.arena_half - 0.9
-  mut bx: f32 = -limit + 2.0 * limit * u[0]
-  mut by: f32 = -limit + 2.0 * limit * u[1]
-  dx = bx - state.x
-  dy = by - state.y
-  if dx * dx + dy * dy < 3.0 {
-    bx = if state.x >= 0.0 { -limit * 0.7 } else { limit * 0.7 }
-    by = if state.y >= 0.0 { -limit * 0.7 } else { limit * 0.7 }
-  }
+  (bx, by) = pick_food_position(
+    state.x,
+    state.y,
+    state.ox,
+    state.oy,
+    state.obstacle_active,
+    state.arena_half,
+    seed,
+  )
   WorldState(..state, bx: bx, by: by)
 }
 
 pub fn goal_distance(state: WorldState) -> f32 {
   dx = state.bx - state.x
   dy = state.by - state.y
+  sqrt(dx * dx + dy * dy)
+}
+
+pub fn predator_distance(state: WorldState) -> f32 {
+  dx = state.px - state.x
+  dy = state.py - state.y
   sqrt(dx * dx + dy * dy)
 }
 
@@ -206,58 +346,220 @@ pub fn step_world(state: WorldState, action: Action) -> WorldState {
   mut ny = clamp(state.y + sin(next_heading) * next_speed * dt, -limit, limit)
 
   if state.obstacle_active {
-    odx = nx - state.ox
-    ody = ny - state.oy
-    min_sep = agent_radius() + obstacle_radius()
-    d2 = odx * odx + ody * ody
-    if d2 < min_sep * min_sep {
-      dist = if d2 > 0.000001 { sqrt(d2) } else { 0.001 }
-      push_x = if d2 > 0.000001 { odx / dist } else { 1.0 }
-      push_y = if d2 > 0.000001 { ody / dist } else { 0.0 }
-      nx = clamp(state.ox + push_x * min_sep, -limit, limit)
-      ny = clamp(state.oy + push_y * min_sep, -limit, limit)
+    (cx, cy, hit_obs) = push_out_of_pillar(
+      nx,
+      ny,
+      state.ox,
+      state.oy,
+      agent_radius() + obstacle_radius(),
+      limit,
+    )
+    nx = cx
+    ny = cy
+    if hit_obs {
       next_speed = next_speed * 0.25
     }
   }
 
+  // Update food orb: static in Phase 1, slowly orbiting in Phase 2 and 3.
   mut nbx = state.bx
   mut nby = state.by
   mut nbvx = state.bvx
   mut nbvy = state.bvy
 
   if state.phase >= 2 {
-    b_limit = state.arena_half - beacon_radius() - 0.25
-    nbx = nbx + nbvx * dt
-    nby = nby + nbvy * dt
-    if nbx < -b_limit {
-      nbx = -b_limit
-      nbvx = abs(nbvx)
-    } else if nbx > b_limit {
-      nbx = b_limit
-      nbvx = -abs(nbvx)
+    omega: f32 = 0.26 * dt
+    co = cos(omega)
+    so = sin(omega)
+    r_raw = sqrt(nbx * nbx + nby * nby)
+    r_clamped = clamp(r_raw, 1.45, state.arena_half - beacon_radius() - 0.35)
+    ux = if r_raw > 0.001 { nbx / r_raw } else { 1.0 }
+    uy = if r_raw > 0.001 { nby / r_raw } else { 0.0 }
+    rx = ux * co - uy * so
+    ry = ux * so + uy * co
+    next_bx = rx * r_clamped
+    next_by = ry * r_clamped
+    nbvx = (next_bx - nbx) / dt
+    nbvy = (next_by - nby) / dt
+    nbx = next_bx
+    nby = next_by
+  }
+
+  // Update predator: patrolling in Phase 1, gently chasing in Phase 2 and 3.
+  p_limit = state.arena_half - predator_radius() - 0.15
+  mut npx = state.px
+  mut npy = state.py
+  mut npvx = state.pvx
+  mut npvy = state.pvy
+
+  if state.phase >= 2 {
+    cdx = nx - npx
+    cdy = ny - npy
+    cdist = sqrt(cdx * cdx + cdy * cdy)
+    chase_speed: f32 = if state.phase >= 3 { 0.56 } else { 0.48 }
+    if cdist > 0.05 {
+      tx = (cdx / cdist) * chase_speed
+      ty = (cdy / cdist) * chase_speed
+      npvx = 0.72 * npvx + 0.28 * tx
+      npvy = 0.72 * npvy + 0.28 * ty
     }
-    if nby < -b_limit {
-      nby = -b_limit
-      nbvy = abs(nbvy)
-    } else if nby > b_limit {
-      nby = b_limit
-      nbvy = -abs(nbvy)
+  } else {
+    patrol_speed = sqrt(npvx * npvx + npvy * npvy)
+    if patrol_speed < 0.05 {
+      npvx = 0.32
+      npvy = -0.24
     }
+  }
+
+  npx = npx + npvx * dt
+  npy = npy + npvy * dt
+  if npx < -p_limit {
+    npx = -p_limit
+    npvx = abs(npvx)
+  } else if npx > p_limit {
+    npx = p_limit
+    npvx = -abs(npvx)
+  }
+  if npy < -p_limit {
+    npy = -p_limit
+    npvy = abs(npvy)
+  } else if npy > p_limit {
+    npy = p_limit
+    npvy = -abs(npvy)
+  }
+  if state.obstacle_active {
+    (px_out, py_out, hit_p_obs) = push_out_of_pillar(
+      npx,
+      npy,
+      state.ox,
+      state.oy,
+      predator_radius() + obstacle_radius(),
+      p_limit,
+    )
+    npx = px_out
+    npy = py_out
+    if hit_p_obs {
+      npvx = -npvx
+      npvy = -npvy
+    }
+  }
+
+  // Homeostatic vitals: steady metabolism + small thrust cost, shock decay.
+  next_step = wrapping_add(state.step_count, 1)
+  drain = 0.006 + 0.003 * abs(thrust_in)
+  mut next_energy = clamp(state.energy - drain, 0.0, 1.0)
+  mut next_health = state.health
+  mut next_shock = clamp(state.shock * 0.72, 0.0, 1.0)
+  mut next_foraged = state.foraged_count
+  mut next_deaths = state.deaths
+  mut next_alive = state.alive_steps
+  mut final_heading = next_heading
+
+  // Check food foraging.
+  fdx = nbx - nx
+  fdy = nby - ny
+  fdist = sqrt(fdx * fdx + fdy * fdy)
+  if fdist <= food_touch_radius() {
+    next_energy = clamp(next_energy + 0.45, 0.0, 1.0)
+    next_foraged = wrapping_add(next_foraged, 1)
+    food_seed: u64 = wrapping_add(
+      wrapping_mul(next_step, 131),
+      wrapping_add(wrapping_mul(next_foraged, 977), wrapping_mul(state.phase, 4099)),
+    )
+    (respawn_bx, respawn_by) = pick_food_position(
+      nx,
+      ny,
+      state.ox,
+      state.oy,
+      state.obstacle_active,
+      state.arena_half,
+      food_seed,
+    )
+    nbx = respawn_bx
+    nby = respawn_by
+  }
+
+  // Check predator contact: damage, pain shock pulse, and gentle knockback.
+  pdx = nx - npx
+  pdy = ny - npy
+  pdist = sqrt(pdx * pdx + pdy * pdy)
+  if pdist <= predator_touch_radius() {
+    next_health = clamp(next_health - 0.30, 0.0, 1.0)
+    if next_shock < 0.85 {
+      next_shock = 0.85
+    }
+    kb_x = if pdist > 0.001 { pdx / pdist } else { 1.0 }
+    kb_y = if pdist > 0.001 { pdy / pdist } else { 0.0 }
+    nx = clamp(nx + kb_x * 0.55, -limit, limit)
+    ny = clamp(ny + kb_y * 0.55, -limit, limit)
+    if state.obstacle_active {
+      (kx, ky, _khit) = push_out_of_pillar(
+        nx,
+        ny,
+        state.ox,
+        state.oy,
+        agent_radius() + obstacle_radius(),
+        limit,
+      )
+      nx = kx
+      ny = ky
+    }
+    next_speed = next_speed * 0.30
+    npvx = -npvx
+    npvy = -npvy
+  }
+
+  // Endless survival: respawn at a safe pose on starvation or lethal damage without resetting brain weights.
+  if next_energy <= 0.0 or next_health <= 0.0 {
+    next_deaths = wrapping_add(next_deaths, 1)
+    next_alive = 0
+    next_shock = 1.0
+    next_energy = 0.85
+    next_health = 1.0
+    next_speed = 0.0
+    respawn_seed: u64 = wrapping_add(
+      wrapping_mul(next_deaths, 7919),
+      wrapping_add(next_step, wrapping_mul(state.phase, 3571)),
+    )
+    (rx, ry, rh) = pick_safe_agent_pose(
+      npx,
+      npy,
+      state.ox,
+      state.oy,
+      state.obstacle_active,
+      state.arena_half,
+      respawn_seed,
+    )
+    nx = rx
+    ny = ry
+    final_heading = rh
+  } else {
+    next_alive = wrapping_add(next_alive, 1)
   }
 
   WorldState(
     ..state,
     x: nx,
     y: ny,
-    heading: next_heading,
+    heading: final_heading,
     speed: next_speed,
     bx: nbx,
     by: nby,
     bvx: nbvx,
     bvy: nbvy,
-    step_count: wrapping_add(state.step_count, 1),
+    px: npx,
+    py: npy,
+    pvx: npvx,
+    pvy: npvy,
+    step_count: next_step,
     last_turn: turn_in,
     last_thrust: thrust_in,
+    energy: next_energy,
+    health: next_health,
+    shock: next_shock,
+    alive_steps: next_alive,
+    deaths: next_deaths,
+    foraged_count: next_foraged,
   )
 }
 
@@ -325,48 +627,102 @@ fn make_world_pipeline() -> Pipeline[Vertex3D, CameraUniforms] <Gpu> {
   )
 }
 
-// Renders a 4x4 first-person 3D frame through std.gpu.offscreen.
+fn draw_entity_by_kind(
+  frame: mut gpu.Frame,
+  pipe: Pipeline[Vertex3D, CameraUniforms],
+  food_mesh: Mesh[Vertex3D],
+  food_u: CameraUniforms,
+  pred_mesh: Mesh[Vertex3D],
+  pred_u: CameraUniforms,
+  obs_mesh: Mesh[Vertex3D],
+  obs_u: CameraUniforms,
+  kind: Nat,
+) <Gpu> {
+  if kind == 0 {
+    gpu.draw(mut frame, pipe, food_mesh, food_u)
+  } else if kind == 1 {
+    gpu.draw(mut frame, pipe, pred_mesh, pred_u)
+  } else if kind == 2 {
+    gpu.draw(mut frame, pipe, obs_mesh, obs_u)
+  }
+}
+
+// Renders an 8x8 first-person 3D frame through std.gpu.offscreen with back-to-front depth sorting.
 pub fn render_offscreen_frame(state: WorldState) -> List[Vec4] <Gpu, Alloc> {
   ground = make_ground_mesh()
-  beacon_mesh = make_pillar_mesh()
+  food_mesh = make_pillar_mesh()
+  pred_mesh = make_pillar_mesh()
   obs_mesh = make_pillar_mesh()
   pipe = make_world_pipeline()
 
   c = cos(state.heading)
   s = sin(state.heading)
   cam = vec4(state.x, state.y, c, s)
-  beacon_fwd = (state.bx - state.x) * c + (state.by - state.y) * s
+  food_fwd = (state.bx - state.x) * c + (state.by - state.y) * s
+  pred_fwd = (state.px - state.x) * c + (state.py - state.y) * s
   obs_fwd = (state.ox - state.x) * c + (state.oy - state.y) * s
+
   ground_u = CameraUniforms(
     cam_pose: cam,
     obj_pose: vec4(0.0, 0.0, 1.0, 0.0),
     tint: vec4(1.0, 1.0, 1.0, 1.0),
   )
-  beacon_u = CameraUniforms(
+  food_u = CameraUniforms(
     cam_pose: cam,
-    obj_pose: vec4(state.bx, state.by, 0.9, 0.0),
+    obj_pose: vec4(state.bx, state.by, 1.05, 0.0),
     tint: vec4(state.br, state.bg, state.bb, 1.0),
+  )
+  pred_u = CameraUniforms(
+    cam_pose: cam,
+    obj_pose: vec4(state.px, state.py, 0.95, 0.0),
+    tint: vec4(state.pr, state.pg, state.pb, 1.0),
   )
   obs_u = CameraUniforms(
     cam_pose: cam,
-    obj_pose: vec4(state.ox, state.oy, 1.1, 0.0),
+    obj_pose: vec4(state.ox, state.oy, 1.15, 0.0),
     tint: vec4(0.42, 0.16, 0.52, 1.0),
   )
 
-  gpu.offscreen(4, 4) { frame: mut gpu.Frame ->
+  // Sort entities back-to-front by camera-forward depth (largest fwd first).
+  // Kinds: 0 = food, 1 = predator, 2 = pillar, 3 = none.
+  mut d0 = food_fwd
+  mut k0: Nat = 0
+  mut d1 = pred_fwd
+  mut k1: Nat = 1
+  mut d2 = if state.obstacle_active { obs_fwd } else { -1000.0 }
+  mut k2: Nat = if state.obstacle_active { 2 } else { 3 }
+
+  if d0 < d1 {
+    td = d0
+    tk = k0
+    d0 = d1
+    k0 = k1
+    d1 = td
+    k1 = tk
+  }
+  if d1 < d2 {
+    td = d1
+    tk = k1
+    d1 = d2
+    k1 = k2
+    d2 = td
+    k2 = tk
+  }
+  if d0 < d1 {
+    td = d0
+    tk = k0
+    d0 = d1
+    k0 = k1
+    d1 = td
+    k1 = tk
+  }
+
+  gpu.offscreen(8, 8) { frame: mut gpu.Frame ->
     gpu.clear(mut frame, vec4(0.08, 0.11, 0.16, 1.0))
     gpu.draw(mut frame, pipe, ground, ground_u)
-    if state.obstacle_active {
-      if obs_fwd < beacon_fwd {
-        gpu.draw(mut frame, pipe, beacon_mesh, beacon_u)
-        gpu.draw(mut frame, pipe, obs_mesh, obs_u)
-      } else {
-        gpu.draw(mut frame, pipe, obs_mesh, obs_u)
-        gpu.draw(mut frame, pipe, beacon_mesh, beacon_u)
-      }
-    } else {
-      gpu.draw(mut frame, pipe, beacon_mesh, beacon_u)
-    }
+    draw_entity_by_kind(mut frame, pipe, food_mesh, food_u, pred_mesh, pred_u, obs_mesh, obs_u, k0)
+    draw_entity_by_kind(mut frame, pipe, food_mesh, food_u, pred_mesh, pred_u, obs_mesh, obs_u, k1)
+    draw_entity_by_kind(mut frame, pipe, food_mesh, food_u, pred_mesh, pred_u, obs_mesh, obs_u, k2)
   }
 }
 
@@ -383,7 +739,7 @@ fn pixels_have_variance(pixels: List[Vec4]) -> bool {
   diff > 0.01
 }
 
-// Perspective pinhole projection of a 3D pillar at (tx, ty) for pixel (u, v) in [-1, 1] x [-1, 1].
+// Perspective pinhole projection of a 3D entity at (tx, ty) for pixel (u, v) in [-1, 1] x [-1, 1].
 // Returns (alpha, inv_depth) where alpha is soft silhouette coverage in [0, 1].
 fn project_pillar(
   cam_x: f32,
@@ -420,19 +776,28 @@ fn project_pillar(
   (clamp(alpha, 0.0, 1.0), inv_depth)
 }
 
-fn project_pixel(state: WorldState, row: Nat, col: Nat) -> (Vec3, f32, f32) {
-  u: f32 = ((float(col) + 0.5) / 4.0) * 2.0 - 1.0
-  v: f32 = 1.0 - ((float(row) + 0.5) / 4.0) * 2.0
+fn blend_layer(base: Vec3, col: Vec3, alpha: f32) -> Vec3 {
+  inv = 1.0 - alpha
+  vec3(
+    base.x * inv + col.x * alpha,
+    base.y * inv + col.y * alpha,
+    base.z * inv + col.z * alpha,
+  )
+}
+
+fn project_pixel(state: WorldState, row: Nat, col: Nat) -> Vec3 {
+  u: f32 = ((float(col) + 0.5) / 8.0) * 2.0 - 1.0
+  v: f32 = 1.0 - ((float(row) + 0.5) / 8.0) * 2.0
   c = cos(state.heading)
   s = sin(state.heading)
 
-  // Sky / ground background gradient with subtle arena-wall cue.
-  mut r: f32 = if v >= 0.0 { 0.08 + 0.06 * (1.0 - v) } else { 0.16 + 0.10 * (-v) }
-  mut g: f32 = if v >= 0.0 { 0.11 + 0.08 * (1.0 - v) } else { 0.20 + 0.08 * (-v) }
-  mut b: f32 = if v >= 0.0 { 0.18 + 0.12 * (1.0 - v) } else { 0.24 + 0.06 * (-v) }
-  mut depth_val: f32 = if v < 0.0 { clamp(0.18 * (-v), 0.0, 0.4) } else { 0.0 }
+  // Sky / ground background gradient.
+  bg_r: f32 = if v >= 0.0 { 0.08 + 0.06 * (1.0 - v) } else { 0.16 + 0.10 * (-v) }
+  bg_g: f32 = if v >= 0.0 { 0.11 + 0.08 * (1.0 - v) } else { 0.20 + 0.08 * (-v) }
+  bg_b: f32 = if v >= 0.0 { 0.18 + 0.12 * (1.0 - v) } else { 0.24 + 0.06 * (-v) }
+  mut color = vec3(bg_r, bg_g, bg_b)
 
-  (b_alpha, b_depth) = project_pillar(
+  (f_alpha, f_depth) = project_pillar(
     state.x,
     state.y,
     c,
@@ -444,7 +809,18 @@ fn project_pixel(state: WorldState, row: Nat, col: Nat) -> (Vec3, f32, f32) {
     u,
     v,
   )
-
+  (p_alpha, p_depth) = project_pillar(
+    state.x,
+    state.y,
+    c,
+    s,
+    state.px,
+    state.py,
+    predator_radius(),
+    1.40,
+    u,
+    v,
+  )
   mut o_alpha: f32 = 0.0
   mut o_depth: f32 = 0.0
   if state.obstacle_active {
@@ -456,7 +832,7 @@ fn project_pixel(state: WorldState, row: Nat, col: Nat) -> (Vec3, f32, f32) {
       state.ox,
       state.oy,
       obstacle_radius(),
-      1.5,
+      1.55,
       u,
       v,
     )
@@ -464,54 +840,122 @@ fn project_pixel(state: WorldState, row: Nat, col: Nat) -> (Vec3, f32, f32) {
     o_depth = od
   }
 
-  // Depth-ordered compositing of beacon and obstacle.
-  if o_depth > b_depth {
-    r = r * (1.0 - b_alpha) + state.br * b_alpha
-    g = g * (1.0 - b_alpha) + state.bg * b_alpha
-    b = b * (1.0 - b_alpha) + state.bb * b_alpha
-    r = r * (1.0 - o_alpha) + 0.42 * o_alpha
-    g = g * (1.0 - o_alpha) + 0.16 * o_alpha
-    b = b * (1.0 - o_alpha) + 0.52 * o_alpha
-  } else {
-    r = r * (1.0 - o_alpha) + 0.42 * o_alpha
-    g = g * (1.0 - o_alpha) + 0.16 * o_alpha
-    b = b * (1.0 - o_alpha) + 0.52 * o_alpha
-    r = r * (1.0 - b_alpha) + state.br * b_alpha
-    g = g * (1.0 - b_alpha) + state.bg * b_alpha
-    b = b * (1.0 - b_alpha) + state.bb * b_alpha
+  // Back-to-front depth-ordered compositing (smallest inv_depth drawn first).
+  mut d0 = f_depth
+  mut a0 = f_alpha
+  mut c0 = vec3(state.br, state.bg, state.bb)
+  mut d1 = p_depth
+  mut a1 = p_alpha
+  mut c1 = vec3(state.pr, state.pg, state.pb)
+  mut d2 = o_depth
+  mut a2 = o_alpha
+  mut c2 = vec3(0.42, 0.16, 0.52)
+
+  if d0 > d1 {
+    td = d0
+    ta = a0
+    tc = c0
+    d0 = d1
+    a0 = a1
+    c0 = c1
+    d1 = td
+    a1 = ta
+    c1 = tc
+  }
+  if d1 > d2 {
+    td = d1
+    ta = a1
+    tc = c1
+    d1 = d2
+    a1 = a2
+    c1 = c2
+    d2 = td
+    a2 = ta
+    c2 = tc
+  }
+  if d0 > d1 {
+    td = d0
+    ta = a0
+    tc = c0
+    d0 = d1
+    a0 = a1
+    c0 = c1
+    d1 = td
+    a1 = ta
+    c1 = tc
   }
 
-  obj_depth = if b_depth > o_depth { b_depth * b_alpha } else { o_depth * o_alpha }
-  if obj_depth > depth_val {
-    depth_val = obj_depth
-  }
-
-  salience = clamp(b_alpha * (0.4 + 0.6 * b_depth), 0.0, 1.0)
-  (
-    vec3(clamp(r, 0.0, 1.0), clamp(g, 0.0, 1.0), clamp(b, 0.0, 1.0)),
-    clamp(depth_val, 0.0, 1.0),
-    salience
-  )
+  color = blend_layer(color, c0, a0)
+  color = blend_layer(color, c1, a1)
+  color = blend_layer(color, c2, a2)
+  vec3(clamp(color.x, 0.0, 1.0), clamp(color.y, 0.0, 1.0), clamp(color.z, 0.0, 1.0))
 }
 
-// Renders the 3D offscreen camera observation + depth/salience strips + proprioception as [64]f32 in [0, 1].
+// Casts a proximity whisker ray at `state.heading + angle_offset` against
+// arena walls and (when active) the central 3D pillar. Returns proximity in [0, 1]
+// where 1.0 means right next to a wall or pillar.
+pub fn whisker_proximity(state: WorldState, angle_offset: f32) -> f32 {
+  ang = state.heading + angle_offset
+  dx = cos(ang)
+  dy = sin(ang)
+
+  tx = if dx > 0.0001 {
+    (state.arena_half - state.x) / dx
+  } else if dx < -0.0001 {
+    (-state.arena_half - state.x) / dx
+  } else {
+    100.0
+  }
+  ty = if dy > 0.0001 {
+    (state.arena_half - state.y) / dy
+  } else if dy < -0.0001 {
+    (-state.arena_half - state.y) / dy
+  } else {
+    100.0
+  }
+
+  mut hit_dist = if tx < ty { tx } else { ty }
+  if hit_dist < 0.0 {
+    hit_dist = 0.0
+  }
+
+  if state.obstacle_active {
+    ocx = state.ox - state.x
+    ocy = state.oy - state.y
+    proj = ocx * dx + ocy * dy
+    if proj > 0.0 {
+      perp2 = (ocx * ocx + ocy * ocy) - proj * proj
+      r = obstacle_radius()
+      r2 = r * r
+      if perp2 < r2 {
+        t_obs = proj - sqrt(r2 - perp2)
+        if t_obs >= 0.0 and t_obs < hit_dist {
+          hit_dist = t_obs
+        }
+      }
+    }
+  }
+
+  clearance = clamp(hit_dist - agent_radius(), 0.0, 2.5)
+  clamp(1.0 - clearance / 2.5, 0.0, 1.0)
+}
+
+// Renders the 8x8 RGB first-person camera + whiskers + vitals + efference copy as [200]f32 in [0, 1].
 // Layout:
-//   [0..48]  4x4 RGB camera frame (row-major, 3 channels per pixel)
-//   [48..52] 4 horizontal inverse-depth column sensors
-//   [52..56] 4 horizontal beacon-salience column sensors
-//   [56..64] 8 proprioception scalars (x, y, cos_h, sin_h, speed, last_turn, last_thrust, wall_prox)
-pub fn render_observation(state: WorldState) -> [64]f32 <Gpu, Alloc> {
+//   [0..192]   8x8 RGB camera frame (row-major, 3 channels per pixel)
+//   [192..195] 3 wall/obstacle proximity whiskers (left, center, right)
+//   [195..198] 3 internal body vitals (energy, health, shock)
+//   [198..200] 2 motor efference copy scalars (prev_turn, prev_thrust)
+pub fn render_observation(state: WorldState) -> [200]f32 <Gpu, Alloc> {
   gpu_pixels = render_offscreen_frame(state)
   use_gpu_rgb = pixels_have_variance(gpu_pixels)
 
-  mut obs: [64]f32 = for _i { 0.0 }
-  mut col_depth: [4]f32 = for _c { 0.0 }
-  mut col_sal: [4]f32 = for _c { 0.0 }
+  mut obs: [200]f32 = for _i { 0.0 }
 
-  loop row in 0..4 {
-    loop col in 0..4 {
-      (proj_rgb, depth_v, sal_v) = project_pixel(state, row, col)
-      px_idx = row * 4 + col
+  loop row in 0..8 {
+    loop col in 0..8 {
+      proj_rgb = project_pixel(state, row, col)
+      px_idx = row * 8 + col
       rgb = if use_gpu_rgb and px_idx < gpu_pixels.size {
         p = gpu_pixels[px_idx]
         vec3(clamp(p.x, 0.0, 1.0), clamp(p.y, 0.0, 1.0), clamp(p.z, 0.0, 1.0))
@@ -522,41 +966,33 @@ pub fn render_observation(state: WorldState) -> [64]f32 <Gpu, Alloc> {
       obs[base] = rgb.x
       obs[base + 1] = rgb.y
       obs[base + 2] = rgb.z
-      col_depth[col] = col_depth[col] + depth_v * 0.25
-      col_sal[col] = col_sal[col] + sal_v * 0.25
     }
   }
 
-  loop col in 0..4 {
-    obs[48 + col] = clamp(col_depth[col], 0.0, 1.0)
-    obs[52 + col] = clamp(col_sal[col], 0.0, 1.0)
-  }
+  // 3 wall/obstacle proximity whiskers (left, center, right).
+  obs[192] = whisker_proximity(state, 0.55)
+  obs[193] = whisker_proximity(state, 0.0)
+  obs[194] = whisker_proximity(state, -0.55)
 
-  // Proprioception in [0, 1].
-  inv_span = 1.0 / (2.0 * state.arena_half)
-  obs[56] = clamp((state.x + state.arena_half) * inv_span, 0.0, 1.0)
-  obs[57] = clamp((state.y + state.arena_half) * inv_span, 0.0, 1.0)
-  obs[58] = clamp((cos(state.heading) + 1.0) * 0.5, 0.0, 1.0)
-  obs[59] = clamp((sin(state.heading) + 1.0) * 0.5, 0.0, 1.0)
-  obs[60] = clamp((state.speed + 0.45) / 1.80, 0.0, 1.0)
-  obs[61] = clamp((state.last_turn + 1.0) * 0.5, 0.0, 1.0)
-  obs[62] = clamp((state.last_thrust + 1.0) * 0.5, 0.0, 1.0)
+  // 3 internal homeostatic body vitals.
+  obs[195] = clamp(state.energy, 0.0, 1.0)
+  obs[196] = clamp(state.health, 0.0, 1.0)
+  obs[197] = clamp(state.shock, 0.0, 1.0)
 
-  wx_dist = state.arena_half - abs(state.x)
-  wy_dist = state.arena_half - abs(state.y)
-  min_wall = if wx_dist < wy_dist { wx_dist } else { wy_dist }
-  obs[63] = clamp(min_wall / state.arena_half, 0.0, 1.0)
+  // 2 motor efference copy channels mapped from [-1, 1] into [0, 1].
+  obs[198] = clamp((state.last_turn + 1.0) * 0.5, 0.0, 1.0)
+  obs[199] = clamp((state.last_thrust + 1.0) * 0.5, 0.0, 1.0)
 
   obs
 }
 
 // Alias for downstream cortex/policy modules.
-pub fn observe(state: WorldState) -> [64]f32 <Gpu, Alloc> {
+pub fn observe(state: WorldState) -> [200]f32 <Gpu, Alloc> {
   render_observation(state)
 }
 
-// Target goal observation z* (agent close to and facing the current beacon).
-pub fn preferred_observation(state: WorldState) -> [64]f32 <Gpu, Alloc> {
+// Target goal observation z* (agent close to and facing the current food orb, healthy & nourished).
+pub fn preferred_observation(state: WorldState) -> [200]f32 <Gpu, Alloc> {
   limit = state.arena_half - agent_radius()
   goal_x = clamp(state.bx - 0.75, -limit, limit)
   goal_state = WorldState(
@@ -565,12 +1001,18 @@ pub fn preferred_observation(state: WorldState) -> [64]f32 <Gpu, Alloc> {
     y: state.by,
     heading: 0.0,
     speed: 0.0,
+    px: -100.0,
+    py: -100.0,
+    obstacle_active: false,
     last_turn: 0.0,
     last_thrust: 0.0,
+    energy: 1.0,
+    health: 1.0,
+    shock: 0.0,
   )
   render_observation(goal_state)
 }
 
-pub fn observation_l1_diff(a: [64]f32, b: [64]f32) -> f32 {
+pub fn observation_l1_diff(a: [200]f32, b: [200]f32) -> f32 {
   sum(for i { abs(a[i] - b[i]) })
 }

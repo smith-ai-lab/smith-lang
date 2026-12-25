@@ -1,11 +1,11 @@
-use std.float (abs, is_finite, is_nan)
+use std.float (abs, is_finite, is_nan, sqrt)
 use std.gpu
 use std.test (Failed, expect)
-use world (Action, WorldState, goal_distance, init_world, observation_l1_diff, observe, preferred_observation, reached_goal, render_observation, render_offscreen_frame, reset_beacon, set_phase, step_world, zero_action)
+use world (Action, WorldState, goal_distance, init_world, observation_l1_diff, observe, predator_distance, preferred_observation, reached_goal, render_observation, render_offscreen_frame, reset_beacon, set_phase, step_world, whisker_proximity, zero_action)
 
-fn obs_bounded(obs: [64]f32) -> bool {
+fn obs_bounded(obs: [200]f32) -> bool {
   mut ok = true
-  loop i in 0..64 {
+  loop i in 0..200 {
     v = obs[i]
     if is_nan(v) or not is_finite(v) or v < 0.0 or v > 1.0 {
       ok = false
@@ -35,6 +35,8 @@ fn test_deterministic_physics_and_observations() -> Result[(), Failed] <Alloc> {
   try expect { w1.x == w2.x }
   try expect { w1.y == w2.y }
   try expect { w1.heading == w2.heading }
+  try expect { w1.energy == w2.energy }
+  try expect { w1.health == w2.health }
   try expect { w1.step_count == 25 }
   try expect { state_in_bounds(w1) }
 
@@ -45,9 +47,9 @@ fn test_deterministic_physics_and_observations() -> Result[(), Failed] <Alloc> {
   expect { observation_l1_diff(o1, o2) == 0.0 }
 }
 
-fn visual_l1_diff(a: [64]f32, b: [64]f32) -> f32 {
+fn visual_l1_diff(a: [200]f32, b: [200]f32) -> f32 {
   mut diff: f32 = 0.0
-  loop i in 0..48 {
+  loop i in 0..192 {
     diff = diff + abs(a[i] - b[i])
   }
   diff
@@ -80,11 +82,11 @@ fn test_distinct_poses_produce_distinct_observations() -> Result[(), Failed] <Al
   try expect { obs_bounded(o_moved) }
   try expect { obs_bounded(o_pref) }
   try expect { observation_l1_diff(o0, o_turned) > 0.5 }
-  try expect { visual_l1_diff(o0, o_turned) > 0.1 }
+  try expect { visual_l1_diff(o0, o_turned) > 0.2 }
   try expect { observation_l1_diff(o0, o_moved) > 0.05 }
-  try expect { visual_l1_diff(o0, o_moved) > 0.01 }
-  try expect { observation_l1_diff(o0, o_pref) > 0.2 }
-  try expect { visual_l1_diff(o0, o_pref) > 0.1 }
+  try expect { visual_l1_diff(o0, o_moved) > 0.02 }
+  try expect { observation_l1_diff(o0, o_pref) > 0.5 }
+  try expect { visual_l1_diff(o0, o_pref) > 0.2 }
   expect { w_goal }
 }
 
@@ -98,29 +100,35 @@ fn test_three_phase_curriculum_and_rule_shift() -> Result[(), Failed] <Alloc> {
   try expect { w1.phase == 1 }
   try expect { not w1.obstacle_active }
   try expect { not w1.steering_inverted }
+  // Phase 1: green food orb + red predator.
+  try expect { w1.bg > w1.br and w1.bg > w1.bb }
+  try expect { w1.pr > w1.pg and w1.pr > w1.pb }
 
-  // Phase 1: beacon stays static.
+  // Phase 1: food stays static while predator patrols.
   w1_next = step_world(w1, zero_action())
   try expect { w1_next.bx == w1.bx }
   try expect { w1_next.by == w1.by }
+  try expect { abs(w1_next.px - w1.px) + abs(w1_next.py - w1.py) > 0.01 }
 
-  // Phase 2: moving beacon + obstacle, agent pose preserved.
+  // Phase 2: orbiting green food + red predator + central pillar, agent pose preserved.
   w2 = set_phase(w1_next, 2)
   try expect { w2.phase == 2 }
   try expect { w2.obstacle_active }
   try expect { not w2.steering_inverted }
+  try expect { w2.bg > w2.br and w2.pr > w2.pg }
   try expect { w2.x == w1_next.x }
   try expect { w2.y == w1_next.y }
   w2_next = step_world(w2, Action(turn: 0.6, thrust: 0.5))
   try expect { abs(w2_next.bx - w2.bx) + abs(w2_next.by - w2.by) > 0.01 }
 
-  // Phase 3: mid-life rule shift (color swap + steering inversion) without resetting agent.
+  // Phase 3: ecology color flip (blue food + green toxic predator) + steering inversion without resetting agent.
   w3 = set_phase(w2_next, 3)
   try expect { w3.phase == 3 }
   try expect { w3.steering_inverted }
   try expect { w3.x == w2_next.x }
   try expect { w3.y == w2_next.y }
-  try expect { w3.bb > w3.br }
+  try expect { w3.bb > w3.bg and w3.bb > w3.br }
+  try expect { w3.pg > w3.pr and w3.pg > w3.pb }
 
   // Steering inversion turns in the opposite direction of Phase 2.
   turn_act = Action(turn: 0.8, thrust: 0.0)
@@ -129,7 +137,7 @@ fn test_three_phase_curriculum_and_rule_shift() -> Result[(), Failed] <Alloc> {
   try expect { p2_turned.heading > 0.1 }
   try expect { p3_turned.heading < -0.1 }
 
-  // Beacon color swap changes the visual observation for the same pose.
+  // Phase 3 color flip changes the visual observation for the exact same pose.
   same_pose_p2 = WorldState(..w2_next, x: -1.5, y: 0.0, heading: 0.0, bx: 1.5, by: 0.0)
   same_pose_p3 = set_phase(same_pose_p2, 3)
   (o_p2, o_p3) = gpu.cpu {
@@ -137,9 +145,9 @@ fn test_three_phase_curriculum_and_rule_shift() -> Result[(), Failed] <Alloc> {
   }
   try expect { obs_bounded(o_p2) }
   try expect { obs_bounded(o_p3) }
-  try expect { observation_l1_diff(o_p2, o_p3) > 0.2 }
+  try expect { visual_l1_diff(o_p2, o_p3) > 0.5 }
 
-  // reset_beacon relocates the beacon without moving the agent.
+  // reset_beacon relocates the food orb without moving the agent.
   w_reloc = reset_beacon(w3, 999)
   try expect { w_reloc.x == w3.x }
   expect { abs(w_reloc.bx - w3.bx) + abs(w_reloc.by - w3.by) > 0.01 }
@@ -160,7 +168,7 @@ fn test_gpu_and_cpu_offscreen_paths() -> Result[(), Failed] <Gpu, Alloc> {
     px = render_offscreen_frame(w)
     (render_observation(w), px.size)
   }
-  try expect { cpu_px_count == 16 }
+  try expect { cpu_px_count == 64 }
   try expect { obs_bounded(cpu_obs) }
 
   // Exercise hardware GPU path when available, or gpu.cpu() fallback otherwise.
@@ -172,8 +180,15 @@ fn test_gpu_and_cpu_offscreen_paths() -> Result[(), Failed] <Gpu, Alloc> {
     px = render_offscreen_frame(w)
     (render_observation(w), px.size)
   }
-  try expect { hw_px_count == 16 }
-  expect { obs_bounded(hw_obs) }
+  try expect { hw_px_count == 64 }
+  try expect { obs_bounded(hw_obs) }
+
+  // Non-visual channels (whiskers, vitals, efference) must match exactly on CPU vs GPU.
+  mut tail_diff: f32 = 0.0
+  loop i in 192..200 {
+    tail_diff = tail_diff + abs(cpu_obs[i] - hw_obs[i])
+  }
+  expect { tail_diff < 0.0001 }
 }
 
 fn test_obstacle_collision_keeps_agent_outside_obstacle() -> Result[(), Failed] {
@@ -185,6 +200,8 @@ fn test_obstacle_collision_keeps_agent_outside_obstacle() -> Result[(), Failed] 
     speed: 0.8,
     ox: 0.0,
     oy: 0.0,
+    px: 3.0,
+    py: 3.0,
   )
   loop _ in 0..15 {
     w = step_world(w, Action(turn: 0.0, thrust: 1.0))
@@ -194,4 +211,148 @@ fn test_obstacle_collision_keeps_agent_outside_obstacle() -> Result[(), Failed] 
   dist2 = dx * dx + dy * dy
   try expect { state_in_bounds(w) }
   expect { dist2 >= 0.80 }
+}
+
+fn test_energy_drain_and_food_foraging_respawn() -> Result[(), Failed] {
+  w0 = WorldState(
+    ..init_world(31),
+    x: -2.0,
+    y: 0.0,
+    heading: 0.0,
+    bx: 2.0,
+    by: 0.0,
+    px: 0.0,
+    py: 3.2,
+  )
+  try expect { abs(w0.energy - 0.85) < 0.001 }
+  try expect { abs(w0.health - 1.0) < 0.001 }
+  try expect { w0.foraged_count == 0 }
+  try expect { w0.alive_steps == 0 }
+  try expect { w0.deaths == 0 }
+
+  // Idle drain vs thrust drain: thrust costs strictly more energy.
+  w_idle = step_world(w0, zero_action())
+  w_thrust = step_world(w0, Action(turn: 0.0, thrust: 1.0))
+  try expect { w_idle.energy < w0.energy }
+  try expect { w_thrust.energy < w_idle.energy }
+  try expect { w_idle.alive_steps == 1 }
+
+  // Touching food restores energy (clamped to 1.0), increments foraged_count,
+  // and deterministically respawns food away from the agent and pillar.
+  w_near_food = WorldState(
+    ..set_phase(w0, 2),
+    x: 1.3,
+    y: 0.0,
+    heading: 0.0,
+    bx: 1.9,
+    by: 0.0,
+    ox: 0.0,
+    oy: 0.0,
+    px: -3.0,
+    py: -3.0,
+    energy: 0.40,
+  )
+  w_ate = step_world(w_near_food, Action(turn: 0.0, thrust: 0.5))
+  try expect { w_ate.foraged_count == 1 }
+  try expect { w_ate.energy > 0.80 and w_ate.energy <= 1.0 }
+  try expect { goal_distance(w_ate) > 1.2 }
+  odx = w_ate.bx - w_ate.ox
+  ody = w_ate.by - w_ate.oy
+  expect { sqrt(odx * odx + ody * ody) >= 1.1 }
+}
+
+fn test_predator_damage_shock_and_endless_respawn() -> Result[(), Failed] {
+  // Place predator right next to agent to trigger damage, shock, and knockback.
+  w_hit0 = WorldState(
+    ..init_world(88),
+    x: 0.0,
+    y: 0.0,
+    heading: 0.0,
+    bx: -3.0,
+    by: -3.0,
+    px: 0.55,
+    py: 0.0,
+    pvx: 0.0,
+    pvy: 0.0,
+    energy: 0.80,
+    health: 1.0,
+    shock: 0.0,
+  )
+  w_hit1 = step_world(w_hit0, zero_action())
+  try expect { w_hit1.health < w_hit0.health }
+  try expect { w_hit1.shock >= 0.80 }
+  try expect { w_hit1.x < w_hit0.x }
+  try expect { w_hit1.deaths == 0 }
+
+  // Shock decays smoothly on subsequent safe steps.
+  w_safe = WorldState(..w_hit1, px: 3.0, py: 3.0)
+  w_cool = step_world(w_safe, zero_action())
+  try expect { w_cool.shock < w_hit1.shock }
+
+  // Starvation triggers endless respawn: deaths += 1, alive_steps = 0, shock = 1.0,
+  // energy restored to 0.85, health restored to 1.0, safe pose away from predator.
+  w_starve = WorldState(
+    ..w_safe,
+    energy: 0.002,
+    alive_steps: 42,
+    deaths: 0,
+  )
+  w_respawn_starve = step_world(w_starve, zero_action())
+  try expect { w_respawn_starve.deaths == 1 }
+  try expect { w_respawn_starve.alive_steps == 0 }
+  try expect { abs(w_respawn_starve.shock - 1.0) < 0.001 }
+  try expect { abs(w_respawn_starve.energy - 0.85) < 0.001 }
+  try expect { abs(w_respawn_starve.health - 1.0) < 0.001 }
+  try expect { state_in_bounds(w_respawn_starve) }
+  try expect { predator_distance(w_respawn_starve) > 1.2 }
+
+  // Lethal predator hit also triggers endless respawn cleanly.
+  w_lethal = WorldState(..w_hit0, health: 0.20, alive_steps: 19, deaths: 1)
+  w_respawn_lethal = step_world(w_lethal, zero_action())
+  try expect { w_respawn_lethal.deaths == 2 }
+  try expect { w_respawn_lethal.alive_steps == 0 }
+  try expect { abs(w_respawn_lethal.shock - 1.0) < 0.001 }
+  try expect { abs(w_respawn_lethal.health - 1.0) < 0.001 }
+  expect { state_in_bounds(w_respawn_lethal) }
+}
+
+fn test_wall_and_pillar_whiskers_and_vitals_channels() -> Result[(), Failed] <Alloc> {
+  // Facing the +X wall closely -> center whisker near 1.0; facing away -> near 0.0.
+  w_wall = WorldState(
+    ..init_world(12),
+    x: 3.55,
+    y: 0.0,
+    heading: 0.0,
+    energy: 0.62,
+    health: 0.74,
+    shock: 0.35,
+    last_turn: -0.5,
+    last_thrust: 0.8,
+  )
+  w_away = WorldState(..w_wall, heading: 3.14159)
+
+  try expect { whisker_proximity(w_wall, 0.0) > 0.90 }
+  try expect { whisker_proximity(w_away, 0.0) < 0.10 }
+
+  // Facing the central pillar in Phase 2 raises center whisker compared to Phase 1 (no pillar).
+  w_pillar_p1 = WorldState(
+    ..init_world(12),
+    x: -1.3,
+    y: 0.0,
+    heading: 0.0,
+    ox: 0.0,
+    oy: 0.0,
+  )
+  w_pillar_p2 = set_phase(w_pillar_p1, 2)
+  try expect { whisker_proximity(w_pillar_p2, 0.0) > whisker_proximity(w_pillar_p1, 0.0) + 0.5 }
+
+  // Check exact [192..200] observation channel mapping.
+  obs = gpu.cpu { observe(w_wall) }
+  try expect { obs_bounded(obs) }
+  try expect { obs[193] > 0.90 }
+  try expect { abs(obs[195] - 0.62) < 0.001 }
+  try expect { abs(obs[196] - 0.74) < 0.001 }
+  try expect { abs(obs[197] - 0.35) < 0.001 }
+  try expect { abs(obs[198] - 0.25) < 0.001 }
+  expect { abs(obs[199] - 0.90) < 0.001 }
 }
