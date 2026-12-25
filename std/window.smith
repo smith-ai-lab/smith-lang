@@ -23,6 +23,8 @@ pub struct Point {
 }
 
 // Keyboard key reported by `Event.key_down` and `Event.key_up`.
+// Portable letter and digit keys arrive as `.char` with their lowercase ASCII
+// code (`'0'..'9'`, `'a'..'z'`); unmapped hardware keys fall back to `.code`.
 pub enum Key {
   escape
   enter
@@ -33,6 +35,7 @@ pub enum Key {
   right
   up
   down
+  char: u32
   code: u32
 }
 

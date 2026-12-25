@@ -47,7 +47,96 @@ pub enum WindowKey {
     Right,
     Up,
     Down,
+    Char(u32),
     Code(u32),
+}
+
+/// Maps a Win32 virtual-key code (`VK_*`) to [`WindowKey`].
+///
+/// Digits `'0'..'9'` (`0x30..=0x39`) and letters `'A'..'Z'` (`0x41..=0x5A`)
+/// are normalized to lowercase ASCII [`WindowKey::Char`] codes.
+pub fn win32_vk_to_key(vk: u32) -> WindowKey {
+    const VK_BACK: u32 = 0x08;
+    const VK_TAB: u32 = 0x09;
+    const VK_RETURN: u32 = 0x0D;
+    const VK_ESCAPE: u32 = 0x1B;
+    const VK_SPACE: u32 = 0x20;
+    const VK_LEFT: u32 = 0x25;
+    const VK_UP: u32 = 0x26;
+    const VK_RIGHT: u32 = 0x27;
+    const VK_DOWN: u32 = 0x28;
+
+    match vk {
+        VK_ESCAPE => WindowKey::Escape,
+        VK_RETURN => WindowKey::Enter,
+        VK_SPACE => WindowKey::Space,
+        VK_BACK => WindowKey::Backspace,
+        VK_TAB => WindowKey::Tab,
+        VK_LEFT => WindowKey::Left,
+        VK_RIGHT => WindowKey::Right,
+        VK_UP => WindowKey::Up,
+        VK_DOWN => WindowKey::Down,
+        0x30..=0x39 => WindowKey::Char(vk),
+        0x41..=0x5A => WindowKey::Char(vk + 0x20),
+        other => WindowKey::Code(other),
+    }
+}
+
+/// Maps a macOS AppKit / Carbon ANSI virtual keycode (`kVK_*`) to [`WindowKey`].
+///
+/// Digits `'0'..'9'` and letters `'a'..'z'` are mapped to lowercase ASCII
+/// [`WindowKey::Char`] codes.
+pub fn macos_keycode_to_key(code: u16) -> WindowKey {
+    match code {
+        53 => WindowKey::Escape,
+        36 | 76 => WindowKey::Enter,
+        49 => WindowKey::Space,
+        51 => WindowKey::Backspace,
+        48 => WindowKey::Tab,
+        123 => WindowKey::Left,
+        124 => WindowKey::Right,
+        125 => WindowKey::Down,
+        126 => WindowKey::Up,
+        // ANSI digits 0..9
+        0x1D => WindowKey::Char(u32::from(b'0')),
+        0x12 => WindowKey::Char(u32::from(b'1')),
+        0x13 => WindowKey::Char(u32::from(b'2')),
+        0x14 => WindowKey::Char(u32::from(b'3')),
+        0x15 => WindowKey::Char(u32::from(b'4')),
+        0x17 => WindowKey::Char(u32::from(b'5')),
+        0x16 => WindowKey::Char(u32::from(b'6')),
+        0x1A => WindowKey::Char(u32::from(b'7')),
+        0x1C => WindowKey::Char(u32::from(b'8')),
+        0x19 => WindowKey::Char(u32::from(b'9')),
+        // ANSI letters a..z
+        0x00 => WindowKey::Char(u32::from(b'a')),
+        0x0B => WindowKey::Char(u32::from(b'b')),
+        0x08 => WindowKey::Char(u32::from(b'c')),
+        0x02 => WindowKey::Char(u32::from(b'd')),
+        0x0E => WindowKey::Char(u32::from(b'e')),
+        0x03 => WindowKey::Char(u32::from(b'f')),
+        0x05 => WindowKey::Char(u32::from(b'g')),
+        0x04 => WindowKey::Char(u32::from(b'h')),
+        0x22 => WindowKey::Char(u32::from(b'i')),
+        0x26 => WindowKey::Char(u32::from(b'j')),
+        0x28 => WindowKey::Char(u32::from(b'k')),
+        0x25 => WindowKey::Char(u32::from(b'l')),
+        0x2E => WindowKey::Char(u32::from(b'm')),
+        0x2D => WindowKey::Char(u32::from(b'n')),
+        0x1F => WindowKey::Char(u32::from(b'o')),
+        0x23 => WindowKey::Char(u32::from(b'p')),
+        0x0C => WindowKey::Char(u32::from(b'q')),
+        0x0F => WindowKey::Char(u32::from(b'r')),
+        0x01 => WindowKey::Char(u32::from(b's')),
+        0x11 => WindowKey::Char(u32::from(b't')),
+        0x20 => WindowKey::Char(u32::from(b'u')),
+        0x09 => WindowKey::Char(u32::from(b'v')),
+        0x0D => WindowKey::Char(u32::from(b'w')),
+        0x07 => WindowKey::Char(u32::from(b'x')),
+        0x10 => WindowKey::Char(u32::from(b'y')),
+        0x06 => WindowKey::Char(u32::from(b'z')),
+        other => WindowKey::Code(u32::from(other)),
+    }
 }
 
 /// Pointer button mirroring `std.window.Button`.
@@ -252,6 +341,11 @@ pub mod wayland {
     }
 
     /// Maps a Linux evdev keycode (as sent by `wl_keyboard.key`) to [`WindowKey`].
+    ///
+    /// Digits `'0'..'9'` (`KEY_1 = 2..=KEY_0 = 11`) and letters `'a'..'z'`
+    /// (`KEY_Q = 16..=KEY_P = 25`, `KEY_A = 30..=KEY_L = 38`,
+    /// `KEY_Z = 44..=KEY_M = 50`) are mapped to lowercase ASCII
+    /// [`WindowKey::Char`] codes.
     pub fn evdev_to_key(code: u32) -> WindowKey {
         match code {
             EVDEV_KEY_ESC => WindowKey::Escape,
@@ -263,6 +357,38 @@ pub mod wayland {
             EVDEV_KEY_LEFT => WindowKey::Left,
             EVDEV_KEY_RIGHT => WindowKey::Right,
             EVDEV_KEY_DOWN => WindowKey::Down,
+            // Digits 1..9 (KEY_1 = 2 .. KEY_9 = 10) and 0 (KEY_0 = 11)
+            2..=10 => WindowKey::Char(u32::from(b'1') + (code - 2)),
+            11 => WindowKey::Char(u32::from(b'0')),
+            // Top letter row: Q W E R T Y U I O P (16..=25)
+            16 => WindowKey::Char(u32::from(b'q')),
+            17 => WindowKey::Char(u32::from(b'w')),
+            18 => WindowKey::Char(u32::from(b'e')),
+            19 => WindowKey::Char(u32::from(b'r')),
+            20 => WindowKey::Char(u32::from(b't')),
+            21 => WindowKey::Char(u32::from(b'y')),
+            22 => WindowKey::Char(u32::from(b'u')),
+            23 => WindowKey::Char(u32::from(b'i')),
+            24 => WindowKey::Char(u32::from(b'o')),
+            25 => WindowKey::Char(u32::from(b'p')),
+            // Middle letter row: A S D F G H J K L (30..=38)
+            30 => WindowKey::Char(u32::from(b'a')),
+            31 => WindowKey::Char(u32::from(b's')),
+            32 => WindowKey::Char(u32::from(b'd')),
+            33 => WindowKey::Char(u32::from(b'f')),
+            34 => WindowKey::Char(u32::from(b'g')),
+            35 => WindowKey::Char(u32::from(b'h')),
+            36 => WindowKey::Char(u32::from(b'j')),
+            37 => WindowKey::Char(u32::from(b'k')),
+            38 => WindowKey::Char(u32::from(b'l')),
+            // Bottom letter row: Z X C V B N M (44..=50)
+            44 => WindowKey::Char(u32::from(b'z')),
+            45 => WindowKey::Char(u32::from(b'x')),
+            46 => WindowKey::Char(u32::from(b'c')),
+            47 => WindowKey::Char(u32::from(b'v')),
+            48 => WindowKey::Char(u32::from(b'b')),
+            49 => WindowKey::Char(u32::from(b'n')),
+            50 => WindowKey::Char(u32::from(b'm')),
             other => WindowKey::Code(other),
         }
     }
@@ -2037,29 +2163,8 @@ mod platform {
     const WM_MBUTTONUP: u32 = 0x0208;
     const CS_OWNDC: u32 = 0x0020;
 
-    const VK_BACK: u32 = 0x08;
-    const VK_TAB: u32 = 0x09;
-    const VK_RETURN: u32 = 0x0D;
-    const VK_ESCAPE: u32 = 0x1B;
-    const VK_SPACE: u32 = 0x20;
-    const VK_LEFT: u32 = 0x25;
-    const VK_UP: u32 = 0x26;
-    const VK_RIGHT: u32 = 0x27;
-    const VK_DOWN: u32 = 0x28;
-
     fn vk_to_key(vk: u32) -> WindowKey {
-        match vk {
-            VK_ESCAPE => WindowKey::Escape,
-            VK_RETURN => WindowKey::Enter,
-            VK_SPACE => WindowKey::Space,
-            VK_BACK => WindowKey::Backspace,
-            VK_TAB => WindowKey::Tab,
-            VK_LEFT => WindowKey::Left,
-            VK_RIGHT => WindowKey::Right,
-            VK_UP => WindowKey::Up,
-            VK_DOWN => WindowKey::Down,
-            other => WindowKey::Code(other),
-        }
+        super::win32_vk_to_key(vk)
     }
 
     #[repr(C)]
@@ -2591,18 +2696,7 @@ mod platform {
     const NS_EVENT_OTHER_MOUSE_DRAGGED: usize = 27;
 
     fn macos_keycode_to_key(code: u16) -> WindowKey {
-        match code {
-            53 => WindowKey::Escape,
-            36 | 76 => WindowKey::Enter,
-            49 => WindowKey::Space,
-            51 => WindowKey::Backspace,
-            48 => WindowKey::Tab,
-            123 => WindowKey::Left,
-            124 => WindowKey::Right,
-            125 => WindowKey::Down,
-            126 => WindowKey::Up,
-            other => WindowKey::Code(u32::from(other)),
-        }
+        super::macos_keycode_to_key(code)
     }
 
     #[repr(C)]
@@ -3561,5 +3655,165 @@ mod tests {
         );
         assert_eq!(pump.drain_calls, 0);
         assert_eq!(pump.wait_calls, 2);
+    }
+
+    #[test]
+    fn evdev_translates_digits_letters_and_fallback() {
+        use super::wayland::evdev_to_key;
+
+        let digits: [(u32, u8); 10] = [
+            (11, b'0'),
+            (2, b'1'),
+            (3, b'2'),
+            (4, b'3'),
+            (5, b'4'),
+            (6, b'5'),
+            (7, b'6'),
+            (8, b'7'),
+            (9, b'8'),
+            (10, b'9'),
+        ];
+        for (code, ch) in digits {
+            assert_eq!(
+                evdev_to_key(code),
+                WindowKey::Char(u32::from(ch)),
+                "evdev digit {code}"
+            );
+        }
+
+        let letters: [(u32, u8); 26] = [
+            (30, b'a'),
+            (48, b'b'),
+            (46, b'c'),
+            (32, b'd'),
+            (18, b'e'),
+            (33, b'f'),
+            (34, b'g'),
+            (35, b'h'),
+            (23, b'i'),
+            (36, b'j'),
+            (37, b'k'),
+            (38, b'l'),
+            (50, b'm'),
+            (49, b'n'),
+            (24, b'o'),
+            (25, b'p'),
+            (16, b'q'),
+            (19, b'r'),
+            (31, b's'),
+            (20, b't'),
+            (22, b'u'),
+            (47, b'v'),
+            (17, b'w'),
+            (45, b'x'),
+            (21, b'y'),
+            (44, b'z'),
+        ];
+        for (code, ch) in letters {
+            assert_eq!(
+                evdev_to_key(code),
+                WindowKey::Char(u32::from(ch)),
+                "evdev letter {code}"
+            );
+        }
+
+        // Unmapped hardware keys fall back to WindowKey::Code.
+        assert_eq!(evdev_to_key(42), WindowKey::Code(42)); // KEY_LEFTSHIFT
+        assert_eq!(evdev_to_key(59), WindowKey::Code(59)); // KEY_F1
+    }
+
+    #[test]
+    fn win32_vk_translates_digits_letters_and_fallback() {
+        use super::win32_vk_to_key;
+
+        for (i, ch) in (b'0'..=b'9').enumerate() {
+            let vk = 0x30 + i as u32;
+            assert_eq!(
+                win32_vk_to_key(vk),
+                WindowKey::Char(u32::from(ch)),
+                "win32 digit {vk:#x}"
+            );
+        }
+        for (i, ch) in (b'a'..=b'z').enumerate() {
+            let vk = 0x41 + i as u32;
+            assert_eq!(
+                win32_vk_to_key(vk),
+                WindowKey::Char(u32::from(ch)),
+                "win32 letter {vk:#x}"
+            );
+        }
+
+        assert_eq!(win32_vk_to_key(0x1B), WindowKey::Escape);
+        assert_eq!(win32_vk_to_key(0x0D), WindowKey::Enter);
+        assert_eq!(win32_vk_to_key(0x20), WindowKey::Space);
+        assert_eq!(win32_vk_to_key(0x70), WindowKey::Code(0x70)); // VK_F1
+        assert_eq!(win32_vk_to_key(0x10), WindowKey::Code(0x10)); // VK_SHIFT
+    }
+
+    #[test]
+    fn macos_keycode_translates_digits_letters_and_fallback() {
+        use super::macos_keycode_to_key;
+
+        let digits: [(u16, u8); 10] = [
+            (0x1D, b'0'),
+            (0x12, b'1'),
+            (0x13, b'2'),
+            (0x14, b'3'),
+            (0x15, b'4'),
+            (0x17, b'5'),
+            (0x16, b'6'),
+            (0x1A, b'7'),
+            (0x1C, b'8'),
+            (0x19, b'9'),
+        ];
+        for (code, ch) in digits {
+            assert_eq!(
+                macos_keycode_to_key(code),
+                WindowKey::Char(u32::from(ch)),
+                "macos digit {code:#x}"
+            );
+        }
+
+        let letters: [(u16, u8); 26] = [
+            (0x00, b'a'),
+            (0x0B, b'b'),
+            (0x08, b'c'),
+            (0x02, b'd'),
+            (0x0E, b'e'),
+            (0x03, b'f'),
+            (0x05, b'g'),
+            (0x04, b'h'),
+            (0x22, b'i'),
+            (0x26, b'j'),
+            (0x28, b'k'),
+            (0x25, b'l'),
+            (0x2E, b'm'),
+            (0x2D, b'n'),
+            (0x1F, b'o'),
+            (0x23, b'p'),
+            (0x0C, b'q'),
+            (0x0F, b'r'),
+            (0x01, b's'),
+            (0x11, b't'),
+            (0x20, b'u'),
+            (0x09, b'v'),
+            (0x0D, b'w'),
+            (0x07, b'x'),
+            (0x10, b'y'),
+            (0x06, b'z'),
+        ];
+        for (code, ch) in letters {
+            assert_eq!(
+                macos_keycode_to_key(code),
+                WindowKey::Char(u32::from(ch)),
+                "macos letter {code:#x}"
+            );
+        }
+
+        assert_eq!(macos_keycode_to_key(53), WindowKey::Escape);
+        assert_eq!(macos_keycode_to_key(36), WindowKey::Enter);
+        assert_eq!(macos_keycode_to_key(49), WindowKey::Space);
+        assert_eq!(macos_keycode_to_key(0x7A), WindowKey::Code(0x7A)); // kVK_F1
+        assert_eq!(macos_keycode_to_key(0x38), WindowKey::Code(0x38)); // kVK_Shift
     }
 }

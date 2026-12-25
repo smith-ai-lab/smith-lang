@@ -361,13 +361,13 @@ impl<'a> Lowering<'a> {
         kcode: form::Value,
     ) -> Vec<form::Value> {
         let u32_ty = form::Type::Int(form::Bits::B32);
+        let eleven = out.int(form::Bits::B32, 11);
         let ten = out.int(form::Bits::B32, 10);
-        let nine = out.int(form::Bits::B32, 9);
         let valid = out.emit(
             form::Op::Compare {
                 op: form::Compare::LessU,
                 a: ktag,
-                b: ten,
+                b: eleven,
                 secret: false,
             },
             vec![form::Type::Int(form::Bits::B8)],
@@ -376,14 +376,14 @@ impl<'a> Lowering<'a> {
             form::Op::Choose {
                 on: valid,
                 then: ktag,
-                otherwise: nine,
+                otherwise: ten,
                 secret: false,
             },
             vec![u32_ty],
         )[0];
 
-        let mut arms = Vec::with_capacity(10);
-        for _ in 0..10 {
+        let mut arms = Vec::with_capacity(11);
+        for _ in 0..11 {
             arms.push(out.new_block());
         }
         let done = out.new_block();
@@ -393,8 +393,8 @@ impl<'a> Lowering<'a> {
         out.switch_to(safe, arms.clone());
         for (k, blk) in arms.into_iter().enumerate() {
             out.current = blk;
-            let vals = if k == 9 {
-                self.wrap_case(out, key_ty, 9, &[kcode])
+            let vals = if k == 9 || k == 10 {
+                self.wrap_case(out, key_ty, k, &[kcode])
             } else {
                 self.wrap_case(out, key_ty, k, &[])
             };
