@@ -3,7 +3,7 @@ use std.float (abs, is_finite, is_nan)
 use std.gpu
 use std.test (Failed, expect)
 use std.time (Time, instant)
-use world (WorldState, init_world, observe, set_phase)
+use world (Obs, WorldState, init_world, observe, set_phase)
 
 fn vec20_finite(v: [20]f32) -> bool {
   mut ok = true
@@ -15,10 +15,21 @@ fn vec20_finite(v: [20]f32) -> bool {
   ok
 }
 
-fn vec200_bounded(v: [200]f32) -> bool {
+fn obs_bounded(obs: Obs) -> bool {
   mut ok = true
-  loop i in 0..200 {
-    if is_nan(v[i]) or not is_finite(v[i]) or v[i] < 0.0 or v[i] > 1.0 {
+  loop r in 0..48 {
+    loop c in 0..64 {
+      loop ch in 0..3 {
+        v = obs.rgb[r, c, ch]
+        if is_nan(v) or not is_finite(v) or v < 0.0 or v > 1.0 {
+          ok = false
+        }
+      }
+    }
+  }
+  loop i in 0..8 {
+    v = obs.body[i]
+    if is_nan(v) or not is_finite(v) or v < 0.0 or v > 1.0 {
       ok = false
     }
   }
@@ -186,8 +197,8 @@ fn test_top_down_predict_observation_reduces_pixel_mse_online() -> Result[(), Fa
   final_pred = predict_observation(cx, last_step.latent)
   final_mse = pixel_mse(final_pred, obs_a)
 
-  try expect { vec200_bounded(initial_pred) }
-  try expect { vec200_bounded(final_pred) }
+  try expect { obs_bounded(initial_pred) }
+  try expect { obs_bounded(final_pred) }
   try expect { is_finite(initial_mse) and initial_mse > 0.01 }
   try expect { is_finite(final_mse) and final_mse >= 0.0 }
   try expect { final_mse < initial_mse * 0.25 }
@@ -209,7 +220,7 @@ fn stepping_clock[T](step_ms: 0..1000000, body: fn() -> T <Time>) -> T {
   )
 }
 
-fn test_settle_within_budget_early_convergence() -> Result[(), Failed] <Alloc> {
+fn test_settle_within_budget_early_convergence() -> Result[(), Failed] {
   pose_a = WorldState(
     ..init_world(31),
     x: -1.6,
@@ -235,7 +246,7 @@ fn test_settle_within_budget_early_convergence() -> Result[(), Failed] <Alloc> {
   expect { vec20_finite(res.latent) }
 }
 
-fn test_settle_within_budget_deadline_expiration() -> Result[(), Failed] <Alloc> {
+fn test_settle_within_budget_deadline_expiration() -> Result[(), Failed] {
   pose_a = WorldState(
     ..init_world(37),
     x: -1.5,
@@ -258,7 +269,7 @@ fn test_settle_within_budget_deadline_expiration() -> Result[(), Failed] <Alloc>
   expect { vec20_finite(res.latent) }
 }
 
-fn test_perceive_and_learn_budgeted_decreases_free_energy_online() -> Result[(), Failed] <Alloc> {
+fn test_perceive_and_learn_budgeted_decreases_free_energy_online() -> Result[(), Failed] {
   pose_a = WorldState(
     ..init_world(41),
     x: -1.6,
@@ -289,7 +300,7 @@ fn test_perceive_and_learn_budgeted_decreases_free_energy_online() -> Result[(),
   expect { last_step.settle_ms < 20 }
 }
 
-fn test_spatial_attention_distant_patch_sensitivity() -> Result[(), Failed] <Alloc> {
+fn test_spatial_attention_distant_patch_sensitivity() -> Result[(), Failed] {
   pose = WorldState(
     ..init_world(47),
     x: -1.4,
@@ -299,16 +310,16 @@ fn test_spatial_attention_distant_patch_sensitivity() -> Result[(), Failed] <All
     by: -0.2,
   )
   obs_base = gpu.cpu { observe(pose) }
-  mut obs_far = obs_base
-  // Perturb only the bottom-right 2x2 patch (rows 6..8, cols 6..8 -> patch 15).
-  loop row in 6..8 {
-    loop col in 6..8 {
-      base = (row * 8 + col) * 3
-      obs_far[base] = 1.0 - obs_far[base]
-      obs_far[base + 1] = 1.0 - obs_far[base + 1]
-      obs_far[base + 2] = 1.0 - obs_far[base + 2]
+  mut far_rgb = obs_base.rgb
+  // Perturb only the bottom-right 8x8 patch (rows 40..48, cols 56..64 -> patch 47).
+  loop row in 40..48 {
+    loop col in 56..64 {
+      far_rgb[row, col, 0] = 1.0 - far_rgb[row, col, 0]
+      far_rgb[row, col, 1] = 1.0 - far_rgb[row, col, 1]
+      far_rgb[row, col, 2] = 1.0 - far_rgb[row, col, 2]
     }
   }
+  obs_far = Obs(rgb: far_rgb, body: obs_base.body)
 
   cx = init_cortex(107)
   tok_base = attend_patches(cx, obs_base)
@@ -328,7 +339,7 @@ fn test_spatial_attention_distant_patch_sensitivity() -> Result[(), Failed] <All
   expect { abs(fe_base - fe_far) > 0.0001 }
 }
 
-fn test_patch_token_dream_decoding_bounded_and_cpu_gpu_parity() -> Result[(), Failed] <Gpu, Alloc> {
+fn test_patch_token_dream_decoding_bounded_and_cpu_gpu_parity() -> Result[(), Failed] <Gpu> {
   pose = WorldState(
     ..init_world(59),
     x: -1.2,
@@ -363,22 +374,28 @@ fn test_patch_token_dream_decoding_bounded_and_cpu_gpu_parity() -> Result[(), Fa
 
   mut rgb_ok = true
   mut rgb_diff: f32 = 0.0
-  loop i in 0..192 {
-    if is_nan(cpu_rgb[i]) or not is_finite(cpu_rgb[i]) or cpu_rgb[i] < 0.0 or cpu_rgb[i] > 1.0 {
-      rgb_ok = false
+  loop r in 0..48 {
+    loop c in 0..64 {
+      loop ch in 0..3 {
+        v = cpu_rgb[r, c, ch]
+        if is_nan(v) or not is_finite(v) or v < 0.0 or v > 1.0 {
+          rgb_ok = false
+        }
+        rgb_diff = rgb_diff + abs(v - gpu_rgb[r, c, ch])
+      }
     }
-    rgb_diff = rgb_diff + abs(cpu_rgb[i] - gpu_rgb[i])
   }
 
-  mut obs_diff: f32 = 0.0
-  loop i in 0..200 {
-    obs_diff = obs_diff + abs(cpu_obs[i] - gpu_obs[i])
-  }
+  cr = cpu_obs.rgb
+  gr = gpu_obs.rgb
+  cb = cpu_obs.body
+  gb = gpu_obs.body
+  obs_diff = sum(for r, c, ch { abs(cr[r, c, ch] - gr[r, c, ch]) }) + sum(for i { abs(cb[i] - gb[i]) })
 
   try expect { rgb_ok }
-  try expect { vec200_bounded(cpu_obs) }
-  try expect { vec200_bounded(gpu_obs) }
-  try expect { rgb_diff < 0.0001 }
-  expect { obs_diff < 0.0001 }
+  try expect { obs_bounded(cpu_obs) }
+  try expect { obs_bounded(gpu_obs) }
+  try expect { rgb_diff < 0.001 }
+  expect { obs_diff < 0.001 }
 }
 

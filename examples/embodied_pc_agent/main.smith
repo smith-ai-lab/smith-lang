@@ -1,6 +1,5 @@
 use cortex (Cortex, init_cortex)
 use policy (AgentTick, Policy, agent_step, agent_step_gpu, init_policy)
-use std.alloc (arena)
 use std.console (Console, print)
 use std.gpu
 use std.int (wrapping_add, wrapping_mul)
@@ -60,7 +59,6 @@ fn step_once(
   pol: Policy,
   use_gpu_device: bool,
 ) -> AgentTick <Gpu> {
-  with arena()
   if use_gpu_device {
     agent_step_gpu(w, cx, pol)
   } else {

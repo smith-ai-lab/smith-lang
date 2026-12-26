@@ -1,12 +1,22 @@
 use std.float (abs, is_finite, is_nan, sqrt)
 use std.gpu
 use std.test (Failed, expect)
-use world (Action, WorldState, food_touch_radius, goal_distance, init_world, observation_l1_diff, observe, predator_distance, reached_goal, render_observation, render_offscreen_frame, reset_beacon, set_phase, step_world, whisker_proximity, zero_action)
+use world (Action, Obs, WorldState, food_touch_radius, goal_distance, init_world, observation_l1_diff, observe, predator_distance, reached_goal, render_observation, render_offscreen_frame, reset_beacon, set_phase, step_world, whisker_proximity, zero_action)
 
-fn obs_bounded(obs: [200]f32) -> bool {
+fn obs_bounded(obs: Obs) -> bool {
   mut ok = true
-  loop i in 0..200 {
-    v = obs[i]
+  loop r in 0..48 {
+    loop c in 0..64 {
+      loop ch in 0..3 {
+        v = obs.rgb[r, c, ch]
+        if is_nan(v) or not is_finite(v) or v < 0.0 or v > 1.0 {
+          ok = false
+        }
+      }
+    }
+  }
+  loop i in 0..8 {
+    v = obs.body[i]
     if is_nan(v) or not is_finite(v) or v < 0.0 or v > 1.0 {
       ok = false
     }
@@ -19,7 +29,7 @@ fn state_in_bounds(w: WorldState) -> bool {
   abs(w.x) <= limit and abs(w.y) <= limit and is_finite(w.heading) and is_finite(w.speed)
 }
 
-fn test_deterministic_physics_and_observations() -> Result[(), Failed] <Alloc> {
+fn test_deterministic_physics_and_observations() -> Result[(), Failed] {
   mut w1 = init_world(42)
   mut w2 = init_world(42)
   loop i in 0..25 {
@@ -47,15 +57,13 @@ fn test_deterministic_physics_and_observations() -> Result[(), Failed] <Alloc> {
   expect { observation_l1_diff(o1, o2) == 0.0 }
 }
 
-fn visual_l1_diff(a: [200]f32, b: [200]f32) -> f32 {
-  mut diff: f32 = 0.0
-  loop i in 0..192 {
-    diff = diff + abs(a[i] - b[i])
-  }
-  diff
+fn visual_l1_diff(a: Obs, b: Obs) -> f32 {
+  ra = a.rgb
+  rb = b.rgb
+  sum(for r, c, ch { abs(ra[r, c, ch] - rb[r, c, ch]) })
 }
 
-fn test_distinct_poses_produce_distinct_observations() -> Result[(), Failed] <Alloc> {
+fn test_distinct_poses_produce_distinct_observations() -> Result[(), Failed] {
   w0 = WorldState(
     ..init_world(7),
     x: -1.5,
@@ -90,7 +98,7 @@ fn test_distinct_poses_produce_distinct_observations() -> Result[(), Failed] <Al
   expect { reached_goal(w_close) and goal_distance(w_close) < 0.6 }
 }
 
-fn test_three_phase_curriculum_and_rule_shift() -> Result[(), Failed] <Alloc> {
+fn test_three_phase_curriculum_and_rule_shift() -> Result[(), Failed] {
   w1 = init_world(101)
   try expect { w1.phase == 1 }
   try expect { not w1.obstacle_active }
@@ -163,7 +171,7 @@ fn test_gpu_and_cpu_offscreen_paths() -> Result[(), Failed] <Gpu, Alloc> {
     px = render_offscreen_frame(w)
     (render_observation(w), px.size)
   }
-  try expect { cpu_px_count == 64 }
+  try expect { cpu_px_count == 3072 }
   try expect { obs_bounded(cpu_obs) }
 
   // Exercise hardware GPU path when available, or gpu.cpu() fallback otherwise.
@@ -175,13 +183,14 @@ fn test_gpu_and_cpu_offscreen_paths() -> Result[(), Failed] <Gpu, Alloc> {
     px = render_offscreen_frame(w)
     (render_observation(w), px.size)
   }
-  try expect { hw_px_count == 64 }
+  try expect { hw_px_count == 3072 }
   try expect { obs_bounded(hw_obs) }
 
-  // Non-visual channels (whiskers, vitals, efference) must match exactly on CPU vs GPU.
+  // Visual and body channels must match cleanly on CPU vs GPU.
+  try expect { visual_l1_diff(cpu_obs, hw_obs) < 0.01 }
   mut tail_diff: f32 = 0.0
-  loop i in 192..200 {
-    tail_diff = tail_diff + abs(cpu_obs[i] - hw_obs[i])
+  loop i in 0..8 {
+    tail_diff = tail_diff + abs(cpu_obs.body[i] - hw_obs.body[i])
   }
   expect { tail_diff < 0.0001 }
 }
@@ -311,7 +320,7 @@ fn test_predator_damage_shock_and_endless_respawn() -> Result[(), Failed] {
   expect { state_in_bounds(w_respawn_lethal) }
 }
 
-fn test_wall_and_pillar_whiskers_and_vitals_channels() -> Result[(), Failed] <Alloc> {
+fn test_wall_and_pillar_whiskers_and_vitals_channels() -> Result[(), Failed] {
   // Facing the +X wall closely -> center whisker near 1.0; facing away -> near 0.0.
   w_wall = WorldState(
     ..init_world(12),
@@ -341,15 +350,15 @@ fn test_wall_and_pillar_whiskers_and_vitals_channels() -> Result[(), Failed] <Al
   w_pillar_p2 = set_phase(w_pillar_p1, 2)
   try expect { whisker_proximity(w_pillar_p2, 0.0) > whisker_proximity(w_pillar_p1, 0.0) + 0.5 }
 
-  // Check exact [192..200] observation channel mapping.
+  // Check exact obs.body[0..8] channel mapping.
   obs = gpu.cpu { observe(w_wall) }
   try expect { obs_bounded(obs) }
-  try expect { obs[193] > 0.90 }
-  try expect { abs(obs[195] - 0.62) < 0.001 }
-  try expect { abs(obs[196] - 0.74) < 0.001 }
-  try expect { abs(obs[197] - 0.35) < 0.001 }
-  try expect { abs(obs[198] - 0.25) < 0.001 }
-  expect { abs(obs[199] - 0.90) < 0.001 }
+  try expect { obs.body[1] > 0.90 }
+  try expect { abs(obs.body[3] - 0.62) < 0.001 }
+  try expect { abs(obs.body[4] - 0.74) < 0.001 }
+  try expect { abs(obs.body[5] - 0.35) < 0.001 }
+  try expect { abs(obs.body[6] - 0.25) < 0.001 }
+  expect { abs(obs.body[7] - 0.90) < 0.001 }
 }
 
 fn test_food_touch_radius_safe_corner_respawn_and_near_plane_culling() -> Result[(), Failed] <Alloc> {
@@ -428,10 +437,10 @@ fn test_food_touch_radius_safe_corner_respawn_and_near_plane_culling() -> Result
   (px_a, px_b) = gpu.cpu {
     (render_offscreen_frame(w_behind_a), render_offscreen_frame(w_behind_b))
   }
-  try expect { px_a.size == 64 }
-  try expect { px_b.size == 64 }
+  try expect { px_a.size == 3072 }
+  try expect { px_b.size == 3072 }
   mut frame_diff: f32 = 0.0
-  loop i in 0..64 {
+  loop i in 0..3072 {
     a = px_a[i]
     b = px_b[i]
     frame_diff = frame_diff + abs(a.x - b.x) + abs(a.y - b.y) + abs(a.z - b.z)
