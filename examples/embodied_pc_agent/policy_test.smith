@@ -5,7 +5,7 @@ use std.gpu
 use std.random (seeded, uniform)
 use std.test (Failed, expect)
 use std.time (Time, instant)
-use world (Action, WorldState, init_world, observe, set_phase, step_world)
+use world (Action, Obs, WorldState, init_world, observe, set_phase, step_world)
 
 fn vec20_finite(v: [20]f32) -> bool {
   mut ok = true
@@ -17,10 +17,21 @@ fn vec20_finite(v: [20]f32) -> bool {
   ok
 }
 
-fn vec200_bounded(v: [200]f32) -> bool {
+fn obs_bounded(obs: Obs) -> bool {
   mut ok = true
-  loop i in 0..200 {
-    if is_nan(v[i]) or not is_finite(v[i]) or v[i] < 0.0 or v[i] > 1.0 {
+  loop r in 0..48 {
+    loop c in 0..64 {
+      loop ch in 0..3 {
+        v = obs.rgb[r, c, ch]
+        if is_nan(v) or not is_finite(v) or v < 0.0 or v > 1.0 {
+          ok = false
+        }
+      }
+    }
+  }
+  loop i in 0..8 {
+    v = obs.body[i]
+    if is_nan(v) or not is_finite(v) or v < 0.0 or v > 1.0 {
       ok = false
     }
   }
@@ -238,21 +249,18 @@ fn test_decaying_shock_does_not_trigger_phantom_pain_event() -> Result[(), Faile
   act = Action(turn: 0.0, thrust: 1.0)
 
   // Safe step right after respawn: shock decays 1.0 -> 0.72, dh = 0.0, de = -0.009.
-  mut prev_obs: [200]f32 = for _ { 0.0 }
-  loop row in 3..5 {
-    loop col in 2..6 {
-      px_base = (row * 8 + col) * 3
-      prev_obs[px_base + 1] = 1.0
+  mut prev_rgb: [48, 64, 3]f32 = for _r, _c, _ch { 0.0 }
+  loop row in 18..30 {
+    loop col in 16..48 {
+      prev_rgb[row, col, 1] = 1.0
     }
   }
-  prev_obs[195] = 0.80
-  prev_obs[196] = 1.0
-  prev_obs[197] = 1.0
+  mut prev_body: [8]f32 = [0.0, 0.0, 0.0, 0.80, 1.0, 1.0, 0.5, 0.5]
+  prev_obs = Obs(rgb: prev_rgb, body: prev_body)
 
-  mut cur_obs: [200]f32 = for _ { 0.0 }
-  cur_obs[195] = 0.791
-  cur_obs[196] = 1.0
-  cur_obs[197] = 0.72
+  zero_rgb: [48, 64, 3]f32 = for _r, _c, _ch { 0.0 }
+  mut cur_body: [8]f32 = [0.0, 0.0, 0.0, 0.791, 1.0, 0.72, 0.5, 0.5]
+  cur_obs = Obs(rgb: zero_rgb, body: cur_body)
 
   _ = update_homeostasis(mut pol, act, prev_obs, cur_obs, 0.0)
 
@@ -265,11 +273,11 @@ fn test_decaying_shock_does_not_trigger_phantom_pain_event() -> Result[(), Faile
   try expect { pol.eligibility[4] > 0.5 }
 
   // Second decaying step (0.72 -> 0.5184, still > 0.45): also must not fire pain.
-  prev_obs[195] = 0.791
-  prev_obs[197] = 0.72
-  cur_obs[195] = 0.782
-  cur_obs[197] = 0.5184
-  _ = update_homeostasis(mut pol, act, prev_obs, cur_obs, 0.0)
+  prev_body[3] = 0.791
+  prev_body[5] = 0.72
+  cur_body[3] = 0.782
+  cur_body[5] = 0.5184
+  _ = update_homeostasis(mut pol, act, Obs(rgb: prev_rgb, body: prev_body), Obs(rgb: zero_rgb, body: cur_body), 0.0)
 
   try expect { abs(pol.homeostasis.color_visits[0] - 4.0) < 0.0001 }
   try expect { abs(pol.homeostasis.color_visits[1] - 4.0) < 0.0001 }
@@ -277,15 +285,15 @@ fn test_decaying_shock_does_not_trigger_phantom_pain_event() -> Result[(), Faile
 
   // Genuine shock onset (0.0 -> 0.85) MUST fire pain_event: decays color_visits
   // by 0.55 and pushes center-green visual energy weight negative.
-  prev_obs[197] = 0.0
-  cur_obs[197] = 0.85
-  _ = update_homeostasis(mut pol, act, prev_obs, cur_obs, 0.0)
+  prev_body[5] = 0.0
+  cur_body[5] = 0.85
+  _ = update_homeostasis(mut pol, act, Obs(rgb: prev_rgb, body: prev_body), Obs(rgb: zero_rgb, body: cur_body), 0.0)
 
   try expect { pol.homeostasis.color_visits[0] < 2.5 }
   expect { pol.homeostasis.w[0, 4] < -0.01 }
 }
 
-fn test_cpu_and_gpu_agent_step_paths_match() -> Result[(), Failed] <Gpu, Alloc> {
+fn test_cpu_and_gpu_agent_step_paths_match() -> Result[(), Failed] <Gpu> {
   w0 = WorldState(
     ..init_world(77),
     x: -1.4,
@@ -315,8 +323,8 @@ fn test_cpu_and_gpu_agent_step_paths_match() -> Result[(), Failed] <Gpu, Alloc> 
   try expect { is_finite(cpu_t2.pixel_pred_error) and cpu_t2.pixel_pred_error >= 0.0 }
   try expect { is_finite(cpu_t2.goal_dist) }
   try expect { vec20_finite(cpu_t2.policy.prev_latent) }
-  try expect { vec200_bounded(cpu_t2.obs) }
-  try expect { vec200_bounded(cpu_t2.predicted_next_obs) }
+  try expect { obs_bounded(cpu_t2.obs) }
+  try expect { obs_bounded(cpu_t2.predicted_next_obs) }
   try expect { abs(cpu_t2.free_energy - gpu_cpu_t2.free_energy) < 0.0001 }
   try expect { abs(cpu_t2.transition_error - gpu_cpu_t2.transition_error) < 0.0001 }
   try expect { abs(cpu_t2.homeostatic_error - gpu_cpu_t2.homeostatic_error) < 0.0001 }
@@ -346,7 +354,7 @@ fn test_cpu_and_gpu_agent_step_paths_match() -> Result[(), Failed] <Gpu, Alloc> 
   expect { abs(cpu_t2.transition_error - hw_t2.transition_error) < 0.001 }
 }
 
-fn test_closed_loop_pixel_prediction_error_decreases_online() -> Result[(), Failed] <Alloc> {
+fn test_closed_loop_pixel_prediction_error_decreases_online() -> Result[(), Failed] {
   mut w = WorldState(
     ..init_world(29),
     x: -1.8,
@@ -360,16 +368,28 @@ fn test_closed_loop_pixel_prediction_error_decreases_online() -> Result[(), Fail
 
   mut early_px: f32 = 0.0
   mut late_px: f32 = 0.0
+  mut early_match: f32 = 0.0
+  mut late_match: f32 = 0.0
 
   loop step in 0..48 {
+    prev_pred = pol.prev_predicted_obs
+    had_prev = pol.has_prev
     tick = gpu.cpu { agent_step(w, cx, pol) }
-    try expect { vec200_bounded(tick.obs) }
-    try expect { vec200_bounded(tick.predicted_next_obs) }
-    if step >= 1 and step < 7 {
-      early_px = early_px + tick.pixel_pred_error
-    }
-    if step >= 42 {
-      late_px = late_px + tick.pixel_pred_error
+    try expect { obs_bounded(tick.obs) }
+    try expect { obs_bounded(tick.predicted_next_obs) }
+    if had_prev {
+      ra = tick.obs.rgb
+      rb = prev_pred.rgb
+      mae = mean(for r, c, ch { abs(ra[r, c, ch] - rb[r, c, ch]) })
+      match_pct = (1.0 - mae) * 100.0
+      if step >= 1 and step < 7 {
+        early_px = early_px + tick.pixel_pred_error
+        early_match = early_match + match_pct
+      }
+      if step >= 42 {
+        late_px = late_px + tick.pixel_pred_error
+        late_match = late_match + match_pct
+      }
     }
     w = tick.world
     cx = tick.cortex
@@ -378,12 +398,16 @@ fn test_closed_loop_pixel_prediction_error_decreases_online() -> Result[(), Fail
 
   early_mean = early_px / 6.0
   late_mean = late_px / 6.0
+  early_match_mean = early_match / 6.0
+  late_match_mean = late_match / 6.0
   try expect { is_finite(early_mean) and early_mean > 0.01 }
   try expect { is_finite(late_mean) and late_mean >= 0.0 }
-  expect { late_mean < early_mean * 0.5 }
+  try expect { late_mean < early_mean * 0.5 }
+  try expect { late_match_mean > early_match_mean + 5.0 }
+  expect { late_match_mean > 80.0 }
 }
 
-fn test_agent_step_budgeted_propagates_time_budget_to_tick() -> Result[(), Failed] <Alloc> {
+fn test_agent_step_budgeted_propagates_time_budget_to_tick() -> Result[(), Failed] {
   w0 = WorldState(
     ..init_world(53),
     x: -1.5,
@@ -414,25 +438,25 @@ fn test_agent_step_budgeted_propagates_time_budget_to_tick() -> Result[(), Faile
   try expect { tick.settle_steps == 2 }
   try expect { tick.settle_ms >= 5 }
   try expect { is_finite(tick.free_energy) and tick.free_energy >= 0.0 }
-  expect { vec200_bounded(tick.predicted_next_obs) }
+  expect { obs_bounded(tick.predicted_next_obs) }
 }
 
-fn test_sensory_and_homeostatic_policy_is_rgb_symmetric() -> Result[(), Failed] <Alloc> {
-  // Permuting (R, G, B) to (G, B, R) across every camera pixel must permute
+fn test_sensory_and_homeostatic_policy_is_rgb_symmetric() -> Result[(), Failed] {
+  // Permuting (R, G, B) to (G, B, R) across every 64x48 camera pixel must permute
   // extract_sensory identically and yield the exact same action and EFE from
   // a freshly initialized policy (zero hardcoded color semantics).
   w = init_world(42)
   obs_a = gpu.cpu { observe(w) }
-  mut obs_b = obs_a
-  loop px in 0..64 {
-    px_base = px * 3
-    r = obs_a[px_base]
-    g = obs_a[px_base + 1]
-    b = obs_a[px_base + 2]
-    obs_b[px_base] = g
-    obs_b[px_base + 1] = b
-    obs_b[px_base + 2] = r
+  rgb_b: [48, 64, 3]f32 = for r, c, ch {
+    if ch == 0 {
+      obs_a.rgb[r, c, 1]
+    } else if ch == 1 {
+      obs_a.rgb[r, c, 2]
+    } else {
+      obs_a.rgb[r, c, 0]
+    }
   }
+  obs_b = Obs(rgb: rgb_b, body: obs_a.body)
 
   sa = extract_sensory(obs_a)
   sb = extract_sensory(obs_b)

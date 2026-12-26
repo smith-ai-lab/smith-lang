@@ -17,7 +17,7 @@ use std.int (wrapping_add, wrapping_mul)
 use std.list (push)
 use std.time (Instant, Time, elapsed_ms, ms, now, sleep)
 use std.window
-use world (WorldState, init_world, reset_beacon, set_phase)
+use world (Obs, WorldState, init_world, reset_beacon, set_phase, uniform_obs)
 
 // 2D NDC vertex carrying position and linear RGB color for the live visualizer.
 pub struct VizVertex {
@@ -60,10 +60,6 @@ fn clamp_pos(p: Vec2) -> Vec2 {
 
 fn clamp_color(c: Vec3) -> Vec3 {
   vec3(clamp(c.x, 0.0, 1.0), clamp(c.y, 0.0, 1.0), clamp(c.z, 0.0, 1.0))
-}
-
-fn scale_color(c: Vec3, s: f32) -> Vec3 {
-  clamp_color(vec3(c.x * s, c.y * s, c.z * s))
 }
 
 fn push_tri(
@@ -412,556 +408,85 @@ pub fn push_fixed_f32(
   cx
 }
 
-// Computes mean squared pixel error over the 8x8 RGB observation channels
-// (`0..192`) between `obs` and `prev_pred_obs` when `has_prev` is true.
-pub fn dream_mse(obs: [200]f32, prev_pred_obs: [200]f32, has_prev: bool) -> f32 {
+// Computes mean squared pixel error over the 64x48 RGB observation channels
+// (`obs.rgb`) between `obs` and `prev_pred_obs` when `has_prev` is true.
+pub fn dream_mse(obs: Obs, prev_pred_obs: Obs, has_prev: bool) -> f32 {
   if not has_prev {
     return 0.0
   }
-  mut sum_sq: f32 = 0.0
-  loop i in 0..192 {
-    d = obs[i] - prev_pred_obs[i]
-    sum_sq = sum_sq + d * d
-  }
-  sum_sq / 192.0
+  ra = obs.rgb
+  rb = prev_pred_obs.rgb
+  mean(for r, c, ch {
+    d = ra[r, c, ch] - rb[r, c, ch]
+    d * d
+  })
 }
 
 // Computes pixel-level match percentage `clamp((1 - MAE) * 100, 0, 100)` over
-// the 8x8 RGB channels (`0..192`) between `obs` and `prev_pred_obs`.
-pub fn dream_match_pct(obs: [200]f32, prev_pred_obs: [200]f32, has_prev: bool) -> f32 {
+// the 64x48 RGB channels (`obs.rgb`) between `obs` and `prev_pred_obs`.
+pub fn dream_match_pct(obs: Obs, prev_pred_obs: Obs, has_prev: bool) -> f32 {
   if not has_prev {
     return 0.0
   }
-  mut sum_abs: f32 = 0.0
-  loop i in 0..192 {
-    sum_abs = sum_abs + abs(obs[i] - prev_pred_obs[i])
-  }
-  mae = sum_abs / 192.0
+  ra = obs.rgb
+  rb = prev_pred_obs.rgb
+  mae = mean(for r, c, ch {
+    abs(ra[r, c, ch] - rb[r, c, ch])
+  })
   clamp((1.0 - mae) * 100.0, 0.0, 100.0)
 }
 
-// --- Native 3D First-Person Camera Projection & Viewport Clipping ---
-
-struct Poly2D {
-  pts: [10]Vec2
-  len: 0..11
-}
-
-fn world_to_cam(p: Vec3, cam_x: f32, cam_y: f32, c: f32, s: f32) -> Vec3 {
-  dx = p.x - cam_x
-  dy = p.y - cam_y
-  fwd = dx * c + dy * s
-  right = dx * s - dy * c
-  up = p.z - 0.65
-  vec3(right, up, fwd)
-}
-
-// Clips a 2D polygon against one viewport edge:
-//   edge == 0: x >= bound
-//   edge == 1: x <= bound
-//   edge == 2: y >= bound
-//   edge == 3: y <= bound
-fn clip_poly_edge(poly: Poly2D, edge: Nat, bound: f32) -> Poly2D {
-  mut out_pts: [10]Vec2 = for _ { vec2(0.0, 0.0) }
-  mut out_len: 0..11 = 0
-  if poly.len < 3 {
-    return Poly2D(pts: out_pts, len: 0)
-  }
-  loop i in 0..poly.len {
-    next_i: 0..10 = if i + 1 < poly.len { i + 1 } else { 0 }
-    a = poly.pts[i]
-    b = poly.pts[next_i]
-    a_val = if edge < 2 { a.x } else { a.y }
-    b_val = if edge < 2 { b.x } else { b.y }
-    a_in = if edge == 0 or edge == 2 { a_val >= bound } else { a_val <= bound }
-    b_in = if edge == 0 or edge == 2 { b_val >= bound } else { b_val <= bound }
-    if a_in and out_len < 10 {
-      out_pts[out_len] = a
-      out_len = out_len + 1
-    }
-    if a_in != b_in and out_len < 10 {
-      denom = b_val - a_val
-      t = if abs(denom) > 0.000001 { clamp((bound - a_val) / denom, 0.0, 1.0) } else { 0.0 }
-      ix = a.x + (b.x - a.x) * t
-      iy = a.y + (b.y - a.y) * t
-      out_pts[out_len] = vec2(ix, iy)
-      out_len = out_len + 1
-    }
-  }
-  Poly2D(pts: out_pts, len: out_len)
-}
-
-// Projects a 3D world-space triangle through the agent's exact pinhole camera,
-// clips against the near plane `fwd >= 0.15` and the 2D viewport rectangle
-// `[vx0, vx1] x [vy0, vy1]`, and emits bounded NDC triangles.
-fn push_3d_tri(
-  verts: mut List[VizVertex],
-  w0: Vec3,
-  w1: Vec3,
-  w2: Vec3,
-  color: Vec3,
-  cam_x: f32,
-  cam_y: f32,
-  c: f32,
-  s: f32,
-  vx0: f32,
-  vy0: f32,
-  vx1: f32,
-  vy1: f32,
-) <Alloc> {
-  near_z: f32 = 0.15
-  cam_pts: [3]Vec3 = [
-    world_to_cam(w0, cam_x, cam_y, c, s),
-    world_to_cam(w1, cam_x, cam_y, c, s),
-    world_to_cam(w2, cam_x, cam_y, c, s),
-  ]
-
-  // Near-plane clip (`fwd >= 0.15`) produces 0, 3, or 4 camera-space vertices.
-  mut clipped3: [4]Vec3 = for _ { vec3(0.0, 0.0, 0.15) }
-  mut n3: 0..5 = 0
-  loop i in 0..3 {
-    next_i: 0..3 = if i + 1 < 3 { i + 1 } else { 0 }
-    a = cam_pts[i]
-    b = cam_pts[next_i]
-    a_in = a.z >= near_z
-    b_in = b.z >= near_z
-    if a_in and n3 < 4 {
-      clipped3[n3] = a
-      n3 = n3 + 1
-    }
-    if a_in != b_in and n3 < 4 {
-      denom = b.z - a.z
-      t = if abs(denom) > 0.000001 { clamp((near_z - a.z) / denom, 0.0, 1.0) } else { 0.0 }
-      clipped3[n3] = vec3(
-        a.x + (b.x - a.x) * t,
-        a.y + (b.y - a.y) * t,
-        near_z,
-      )
-      n3 = n3 + 1
-    }
-  }
-  if n3 < 3 {
-    return
-  }
-
-  vx_mid = 0.5 * (vx0 + vx1)
-  vx_half = 0.5 * (vx1 - vx0)
-  vy_mid = 0.5 * (vy0 + vy1)
-  vy_half = 0.5 * (vy1 - vy0)
-
-  mut proj_pts: [10]Vec2 = for _ { vec2(0.0, 0.0) }
-  loop i in 0..n3 {
-    pt = clipped3[i]
-    inv_z = 1.15 / pt.z
-    u = pt.x * inv_z
-    v = pt.y * inv_z
-    proj_pts[i] = vec2(vx_mid + u * vx_half, vy_mid + v * vy_half)
-  }
-
-  p0 = Poly2D(pts: proj_pts, len: n3)
-  p1 = clip_poly_edge(p0, 0, vx0)
-  p2 = clip_poly_edge(p1, 1, vx1)
-  p3 = clip_poly_edge(p2, 2, vy0)
-  p4 = clip_poly_edge(p3, 3, vy1)
-  if p4.len < 3 {
-    return
-  }
-
-  root = p4.pts[0]
-  fan_end: 0..10 = p4.len - 1
-  loop k in 1..fan_end {
-    push_tri(mut verts, root, p4.pts[k], p4.pts[k + 1], color)
-  }
-}
-
-fn push_3d_quad(
-  verts: mut List[VizVertex],
-  w0: Vec3,
-  w1: Vec3,
-  w2: Vec3,
-  w3: Vec3,
-  color: Vec3,
-  cam_x: f32,
-  cam_y: f32,
-  c: f32,
-  s: f32,
-  vx0: f32,
-  vy0: f32,
-  vx1: f32,
-  vy1: f32,
-) <Alloc> {
-  push_3d_tri(mut verts, w0, w1, w2, color, cam_x, cam_y, c, s, vx0, vy0, vx1, vy1)
-  push_3d_tri(mut verts, w0, w2, w3, color, cam_x, cam_y, c, s, vx0, vy0, vx1, vy1)
-}
-
-fn push_3d_pillar(
-  verts: mut List[VizVertex],
-  ox: f32,
-  oy: f32,
-  cam_x: f32,
-  cam_y: f32,
-  c: f32,
-  s: f32,
-  vx0: f32,
-  vy0: f32,
-  vx1: f32,
-  vy1: f32,
-) <Alloc> {
-  r: f32 = 0.50
-  h: f32 = 1.55
-  b0 = vec3(ox - r, oy - r, 0.0)
-  b1 = vec3(ox + r, oy - r, 0.0)
-  b2 = vec3(ox + r, oy + r, 0.0)
-  b3 = vec3(ox - r, oy + r, 0.0)
-  t0 = vec3(ox - r, oy - r, h)
-  t1 = vec3(ox + r, oy - r, h)
-  t2 = vec3(ox + r, oy + r, h)
-  t3 = vec3(ox - r, oy + r, h)
-
-  c_front = vec3(0.54, 0.22, 0.72)
-  c_side = vec3(0.40, 0.15, 0.56)
-  c_top = vec3(0.66, 0.34, 0.84)
-  push_3d_quad(mut verts, b0, b1, t1, t0, c_front, cam_x, cam_y, c, s, vx0, vy0, vx1, vy1)
-  push_3d_quad(mut verts, b1, b2, t2, t1, c_side, cam_x, cam_y, c, s, vx0, vy0, vx1, vy1)
-  push_3d_quad(mut verts, b2, b3, t3, t2, c_front, cam_x, cam_y, c, s, vx0, vy0, vx1, vy1)
-  push_3d_quad(mut verts, b3, b0, t0, t3, c_side, cam_x, cam_y, c, s, vx0, vy0, vx1, vy1)
-  push_3d_quad(mut verts, t0, t1, t2, t3, c_top, cam_x, cam_y, c, s, vx0, vy0, vx1, vy1)
-}
-
-fn push_3d_food_orb(
-  verts: mut List[VizVertex],
-  bx: f32,
-  by: f32,
-  base: Vec3,
-  cam_x: f32,
-  cam_y: f32,
-  c: f32,
-  s: f32,
-  vx0: f32,
-  vy0: f32,
-  vx1: f32,
-  vy1: f32,
-) <Alloc> {
-  r: f32 = 0.45
-  z_mid: f32 = 0.65
-  top = vec3(bx, by, 1.18)
-  bot = vec3(bx, by, 0.14)
-  e0 = vec3(bx - r, by, z_mid)
-  e1 = vec3(bx, by - r, z_mid)
-  e2 = vec3(bx + r, by, z_mid)
-  e3 = vec3(bx, by + r, z_mid)
-
-  push_3d_tri(mut verts, top, e0, e1, scale_color(base, 1.00), cam_x, cam_y, c, s, vx0, vy0, vx1, vy1)
-  push_3d_tri(mut verts, top, e1, e2, scale_color(base, 0.86), cam_x, cam_y, c, s, vx0, vy0, vx1, vy1)
-  push_3d_tri(mut verts, top, e2, e3, scale_color(base, 0.94), cam_x, cam_y, c, s, vx0, vy0, vx1, vy1)
-  push_3d_tri(mut verts, top, e3, e0, scale_color(base, 0.80), cam_x, cam_y, c, s, vx0, vy0, vx1, vy1)
-  push_3d_tri(mut verts, bot, e1, e0, scale_color(base, 0.60), cam_x, cam_y, c, s, vx0, vy0, vx1, vy1)
-  push_3d_tri(mut verts, bot, e2, e1, scale_color(base, 0.50), cam_x, cam_y, c, s, vx0, vy0, vx1, vy1)
-  push_3d_tri(mut verts, bot, e3, e2, scale_color(base, 0.56), cam_x, cam_y, c, s, vx0, vy0, vx1, vy1)
-  push_3d_tri(mut verts, bot, e0, e3, scale_color(base, 0.46), cam_x, cam_y, c, s, vx0, vy0, vx1, vy1)
-}
-
-fn push_3d_predator(
-  verts: mut List[VizVertex],
-  px: f32,
-  py: f32,
-  base: Vec3,
-  cam_x: f32,
-  cam_y: f32,
-  c: f32,
-  s: f32,
-  vx0: f32,
-  vy0: f32,
-  vx1: f32,
-  vy1: f32,
-) <Alloc> {
-  r: f32 = 0.46
-  apex = vec3(px, py, 1.38)
-  b0 = vec3(px - r, py - r, 0.0)
-  b1 = vec3(px + r, py - r, 0.0)
-  b2 = vec3(px + r, py + r, 0.0)
-  b3 = vec3(px - r, py + r, 0.0)
-
-  push_3d_tri(mut verts, apex, b0, b1, scale_color(base, 1.00), cam_x, cam_y, c, s, vx0, vy0, vx1, vy1)
-  push_3d_tri(mut verts, apex, b1, b2, scale_color(base, 0.78), cam_x, cam_y, c, s, vx0, vy0, vx1, vy1)
-  push_3d_tri(mut verts, apex, b2, b3, scale_color(base, 0.62), cam_x, cam_y, c, s, vx0, vy0, vx1, vy1)
-  push_3d_tri(mut verts, apex, b3, b0, scale_color(base, 0.88), cam_x, cam_y, c, s, vx0, vy0, vx1, vy1)
-}
-
-fn push_3d_entity(
-  verts: mut List[VizVertex],
-  world: WorldState,
-  kind: Nat,
-  c: f32,
-  s: f32,
-  vx0: f32,
-  vy0: f32,
-  vx1: f32,
-  vy1: f32,
-) <Alloc> {
-  if kind == 0 {
-    food_c = clamp_color(vec3(world.br, world.bg, world.bb))
-    push_3d_food_orb(mut verts, world.bx, world.by, food_c, world.x, world.y, c, s, vx0, vy0, vx1, vy1)
-  } else if kind == 1 {
-    pred_c = clamp_color(vec3(world.pr, world.pg, world.pb))
-    push_3d_predator(mut verts, world.px, world.py, pred_c, world.x, world.y, c, s, vx0, vy0, vx1, vy1)
-  } else if kind == 2 {
-    push_3d_pillar(mut verts, world.ox, world.oy, world.x, world.y, c, s, vx0, vy0, vx1, vy1)
-  }
-}
-
-// Renders the live 3D arena (sky gradient, floor grid, arena walls, and
-// back-to-front depth-sorted 3D entities with near-plane culling `fwd > 0.15`)
-// directly via projected 3D triangles inside `[vx0, vx1] x [vy0, vy1]`.
-fn push_3d_camera_view(
-  verts: mut List[VizVertex],
-  vx0: f32,
-  vy0: f32,
-  vx1: f32,
-  vy1: f32,
-  world: WorldState,
-) <Alloc> {
-  vy_mid = 0.5 * (vy0 + vy1)
-  sky_h = (vy1 - vy_mid) / 4.0
-  floor_h = (vy_mid - vy0) / 4.0
-
-  // Vertical sky gradient (horizon to zenith).
-  loop i in 0..4 {
-    t: f32 = float(i) / 3.0
-    sy0 = vy_mid + float(i) * sky_h
-    sy1 = vy_mid + float(i + 1) * sky_h
-    sky_c = vec3(
-      0.14 + (0.05 - 0.14) * t,
-      0.19 + (0.07 - 0.19) * t,
-      0.29 + (0.13 - 0.29) * t,
-    )
-    push_rect(mut verts, vx0, sy0, vx1, sy1, sky_c)
-  }
-
-  // Vertical floor backdrop gradient (horizon to bottom).
-  loop i in 0..4 {
-    t: f32 = float(i) / 3.0
-    fy1 = vy_mid - float(i) * floor_h
-    fy0 = vy_mid - float(i + 1) * floor_h
-    fl_c = vec3(
-      0.14 + (0.21 - 0.14) * t,
-      0.17 + (0.25 - 0.17) * t,
-      0.21 + (0.30 - 0.21) * t,
-    )
-    push_rect(mut verts, vx0, fy0, vx1, fy1, fl_c)
-  }
-
-  c = cos(world.heading)
-  s = sin(world.heading)
-  ah = if world.arena_half > 0.5 { world.arena_half } else { 4.0 }
-
-  // Projected 3D floor checkerboard tiles (4x4 across the arena).
-  tile = (2.0 * ah) / 4.0
-  loop gx in 0..4 {
-    loop gy in 0..4 {
-      fx0 = -ah + float(gx) * tile
-      fx1 = fx0 + tile
-      fy0 = -ah + float(gy) * tile
-      fy1 = fy0 + tile
-      tile_c = if (gx + gy) % 2 == 0 {
-        vec3(0.17, 0.20, 0.25)
-      } else {
-        vec3(0.22, 0.26, 0.32)
-      }
-      push_3d_quad(
-        mut verts,
-        vec3(fx0, fy0, 0.0),
-        vec3(fx1, fy0, 0.0),
-        vec3(fx1, fy1, 0.0),
-        vec3(fx0, fy1, 0.0),
-        tile_c,
-        world.x,
-        world.y,
-        c,
-        s,
-        vx0,
-        vy0,
-        vx1,
-        vy1,
-      )
-    }
-  }
-
-  // Projected 3D arena perimeter walls (2 segments per side for crisp clipping).
-  wh: f32 = 1.15
-  seg = ah
-  wall_x_c = vec3(0.25, 0.30, 0.38)
-  wall_y_c = vec3(0.20, 0.24, 0.32)
-  loop k in 0..2 {
-    a0 = -ah + float(k) * seg
-    a1 = a0 + seg
-    // North wall (y = +ah) and South wall (y = -ah).
-    push_3d_quad(
-      mut verts,
-      vec3(a0, ah, 0.0),
-      vec3(a1, ah, 0.0),
-      vec3(a1, ah, wh),
-      vec3(a0, ah, wh),
-      wall_y_c,
-      world.x,
-      world.y,
-      c,
-      s,
-      vx0,
-      vy0,
-      vx1,
-      vy1,
-    )
-    push_3d_quad(
-      mut verts,
-      vec3(a1, -ah, 0.0),
-      vec3(a0, -ah, 0.0),
-      vec3(a0, -ah, wh),
-      vec3(a1, -ah, wh),
-      wall_y_c,
-      world.x,
-      world.y,
-      c,
-      s,
-      vx0,
-      vy0,
-      vx1,
-      vy1,
-    )
-    // East wall (x = +ah) and West wall (x = -ah).
-    push_3d_quad(
-      mut verts,
-      vec3(ah, a0, 0.0),
-      vec3(ah, a1, 0.0),
-      vec3(ah, a1, wh),
-      vec3(ah, a0, wh),
-      wall_x_c,
-      world.x,
-      world.y,
-      c,
-      s,
-      vx0,
-      vy0,
-      vx1,
-      vy1,
-    )
-    push_3d_quad(
-      mut verts,
-      vec3(-ah, a1, 0.0),
-      vec3(-ah, a0, 0.0),
-      vec3(-ah, a0, wh),
-      vec3(-ah, a1, wh),
-      wall_x_c,
-      world.x,
-      world.y,
-      c,
-      s,
-      vx0,
-      vy0,
-      vx1,
-      vy1,
-    )
-  }
-
-  // Sort entities back-to-front by camera-forward depth (largest fwd first),
-  // culling entities behind the near plane (`fwd <= 0.15`).
-  // Kinds: 0 = food orb, 1 = predator, 2 = pillar, 3 = none.
-  food_fwd = (world.bx - world.x) * c + (world.by - world.y) * s
-  pred_fwd = (world.px - world.x) * c + (world.py - world.y) * s
-  obs_fwd = (world.ox - world.x) * c + (world.oy - world.y) * s
-
-  mut d0 = if food_fwd > 0.15 { food_fwd } else { -1000.0 }
-  mut k0: Nat = if food_fwd > 0.15 { 0 } else { 3 }
-  mut d1 = if pred_fwd > 0.15 { pred_fwd } else { -1000.0 }
-  mut k1: Nat = if pred_fwd > 0.15 { 1 } else { 3 }
-  obs_visible = world.obstacle_active and obs_fwd > 0.15
-  mut d2 = if obs_visible { obs_fwd } else { -1000.0 }
-  mut k2: Nat = if obs_visible { 2 } else { 3 }
-
-  if d0 < d1 {
-    td = d0
-    tk = k0
-    d0 = d1
-    k0 = k1
-    d1 = td
-    k1 = tk
-  }
-  if d1 < d2 {
-    td = d1
-    tk = k1
-    d1 = d2
-    k1 = k2
-    d2 = td
-    k2 = tk
-  }
-  if d0 < d1 {
-    td = d0
-    tk = k0
-    d0 = d1
-    k0 = k1
-    d1 = td
-    k1 = tk
-  }
-
-  push_3d_entity(mut verts, world, k0, c, s, vx0, vy0, vx1, vy1)
-  push_3d_entity(mut verts, world, k1, c, s, vx0, vy0, vx1, vy1)
-  push_3d_entity(mut verts, world, k2, c, s, vx0, vy0, vx1, vy1)
-}
-
-fn push_rgb_grid(
+// Renders a 64x48 RGB frame borderless (zero gridlines / zero gaps) inside `[x0, x1] x [y0, y1]`.
+fn push_rgb_image_64x48(
   verts: mut List[VizVertex],
   x0: f32,
   y0: f32,
   x1: f32,
   y1: f32,
-  obs: [200]f32,
+  obs: Obs,
 ) <Alloc> {
-  cw = (x1 - x0) / 8.0
-  ch = (y1 - y0) / 8.0
-  gx = cw * 0.04
-  gy = ch * 0.04
-  loop row in 0..8 {
-    loop col in 0..8 {
-      px0 = x0 + float(col) * cw + gx
-      px1 = x0 + float(col + 1) * cw - gx
-      py1 = y1 - float(row) * ch - gy
-      py0 = y1 - float(row + 1) * ch + gy
-      base = (row * 8 + col) * 3
+  cw = (x1 - x0) / 64.0
+  ch = (y1 - y0) / 48.0
+  loop row in 0..48 {
+    py1 = y1 - float(row) * ch
+    py0 = y1 - float(row + 1) * ch
+    loop col in 0..64 {
+      px0 = x0 + float(col) * cw
+      px1 = x0 + float(col + 1) * cw
       c = vec3(
-        clamp(obs[base], 0.0, 1.0),
-        clamp(obs[base + 1], 0.0, 1.0),
-        clamp(obs[base + 2], 0.0, 1.0),
+        clamp(obs.rgb[row, col, 0], 0.0, 1.0),
+        clamp(obs.rgb[row, col, 1], 0.0, 1.0),
+        clamp(obs.rgb[row, col, 2], 0.0, 1.0),
       )
       push_rect(mut verts, px0, py0, px1, py1, c)
     }
   }
 }
 
-fn push_surprise_grid(
+// Renders a 64x48 Black=0 surprise heatmap borderless (zero gridlines / zero gaps)
+// inside `[x0, x1] x [y0, y1]`.
+fn push_surprise_image_64x48(
   verts: mut List[VizVertex],
   x0: f32,
   y0: f32,
   x1: f32,
   y1: f32,
-  obs: [200]f32,
-  prev_pred_obs: [200]f32,
+  obs: Obs,
+  prev_pred_obs: Obs,
   has_prev: bool,
 ) <Alloc> {
-  cw = (x1 - x0) / 8.0
-  ch = (y1 - y0) / 8.0
-  gx = cw * 0.04
-  gy = ch * 0.04
-  loop row in 0..8 {
-    loop col in 0..8 {
-      px0 = x0 + float(col) * cw + gx
-      px1 = x0 + float(col + 1) * cw - gx
-      py1 = y1 - float(row) * ch - gy
-      py0 = y1 - float(row + 1) * ch + gy
-      base = (row * 8 + col) * 3
+  cw = (x1 - x0) / 64.0
+  ch = (y1 - y0) / 48.0
+  loop row in 0..48 {
+    py1 = y1 - float(row) * ch
+    py0 = y1 - float(row + 1) * ch
+    loop col in 0..64 {
+      px0 = x0 + float(col) * cw
+      px1 = x0 + float(col + 1) * cw
       err = if has_prev {
-        dr = abs(obs[base] - prev_pred_obs[base])
-        dg = abs(obs[base + 1] - prev_pred_obs[base + 1])
-        db = abs(obs[base + 2] - prev_pred_obs[base + 2])
+        dr = abs(obs.rgb[row, col, 0] - prev_pred_obs.rgb[row, col, 0])
+        dg = abs(obs.rgb[row, col, 1] - prev_pred_obs.rgb[row, col, 1])
+        db = abs(obs.rgb[row, col, 2] - prev_pred_obs.rgb[row, col, 2])
         (dr + dg + db) / 3.0
       } else {
         0.0
@@ -1283,14 +808,14 @@ fn push_bottom_hud(
 }
 
 // Builds bounded 2D NDC triangle vertices for the 1280x560 side-by-side visualizer:
-//   Left Viewport  (x in [-0.98, -0.01], y in [-0.66, 0.96]): Native 3D First-Person Camera + toggleable corner PiP minimap.
-//   Right Viewport (x in [+0.01, +0.98], y in [-0.66, 0.96]): Dream (pred_obs) or Black=0 Surprise Heatmap (`S` key), plus MATCH %, ERR, and FPS.
+//   Left Viewport  (x in [-0.98, -0.01], y in [-0.66, 0.96]): Borderless 64x48 TRUE retina (`obs`) + toggleable corner PiP minimap.
+//   Right Viewport (x in [+0.01, +0.98], y in [-0.66, 0.96]): Borderless 64x48 DREAM (`pred_obs`) or Black=0 Surprise Heatmap (`S` key), plus MATCH %, ERR, and FPS.
 //   Bottom HUD     (x in [-0.98, +0.98], y in [-0.98, -0.69]): Vital/telemetry bars, live scrolling ERR/FRG sparklines, and 3x5 pixel bitmap text.
 pub fn build_scene_vertices(
   world: WorldState,
-  obs: [200]f32,
-  pred_obs: [200]f32,
-  prev_pred_obs: [200]f32,
+  obs: Obs,
+  pred_obs: Obs,
+  prev_pred_obs: Obs,
   has_prev: bool,
   telem: VizTelemetry,
 ) -> List[VizVertex] <Alloc> {
@@ -1299,25 +824,23 @@ pub fn build_scene_vertices(
   panel_border = vec3(0.24, 0.30, 0.40)
   panel_bg = vec3(0.06, 0.08, 0.12)
 
-  // Left Viewport: Native 3D First-Person Camera.
+  // Left Viewport: Borderless 64x48 TRUE Retina (exact pixels the agent sees).
   push_box(mut verts, -0.98, -0.66, -0.01, 0.96, 0.006, 0.014, panel_border, panel_bg)
-  push_3d_camera_view(mut verts, -0.972, -0.644, -0.018, 0.944, world)
-
-  // Compact header pill on Left Viewport.
-  push_rect(mut verts, -0.962, 0.850, -0.780, 0.935, vec3(0.06, 0.08, 0.13))
-  push_text(mut verts, -0.948, 0.866, 0.0042, 0.0110, "TRUE 3D", vec3(0.76, 0.92, 1.00))
+  push_rect(mut verts, -0.968, 0.848, -0.022, 0.940, vec3(0.09, 0.12, 0.18))
+  push_text(mut verts, -0.954, 0.866, 0.0038, 0.0110, "TRUE 64X48", vec3(0.76, 0.92, 1.00))
+  push_rgb_image_64x48(mut verts, -0.962, -0.638, -0.028, 0.836, obs)
 
   // Optional corner PiP minimap (`M` key toggle).
   if telem.show_minimap {
     push_minimap(mut verts, -0.958, -0.628, -0.738, -0.128, world)
   }
 
-  // Right Viewport: Predicted Next Frame ("DREAM") or Black=0 Surprise Heatmap ("SURPRISE").
+  // Right Viewport: Borderless 64x48 DREAM or Black=0 Surprise Heatmap (exact same dimensions as TRUE).
   push_box(mut verts, 0.01, -0.66, 0.98, 0.96, 0.006, 0.014, panel_border, panel_bg)
   push_rect(mut verts, 0.022, 0.848, 0.968, 0.940, vec3(0.09, 0.12, 0.18))
 
   // Header readouts: MATCH %, DREAM ERR (MSE), and live FPS.
-  hpw: f32 = 0.0036
+  hpw: f32 = 0.0034
   hph: f32 = 0.0105
   match_pct = dream_match_pct(obs, prev_pred_obs, has_prev)
   cur_dream_err = dream_mse(obs, prev_pred_obs, has_prev)
@@ -1328,21 +851,21 @@ pub fn build_scene_vertices(
   } else {
     vec3(0.98, 0.44, 0.34)
   }
-  push_text(mut verts, 0.195, 0.868, hpw, hph, "MATCH", vec3(0.76, 0.84, 0.94))
-  match_end = push_fixed_f32(mut verts, 0.282, 0.868, hpw, hph, match_pct, 0, match_c)
+  push_text(mut verts, 0.215, 0.868, hpw, hph, "MATCH", vec3(0.76, 0.84, 0.94))
+  match_end = push_fixed_f32(mut verts, 0.296, 0.868, hpw, hph, match_pct, 0, match_c)
   push_text(mut verts, match_end, 0.868, hpw, hph, "%", match_c)
 
-  push_text(mut verts, 0.375, 0.868, hpw, hph, "ERR", vec3(0.76, 0.84, 0.94))
-  _err_end = push_fixed_f32(mut verts, 0.433, 0.868, hpw, hph, cur_dream_err, 3, vec3(0.98, 0.62, 0.34))
+  push_text(mut verts, 0.388, 0.868, hpw, hph, "ERR", vec3(0.76, 0.84, 0.94))
+  _err_end = push_fixed_f32(mut verts, 0.444, 0.868, hpw, hph, cur_dream_err, 3, vec3(0.98, 0.62, 0.34))
 
-  push_text(mut verts, 0.585, 0.868, hpw, hph, "FPS", vec3(0.76, 0.84, 0.94))
-  push_nat(mut verts, 0.643, 0.868, hpw, hph, f32_to_nat_rounded(telem.fps), vec3(0.56, 0.96, 0.72))
+  push_text(mut verts, 0.592, 0.868, hpw, hph, "FPS", vec3(0.76, 0.84, 0.94))
+  push_nat(mut verts, 0.648, 0.868, hpw, hph, f32_to_nat_rounded(telem.fps), vec3(0.56, 0.96, 0.72))
 
   if telem.show_surprise {
-    push_text(mut verts, 0.036, 0.866, 0.0040, 0.0110, "SURPRISE", vec3(1.00, 0.68, 0.24))
-    push_surprise_grid(mut verts, 0.028, -0.638, 0.962, 0.836, obs, prev_pred_obs, has_prev)
+    push_text(mut verts, 0.032, 0.866, 0.0036, 0.0110, "SURPRISE", vec3(1.00, 0.68, 0.24))
+    push_surprise_image_64x48(mut verts, 0.028, -0.638, 0.962, 0.836, obs, prev_pred_obs, has_prev)
   } else {
-    push_text(mut verts, 0.036, 0.866, 0.0040, 0.0110, "DREAM", vec3(0.46, 0.92, 0.98))
+    push_text(mut verts, 0.032, 0.866, 0.0034, 0.0110, "DREAM 64X48", vec3(0.46, 0.92, 0.98))
     if telem.use_flow_dream {
       push_rect(mut verts, 0.850, 0.855, 0.958, 0.933, vec3(0.14, 0.66, 0.62))
       push_text(mut verts, 0.889, 0.866, 0.0042, 0.0110, "FM", vec3(0.96, 1.00, 0.98))
@@ -1350,7 +873,7 @@ pub fn build_scene_vertices(
       push_rect(mut verts, 0.820, 0.855, 0.958, 0.933, vec3(0.32, 0.36, 0.46))
       push_text(mut verts, 0.858, 0.866, 0.0042, 0.0110, "MEAN", vec3(0.92, 0.94, 0.98))
     }
-    push_rgb_grid(mut verts, 0.028, -0.638, 0.962, 0.836, pred_obs)
+    push_rgb_image_64x48(mut verts, 0.028, -0.638, 0.962, 0.836, pred_obs)
   }
 
   // Slim Bottom HUD Strip with 3x5 pixel bitmap labels, decimal readouts & sparklines.
@@ -1383,7 +906,6 @@ fn run_agent_tick(
   use_gpu_device: bool,
   budget_ms: Nat,
 ) -> AgentTick <Gpu, Time> {
-  with arena()
   if use_gpu_device {
     agent_step_gpu(w, cx, pol)
   } else {
@@ -1393,8 +915,8 @@ fn run_agent_tick(
 
 fn train_flow_step(
   head: FlowDreamHead,
-  c: [16, 16]f32,
-  x_1: [16, 16]f32,
+  c: [48, 16]f32,
+  x_1: [48, 16]f32,
   use_gpu_device: bool,
 ) -> FlowDreamHead <Gpu> {
   if use_gpu_device {
@@ -1407,25 +929,24 @@ fn train_flow_step(
 fn sample_flow_obs(
   head: FlowDreamHead,
   cortex: Cortex,
-  c: [16, 16]f32,
-  mean_obs: [200]f32,
+  c: [48, 16]f32,
+  mean_obs: Obs,
   sample_step: u64,
   use_gpu_device: bool,
-) -> [200]f32 <Gpu> {
+) -> Obs <Gpu> {
   rgb = if use_gpu_device {
     sample_flow_dream_gpu(head, cortex, c, sample_step)
   } else {
     sample_flow_dream(head, cortex, c, sample_step)
   }
-  body: [8]f32 = mean_obs[192..200]
-  concat(rgb, body)
+  Obs(rgb: rgb, body: mean_obs.body)
 }
 
 fn build_scene_mesh(
   world: WorldState,
-  obs: [200]f32,
-  pred_obs: [200]f32,
-  prev_pred_obs: [200]f32,
+  obs: Obs,
+  pred_obs: Obs,
+  prev_pred_obs: Obs,
   has_prev: bool,
   telem: VizTelemetry,
 ) -> Mesh[VizVertex] <Gpu> {
@@ -1438,9 +959,9 @@ fn render_scene_frame(
   win: mut window.Win,
   pipe: Pipeline[VizVertex, VizUniforms],
   world: WorldState,
-  obs: [200]f32,
-  pred_obs: [200]f32,
-  prev_pred_obs: [200]f32,
+  obs: Obs,
+  pred_obs: Obs,
+  prev_pred_obs: Obs,
   has_prev: bool,
   telem: VizTelemetry,
 ) <window.Window, Gpu> {
@@ -1451,9 +972,9 @@ fn render_scene_frame(
   }
 }
 
-// Opens a 1280x560 live native window rendering True 3D First-Person Camera
-// alongside the Agent's Dream (4-step Flow Matching / Mean) or Black=0 Surprise
-// Heatmap and a 60 FPS paced HUD.
+// Opens a 1280x560 live native window rendering borderless 64x48 TRUE retina
+// alongside borderless 64x48 DREAM (4-step Flow Matching / Mean) or Black=0
+// Surprise Heatmap and a 60 FPS paced HUD.
 pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
   print("embodied_pc_agent --window | [1/2/3] Phase  [F] Flow/Mean  [M] Minimap  [S] Surprise  [Space] Pause  [Esc] Quit")
   pipe = gpu.pipeline(
@@ -1467,12 +988,12 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
   mut cur_cx = init_cortex(wrapping_add(seed, 101))
   mut cur_pol = init_policy(wrapping_add(seed, 202))
   mut cur_flow = init_flow_head(wrapping_add(seed, 303))
-  mut prev_cond_tokens: [16, 16]f32 = for _p, _d { 0.0 }
+  mut prev_cond_tokens: [48, 16]f32 = for _p, _d { 0.0 }
   mut has_prev_cond = false
-  mut cur_obs: [200]f32 = for _ { 0.0 }
-  mut cur_mean_pred: [200]f32 = for _ { 0.5 }
-  mut cur_flow_pred: [200]f32 = for _ { 0.5 }
-  mut prev_pred: [200]f32 = for _ { 0.5 }
+  mut cur_obs = uniform_obs(0.0)
+  mut cur_mean_pred = uniform_obs(0.5)
+  mut cur_flow_pred = uniform_obs(0.5)
+  mut prev_pred = uniform_obs(0.5)
   mut has_prev = false
   mut cur_fe: f32 = 0.0
   mut cur_settle_ms: Nat = 0
@@ -1492,7 +1013,7 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
   mut use_flow_dream = true
   mut step_idx: u64 = 0
 
-  window.open("Smith Embodied PC Agent — True 3D | Dream", 1280, 560) { win: mut window.Win ->
+  window.open("Smith Embodied PC Agent — True 64x48 | Dream 64x48", 1280, 560) { win: mut window.Win ->
     loop {
       ev = window.next_event(mut win)
       match ev {

@@ -1,4 +1,4 @@
-use std.float (abs, clamp, cos, exp, sin, sqrt)
+use std.float (abs, clamp, cos, floor, sin, sqrt)
 use std.gpu as gpu (Mesh, Pipeline, Vec3, Vec4, vec3, vec4)
 use std.int (wrapping_add, wrapping_mul)
 use std.random (seeded, uniform)
@@ -49,6 +49,16 @@ pub struct WorldState {
 pub struct Action {
   pub turn: f32
   pub thrust: f32
+}
+
+// Unified 64x48 RGB first-person retina + 8 body/vital/efference channels in [0, 1].
+// Body layout:
+//   body[0..3] 3 wall/obstacle proximity whiskers (left, center, right)
+//   body[3..6] 3 internal homeostatic vitals (energy, health, shock)
+//   body[6..8] 2 motor efference copy channels (prev_turn, prev_thrust)
+pub struct Obs {
+  pub rgb: [48, 64, 3]f32
+  pub body: [8]f32
 }
 
 // 3D vertex for offscreen std.gpu rendering.
@@ -588,7 +598,7 @@ fn world_fragment_shader(inter: Inter3D, _u: CameraUniforms) -> Vec4 {
 }
 
 fn make_ground_mesh() -> Mesh[Vertex3D] <Gpu> {
-  c = vec3(0.22, 0.26, 0.30)
+  c = vec3(0.20, 0.24, 0.29)
   verts: [6]Vertex3D = [
     Vertex3D(pos: vec3(-4.0, -4.0, 0.0), color: c),
     Vertex3D(pos: vec3(4.0, -4.0, 0.0), color: c),
@@ -596,6 +606,43 @@ fn make_ground_mesh() -> Mesh[Vertex3D] <Gpu> {
     Vertex3D(pos: vec3(-4.0, -4.0, 0.0), color: c),
     Vertex3D(pos: vec3(4.0, 4.0, 0.0), color: c),
     Vertex3D(pos: vec3(-4.0, 4.0, 0.0), color: c),
+  ]
+  gpu.mesh(verts)
+}
+
+fn make_walls_mesh() -> Mesh[Vertex3D] <Gpu> {
+  cx = vec3(0.25, 0.31, 0.40)
+  cy = vec3(0.20, 0.25, 0.34)
+  h: f32 = 1.15
+  verts: [24]Vertex3D = [
+    // North wall (y = +4)
+    Vertex3D(pos: vec3(-4.0, 4.0, 0.0), color: cy),
+    Vertex3D(pos: vec3(4.0, 4.0, 0.0), color: cy),
+    Vertex3D(pos: vec3(4.0, 4.0, h), color: cy),
+    Vertex3D(pos: vec3(-4.0, 4.0, 0.0), color: cy),
+    Vertex3D(pos: vec3(4.0, 4.0, h), color: cy),
+    Vertex3D(pos: vec3(-4.0, 4.0, h), color: cy),
+    // South wall (y = -4)
+    Vertex3D(pos: vec3(4.0, -4.0, 0.0), color: cy),
+    Vertex3D(pos: vec3(-4.0, -4.0, 0.0), color: cy),
+    Vertex3D(pos: vec3(-4.0, -4.0, h), color: cy),
+    Vertex3D(pos: vec3(4.0, -4.0, 0.0), color: cy),
+    Vertex3D(pos: vec3(-4.0, -4.0, h), color: cy),
+    Vertex3D(pos: vec3(4.0, -4.0, h), color: cy),
+    // East wall (x = +4)
+    Vertex3D(pos: vec3(4.0, -4.0, 0.0), color: cx),
+    Vertex3D(pos: vec3(4.0, 4.0, 0.0), color: cx),
+    Vertex3D(pos: vec3(4.0, 4.0, h), color: cx),
+    Vertex3D(pos: vec3(4.0, -4.0, 0.0), color: cx),
+    Vertex3D(pos: vec3(4.0, 4.0, h), color: cx),
+    Vertex3D(pos: vec3(4.0, -4.0, h), color: cx),
+    // West wall (x = -4)
+    Vertex3D(pos: vec3(-4.0, 4.0, 0.0), color: cx),
+    Vertex3D(pos: vec3(-4.0, -4.0, 0.0), color: cx),
+    Vertex3D(pos: vec3(-4.0, -4.0, h), color: cx),
+    Vertex3D(pos: vec3(-4.0, 4.0, 0.0), color: cx),
+    Vertex3D(pos: vec3(-4.0, -4.0, h), color: cx),
+    Vertex3D(pos: vec3(-4.0, 4.0, h), color: cx),
   ]
   gpu.mesh(verts)
 }
@@ -647,9 +694,11 @@ fn draw_entity_by_kind(
   }
 }
 
-// Renders an 8x8 first-person 3D frame through std.gpu.offscreen with back-to-front depth sorting.
+// Renders a 64x48 first-person 3D frame through std.gpu.offscreen with walls,
+// floor, ceiling clear, and back-to-front depth-sorted entities.
 pub fn render_offscreen_frame(state: WorldState) -> List[Vec4] <Gpu, Alloc> {
   ground = make_ground_mesh()
+  walls = make_walls_mesh()
   food_mesh = make_pillar_mesh()
   pred_mesh = make_pillar_mesh()
   obs_mesh = make_pillar_mesh()
@@ -662,7 +711,7 @@ pub fn render_offscreen_frame(state: WorldState) -> List[Vec4] <Gpu, Alloc> {
   pred_fwd = (state.px - state.x) * c + (state.py - state.y) * s
   obs_fwd = (state.ox - state.x) * c + (state.oy - state.y) * s
 
-  ground_u = CameraUniforms(
+  static_u = CameraUniforms(
     cam_pose: cam,
     obj_pose: vec4(0.0, 0.0, 1.0, 0.0),
     tint: vec4(1.0, 1.0, 1.0, 1.0),
@@ -680,11 +729,11 @@ pub fn render_offscreen_frame(state: WorldState) -> List[Vec4] <Gpu, Alloc> {
   obs_u = CameraUniforms(
     cam_pose: cam,
     obj_pose: vec4(state.ox, state.oy, 1.15, 0.0),
-    tint: vec4(0.42, 0.16, 0.52, 1.0),
+    tint: vec4(0.52, 0.22, 0.68, 1.0),
   )
 
   // Sort entities back-to-front by camera-forward depth (largest fwd first),
-  // culling entities behind the near plane (fwd <= 0.15) to match project_pillar.
+  // culling entities behind the near plane (fwd <= 0.15).
   // Kinds: 0 = food, 1 = predator, 2 = pillar, 3 = none.
   mut d0 = if food_fwd > 0.15 { food_fwd } else { -1000.0 }
   mut k0: Nat = if food_fwd > 0.15 { 0 } else { 3 }
@@ -719,178 +768,262 @@ pub fn render_offscreen_frame(state: WorldState) -> List[Vec4] <Gpu, Alloc> {
     k1 = tk
   }
 
-  gpu.offscreen(8, 8) { frame: mut gpu.Frame ->
+  gpu.offscreen(64, 48) { frame: mut gpu.Frame ->
     gpu.clear(mut frame, vec4(0.08, 0.11, 0.16, 1.0))
-    gpu.draw(mut frame, pipe, ground, ground_u)
+    gpu.draw(mut frame, pipe, ground, static_u)
+    gpu.draw(mut frame, pipe, walls, static_u)
     draw_entity_by_kind(mut frame, pipe, food_mesh, food_u, pred_mesh, pred_u, obs_mesh, obs_u, k0)
     draw_entity_by_kind(mut frame, pipe, food_mesh, food_u, pred_mesh, pred_u, obs_mesh, obs_u, k1)
     draw_entity_by_kind(mut frame, pipe, food_mesh, food_u, pred_mesh, pred_u, obs_mesh, obs_u, k2)
   }
 }
 
-fn pixels_have_variance(pixels: List[Vec4]) -> bool {
-  if pixels.size < 2 {
-    return false
-  }
-  p0 = pixels[0]
-  mut diff: f32 = 0.0
-  loop i in 1..pixels.size {
-    p = pixels[i]
-    diff = diff + abs(p.x - p0.x) + abs(p.y - p0.y) + abs(p.z - p0.z)
-  }
-  diff > 0.01
+// Precomputed screen-space bounding projection of a 3D entity for fast 64x48 rasterization.
+struct ProjEntity {
+  active: bool
+  kind: Nat
+  fwd: f32
+  proj_u: f32
+  half_w: f32
+  v_bot: f32
+  v_top: f32
+  r: f32
+  g: f32
+  b: f32
 }
 
-// Perspective pinhole projection of a 3D entity at (tx, ty) for pixel (u, v) in [-1, 1] x [-1, 1].
-// Returns (alpha, inv_depth) where alpha is soft silhouette coverage in [0, 1].
-fn project_pillar(
+fn make_proj_entity(
+  active: bool,
+  kind: Nat,
   cam_x: f32,
   cam_y: f32,
-  cam_cos: f32,
-  cam_sin: f32,
+  c: f32,
+  s: f32,
   tx: f32,
   ty: f32,
   radius: f32,
-  height: f32,
-  u: f32,
-  v: f32,
-) -> (f32, f32) {
+  z_bot: f32,
+  z_top: f32,
+  r: f32,
+  g: f32,
+  b: f32,
+) -> ProjEntity {
+  if not active {
+    return ProjEntity(
+      active: false,
+      kind: kind,
+      fwd: -1000.0,
+      proj_u: 0.0,
+      half_w: 0.0,
+      v_bot: 0.0,
+      v_top: 0.0,
+      r: r,
+      g: g,
+      b: b,
+    )
+  }
   dx = tx - cam_x
   dy = ty - cam_y
-  fwd = dx * cam_cos + dy * cam_sin
-  right = dx * cam_sin - dy * cam_cos
+  fwd = dx * c + dy * s
   if fwd <= 0.15 {
-    return (0.0, 0.0)
+    return ProjEntity(
+      active: false,
+      kind: kind,
+      fwd: -1000.0,
+      proj_u: 0.0,
+      half_w: 0.0,
+      v_bot: 0.0,
+      v_top: 0.0,
+      r: r,
+      g: g,
+      b: b,
+    )
   }
-  proj_u = (right * 1.15) / fwd
-  raw_w = (radius * 1.15) / fwd
-  half_w = clamp(sqrt(raw_w * raw_w + 0.03), 0.12, 1.2)
-  proj_v_bot = (-0.65 * 1.15) / fwd
-  proj_v_top = ((height - 0.65) * 1.15) / fwd
-  proj_v_mid = 0.5 * (proj_v_bot + proj_v_top)
-  raw_h = 0.5 * (proj_v_top - proj_v_bot)
-  half_h = clamp(sqrt(raw_h * raw_h + 0.03), 0.14, 1.2)
-
-  du = (u - proj_u) / half_w
-  dv = (v - proj_v_mid) / half_h
-  alpha = exp(-0.85 * (du * du + dv * dv))
-  inv_depth = clamp(1.0 / (0.65 + fwd), 0.0, 1.0)
-  (clamp(alpha, 0.0, 1.0), inv_depth)
-}
-
-fn blend_layer(base: Vec3, col: Vec3, alpha: f32) -> Vec3 {
-  inv = 1.0 - alpha
-  vec3(
-    base.x * inv + col.x * alpha,
-    base.y * inv + col.y * alpha,
-    base.z * inv + col.z * alpha,
+  right = dx * s - dy * c
+  inv_fwd = 1.15 / fwd
+  proj_u = right * inv_fwd
+  half_w = clamp(radius * inv_fwd, 0.035, 1.4)
+  v_bot = (z_bot - 0.65) * inv_fwd
+  v_top = (z_top - 0.65) * inv_fwd
+  ProjEntity(
+    active: true,
+    kind: kind,
+    fwd: fwd,
+    proj_u: proj_u,
+    half_w: half_w,
+    v_bot: v_bot,
+    v_top: v_top,
+    r: r,
+    g: g,
+    b: b,
   )
 }
 
-fn project_pixel(state: WorldState, row: Nat, col: Nat) -> Vec3 {
-  u: f32 = ((float(col) + 0.5) / 8.0) * 2.0 - 1.0
-  v: f32 = 1.0 - ((float(row) + 0.5) / 8.0) * 2.0
+fn pack_entity(ents: mut [3, 10]f32, idx: 0..3, e: ProjEntity) {
+  ents[idx, 0] = if e.active { 1.0 } else { 0.0 }
+  ents[idx, 1] = float(e.kind)
+  ents[idx, 2] = e.fwd
+  ents[idx, 3] = e.proj_u
+  ents[idx, 4] = e.half_w
+  ents[idx, 5] = e.v_bot
+  ents[idx, 6] = e.v_top
+  ents[idx, 7] = e.r
+  ents[idx, 8] = e.g
+  ents[idx, 9] = e.b
+}
+
+// Projects the full 64x48 RGB first-person 3D scene (ceiling, shaded perimeter
+// walls, perspective checkerboard floor, central pillar, food orb, and chasing
+// predator with exact depth/occlusion). Pure scalar-numeric tensor op that runs
+// identically on CPU and inside `device(gpu)` using only 4 kernel captures.
+pub fn project_frame_64x48(state: WorldState) -> [48, 64, 3]f32 {
   c = cos(state.heading)
   s = sin(state.heading)
+  ah = if state.arena_half > 0.5 { state.arena_half } else { 4.0 }
+  cam_x = state.x
+  cam_y = state.y
 
-  // Sky / ground background gradient.
-  bg_r: f32 = if v >= 0.0 { 0.08 + 0.06 * (1.0 - v) } else { 0.16 + 0.10 * (-v) }
-  bg_g: f32 = if v >= 0.0 { 0.11 + 0.08 * (1.0 - v) } else { 0.20 + 0.08 * (-v) }
-  bg_b: f32 = if v >= 0.0 { 0.18 + 0.12 * (1.0 - v) } else { 0.24 + 0.06 * (-v) }
-  mut color = vec3(bg_r, bg_g, bg_b)
-
-  (f_alpha, f_depth) = project_pillar(
-    state.x,
-    state.y,
-    c,
-    s,
-    state.bx,
-    state.by,
-    beacon_radius(),
-    1.35,
-    u,
-    v,
+  // Precompute and back-to-front sort the 3 entities once per frame (largest fwd first).
+  mut e0 = make_proj_entity(
+    true, 0, cam_x, cam_y, c, s, state.bx, state.by,
+    beacon_radius(), 0.16, 1.16, state.br, state.bg, state.bb,
   )
-  (p_alpha, p_depth) = project_pillar(
-    state.x,
-    state.y,
-    c,
-    s,
-    state.px,
-    state.py,
-    predator_radius(),
-    1.40,
-    u,
-    v,
+  mut e1 = make_proj_entity(
+    true, 1, cam_x, cam_y, c, s, state.px, state.py,
+    predator_radius(), 0.0, 1.38, state.pr, state.pg, state.pb,
   )
-  mut o_alpha: f32 = 0.0
-  mut o_depth: f32 = 0.0
-  if state.obstacle_active {
-    (oa, od) = project_pillar(
-      state.x,
-      state.y,
-      c,
-      s,
-      state.ox,
-      state.oy,
-      obstacle_radius(),
-      1.55,
-      u,
-      v,
-    )
-    o_alpha = oa
-    o_depth = od
+  mut e2 = make_proj_entity(
+    state.obstacle_active, 2, cam_x, cam_y, c, s, state.ox, state.oy,
+    obstacle_radius(), 0.0, 1.55, 0.44, 0.44, 0.44,
+  )
+  if e0.fwd < e1.fwd {
+    tmp = e0
+    e0 = e1
+    e1 = tmp
+  }
+  if e1.fwd < e2.fwd {
+    tmp = e1
+    e1 = e2
+    e2 = tmp
+  }
+  if e0.fwd < e1.fwd {
+    tmp = e0
+    e0 = e1
+    e1 = tmp
   }
 
-  // Back-to-front depth-ordered compositing (smallest inv_depth drawn first).
-  mut d0 = f_depth
-  mut a0 = f_alpha
-  mut c0 = vec3(state.br, state.bg, state.bb)
-  mut d1 = p_depth
-  mut a1 = p_alpha
-  mut c1 = vec3(state.pr, state.pg, state.pb)
-  mut d2 = o_depth
-  mut a2 = o_alpha
-  mut c2 = vec3(0.42, 0.16, 0.52)
+  mut ents: [3, 10]f32 = zeros()
+  pack_entity(mut ents, 0, e0)
+  pack_entity(mut ents, 1, e1)
+  pack_entity(mut ents, 2, e2)
 
-  if d0 > d1 {
-    td = d0
-    ta = a0
-    tc = c0
-    d0 = d1
-    a0 = a1
-    c0 = c1
-    d1 = td
-    a1 = ta
-    c1 = tc
-  }
-  if d1 > d2 {
-    td = d1
-    ta = a1
-    tc = c1
-    d1 = d2
-    a1 = a2
-    c1 = c2
-    d2 = td
-    a2 = ta
-    c2 = tc
-  }
-  if d0 > d1 {
-    td = d0
-    ta = a0
-    tc = c0
-    d0 = d1
-    a0 = a1
-    c0 = c1
-    d1 = td
-    a1 = ta
-    c1 = tc
+  // Precompute per-column arena wall raycast once per column (64 rays total).
+  // Packed columns: [wall_fwd, wall_v_bot, wall_v_top, wall_r, wall_g, wall_b, ray_x, ray_y].
+  mut cols: [64, 8]f32 = zeros()
+  loop col in 0..64 {
+    u: f32 = ((float(col) + 0.5) / 64.0) * 2.0 - 1.0
+    u_f = u / 1.15
+    ray_x = c + u_f * s
+    ray_y = s - u_f * c
+    tx: f32 = if ray_x > 0.0001 {
+      (ah - cam_x) / ray_x
+    } else if ray_x < -0.0001 {
+      (-ah - cam_x) / ray_x
+    } else {
+      100.0
+    }
+    ty: f32 = if ray_y > 0.0001 {
+      (ah - cam_y) / ray_y
+    } else if ray_y < -0.0001 {
+      (-ah - cam_y) / ray_y
+    } else {
+      100.0
+    }
+    wall_fwd = clamp(if tx < ty { tx } else { ty }, 0.15, 100.0)
+    wall_v_bot = (-0.65 * 1.15) / wall_fwd
+    wall_v_top = (0.50 * 1.15) / wall_fwd
+    shade = clamp(1.15 / (0.65 + 0.18 * wall_fwd), 0.35, 1.0)
+    // Chromatically neutral arena walls so R, G, B entities have exact symmetry.
+    wall_base: f32 = if tx < ty { 0.30 } else { 0.24 }
+    wall_luma = wall_base * shade
+    cols[col, 0] = wall_fwd
+    cols[col, 1] = wall_v_bot
+    cols[col, 2] = wall_v_top
+    cols[col, 3] = wall_luma
+    cols[col, 4] = wall_luma
+    cols[col, 5] = wall_luma
+    cols[col, 6] = ray_x
+    cols[col, 7] = ray_y
   }
 
-  color = blend_layer(color, c0, a0)
-  color = blend_layer(color, c1, a1)
-  color = blend_layer(color, c2, a2)
-  vec3(clamp(color.x, 0.0, 1.0), clamp(color.y, 0.0, 1.0), clamp(color.z, 0.0, 1.0))
+  for row, col, ch {
+    u: f32 = ((float(col) + 0.5) / 64.0) * 2.0 - 1.0
+    v: f32 = 1.0 - ((float(row) + 0.5) / 48.0) * 2.0
+    wall_fwd = cols[col, 0]
+    wall_v_bot = cols[col, 1]
+    wall_v_top = cols[col, 2]
+
+    mut val: f32 = 0.0
+    if v > wall_v_top {
+      // Neutral dark ceiling gradient from horizon to zenith.
+      t = clamp((v - wall_v_top) / (1.0 - wall_v_top + 0.01), 0.0, 1.0)
+      val = 0.14 + (0.06 - 0.14) * t
+    } else if v >= wall_v_bot {
+      // Shaded 3D arena perimeter wall with subtle vertical lighting.
+      w_span = wall_v_top - wall_v_bot
+      wt = if w_span > 0.0001 { clamp((v - wall_v_bot) / w_span, 0.0, 1.0) } else { 0.5 }
+      vl = 0.85 + 0.22 * wt
+      val = clamp(cols[col, 3 + ch] * vl, 0.0, 1.0)
+    } else {
+      // Perspective 3D neutral checkerboard floor.
+      floor_fwd = clamp((-0.65 * 1.15) / v, 0.15, 25.0)
+      fx = cam_x + floor_fwd * cols[col, 6]
+      fy = cam_y + floor_fwd * cols[col, 7]
+      tx_i = floor(fx * 0.5)
+      ty_i = floor(fy * 0.5)
+      s_tile = tx_i + ty_i
+      even = abs(s_tile - 2.0 * floor(s_tile * 0.5)) < 0.5
+      f_shade = clamp(1.15 / (0.75 + 0.20 * floor_fwd), 0.42, 1.0)
+      f_base: f32 = if even { 0.19 } else { 0.25 }
+      val = f_base * f_shade
+    }
+
+    loop idx in 0..3 {
+      if ents[idx, 0] >= 0.5 and ents[idx, 2] < wall_fwd {
+        proj_u = ents[idx, 3]
+        half_w = ents[idx, 4]
+        v_bot = ents[idx, 5]
+        v_top = ents[idx, 6]
+        if abs(u - proj_u) <= half_w and v >= v_bot and v <= v_top {
+          du = (u - proj_u) / half_w
+          span = v_top - v_bot
+          dv_norm = if span > 0.0001 { (v - v_bot) / span } else { 0.5 }
+          dist_fade = clamp(1.15 / (0.75 + 0.10 * ents[idx, 2]), 0.55, 1.05)
+          col_ch = ents[idx, 7 + ch]
+          kind_f = ents[idx, 1]
+          if kind_f < 0.5 {
+            dv = dv_norm * 2.0 - 1.0
+            r2 = du * du + dv * dv
+            if r2 <= 1.0 {
+              shade = clamp((0.62 + 0.42 * (1.0 - r2) + 0.16 * (dv - 0.4 * du)) * dist_fade, 0.30, 1.15)
+              val = clamp(col_ch * shade, 0.0, 1.0)
+            }
+          } else if kind_f < 1.5 {
+            half_at_v = 1.0 - dv_norm
+            if abs(du) <= half_at_v {
+              facet: f32 = if du < 0.0 { 1.0 } else { 0.72 }
+              shade = clamp(facet * (0.68 + 0.32 * dv_norm) * dist_fade, 0.30, 1.10)
+              val = clamp(col_ch * shade, 0.0, 1.0)
+            }
+          } else {
+            shade = clamp((0.70 + 0.30 * (1.0 - abs(du))) * (0.78 + 0.22 * dv_norm) * dist_fade, 0.30, 1.05)
+            val = clamp(col_ch * shade, 0.0, 1.0)
+          }
+        }
+      }
+    }
+    val
+  }
 }
 
 // Casts a proximity whisker ray at `state.heading + angle_offset` against
@@ -942,57 +1075,45 @@ pub fn whisker_proximity(state: WorldState, angle_offset: f32) -> f32 {
   clamp(1.0 - clearance / 2.5, 0.0, 1.0)
 }
 
-// Renders the 8x8 RGB first-person camera + whiskers + vitals + efference copy as [200]f32 in [0, 1].
-// Layout:
-//   [0..192]   8x8 RGB camera frame (row-major, 3 channels per pixel)
-//   [192..195] 3 wall/obstacle proximity whiskers (left, center, right)
-//   [195..198] 3 internal body vitals (energy, health, shock)
-//   [198..200] 2 motor efference copy scalars (prev_turn, prev_thrust)
-pub fn render_observation(state: WorldState) -> [200]f32 <Gpu, Alloc> {
-  gpu_pixels = render_offscreen_frame(state)
-  use_gpu_rgb = pixels_have_variance(gpu_pixels)
+pub fn uniform_obs(v: f32) -> Obs {
+  val = clamp(v, 0.0, 1.0)
+  rgb: [48, 64, 3]f32 = for _r, _c, _ch { val }
+  body: [8]f32 = for _i { val }
+  Obs(rgb: rgb, body: body)
+}
 
-  mut obs: [200]f32 = for _i { 0.0 }
-
-  loop row in 0..8 {
-    loop col in 0..8 {
-      proj_rgb = project_pixel(state, row, col)
-      px_idx = row * 8 + col
-      rgb = if use_gpu_rgb and px_idx < gpu_pixels.size {
-        p = gpu_pixels[px_idx]
-        vec3(clamp(p.x, 0.0, 1.0), clamp(p.y, 0.0, 1.0), clamp(p.z, 0.0, 1.0))
-      } else {
-        proj_rgb
-      }
-      base = px_idx * 3
-      obs[base] = rgb.x
-      obs[base + 1] = rgb.y
-      obs[base + 2] = rgb.z
-    }
+// Renders the unified 64x48 RGB first-person camera + 8 body/vital/efference channels
+// inside `device(gpu)` (with exact CPU fallback parity).
+pub fn render_observation(state: WorldState) -> Obs <Gpu> {
+  rgb = device(gpu) {
+    project_frame_64x48(state)
   }
 
-  // 3 wall/obstacle proximity whiskers (left, center, right).
-  obs[192] = whisker_proximity(state, 0.55)
-  obs[193] = whisker_proximity(state, 0.0)
-  obs[194] = whisker_proximity(state, -0.55)
+  body: [8]f32 = [
+    whisker_proximity(state, 0.55),
+    whisker_proximity(state, 0.0),
+    whisker_proximity(state, -0.55),
+    clamp(state.energy, 0.0, 1.0),
+    clamp(state.health, 0.0, 1.0),
+    clamp(state.shock, 0.0, 1.0),
+    clamp((state.last_turn + 1.0) * 0.5, 0.0, 1.0),
+    clamp((state.last_thrust + 1.0) * 0.5, 0.0, 1.0),
+  ]
 
-  // 3 internal homeostatic body vitals.
-  obs[195] = clamp(state.energy, 0.0, 1.0)
-  obs[196] = clamp(state.health, 0.0, 1.0)
-  obs[197] = clamp(state.shock, 0.0, 1.0)
-
-  // 2 motor efference copy channels mapped from [-1, 1] into [0, 1].
-  obs[198] = clamp((state.last_turn + 1.0) * 0.5, 0.0, 1.0)
-  obs[199] = clamp((state.last_thrust + 1.0) * 0.5, 0.0, 1.0)
-
-  obs
+  Obs(rgb: rgb, body: body)
 }
 
 // Alias for downstream cortex/policy modules.
-pub fn observe(state: WorldState) -> [200]f32 <Gpu, Alloc> {
+pub fn observe(state: WorldState) -> Obs <Gpu> {
   render_observation(state)
 }
 
-pub fn observation_l1_diff(a: [200]f32, b: [200]f32) -> f32 {
-  sum(for i { abs(a[i] - b[i]) })
+pub fn observation_l1_diff(a: Obs, b: Obs) -> f32 {
+  ra = a.rgb
+  rb = b.rgb
+  ba = a.body
+  bb = b.body
+  vis = sum(for r, c, ch { abs(ra[r, c, ch] - rb[r, c, ch]) })
+  bod = sum(for i { abs(ba[i] - bb[i]) })
+  vis + bod
 }

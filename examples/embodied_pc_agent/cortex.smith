@@ -5,39 +5,40 @@ use std.nn.titans
 use std.random (seeded, split, uniform)
 use std.time
 use std.time (Time)
+use world (Obs)
 
 // Zero-backpropagation Patch-Token Predictive Coding Transformer + surprise-gated
 // Titans continual-learning visual cortex for the embodied 3D survival agent.
 //
 // Architecture (100% local continual learning, zero `std.autodiff`):
-//   - Shared Patch Tokenizer: partitions the 8x8x3 RGB frame (`obs[0..192]`)
-//     into a 4x4 grid of 16 spatial 2x2x3 RGB patches (`[16, 12]f32`) encoded
+//   - Shared Patch Tokenizer: partitions the 64x48x3 RGB frame (`obs.rgb`)
+//     into an 8x6 grid of 48 spatial 8x8x3 RGB patches (`[48, 192]f32`) encoded
 //     and decoded through shared weights (`w_enc`, `b_enc`, `w_dec`, `b_dec`).
 //   - 2D Sinusoidal Positional Embeddings + 2-Head Spatial Self-Attention:
-//     16 spatial patch tokens x 16 dims (2 heads x 8 dims) with scaled
+//     48 spatial patch tokens x 16 dims (2 heads x 8 dims) with scaled
 //     dot-product attention (`softmax(Q K^T / sqrt(8)) V`) and residual
 //     connection, trained strictly via local predictive-coding token errors.
-//   - Predictive Coding Latent Hierarchy: pools attended tokens across the 4
-//     horizontal visual columns (4 x 16 = 64) + 8 body channels (`obs[192..200]`)
-//     into `[72]f32` settled by `pc.PcNet[72, 48, 20]` into the 20-dim control
-//     latent `z` (eliminating the flat 200x48 dense pixel MLP).
-//   - Top-Down Patch Dream Decoder: projects `z` into 16 predicted patch tokens
+//   - Predictive Coding Latent Hierarchy: pools attended tokens across 4
+//     horizontal visual bands (each 2 cols x 6 rows = 12 patches, 4 x 16 = 64)
+//     + 8 body channels (`obs.body`) into `[72]f32` settled by
+//     `pc.PcNet[72, 48, 20]` into the 20-dim control latent `z`.
+//   - Top-Down Patch Dream Decoder: projects `z` into 48 predicted patch tokens
 //     decoded through the shared patch decoder (`w_dec`, `b_dec`) and
-//     `unpatchify` back to `[200]f32`.
+//     `unpatchify` back to `[48, 64, 3]f32`.
 //   - Surprise-Gated Associative Memory: `titans.Titans[20, 20]` attached to `z`.
 pub struct PatchPcTransformer {
-  pub w_enc: [16, 12]f32
+  pub w_enc: [16, 192]f32
   pub b_enc: [16]f32
-  pub w_dec: [12, 16]f32
-  pub b_dec: [12]f32
-  pub pos_emb: [16, 16]f32
+  pub w_dec: [192, 16]f32
+  pub b_dec: [192]f32
+  pub pos_emb: [48, 16]f32
   pub w_q: [16, 16]f32
   pub w_k: [16, 16]f32
   pub w_v: [16, 16]f32
   pub w_o: [16, 16]f32
   pub head: pc.PcNet[72, 48, 20]
-  pub w_td: [256, 20]f32
-  pub b_td: [16, 16]f32
+  pub w_td: [768, 20]f32
+  pub b_td: [48, 16]f32
   pub w_body_dec: [8, 20]f32
   pub b_body_dec: [8]f32
 }
@@ -78,14 +79,14 @@ pub struct CortexStep {
 }
 
 struct AttentionForward {
-  tok_in: [16, 16]f32
-  attn: [2, 16, 16]f32
-  ctx: [16, 16]f32
-  attended: [16, 16]f32
+  tok_in: [48, 16]f32
+  attn: [2, 48, 48]f32
+  ctx: [48, 16]f32
+  attended: [48, 16]f32
 }
 
 struct SettledBudget {
-  patches_c: [16, 12]f32
+  patches_c: [48, 192]f32
   body_c: [8]f32
   fwd: AttentionForward
   pooled: [72]f32
@@ -95,13 +96,13 @@ struct SettledBudget {
   result: SettleResult
 }
 
-// Builds fixed 2D sinusoidal positional embeddings for the 4x4 patch grid.
-fn build_pos_emb() -> [16, 16]f32 {
+// Builds fixed 2D sinusoidal positional embeddings for the 8x6 patch grid (48 tokens).
+fn build_pos_emb() -> [48, 16]f32 {
   freqs: [4]f32 = [1.0, 0.5, 0.25, 0.125]
-  mut pe: [16, 16]f32 = zeros()
-  loop p in 0..16 {
-    gr: f32 = float(p / 4)
-    gc: f32 = float(p % 4)
+  mut pe: [48, 16]f32 = zeros()
+  loop p in 0..48 {
+    gr: f32 = float(p / 8)
+    gc: f32 = float(p % 8)
     loop k in 0..4 {
       f = freqs[k]
       ar = gr * f
@@ -132,26 +133,26 @@ pub fn init_cortex(seed: Nat) -> Cortex {
   (k_head, k_decoders) = split(take k_back)
   (k_td, k_body) = split(take k_decoders)
 
-  u_enc: [16, 12]f32 = uniform(take k_enc)
-  u_dec: [12, 16]f32 = uniform(take k_dec)
+  u_enc: [16, 192]f32 = uniform(take k_enc)
+  u_dec: [192, 16]f32 = uniform(take k_dec)
   u_q: [16, 16]f32 = uniform(take k_q)
   u_k: [16, 16]f32 = uniform(take k_k)
   u_v: [16, 16]f32 = uniform(take k_v)
   u_o: [16, 16]f32 = uniform(take k_o)
-  u_td: [256, 20]f32 = uniform(take k_td)
+  u_td: [768, 20]f32 = uniform(take k_td)
   u_body: [8, 20]f32 = uniform(take k_body)
 
-  w_enc: [16, 12]f32 = for r, c { (u_enc[r, c] - 0.5) * 0.60 }
+  w_enc: [16, 192]f32 = for r, c { (u_enc[r, c] - 0.5) * 0.09 }
   b_enc: [16]f32 = zeros()
-  w_dec: [12, 16]f32 = for r, c { (u_dec[r, c] - 0.5) * 0.75 }
-  b_dec: [12]f32 = zeros()
+  w_dec: [192, 16]f32 = for r, c { (u_dec[r, c] - 0.5) * 0.45 }
+  b_dec: [192]f32 = zeros()
   w_q = scale_16x16(u_q, 0.35)
   w_k = scale_16x16(u_k, 0.35)
   w_v = scale_16x16(u_v, 0.35)
   w_o = scale_16x16(u_o, 0.15)
   head: pc.PcNet[72, 48, 20] = pc.init(take k_head)
-  w_td: [256, 20]f32 = for r, c { (u_td[r, c] - 0.5) * 0.85 }
-  b_td: [16, 16]f32 = zeros()
+  w_td: [768, 20]f32 = for r, c { (u_td[r, c] - 0.5) * 0.65 }
+  b_td: [48, 16]f32 = zeros()
   w_body_dec: [8, 20]f32 = for r, c { (u_body[r, c] - 0.5) * 0.25 }
   b_body_dec: [8]f32 = zeros()
 
@@ -186,50 +187,45 @@ pub fn init_cortex(seed: Nat) -> Cortex {
   )
 }
 
-// Partitions the 8x8x3 RGB camera frame (`obs[0..192]`) into 16 spatial
-// 2x2x3 patches centered in [-1, 1], plus the 8 centered body channels.
-fn split_centered_obs(obs: [200]f32) -> ([16, 12]f32, [8]f32) {
-  pixels: [192]f32 = obs[0..192]
-  img: [8, 8, 3]f32 = reshape(pixels)
-  patches: [16, 12]f32 = patchify(img, 2)
-  patches_c: [16, 12]f32 = for p, c { 2.0 * patches[p, c] - 1.0 }
-  mut body_c: [8]f32 = zeros()
-  loop i in 0..8 {
-    body_c[i] = 2.0 * obs[192 + i] - 1.0
-  }
+// Partitions the 64x48x3 RGB camera frame (`obs.rgb`) into 48 spatial
+// 8x8x3 patches centered in [-1, 1], plus the 8 centered body channels.
+fn split_centered_obs(obs: Obs) -> ([48, 192]f32, [8]f32) {
+  patches: [48, 192]f32 = patchify(obs.rgb, 8)
+  patches_c: [48, 192]f32 = for p, c { 2.0 * patches[p, c] - 1.0 }
+  body_c: [8]f32 = for i { 2.0 * obs.body[i] - 1.0 }
   (patches_c, body_c)
 }
 
-// Projects the 200-dim observation into a non-collapsing 20-dim sensory anchor
-// centered in [-1, 1]:
-//   [0..4]   4 horizontal band averages of Red channel across 8x8 frame
-//   [4..8]   4 horizontal band averages of Green channel across 8x8 frame
-//   [8..12]  4 horizontal band averages of Blue channel across 8x8 frame
+// Projects the 64x48 RGB + 8 body observation into a non-collapsing 20-dim
+// sensory anchor centered in [-1, 1]:
+//   [0..4]   4 horizontal band averages of Red channel across middle horizon
+//   [4..8]   4 horizontal band averages of Green channel across middle horizon
+//   [8..12]  4 horizontal band averages of Blue channel across middle horizon
 //   [12..15] 3 wall/obstacle proximity whiskers (left, center, right)
 //   [15..18] 3 internal homeostatic vitals (energy, health, shock)
 //   [18..20] 2 motor efference copy channels (prev_turn, prev_thrust)
-fn sensory_anchor(obs: [200]f32) -> [20]f32 {
+fn sensory_anchor(obs: Obs) -> [20]f32 {
   mut anchor: [20]f32 = zeros()
+  inv_count: f32 = 1.0 / 192.0
   loop band in 0..4 {
     mut r_sum: f32 = 0.0
     mut g_sum: f32 = 0.0
     mut b_sum: f32 = 0.0
-    col0 = band * 2
-    col1 = col0 + 1
-    loop row in 3..5 {
-      base0 = (row * 8 + col0) * 3
-      base1 = (row * 8 + col1) * 3
-      r_sum = r_sum + obs[base0] + obs[base1]
-      g_sum = g_sum + obs[base0 + 1] + obs[base1 + 1]
-      b_sum = b_sum + obs[base0 + 2] + obs[base1 + 2]
+    col_start = band * 16
+    loop row in 18..30 {
+      loop dc in 0..16 {
+        col = col_start + dc
+        r_sum = r_sum + obs.rgb[row, col, 0]
+        g_sum = g_sum + obs.rgb[row, col, 1]
+        b_sum = b_sum + obs.rgb[row, col, 2]
+      }
     }
-    anchor[band] = 2.0 * (r_sum * 0.25) - 1.0
-    anchor[4 + band] = 2.0 * (g_sum * 0.25) - 1.0
-    anchor[8 + band] = 2.0 * (b_sum * 0.25) - 1.0
+    anchor[band] = 2.0 * (r_sum * inv_count) - 1.0
+    anchor[4 + band] = 2.0 * (g_sum * inv_count) - 1.0
+    anchor[8 + band] = 2.0 * (b_sum * inv_count) - 1.0
   }
-  body: [8]f32 = obs[192..200]
   loop i in 0..8 {
-    anchor[12 + i] = 2.0 * body[i] - 1.0
+    anchor[12 + i] = 2.0 * obs.body[i] - 1.0
   }
   anchor
 }
@@ -255,26 +251,12 @@ fn compute_surprise_gate(
   (surprise, gate)
 }
 
-fn norm2_16x16(m: [16, 16]f32) -> f32 {
-  mut acc: f32 = 0.0
-  loop p in 0..16 {
-    loop d in 0..16 {
-      v = m[p, d]
-      acc = acc + v * v
-    }
-  }
-  acc / 16.0
+fn norm2_48x16(m: [48, 16]f32) -> f32 {
+  sum(for p, d { m[p, d] * m[p, d] }) / 48.0
 }
 
-fn norm2_16x12(m: [16, 12]f32) -> f32 {
-  mut acc: f32 = 0.0
-  loop p in 0..16 {
-    loop c in 0..12 {
-      v = m[p, c]
-      acc = acc + v * v
-    }
-  }
-  acc / 16.0
+fn norm2_48x192(m: [48, 192]f32) -> f32 {
+  sum(for p, c { m[p, c] * m[p, c] }) / 48.0
 }
 
 fn norm2_72(v: [72]f32) -> f32 {
@@ -304,43 +286,43 @@ fn norm2_20(v: [20]f32) -> f32 {
   acc
 }
 
-fn softmax_heads(scores: [2, 16, 16]f32) -> [2, 16, 16]f32 {
-  exps: [2, 16, 16]f32 = for h, i, j {
+fn softmax_heads(scores: [2, 48, 48]f32) -> [2, 48, 48]f32 {
+  row_max: [2, 48]f32 = for h, i {
     mut m = scores[h, i, 0]
-    loop k in 1..16 {
+    loop k in 1..48 {
       v = scores[h, i, k]
       if v > m {
         m = v
       }
     }
-    exp(scores[h, i, j] - m)
+    m
+  }
+  exps: [2, 48, 48]f32 = for h, i, j {
+    exp(scores[h, i, j] - row_max[h, i])
+  }
+  row_sum: [2, 48]f32 = for h, i {
+    sum(for k { exps[h, i, k] })
   }
   for h, i, j {
-    mut s: f32 = 0.0
-    loop k in 0..16 {
-      s = s + exps[h, i, k]
-    }
-    exps[h, i, j] / s
+    exps[h, i, j] / row_sum[h, i]
   }
 }
 
 // Runs the shared patch encoder, 2D positional embedding addition, and 2-head
-// spatial Self-Attention across all 16 patch tokens.
+// spatial Self-Attention across all 48 patch tokens.
 fn forward_patch_attention(
   pc_net: PatchPcTransformer,
-  patches_c: [16, 12]f32,
+  patches_c: [48, 192]f32,
 ) -> AttentionForward {
-  h_pair: [2, 16, 16]f32 = for kind, p, d {
-    base = pc_net.b_enc[d] + sum(for c { pc_net.w_enc[d, c] * patches_c[p, c] })
-    if kind == 0 {
-      base
-    } else {
-      base + pc_net.pos_emb[p, d]
-    }
+  h0: [48, 16]f32 = for p, d {
+    pc_net.b_enc[d] + sum(for c { pc_net.w_enc[d, c] * patches_c[p, c] })
   }
-  tok_in: [16, 16]f32 = rms_norm(h_pair[1])
+  h_pos: [48, 16]f32 = for p, d {
+    h0[p, d] + pc_net.pos_emb[p, d]
+  }
+  tok_in: [48, 16]f32 = rms_norm(h_pos)
 
-  qkv: [3, 16, 16]f32 = for kind, p, d {
+  qkv: [3, 48, 16]f32 = for kind, p, d {
     if kind == 0 {
       sum(for j { pc_net.w_q[d, j] * tok_in[p, j] })
     } else if kind == 1 {
@@ -351,7 +333,7 @@ fn forward_patch_attention(
   }
 
   inv_sqrt_d: f32 = 0.35355338
-  scores: [2, 16, 16]f32 = for h, i, j {
+  scores: [2, 48, 48]f32 = for h, i, j {
     if h == 0 {
       s0 = qkv[0, i, 0] * qkv[1, j, 0] + qkv[0, i, 1] * qkv[1, j, 1] + qkv[0, i, 2] * qkv[1, j, 2] + qkv[0, i, 3] * qkv[1, j, 3]
       s1 = qkv[0, i, 4] * qkv[1, j, 4] + qkv[0, i, 5] * qkv[1, j, 5] + qkv[0, i, 6] * qkv[1, j, 6] + qkv[0, i, 7] * qkv[1, j, 7]
@@ -364,13 +346,13 @@ fn forward_patch_attention(
   }
   attn = softmax_heads(scores)
 
-  ctx: [16, 16]f32 = for i, d {
+  ctx: [48, 16]f32 = for i, d {
     h = d / 8
     sum(for j { attn[h, i, j] * qkv[2, j, d] })
   }
-  attended: [16, 16]f32 = for p, d {
+  attended: [48, 16]f32 = for p, d {
     out_pd = sum(for j { pc_net.w_o[d, j] * ctx[p, j] })
-    clamp(h_pair[0, p, d] + out_pd, -2.0, 2.0)
+    clamp(h0[p, d] + out_pd, -2.0, 2.0)
   }
 
   AttentionForward(
@@ -382,20 +364,28 @@ fn forward_patch_attention(
 }
 
 // Encodes `obs` through the shared patch tokenizer and 2-head spatial
-// Self-Attention, returning the 16 attended spatial tokens (`[16, 16]f32`).
-pub fn attend_patches(cortex: Cortex, obs: [200]f32) -> [16, 16]f32 {
+// Self-Attention, returning the 48 attended spatial tokens (`[48, 16]f32`).
+pub fn attend_patches(cortex: Cortex, obs: Obs) -> [48, 16]f32 {
   (patches_c, _body_c) = split_centered_obs(obs)
   forward_patch_attention(cortex.pc, patches_c).attended
 }
 
-// Pools 16 spatial patch tokens across the 4 horizontal columns (4 x 16 = 64)
-// and concatenates the 8 centered body channels into `[72]f32`.
-fn pool_tokens_and_body(tokens: [16, 16]f32, body_c: [8]f32) -> [72]f32 {
+// Pools 48 spatial patch tokens across 4 horizontal bands (each band = 2 cols x 6 rows = 12 patches,
+// 4 x 16 = 64) and concatenates the 8 centered body channels into `[72]f32`.
+fn pool_tokens_and_body(tokens: [48, 16]f32, body_c: [8]f32) -> [72]f32 {
   mut pooled: [72]f32 = zeros()
-  loop col in 0..4 {
-    base = col * 16
+  loop band in 0..4 {
+    base = band * 16
+    c0 = band * 2
+    c1 = c0 + 1
     loop d in 0..16 {
-      pooled[base + d] = 0.15 * tokens[col, d] + 0.70 * tokens[4 + col, d] + 0.70 * tokens[8 + col, d] + 0.15 * tokens[12 + col, d]
+      r0 = 0.5 * (tokens[c0, d] + tokens[c1, d])
+      r1 = 0.5 * (tokens[8 + c0, d] + tokens[8 + c1, d])
+      r2 = 0.5 * (tokens[16 + c0, d] + tokens[16 + c1, d])
+      r3 = 0.5 * (tokens[24 + c0, d] + tokens[24 + c1, d])
+      r4 = 0.5 * (tokens[32 + c0, d] + tokens[32 + c1, d])
+      r5 = 0.5 * (tokens[40 + c0, d] + tokens[40 + c1, d])
+      pooled[base + d] = 0.06 * r0 + 0.14 * r1 + 0.30 * r2 + 0.30 * r3 + 0.14 * r4 + 0.06 * r5
     }
   }
   loop i in 0..8 {
@@ -404,30 +394,29 @@ fn pool_tokens_and_body(tokens: [16, 16]f32, body_c: [8]f32) -> [72]f32 {
   pooled
 }
 
-// Projects the 20-dim control latent top-down into 16 predicted spatial patch
-// tokens (`[16, 16]f32`). Exposed for Dream decoding and Flow Matching heads.
-pub fn predict_patch_tokens(cortex: Cortex, latent: [20]f32) -> [16, 16]f32 {
+// Projects the 20-dim control latent top-down into 48 predicted spatial patch
+// tokens (`[48, 16]f32`). Exposed for Dream decoding and Flow Matching heads.
+pub fn predict_patch_tokens(cortex: Cortex, latent: [20]f32) -> [48, 16]f32 {
   for p, d {
     idx = p * 16 + d
     tanh(cortex.pc.b_td[p, d] + sum(for k { cortex.pc.w_td[idx, k] * latent[k] }))
   }
 }
 
-// Decodes 16 spatial patch tokens (`[16, 16]f32`) through the shared patch
-// decoder and reassembles them into the `[192]f32` (8x8x3) RGB frame in [0, 1].
-pub fn decode_patch_tokens(cortex: Cortex, tokens: [16, 16]f32) -> [192]f32 {
-  patches_rgb: [16, 12]f32 = for p, c {
+// Decodes 48 spatial patch tokens (`[48, 16]f32`) through the shared patch
+// decoder and reassembles them into the `[48, 64, 3]f32` (64x48x3) RGB frame in [0, 1].
+pub fn decode_patch_tokens(cortex: Cortex, tokens: [48, 16]f32) -> [48, 64, 3]f32 {
+  patches_rgb: [48, 192]f32 = for p, c {
     raw = cortex.pc.b_dec[c] + sum(for d { cortex.pc.w_dec[c, d] * tokens[p, d] })
     clamp(0.5 * (raw + 1.0), 0.0, 1.0)
   }
-  img: [8, 8, 3]f32 = unpatchify(patches_rgb, 2)
-  reshape(img)
+  unpatchify(patches_rgb, 8)
 }
 
-// Top-down spatial patch Dream decoding: projects `latent` into 16 spatial
-// patch tokens, decodes every patch via the shared patch decoder, and
-// concatenates the 8 predicted body channels into `[200]f32` in [0, 1].
-pub fn predict_observation(cortex: Cortex, latent: [20]f32) -> [200]f32 {
+// Top-down spatial patch Dream decoding: projects `latent` into 48 spatial
+// patch tokens, decodes every patch via the shared patch decoder into
+// `[48, 64, 3]f32`, and predicts the 8 body channels into `Obs` in [0, 1].
+pub fn predict_observation(cortex: Cortex, latent: [20]f32) -> Obs {
   tokens = predict_patch_tokens(cortex, latent)
   rgb = decode_patch_tokens(cortex, tokens)
   mut body_hat: [8]f32 = zeros()
@@ -438,12 +427,12 @@ pub fn predict_observation(cortex: Cortex, latent: [20]f32) -> [200]f32 {
     }
     body_hat[i] = clamp(0.5 * (raw + 1.0), 0.0, 1.0)
   }
-  concat(rgb, body_hat)
+  Obs(rgb: rgb, body: body_hat)
 }
 
 // Runs adaptive-compute predictive coding inference without modifying weights
 // or memory. Returns `(top_latent, free_energy, settle_steps)`.
-pub fn infer_latent(cortex: Cortex, obs: [200]f32) -> ([20]f32, f32, Nat) {
+pub fn infer_latent(cortex: Cortex, obs: Obs) -> ([20]f32, f32, Nat) {
   memory_pred = titans.query(cortex.memory, cortex.last_latent)
   target = compose_target(sensory_anchor(obs), memory_pred)
   (patches_c, body_c) = split_centered_obs(obs)
@@ -462,19 +451,19 @@ pub fn infer_latent(cortex: Cortex, obs: [200]f32) -> ([20]f32, f32, Nat) {
   (settled.state.pred, settled.energy, settled.steps)
 }
 
-// Computes mean squared error over the 192 visual RGB channels (`0..192`).
-pub fn pixel_mse(a: [200]f32, b: [200]f32) -> f32 {
-  pa: [192]f32 = a[0..192]
-  pb: [192]f32 = b[0..192]
-  mean(for i {
-    d = pa[i] - pb[i]
+// Computes mean squared error over the 64x48x3 visual RGB channels (`obs.rgb`).
+pub fn pixel_mse(a: Obs, b: Obs) -> f32 {
+  ra = a.rgb
+  rb = b.rgb
+  mean(for r, c, ch {
+    d = ra[r, c, ch] - rb[r, c, ch]
     d * d
   })
 }
 
 fn settle_state_within_budget(
   cortex: Cortex,
-  obs: [200]f32,
+  obs: Obs,
   budget_ms: Nat,
   max_safety_steps: Nat,
 ) -> SettledBudget <Time> {
@@ -544,7 +533,7 @@ fn settle_state_within_budget(
 // when `elapsed_ms >= budget_ms` (`budget_hit = true`), or at `max_safety_steps`.
 pub fn settle_within_budget(
   cortex: Cortex,
-  obs: [200]f32,
+  obs: Obs,
   budget_ms: Nat,
   max_safety_steps: Nat,
 ) -> SettleResult <Time> {
@@ -561,7 +550,7 @@ pub fn settle_within_budget(
 //   5. Local top-down patch token predictor (`w_td`, `b_td`) and body decoder update.
 fn learn_from_settled(
   cortex: Cortex,
-  patches_c: [16, 12]f32,
+  patches_c: [48, 192]f32,
   body_c: [8]f32,
   fwd: AttentionForward,
   pooled: [72]f32,
@@ -614,7 +603,7 @@ fn learn_from_settled(
   // 2. Local top-down patch token predictor + shared patch decoder update.
   dream_tokens = predict_patch_tokens(cortex, latent)
   att = fwd.attended
-  e_patch: [2, 16, 12]f32 = for kind, p, c {
+  e_patch: [2, 48, 192]f32 = for kind, p, c {
     if kind == 0 {
       patches_c[p, c] - (pc_net.b_dec[c] + sum(for d { pc_net.w_dec[c, d] * att[p, d] }))
     } else {
@@ -622,86 +611,80 @@ fn learn_from_settled(
     }
   }
 
-  att_norm2 = norm2_16x16(att)
-  dream_norm2 = norm2_16x16(dream_tokens)
-  step_dec_a = 0.10 / (1.0 + att_norm2)
-  step_dec_d = 0.16 / (1.0 + dream_norm2)
-  next_w_dec: [12, 16]f32 = for c, d {
+  att_norm2 = norm2_48x16(att)
+  dream_norm2 = norm2_48x16(dream_tokens)
+  step_dec_a = 0.14 / (1.0 + att_norm2)
+  step_dec_d = 0.22 / (1.0 + dream_norm2)
+  next_w_dec: [192, 16]f32 = for c, d {
     grad_a = mean(for p { e_patch[0, p, c] * att[p, d] })
     grad_d = mean(for p { e_patch[1, p, c] * dream_tokens[p, d] })
     clamp(pc_net.w_dec[c, d] + step_dec_a * grad_a + step_dec_d * grad_d, -2.0, 2.0)
   }
-  mut next_b_dec = pc_net.b_dec
-  loop c in 0..12 {
-    mut ga: f32 = 0.0
-    mut gd: f32 = 0.0
-    loop p in 0..16 {
-      ga = ga + e_patch[0, p, c]
-      gd = gd + e_patch[1, p, c]
-    }
-    next_b_dec[c] = clamp(next_b_dec[c] + 0.04 * ((ga + gd) / 16.0), -2.0, 2.0)
+  next_b_dec: [192]f32 = for c {
+    ga = mean(for p { e_patch[0, p, c] })
+    gd = mean(for p { e_patch[1, p, c] })
+    clamp(pc_net.b_dec[c] + 0.06 * (ga + gd), -2.0, 2.0)
   }
 
   z_norm2 = norm2_20(latent)
-  step_td = 0.24 / (1.0 + z_norm2)
-  x_norm2 = norm2_16x12(patches_c)
-  step_enc = 0.02 / (1.0 + x_norm2)
+  step_td = 0.28 / (1.0 + z_norm2)
+  x_norm2 = norm2_48x192(patches_c)
+  step_enc = 0.06 / (1.0 + x_norm2)
   ctx = fwd.ctx
   tok_in = fwd.tok_in
-  ctx_norm2 = norm2_16x16(ctx)
-  tin_norm2 = norm2_16x16(tok_in)
+  ctx_norm2 = norm2_48x16(ctx)
+  tin_norm2 = norm2_48x16(tok_in)
   step_wo = 0.006 / (1.0 + ctx_norm2)
   step_wv = 0.005 / (1.0 + tin_norm2)
   step_qk = 0.003 / (1.0 + tin_norm2)
 
   // Fused local token errors: [0] e_td, [1] e_enc, [2] e_ctx.
-  e_tok: [3, 16, 16]f32 = for kind, p, d {
+  // Scale the 192-dim patch back-projection by 12/192 (`12.0 * mean`) to match
+  // the contractive token error scale across 8x8x3 patches.
+  e_tok: [3, 48, 16]f32 = for kind, p, d {
     if kind == 0 {
       dt = dream_tokens[p, d]
       d_tanh = 0.2 + 0.8 * (1.0 - dt * dt)
-      back_px = sum(for c { pc_net.w_dec[c, d] * e_patch[1, p, c] })
+      back_px = 12.0 * mean(for c { pc_net.w_dec[c, d] * e_patch[1, p, c] })
       (0.40 * (att[p, d] - dt) + 0.85 * back_px) * d_tanh
     } else if kind == 1 {
-      sum(for c { pc_net.w_dec[c, d] * e_patch[0, p, c] })
+      12.0 * mean(for c { pc_net.w_dec[c, d] * e_patch[0, p, c] })
     } else {
       sum(for k { pc_net.w_o[k, d] * (dream_tokens[p, k] - att[p, k]) })
     }
   }
 
-  next_w_td: [256, 20]f32 = for idx, k {
+  next_w_td: [768, 20]f32 = for idx, k {
     clamp(pc_net.w_td[idx, k] + step_td * e_tok[0, idx / 16, idx % 16] * latent[k], -2.0, 2.0)
+  }
+  next_b_td: [48, 16]f32 = for p, d {
+    clamp(pc_net.b_td[p, d] + step_td * e_tok[0, p, d], -2.0, 2.0)
   }
 
   // 3. Local shared patch encoder update from patch reconstruction error.
-  next_w_enc: [16, 12]f32 = for d, c {
+  next_w_enc: [16, 192]f32 = for d, c {
     grad = mean(for p { e_tok[1, p, d] * patches_c[p, c] })
     clamp(pc_net.w_enc[d, c] + step_enc * grad, -2.0, 2.0)
   }
-  mut next_b_enc = pc_net.b_enc
-  loop d in 0..16 {
-    mut g: f32 = 0.0
-    loop p in 0..16 {
-      g = g + e_tok[1, p, d]
-    }
-    next_b_enc[d] = clamp(next_b_enc[d] + step_enc * (g / 16.0), -2.0, 2.0)
+  next_b_enc: [16]f32 = for d {
+    g = mean(for p { e_tok[1, p, d] })
+    clamp(pc_net.b_enc[d] + step_enc * g, -2.0, 2.0)
   }
 
-  // 4. Local 2-head spatial Self-Attention projection updates (`w_o`, `w_v`, `w_q`, `w_k`)
-  //    and `b_td`, driven by the local predictive-coding token residual (`dream_tokens - attended`).
-  e_v: [16, 16]f32 = for q_idx, j {
+  // 4. Local 2-head spatial Self-Attention projection updates (`w_o`, `w_v`, `w_q`, `w_k`),
+  //    driven by the local predictive-coding token residual (`dream_tokens - attended`).
+  e_v: [48, 16]f32 = for q_idx, j {
     h = j / 8
     sum(for p { fwd.attn[h, p, q_idx] * e_tok[2, p, j] })
   }
-  next_mats: [5, 16, 16]f32 = for kind, d, j {
+  next_mats: [4, 16, 16]f32 = for kind, d, j {
     if kind == 0 {
-      clamp(pc_net.b_td[d, j] + step_td * e_tok[0, d, j], -2.0, 2.0)
-    } else if kind == 1 {
       grad = mean(for p { (dream_tokens[p, d] - att[p, d]) * ctx[p, j] })
       clamp(pc_net.w_o[d, j] + step_wo * grad, -2.0, 2.0)
-    } else if kind == 2 {
+    } else if kind == 1 {
       grad = mean(for p { e_tok[2, p, d] * tok_in[p, j] })
       clamp(pc_net.w_q[d, j] + step_qk * grad, -2.0, 2.0)
-    } else if kind == 3 {
+    } else if kind == 2 {
       grad = mean(for p { e_v[p, d] * tok_in[p, j] })
       clamp(pc_net.w_k[d, j] + step_qk * grad, -2.0, 2.0)
     } else {
@@ -709,11 +692,10 @@ fn learn_from_settled(
       clamp(pc_net.w_v[d, j] + step_wv * grad, -2.0, 2.0)
     }
   }
-  next_b_td = next_mats[0]
-  next_w_o = next_mats[1]
-  next_w_q = next_mats[2]
-  next_w_k = next_mats[3]
-  next_w_v = next_mats[4]
+  next_w_o = next_mats[0]
+  next_w_q = next_mats[1]
+  next_w_k = next_mats[2]
+  next_w_v = next_mats[3]
 
   // 5. Local body decoder update.
   step_body = 0.25 / (1.0 + z_norm2)
@@ -772,11 +754,11 @@ fn learn_from_settled(
 
 // Performs one full zero-backprop perception and continual learning step:
 // 1. Queries Titans memory from `last_latent` for top-down temporal prior.
-// 2. Tokenizes the 8x8x3 frame into 16 shared patches + 2-head spatial attention.
+// 2. Tokenizes the 64x48x3 frame into 48 shared 8x8x3 patches + 2-head spatial attention.
 // 3. Settles `PcNet[72, 48, 20]` over pooled tokens + body via `pc.settle_until`.
 // 4. Updates Titans memory (surprise-gated) and all PatchPcTransformer weights
 //    strictly via local predictive-coding errors (zero `std.autodiff`).
-pub fn perceive_and_learn(cortex: Cortex, obs: [200]f32) -> CortexStep {
+pub fn perceive_and_learn(cortex: Cortex, obs: Obs) -> CortexStep {
   memory_pred = titans.query(cortex.memory, cortex.last_latent)
   target = compose_target(sensory_anchor(obs), memory_pred)
   (patches_c, body_c) = split_centered_obs(obs)
@@ -818,7 +800,7 @@ pub fn perceive_and_learn(cortex: Cortex, obs: [200]f32) -> CortexStep {
 // applies the shared local predictive-coding and surprise-gated Titans updates.
 pub fn perceive_and_learn_budgeted(
   cortex: Cortex,
-  obs: [200]f32,
+  obs: Obs,
   budget_ms: Nat,
 ) -> CortexStep <Time> {
   settled = settle_state_within_budget(cortex, obs, budget_ms, 64)
@@ -836,7 +818,7 @@ pub fn perceive_and_learn_budgeted(
 }
 
 // GPU-capable wrapper running `perceive_and_learn` inside `with device(gpu)`.
-pub fn perceive_and_learn_gpu(cortex: Cortex, obs: [200]f32) -> CortexStep <Gpu> {
+pub fn perceive_and_learn_gpu(cortex: Cortex, obs: Obs) -> CortexStep <Gpu> {
   with device(gpu)
   perceive_and_learn(cortex, obs)
 }

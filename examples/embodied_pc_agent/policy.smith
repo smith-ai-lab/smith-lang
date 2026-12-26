@@ -3,7 +3,7 @@ use std.float (abs, clamp)
 use std.int (wrapping_add)
 use std.random (seeded, split, uniform)
 use std.time (Time)
-use world (Action, WorldState, goal_distance, observe, reached_goal, step_world, zero_action)
+use world (Action, Obs, WorldState, goal_distance, observe, reached_goal, step_world, uniform_obs, zero_action)
 
 // Zero-backpropagation Pure Homeostatic Active Inference policy.
 //
@@ -82,8 +82,8 @@ pub struct Policy {
   pub action_visits: [9]f32
   pub prev_latent: [20]f32
   pub prev_sensory: [15]f32
-  pub prev_obs: [200]f32
-  pub prev_predicted_obs: [200]f32
+  pub prev_obs: Obs
+  pub prev_predicted_obs: Obs
   pub prev_action: Action
   pub prev_action_idx: Nat
   pub has_prev: bool
@@ -98,8 +98,8 @@ pub struct AgentTick {
   pub cortex: Cortex
   pub policy: Policy
   pub action: Action
-  pub obs: [200]f32
-  pub predicted_next_obs: [200]f32
+  pub obs: Obs
+  pub predicted_next_obs: Obs
   pub pixel_pred_error: f32
   pub free_energy: f32
   pub settle_steps: Nat
@@ -176,7 +176,7 @@ pub fn init_policy(seed: Nat) -> Policy {
   init_visits: [9]f32 = for _ { 0.0 }
   zero_latent: [20]f32 = for _ { 0.0 }
   zero_sensory: [15]f32 = for _ { 0.0 }
-  mid_obs: [200]f32 = for _ { 0.5 }
+  mid_obs = uniform_obs(0.5)
   ring: [100]f32 = for _ { 0.0 }
   Policy(
     transition: model,
@@ -216,38 +216,54 @@ fn min4(a: f32, b: f32, c: f32, d: f32) -> f32 {
 }
 
 // Extracts the 15-dim 100% RGB-symmetric sensory-salience vector directly from
-// the 200-dim observation `obs`:
+// the unified 64x48 RGB + 8 body observation `obs`:
 //   [0..4]   4 horizontal bands of Red chromatic salience in [0, 1]
 //   [4..8]   4 horizontal bands of Green chromatic salience in [0, 1]
 //   [8..12]  4 horizontal bands of Blue chromatic salience in [0, 1]
-//   [12..15] 3 real wall/obstacle proximity whiskers (`obs[192..195]`)
+//   [12..15] 3 real wall/obstacle proximity whiskers (`obs.body[0..3]`)
 // Uses dominant-channel excess `ch - max(other1, other2)` combined with
 // horizontal contrast above the 4-band minimum and strong-fill excess.
 // 100% permutation-symmetric across R, G, and B.
-pub fn extract_sensory(obs: [200]f32) -> [15]f32 {
+pub fn extract_sensory(obs: Obs) -> [15]f32 {
   mut raw_r: [4]f32 = [0.0, 0.0, 0.0, 0.0]
   mut raw_g: [4]f32 = [0.0, 0.0, 0.0, 0.0]
   mut raw_b: [4]f32 = [0.0, 0.0, 0.0, 0.0]
+  inv_count: f32 = 1.0 / 192.0
 
   loop band in 0..4 {
-    mut r_sum: f32 = 0.0
-    mut g_sum: f32 = 0.0
-    mut b_sum: f32 = 0.0
-    col0 = band * 2
-    col1 = col0 + 1
-    loop row in 3..5 {
-      base0 = (row * 8 + col0) * 3
-      base1 = (row * 8 + col1) * 3
-      r_sum = r_sum + obs[base0] + obs[base1]
-      g_sum = g_sum + obs[base0 + 1] + obs[base1 + 1]
-      b_sum = b_sum + obs[base0 + 2] + obs[base1 + 2]
+    mut r_ex: f32 = 0.0
+    mut g_ex: f32 = 0.0
+    mut b_ex: f32 = 0.0
+    mut r_pk: f32 = 0.0
+    mut g_pk: f32 = 0.0
+    mut b_pk: f32 = 0.0
+    col_start = band * 16
+    loop row in 18..30 {
+      loop dc in 0..16 {
+        col = col_start + dc
+        r = obs.rgb[row, col, 0]
+        g = obs.rgb[row, col, 1]
+        bl = obs.rgb[row, col, 2]
+        er = clamp(r - max2(g, bl), 0.0, 1.0)
+        eg = clamp(g - max2(r, bl), 0.0, 1.0)
+        eb = clamp(bl - max2(r, g), 0.0, 1.0)
+        r_ex = r_ex + er
+        g_ex = g_ex + eg
+        b_ex = b_ex + eb
+        if er > r_pk {
+          r_pk = er
+        }
+        if eg > g_pk {
+          g_pk = eg
+        }
+        if eb > b_pk {
+          b_pk = eb
+        }
+      }
     }
-    r = clamp(r_sum * 0.25, 0.0, 1.0)
-    g = clamp(g_sum * 0.25, 0.0, 1.0)
-    bl = clamp(b_sum * 0.25, 0.0, 1.0)
-    raw_r[band] = clamp(r - max2(g, bl), 0.0, 1.0)
-    raw_g[band] = clamp(g - max2(r, bl), 0.0, 1.0)
-    raw_b[band] = clamp(bl - max2(r, g), 0.0, 1.0)
+    raw_r[band] = clamp(0.16 * r_pk + 1.85 * r_ex * inv_count, 0.0, 1.0)
+    raw_g[band] = clamp(0.16 * g_pk + 1.85 * g_ex * inv_count, 0.0, 1.0)
+    raw_b[band] = clamp(0.16 * b_pk + 1.85 * b_ex * inv_count, 0.0, 1.0)
   }
 
   min_r = min4(raw_r[0], raw_r[1], raw_r[2], raw_r[3])
@@ -268,9 +284,9 @@ pub fn extract_sensory(obs: [200]f32) -> [15]f32 {
     sb_f = clamp(raw_b[k] - 0.12, 0.0, 1.0)
     s[8 + k] = if sb_c > sb_f { sb_c } else { sb_f }
   }
-  s[12] = clamp(obs[192], 0.0, 1.0)
-  s[13] = clamp(obs[193], 0.0, 1.0)
-  s[14] = clamp(obs[194], 0.0, 1.0)
+  s[12] = clamp(obs.body[0], 0.0, 1.0)
+  s[13] = clamp(obs.body[1], 0.0, 1.0)
+  s[14] = clamp(obs.body[2], 0.0, 1.0)
   s
 }
 
@@ -467,7 +483,7 @@ pub fn predict_homeostasis_sensory(
 // `(obs, action)` using the locally-learned NLMS homeostatic model.
 pub fn predict_homeostasis(
   policy: Policy,
-  obs: [200]f32,
+  obs: Obs,
   action: Action,
 ) -> HomeostaticPrediction {
   predict_homeostasis_sensory(policy, extract_sensory(obs), action)
@@ -623,21 +639,21 @@ pub fn update_sensory_transition(
 pub fn update_homeostasis(
   policy: mut Policy,
   action: Action,
-  prev_obs: [200]f32,
-  obs: [200]f32,
+  prev_obs: Obs,
+  obs: Obs,
   memory_gate: f32,
 ) -> f32 {
   prev_sensory = extract_sensory(prev_obs)
   feat = homeostatic_features_sensory(prev_sensory, action)
   pred = predict_homeostasis_sensory(policy, prev_sensory, action)
 
-  prev_e = prev_obs[195]
-  prev_h = prev_obs[196]
-  prev_shock = prev_obs[197]
-  cur_e = obs[195]
-  cur_h = obs[196]
-  cur_shock = obs[197]
-  cur_wall = 0.70 * obs[193] + 0.30 * max3(obs[192], obs[193], obs[194])
+  prev_e = prev_obs.body[3]
+  prev_h = prev_obs.body[4]
+  prev_shock = prev_obs.body[5]
+  cur_e = obs.body[3]
+  cur_h = obs.body[4]
+  cur_shock = obs.body[5]
+  cur_wall = 0.70 * obs.body[1] + 0.30 * max3(obs.body[0], obs.body[1], obs.body[2])
 
   // Distinguish predator contact damage from starvation respawn so starvation
   // while approaching food never teaches aversion to the food's color.
@@ -882,7 +898,7 @@ pub fn epistemic_curiosity(policy: Policy, latent: [20]f32, action: Action) -> f
   base = epistemic_curiosity_sensory(
     policy,
     policy.prev_sensory,
-    policy.prev_obs[198],
+    policy.prev_obs.body[6],
     1.0,
     action,
     s_next,
@@ -949,15 +965,15 @@ fn expected_free_energy_plan_sensory(
 pub fn expected_free_energy_plan(
   policy: Policy,
   _latent: [20]f32,
-  obs: [200]f32,
+  obs: Obs,
   a1: Action,
   a2: Action,
   a3: Action,
 ) -> f32 {
   s0 = extract_sensory(obs)
-  e0 = clamp(obs[195], 0.0, 1.0)
-  h0 = clamp(obs[196], 0.0, 1.0)
-  t0 = obs[198]
+  e0 = clamp(obs.body[3], 0.0, 1.0)
+  h0 = clamp(obs.body[4], 0.0, 1.0)
+  t0 = obs.body[6]
   expected_free_energy_plan_sensory(policy, s0, e0, h0, t0, a1, a2, a3)
 }
 
@@ -967,7 +983,7 @@ pub fn expected_free_energy_plan(
 pub fn select_action(
   policy: Policy,
   _latent: [20]f32,
-  obs: [200]f32,
+  obs: Obs,
 ) -> ActionChoice {
   actions = candidate_actions()
   straight = actions[0]
@@ -976,9 +992,9 @@ pub fn select_action(
   escape_turn = actions[3]
 
   s0 = extract_sensory(obs)
-  e0 = clamp(obs[195], 0.0, 1.0)
-  h0 = clamp(obs[196], 0.0, 1.0)
-  t0 = obs[198]
+  e0 = clamp(obs.body[3], 0.0, 1.0)
+  h0 = clamp(obs.body[4], 0.0, 1.0)
+  t0 = obs.body[6]
 
   mut best_idx: Nat = 0
   mut best_action = actions[0]
@@ -1026,7 +1042,7 @@ struct StepDecision {
   cortex: Cortex
   policy: Policy
   action: Action
-  predicted_next_obs: [200]f32
+  predicted_next_obs: Obs
   pixel_pred_error: f32
   free_energy: f32
   settle_steps: Nat
@@ -1043,7 +1059,7 @@ struct StepDecision {
 fn decide_from_cortex_step(
   c_step: CortexStep,
   policy: Policy,
-  obs: [200]f32,
+  obs: Obs,
 ) -> StepDecision {
   mut pol = policy
   cur_sensory = extract_sensory(obs)
@@ -1078,7 +1094,7 @@ fn decide_from_cortex_step(
       lr_a: saved_lr_a,
       decay: saved_decay,
     )
-    is_teleport = obs[197] >= 0.99 or (obs[195] - pol.prev_obs[195]) > 0.05
+    is_teleport = obs.body[5] >= 0.99 or (obs.body[3] - pol.prev_obs.body[3]) > 0.05
     if not is_teleport {
       _ = update_sensory_transition(
         mut pol,
@@ -1132,13 +1148,13 @@ fn decide_from_cortex_step(
 fn decide_step(
   cortex: Cortex,
   policy: Policy,
-  obs: [200]f32,
+  obs: Obs,
 ) -> StepDecision {
   c_step = perceive_and_learn(cortex, obs)
   decide_from_cortex_step(c_step, policy, obs)
 }
 
-fn finish_tick(world: WorldState, obs: [200]f32, dec: StepDecision) -> AgentTick {
+fn finish_tick(world: WorldState, obs: Obs, dec: StepDecision) -> AgentTick {
   next_world = step_world(world, dec.action)
   foraged = next_world.foraged_count > world.foraged_count
   reached = foraged or reached_goal(next_world)
@@ -1169,16 +1185,16 @@ fn finish_tick(world: WorldState, obs: [200]f32, dec: StepDecision) -> AgentTick
 }
 
 // Closed-loop sensorimotor tick:
-//   1. Render current 3D camera + whisker + internal vitals observation.
+//   1. Render current 64x48 RGB 3D camera + whisker + internal vitals observation.
 //   2. Settle Predictive Coding cortex + surprise-gated Titans update.
 //   3. Update local transition model and local homeostatic outcome predictor.
 //   4. Select action via branching multi-step Homeostatic Active Inference.
-//   5. Imagine next 3D observation via top-down `PcNet` weights and step world.
+//   5. Imagine next 64x48 observation via top-down `PatchPcTransformer` weights and step world.
 pub fn agent_step(
   world: WorldState,
   cortex: Cortex,
   policy: Policy,
-) -> AgentTick <Gpu, Alloc> {
+) -> AgentTick <Gpu> {
   obs = observe(world)
   dec = decide_step(cortex, policy, obs)
   finish_tick(world, obs, dec)
@@ -1190,7 +1206,7 @@ pub fn agent_step_gpu(
   world: WorldState,
   cortex: Cortex,
   policy: Policy,
-) -> AgentTick <Gpu, Alloc> {
+) -> AgentTick <Gpu> {
   obs = observe(world)
   dec = device(gpu) {
     decide_step(cortex, policy, obs)
@@ -1204,7 +1220,7 @@ pub fn agent_step_budgeted(
   cortex: Cortex,
   policy: Policy,
   budget_ms: Nat,
-) -> AgentTick <Gpu, Alloc, Time> {
+) -> AgentTick <Gpu, Time> {
   obs = observe(world)
   c_step = perceive_and_learn_budgeted(cortex, obs, budget_ms)
   dec = decide_from_cortex_step(c_step, policy, obs)

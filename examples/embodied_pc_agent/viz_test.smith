@@ -19,7 +19,7 @@ use viz (
   push_text,
   run_window,
 )
-use world (WorldState, init_world, set_phase)
+use world (Obs, WorldState, init_world, set_phase, uniform_obs)
 
 fn vertices_valid(verts: List[VizVertex]) -> bool {
   if verts.size == 0 or verts.size % 3 != 0 {
@@ -66,6 +66,15 @@ fn scene_l1_diff(a: List[VizVertex], b: List[VizVertex]) -> f32 {
   total
 }
 
+fn make_gradient_obs(invert: bool) -> Obs {
+  rgb: [48, 64, 3]f32 = for r, c, ch {
+    v: f32 = float((r + c + ch) % 16) / 15.0
+    if invert { 1.0 - v } else { v }
+  }
+  body: [8]f32 = for _ { 0.5 }
+  Obs(rgb: rgb, body: body)
+}
+
 fn default_telem() -> VizTelemetry {
   zero_ring: [64]f32 = for _ { 0.0 }
   VizTelemetry(
@@ -91,9 +100,9 @@ fn test_scene_vertices_bounded_and_non_empty() -> Result[(), Failed] <Alloc> {
   w2 = set_phase(w1, 2)
   w3 = WorldState(..set_phase(w2, 3), energy: 0.15, shock: 0.85, alive_steps: 240, deaths: 2)
 
-  obs: [200]f32 = for i { float(i % 16) / 15.0 }
-  pred: [200]f32 = for i { 1.0 - float(i % 16) / 15.0 }
-  prev_pred: [200]f32 = for _ { 0.25 }
+  obs = make_gradient_obs(false)
+  pred = make_gradient_obs(true)
+  prev_pred = uniform_obs(0.25)
 
   t1 = default_telem()
   t2 = VizTelemetry(..t1, free_energy: 1.9, settle_ms: 6, memory_gate: 0.85, forage_rate_100: 24.0, use_flow_dream: false)
@@ -108,6 +117,24 @@ fn test_scene_vertices_bounded_and_non_empty() -> Result[(), Failed] <Alloc> {
   try expect { vertices_valid(v2) }
   try expect { vertices_valid(v3) }
   try expect { vertices_valid(v1_no_map) }
+
+  // Verify BOTH left (TRUE 64x48) and right (DREAM 64x48) viewports emit the
+  // exact same 3072 * 6 = 18432 borderless pixel vertices inside symmetric bounds.
+  mut left_px_verts: Nat = 0
+  mut right_px_verts: Nat = 0
+  loop i in 0..v1_no_map.size {
+    v = v1_no_map[i]
+    if v.pos.y >= -0.639 and v.pos.y <= 0.837 {
+      if v.pos.x >= -0.963 and v.pos.x <= -0.027 {
+        left_px_verts = wrapping_add(left_px_verts, 1)
+      }
+      if v.pos.x >= 0.027 and v.pos.x <= 0.963 {
+        right_px_verts = wrapping_add(right_px_verts, 1)
+      }
+    }
+  }
+  try expect { left_px_verts == 3072 * 6 }
+  try expect { right_px_verts == 3072 * 6 }
   // Toggling corner PiP minimap on adds vertices cleanly.
   expect { v1.size > v1_no_map.size }
 }
@@ -116,11 +143,11 @@ fn test_distinct_inputs_produce_distinct_scene_geometry_and_colors() -> Result[(
   w1 = init_world(17)
   w3 = set_phase(w1, 3)
 
-  obs_a: [200]f32 = for _ { 0.1 }
-  obs_b: [200]f32 = for _ { 0.9 }
-  pred_a: [200]f32 = for _ { 0.2 }
-  pred_b: [200]f32 = for _ { 0.8 }
-  prev_a: [200]f32 = for _ { 0.1 }
+  obs_a = uniform_obs(0.1)
+  obs_b = uniform_obs(0.9)
+  pred_a = uniform_obs(0.2)
+  pred_b = uniform_obs(0.8)
+  prev_a = uniform_obs(0.1)
 
   t_dream = default_telem()
   t_mean = VizTelemetry(..t_dream, use_flow_dream: false)
@@ -156,20 +183,20 @@ fn test_surprise_heatmap_black_at_zero_and_warm_on_error() -> Result[(), Failed]
   try expect { c_hi.x > 0.95 and c_hi.y > 0.90 }
 
   w = init_world(9)
-  obs_zero: [200]f32 = for _ { 0.4 }
-  obs_err: [200]f32 = for _ { 0.9 }
-  pred: [200]f32 = for _ { 0.4 }
+  obs_zero = uniform_obs(0.4)
+  obs_err = uniform_obs(0.9)
+  pred = uniform_obs(0.4)
   t_surp = VizTelemetry(..default_telem(), show_surprise: true)
 
   v_zero = build_scene_vertices(w, obs_zero, pred, pred, true, t_surp)
   v_err = build_scene_vertices(w, obs_err, pred, pred, true, t_surp)
 
-  // Inspect vertices inside the 8x8 right-viewport surprise grid region.
+  // Inspect vertices inside the borderless 64x48 right-viewport surprise region.
   mut zero_grid_count: Nat = 0
   mut zero_max_rgb: f32 = 0.0
   loop i in 0..v_zero.size {
     v = v_zero[i]
-    if v.pos.x > 0.025 and v.pos.x < 0.965 and v.pos.y > -0.640 and v.pos.y < 0.838 {
+    if v.pos.x >= 0.027 and v.pos.x <= 0.963 and v.pos.y >= -0.639 and v.pos.y <= 0.837 {
       zero_grid_count = wrapping_add(zero_grid_count, 1)
       s = v.color.x + v.color.y + v.color.z
       if s > zero_max_rgb {
@@ -181,16 +208,16 @@ fn test_surprise_heatmap_black_at_zero_and_warm_on_error() -> Result[(), Failed]
   mut err_warm_count: Nat = 0
   loop i in 0..v_err.size {
     v = v_err[i]
-    if v.pos.x > 0.025 and v.pos.x < 0.965 and v.pos.y > -0.640 and v.pos.y < 0.838 {
+    if v.pos.x >= 0.027 and v.pos.x <= 0.963 and v.pos.y >= -0.639 and v.pos.y <= 0.837 {
       if v.color.x > 0.8 and v.color.y > 0.5 {
         err_warm_count = wrapping_add(err_warm_count, 1)
       }
     }
   }
 
-  try expect { zero_grid_count == 64 * 6 }
+  try expect { zero_grid_count == 3072 * 6 }
   try expect { zero_max_rgb == 0.0 }
-  expect { err_warm_count == 64 * 6 }
+  expect { err_warm_count == 3072 * 6 }
 }
 
 fn test_pixel_bitmap_text_and_numbers_emit_bounded_vertices() -> Result[(), Failed] <Alloc> {
@@ -218,13 +245,14 @@ fn test_pixel_bitmap_text_and_numbers_emit_bounded_vertices() -> Result[(), Fail
 }
 
 fn test_dream_match_pct_and_mse_for_identical_and_differing_frames() -> Result[(), Failed] {
-  obs: [200]f32 = for i { float(i % 16) / 15.0 }
-  shifted: [200]f32 = for i {
-    v: f32 = float(i % 16) / 15.0
+  obs = make_gradient_obs(false)
+  shifted_rgb: [48, 64, 3]f32 = for r, c, ch {
+    v = obs.rgb[r, c, ch]
     if v >= 0.25 { v - 0.25 } else { v + 0.25 }
   }
-  zeros: [200]f32 = for _ { 0.0 }
-  ones: [200]f32 = for _ { 1.0 }
+  shifted = Obs(rgb: shifted_rgb, body: obs.body)
+  zeros = uniform_obs(0.0)
+  ones = uniform_obs(1.0)
 
   // Identical frames produce 100% match and 0.0 MSE.
   try expect { abs(dream_match_pct(obs, obs, true) - 100.0) < 0.001 }
@@ -285,8 +313,8 @@ fn test_decimal_percent_fps_and_sparkline_geometry_bounded() -> Result[(), Faile
 
   // Verify full scene reflects FPS and populated sparkline rings cleanly within [-1, 1].
   w = init_world(11)
-  obs: [200]f32 = for i { float(i % 8) / 7.0 }
-  pred: [200]f32 = for i { float((i + 1) % 8) / 7.0 }
+  obs = make_gradient_obs(false)
+  pred = make_gradient_obs(true)
   t_base = VizTelemetry(
     ..default_telem(),
     free_energy: 0.014,

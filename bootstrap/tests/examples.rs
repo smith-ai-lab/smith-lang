@@ -388,9 +388,9 @@ fn example_embodied_pc_agent() {
     let dir = copy_example("embodied_pc_agent");
     assert_smith_ok(&dir, &["check"]);
     assert_smith_ok(&dir, &["build"]);
-    for (file, expected) in [
+    for (args, expected) in [
         (
-            "world_test.smith",
+            &["test", "world_test.smith"][..],
             &[
                 "passed world_test.smith test_deterministic_physics_and_observations",
                 "passed world_test.smith test_distinct_poses_produce_distinct_observations",
@@ -404,7 +404,7 @@ fn example_embodied_pc_agent() {
             ][..],
         ),
         (
-            "cortex_test.smith",
+            &["test", "cortex_test.smith"][..],
             &[
                 "passed cortex_test.smith test_online_free_energy_decreases_from_random_init",
                 "passed cortex_test.smith test_variable_compute_and_surprise_gating_on_novel_pose_and_rule_shift",
@@ -418,29 +418,55 @@ fn example_embodied_pc_agent() {
             ][..],
         ),
         (
-            "policy_test.smith",
-            &[
-                "passed policy_test.smith test_transition_model_prediction_error_decreases_online",
-                "passed policy_test.smith test_homeostatic_active_inference_forages_and_beats_random_baseline",
-                "passed policy_test.smith test_phase3_ecology_flip_spikes_surprise_and_recovers_online",
-                "passed policy_test.smith test_rolling_forage_rate_wraps_past_100_steps_and_never_caps_at_10",
-                "passed policy_test.smith test_decaying_shock_does_not_trigger_phantom_pain_event",
-                "passed policy_test.smith test_cpu_and_gpu_agent_step_paths_match",
-                "passed policy_test.smith test_closed_loop_pixel_prediction_error_decreases_online",
-                "passed policy_test.smith test_agent_step_budgeted_propagates_time_budget_to_tick",
-                "passed policy_test.smith test_sensory_and_homeostatic_policy_is_rgb_symmetric",
-                "passed policy_test.smith test_three_phase_survival_forages_across_phases_with_low_deaths",
-            ][..],
+            &["test", "policy_test.smith", "--name", "test_transition_model_prediction_error_decreases_online"][..],
+            &["passed policy_test.smith test_transition_model_prediction_error_decreases_online"][..],
         ),
         (
-            "main_test.smith",
-            &[
-                "passed main_test.smith test_unbroken_three_phase_lifetime_and_rule_shift_recovery",
-                "passed main_test.smith test_cpu_and_gpu_lifetime_reports_match",
-            ][..],
+            &["test", "policy_test.smith", "--name", "test_homeostatic_active_inference_forages_and_beats_random_baseline"][..],
+            &["passed policy_test.smith test_homeostatic_active_inference_forages_and_beats_random_baseline"][..],
         ),
         (
-            "flow_test.smith",
+            &["test", "policy_test.smith", "--name", "test_phase3_ecology_flip_spikes_surprise_and_recovers_online"][..],
+            &["passed policy_test.smith test_phase3_ecology_flip_spikes_surprise_and_recovers_online"][..],
+        ),
+        (
+            &["test", "policy_test.smith", "--name", "test_rolling_forage_rate_wraps_past_100_steps_and_never_caps_at_10"][..],
+            &["passed policy_test.smith test_rolling_forage_rate_wraps_past_100_steps_and_never_caps_at_10"][..],
+        ),
+        (
+            &["test", "policy_test.smith", "--name", "test_decaying_shock_does_not_trigger_phantom_pain_event"][..],
+            &["passed policy_test.smith test_decaying_shock_does_not_trigger_phantom_pain_event"][..],
+        ),
+        (
+            &["test", "policy_test.smith", "--name", "test_cpu_and_gpu_agent_step_paths_match"][..],
+            &["passed policy_test.smith test_cpu_and_gpu_agent_step_paths_match"][..],
+        ),
+        (
+            &["test", "policy_test.smith", "--name", "test_closed_loop_pixel_prediction_error_decreases_online"][..],
+            &["passed policy_test.smith test_closed_loop_pixel_prediction_error_decreases_online"][..],
+        ),
+        (
+            &["test", "policy_test.smith", "--name", "test_agent_step_budgeted_propagates_time_budget_to_tick"][..],
+            &["passed policy_test.smith test_agent_step_budgeted_propagates_time_budget_to_tick"][..],
+        ),
+        (
+            &["test", "policy_test.smith", "--name", "test_sensory_and_homeostatic_policy_is_rgb_symmetric"][..],
+            &["passed policy_test.smith test_sensory_and_homeostatic_policy_is_rgb_symmetric"][..],
+        ),
+        (
+            &["test", "policy_test.smith", "--name", "test_three_phase_survival_forages_across_phases_with_low_deaths"][..],
+            &["passed policy_test.smith test_three_phase_survival_forages_across_phases_with_low_deaths"][..],
+        ),
+        (
+            &["test", "main_test.smith", "--name", "test_unbroken_three_phase_lifetime_and_rule_shift_recovery"][..],
+            &["passed main_test.smith test_unbroken_three_phase_lifetime_and_rule_shift_recovery"][..],
+        ),
+        (
+            &["test", "main_test.smith", "--name", "test_cpu_and_gpu_lifetime_reports_match"][..],
+            &["passed main_test.smith test_cpu_and_gpu_lifetime_reports_match"][..],
+        ),
+        (
+            &["test", "flow_test.smith"][..],
             &[
                 "passed flow_test.smith test_flow_matching_velocity_mse_decreases_online_on_arena_rollout",
                 "passed flow_test.smith test_flow_four_step_ode_dream_produces_bounded_valid_rgb",
@@ -448,7 +474,7 @@ fn example_embodied_pc_agent() {
             ][..],
         ),
         (
-            "viz_test.smith",
+            &["test", "viz_test.smith"][..],
             &[
                 "passed viz_test.smith test_scene_vertices_bounded_and_non_empty",
                 "passed viz_test.smith test_distinct_inputs_produce_distinct_scene_geometry_and_colors",
@@ -461,7 +487,7 @@ fn example_embodied_pc_agent() {
             ][..],
         ),
     ] {
-        let test_out = assert_smith_ok(&dir, &["test", file]);
+        let test_out = assert_smith_ok(&dir, args);
         for line in expected {
             assert!(
                 test_out.contains(line),
