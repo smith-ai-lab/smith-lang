@@ -1,12 +1,21 @@
 use std.console (capture)
 use std.float (abs, is_finite, is_nan)
-use std.gpu
+use std.gpu as gpu (vec3)
 use std.int (wrapping_add)
 use std.test (Failed, expect)
-use std.time (Time, instant)
+use std.time (Time, instant, milliseconds)
 use std.window
-use viz (VizVertex, build_scene_vertices, key_to_phase, run_window)
-use world (init_world, set_phase)
+use viz (
+  VizTelemetry,
+  VizVertex,
+  build_scene_vertices,
+  heat_color,
+  pace_frame_60fps,
+  push_nat,
+  push_text,
+  run_window,
+)
+use world (WorldState, init_world, set_phase)
 
 fn vertices_valid(verts: List[VizVertex]) -> bool {
   if verts.size == 0 or verts.size % 3 != 0 {
@@ -53,25 +62,43 @@ fn scene_l1_diff(a: List[VizVertex], b: List[VizVertex]) -> f32 {
   total
 }
 
+fn default_telem() -> VizTelemetry {
+  VizTelemetry(
+    free_energy: 0.8,
+    settle_ms: 4,
+    budget_ms: 8,
+    memory_gate: 0.4,
+    forage_rate_100: 14.0,
+    paused: false,
+    show_minimap: true,
+    show_surprise: false,
+  )
+}
+
 fn test_scene_vertices_bounded_and_non_empty() -> Result[(), Failed] <Alloc> {
   w1 = init_world(42)
   w2 = set_phase(w1, 2)
-  w3 = set_phase(w2, 3)
+  w3 = WorldState(..set_phase(w2, 3), energy: 0.15, shock: 0.85, alive_steps: 240, deaths: 2)
 
   obs: [200]f32 = for i { float(i % 16) / 15.0 }
   pred: [200]f32 = for i { 1.0 - float(i % 16) / 15.0 }
   prev_pred: [200]f32 = for _ { 0.25 }
 
-  v1 = build_scene_vertices(w1, obs, pred, prev_pred, false, 0.8, 10, 0.4, 1, false)
-  v2 = build_scene_vertices(w2, obs, pred, prev_pred, true, 1.9, 18, 0.85, 3, false)
-  v3 = build_scene_vertices(w3, obs, pred, prev_pred, true, 4.5, 24, 1.0, 12, true)
+  t1 = default_telem()
+  t2 = VizTelemetry(..t1, free_energy: 1.9, settle_ms: 6, memory_gate: 0.85, forage_rate_100: 24.0)
+  t3 = VizTelemetry(..t2, paused: true, show_minimap: false, show_surprise: true)
+
+  v1 = build_scene_vertices(w1, obs, pred, prev_pred, false, t1)
+  v2 = build_scene_vertices(w2, obs, pred, prev_pred, true, t2)
+  v3 = build_scene_vertices(w3, obs, pred, prev_pred, true, t3)
+  v1_no_map = build_scene_vertices(w1, obs, pred, prev_pred, false, VizTelemetry(..t1, show_minimap: false))
 
   try expect { vertices_valid(v1) }
   try expect { vertices_valid(v2) }
   try expect { vertices_valid(v3) }
-  // Phase 2 and 3 draw the obstacle quad in the minimap, adding 6 vertices.
-  try expect { v2.size > v1.size }
-  expect { v3.size == v2.size }
+  try expect { vertices_valid(v1_no_map) }
+  // Toggling corner PiP minimap on adds vertices cleanly.
+  expect { v1.size > v1_no_map.size }
 }
 
 fn test_distinct_inputs_produce_distinct_scene_geometry_and_colors() -> Result[(), Failed] <Alloc> {
@@ -84,43 +111,154 @@ fn test_distinct_inputs_produce_distinct_scene_geometry_and_colors() -> Result[(
   pred_b: [200]f32 = for _ { 0.8 }
   prev_a: [200]f32 = for _ { 0.1 }
 
-  base = build_scene_vertices(w1, obs_a, pred_a, prev_a, true, 0.5, 4, 0.2, 1, false)
-  diff_obs = build_scene_vertices(w1, obs_b, pred_a, prev_a, true, 0.5, 4, 0.2, 1, false)
-  diff_pred = build_scene_vertices(w1, obs_a, pred_b, prev_a, true, 0.5, 4, 0.2, 1, false)
-  diff_telem = build_scene_vertices(w1, obs_a, pred_a, prev_a, true, 2.4, 20, 0.9, 6, false)
-  diff_paused = build_scene_vertices(w1, obs_a, pred_a, prev_a, true, 0.5, 4, 0.2, 1, true)
-  diff_phase = build_scene_vertices(w3, obs_a, pred_a, prev_a, true, 0.5, 4, 0.2, 1, false)
+  t_dream = default_telem()
+  t_surp = VizTelemetry(..t_dream, show_surprise: true)
+  t_telem = VizTelemetry(..t_dream, free_energy: 2.4, settle_ms: 8, memory_gate: 0.9, forage_rate_100: 22.0)
+  t_paused = VizTelemetry(..t_dream, paused: true)
 
-  try expect { scene_l1_diff(base, diff_obs) > 1.0 }
+  base = build_scene_vertices(w1, obs_a, pred_a, prev_a, true, t_dream)
+  diff_pred = build_scene_vertices(w1, obs_a, pred_b, prev_a, true, t_dream)
+  diff_surp = build_scene_vertices(w1, obs_b, pred_a, prev_a, true, t_surp)
+  diff_telem = build_scene_vertices(w1, obs_a, pred_a, prev_a, true, t_telem)
+  diff_paused = build_scene_vertices(w1, obs_a, pred_a, prev_a, true, t_paused)
+  diff_phase = build_scene_vertices(w3, obs_a, pred_a, prev_a, true, t_dream)
+
   try expect { scene_l1_diff(base, diff_pred) > 1.0 }
+  try expect { scene_l1_diff(base, diff_surp) > 1.0 }
   try expect { scene_l1_diff(base, diff_telem) > 0.5 }
   try expect { scene_l1_diff(base, diff_paused) > 0.5 }
-  try expect { scene_l1_diff(base, diff_phase) > 1.0 }
-
-  try expect { key_to_phase(2) == 1 }
-  try expect { key_to_phase(18) == 1 }
-  try expect { key_to_phase(49) == 1 }
-  try expect { key_to_phase(3) == 2 }
-  try expect { key_to_phase(19) == 2 }
-  try expect { key_to_phase(50) == 2 }
-  try expect { key_to_phase(4) == 3 }
-  try expect { key_to_phase(20) == 3 }
-  try expect { key_to_phase(51) == 3 }
-  expect { key_to_phase(99) == 0 }
+  expect { scene_l1_diff(base, diff_phase) > 1.0 }
 }
 
-fn test_run_window_handles_redraw_pause_phase_keys_and_escape() -> Result[(), Failed] <Alloc, Diverge> {
+fn test_surprise_heatmap_black_at_zero_and_warm_on_error() -> Result[(), Failed] <Alloc> {
+  c0 = heat_color(0.0)
+  c_mid = heat_color(0.5)
+  c_hi = heat_color(1.0)
+
+  // Zero error must map to pure black (0.0, 0.0, 0.0).
+  try expect { c0.x == 0.0 and c0.y == 0.0 and c0.z == 0.0 }
+  // Mid and high error must scale smoothly to bright warm colors.
+  try expect { c_mid.x > 0.7 and c_mid.y > 0.15 }
+  try expect { c_hi.x > 0.95 and c_hi.y > 0.90 }
+
+  w = init_world(9)
+  obs_zero: [200]f32 = for _ { 0.4 }
+  obs_err: [200]f32 = for _ { 0.9 }
+  pred: [200]f32 = for _ { 0.4 }
+  t_surp = VizTelemetry(..default_telem(), show_surprise: true)
+
+  v_zero = build_scene_vertices(w, obs_zero, pred, pred, true, t_surp)
+  v_err = build_scene_vertices(w, obs_err, pred, pred, true, t_surp)
+
+  // Inspect vertices inside the 8x8 right-viewport surprise grid region.
+  mut zero_grid_count: Nat = 0
+  mut zero_max_rgb: f32 = 0.0
+  loop i in 0..v_zero.size {
+    v = v_zero[i]
+    if v.pos.x > 0.025 and v.pos.x < 0.965 and v.pos.y > -0.640 and v.pos.y < 0.838 {
+      zero_grid_count = wrapping_add(zero_grid_count, 1)
+      s = v.color.x + v.color.y + v.color.z
+      if s > zero_max_rgb {
+        zero_max_rgb = s
+      }
+    }
+  }
+
+  mut err_warm_count: Nat = 0
+  loop i in 0..v_err.size {
+    v = v_err[i]
+    if v.pos.x > 0.025 and v.pos.x < 0.965 and v.pos.y > -0.640 and v.pos.y < 0.838 {
+      if v.color.x > 0.8 and v.color.y > 0.5 {
+        err_warm_count = wrapping_add(err_warm_count, 1)
+      }
+    }
+  }
+
+  try expect { zero_grid_count == 64 * 6 }
+  try expect { zero_max_rgb == 0.0 }
+  expect { err_warm_count == 64 * 6 }
+}
+
+fn test_pixel_bitmap_text_and_numbers_emit_bounded_vertices() -> Result[(), Failed] <Alloc> {
+  mut text_verts: List[VizVertex] = []
+  push_text(
+    mut text_verts,
+    -0.95,
+    0.0,
+    0.004,
+    0.012,
+    "ENERGY HEALTH FORAGE/100 FREE E BUDGET GATE P1 P2 P3 INV PAUSE ALIVE: DEATHS: DREAM SURPRISE",
+    vec3(0.9, 0.95, 1.0),
+  )
+  try expect { vertices_valid(text_verts) }
+  try expect { text_verts.size > 100 }
+
+  mut nat_zero: List[VizVertex] = []
+  push_nat(mut nat_zero, -0.5, -0.2, 0.004, 0.012, 0, vec3(1.0, 1.0, 1.0))
+  mut nat_big: List[VizVertex] = []
+  push_nat(mut nat_big, -0.5, -0.2, 0.004, 0.012, 12345, vec3(1.0, 1.0, 1.0))
+
+  try expect { vertices_valid(nat_zero) }
+  try expect { vertices_valid(nat_big) }
+  expect { nat_big.size > nat_zero.size }
+}
+
+fn test_pace_frame_60fps_sleeps_remainder_or_skips_when_over_budget() -> Result[(), Failed] {
+  // Fast frame: elapsed = 6 ms, must sleep 10 ms to hit 16 ms target.
+  mut sleep_calls_fast: Nat = 0
+  mut slept_ms_fast: u64 = 0
+  Time(
+    now: { instant(106) },
+    sleep: fn(d) {
+      sleep_calls_fast = wrapping_add(sleep_calls_fast, 1)
+      slept_ms_fast = milliseconds(d)
+    },
+    body: { pace_frame_60fps(instant(100)) },
+  )
+  try expect { sleep_calls_fast == 1 }
+  try expect { slept_ms_fast == 10 }
+
+  // Exact 16 ms frame: must skip sleep.
+  mut sleep_calls_exact: Nat = 0
+  Time(
+    now: { instant(116) },
+    sleep: fn(_d) {
+      sleep_calls_exact = wrapping_add(sleep_calls_exact, 1)
+    },
+    body: { pace_frame_60fps(instant(100)) },
+  )
+  try expect { sleep_calls_exact == 0 }
+
+  // Over-budget 25 ms frame: must skip sleep.
+  mut sleep_calls_slow: Nat = 0
+  Time(
+    now: { instant(125) },
+    sleep: fn(_d) {
+      sleep_calls_slow = wrapping_add(sleep_calls_slow, 1)
+    },
+    body: { pace_frame_60fps(instant(100)) },
+  )
+  expect { sleep_calls_slow == 0 }
+}
+
+fn test_run_window_handles_portable_keys_toggles_and_60fps_pacing() -> Result[(), Failed] <Alloc, Diverge> {
   mut opened = false
   mut closed = false
+  mut opened_w: u32 = 0
+  mut opened_h: u32 = 0
   mut step: u64 = 0
   mut rendered: u64 = 0
   mut redraw_requests: u64 = 0
+  mut sleep_calls: u64 = 0
+  mut total_slept_ms: u64 = 0
 
   captured = capture {
     gpu.cpu {
       window.Window(
-        create: fn(_title, _w, _h) {
+        create: fn(_title, w, h) {
           opened = true
+          opened_w = w
+          opened_h = h
           window.handle(1)
         },
         close: fn(_win) {
@@ -131,13 +269,16 @@ fn test_run_window_handles_redraw_pause_phase_keys_and_escape() -> Result[(), Fa
           step = wrapping_add(s, 1)
           match s {
             0 { .redraw }
-            1 { .key_down(.code(19)) }
-            2 { .redraw }
-            3 { .key_down(.space) }
+            1 { .key_down(.char('2')) }
+            2 { .key_down(.char('m')) }
+            3 { .key_down(.char('s')) }
             4 { .redraw }
             5 { .key_down(.space) }
-            6 { .key_down(.code(51)) }
-            7 { .redraw }
+            6 { .redraw }
+            7 { .key_down(.space) }
+            8 { .key_down(.char('3')) }
+            9 { .key_down(.char('1')) }
+            10 { .redraw }
             _ { .key_down(.escape) }
           }
         },
@@ -150,7 +291,10 @@ fn test_run_window_handles_redraw_pause_phase_keys_and_escape() -> Result[(), Fa
         body: {
           Time(
             now: { instant(0) },
-            sleep: fn(_d) { },
+            sleep: fn(d) {
+              sleep_calls = wrapping_add(sleep_calls, 1)
+              total_slept_ms = wrapping_add(total_slept_ms, milliseconds(d))
+            },
             body: { run_window(42) },
           )
         },
@@ -159,9 +303,13 @@ fn test_run_window_handles_redraw_pause_phase_keys_and_escape() -> Result[(), Fa
   }
 
   try expect { opened }
+  try expect { opened_w == 1280 and opened_h == 560 }
   try expect { rendered == 4 }
-  // 3 unpaused redraws + 2 phase switches + 2 space toggles = 7 redraw requests.
-  try expect { redraw_requests == 7 }
+  // 3 unpaused redraws + 3 phase switches ('2','3','1') + 'm' + 's' + 2 space toggles = 10 redraw requests.
+  try expect { redraw_requests == 10 }
+  // Each of the 4 redraws completed in 0 ms under the mock clock and slept 16 ms.
+  try expect { sleep_calls == 4 }
+  try expect { total_slept_ms == 64 }
   try expect { captured.stdout.size == 1 }
   expect { closed }
 }

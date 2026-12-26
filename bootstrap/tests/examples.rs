@@ -388,44 +388,74 @@ fn example_embodied_pc_agent() {
     let dir = copy_example("embodied_pc_agent");
     assert_smith_ok(&dir, &["check"]);
     assert_smith_ok(&dir, &["build"]);
-    let test_out = assert_smith_ok(&dir, &["test"]);
-    for expected in [
-        "passed world_test.smith test_deterministic_physics_and_observations",
-        "passed world_test.smith test_distinct_poses_produce_distinct_observations",
-        "passed world_test.smith test_three_phase_curriculum_and_rule_shift",
-        "passed world_test.smith test_gpu_and_cpu_offscreen_paths",
-        "passed world_test.smith test_obstacle_collision_keeps_agent_outside_obstacle",
-        "passed world_test.smith test_energy_drain_and_food_foraging_respawn",
-        "passed world_test.smith test_predator_damage_shock_and_endless_respawn",
-        "passed world_test.smith test_wall_and_pillar_whiskers_and_vitals_channels",
-        "passed world_test.smith test_food_touch_radius_safe_corner_respawn_and_near_plane_culling",
-        "passed cortex_test.smith test_online_free_energy_decreases_from_random_init",
-        "passed cortex_test.smith test_variable_compute_and_surprise_gating_on_novel_pose_and_rule_shift",
-        "passed cortex_test.smith test_cpu_and_gpu_paths_match",
-        "passed cortex_test.smith test_top_down_predict_observation_reduces_pixel_mse_online",
-        "passed cortex_test.smith test_settle_within_budget_early_convergence",
-        "passed cortex_test.smith test_settle_within_budget_deadline_expiration",
-        "passed cortex_test.smith test_perceive_and_learn_budgeted_decreases_free_energy_online",
-        "passed cortex_test.smith test_spatial_attention_distant_patch_sensitivity",
-        "passed cortex_test.smith test_patch_token_dream_decoding_bounded_and_cpu_gpu_parity",
-        "passed policy_test.smith test_transition_model_prediction_error_decreases_online",
-        "passed policy_test.smith test_homeostatic_active_inference_forages_and_beats_random_baseline",
-        "passed policy_test.smith test_phase3_ecology_flip_spikes_surprise_and_recovers_online",
-        "passed policy_test.smith test_rolling_forage_rate_wraps_past_100_steps_and_never_caps_at_10",
-        "passed policy_test.smith test_decaying_shock_does_not_trigger_phantom_pain_event",
-        "passed policy_test.smith test_cpu_and_gpu_agent_step_paths_match",
-        "passed policy_test.smith test_closed_loop_pixel_prediction_error_decreases_online",
-        "passed policy_test.smith test_agent_step_budgeted_propagates_time_budget_to_tick",
-        "passed main_test.smith test_unbroken_three_phase_lifetime_and_rule_shift_recovery",
-        "passed main_test.smith test_cpu_and_gpu_lifetime_reports_match",
-        "passed viz_test.smith test_scene_vertices_bounded_and_non_empty",
-        "passed viz_test.smith test_distinct_inputs_produce_distinct_scene_geometry_and_colors",
-        "passed viz_test.smith test_run_window_handles_redraw_pause_phase_keys_and_escape",
+    for (file, expected) in [
+        (
+            "world_test.smith",
+            &[
+                "passed world_test.smith test_deterministic_physics_and_observations",
+                "passed world_test.smith test_distinct_poses_produce_distinct_observations",
+                "passed world_test.smith test_three_phase_curriculum_and_rule_shift",
+                "passed world_test.smith test_gpu_and_cpu_offscreen_paths",
+                "passed world_test.smith test_obstacle_collision_keeps_agent_outside_obstacle",
+                "passed world_test.smith test_energy_drain_and_food_foraging_respawn",
+                "passed world_test.smith test_predator_damage_shock_and_endless_respawn",
+                "passed world_test.smith test_wall_and_pillar_whiskers_and_vitals_channels",
+                "passed world_test.smith test_food_touch_radius_safe_corner_respawn_and_near_plane_culling",
+            ][..],
+        ),
+        (
+            "cortex_test.smith",
+            &[
+                "passed cortex_test.smith test_online_free_energy_decreases_from_random_init",
+                "passed cortex_test.smith test_variable_compute_and_surprise_gating_on_novel_pose_and_rule_shift",
+                "passed cortex_test.smith test_cpu_and_gpu_paths_match",
+                "passed cortex_test.smith test_top_down_predict_observation_reduces_pixel_mse_online",
+                "passed cortex_test.smith test_settle_within_budget_early_convergence",
+                "passed cortex_test.smith test_settle_within_budget_deadline_expiration",
+                "passed cortex_test.smith test_perceive_and_learn_budgeted_decreases_free_energy_online",
+                "passed cortex_test.smith test_spatial_attention_distant_patch_sensitivity",
+                "passed cortex_test.smith test_patch_token_dream_decoding_bounded_and_cpu_gpu_parity",
+            ][..],
+        ),
+        (
+            "policy_test.smith",
+            &[
+                "passed policy_test.smith test_transition_model_prediction_error_decreases_online",
+                "passed policy_test.smith test_homeostatic_active_inference_forages_and_beats_random_baseline",
+                "passed policy_test.smith test_phase3_ecology_flip_spikes_surprise_and_recovers_online",
+                "passed policy_test.smith test_rolling_forage_rate_wraps_past_100_steps_and_never_caps_at_10",
+                "passed policy_test.smith test_decaying_shock_does_not_trigger_phantom_pain_event",
+                "passed policy_test.smith test_cpu_and_gpu_agent_step_paths_match",
+                "passed policy_test.smith test_closed_loop_pixel_prediction_error_decreases_online",
+                "passed policy_test.smith test_agent_step_budgeted_propagates_time_budget_to_tick",
+            ][..],
+        ),
+        (
+            "main_test.smith",
+            &[
+                "passed main_test.smith test_unbroken_three_phase_lifetime_and_rule_shift_recovery",
+                "passed main_test.smith test_cpu_and_gpu_lifetime_reports_match",
+            ][..],
+        ),
+        (
+            "viz_test.smith",
+            &[
+                "passed viz_test.smith test_scene_vertices_bounded_and_non_empty",
+                "passed viz_test.smith test_distinct_inputs_produce_distinct_scene_geometry_and_colors",
+                "passed viz_test.smith test_surprise_heatmap_black_at_zero_and_warm_on_error",
+                "passed viz_test.smith test_pixel_bitmap_text_and_numbers_emit_bounded_vertices",
+                "passed viz_test.smith test_pace_frame_60fps_sleeps_remainder_or_skips_when_over_budget",
+                "passed viz_test.smith test_run_window_handles_portable_keys_toggles_and_60fps_pacing",
+            ][..],
+        ),
     ] {
-        assert!(
-            test_out.contains(expected),
-            "expected `{expected}` in test output:\n{test_out}"
-        );
+        let test_out = assert_smith_ok(&dir, &["test", file]);
+        for line in expected {
+            assert!(
+                test_out.contains(line),
+                "expected `{line}` in test output:\n{test_out}"
+            );
+        }
     }
 
     if let Some(target) = Target::host() {
