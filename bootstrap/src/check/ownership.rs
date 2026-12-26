@@ -97,6 +97,11 @@ fn has(
             .collect(),
         // A list is never copied unasked, whatever its elements are.
         Ty::List(_) if which == COPY => return Err(None),
+        // A zero-length array or zero-element matrix holds no values, so it
+        // satisfies both Copy and Discard regardless of its element type
+        // (for example `[0]T` phantom fields such as `Task[T].gives`).
+        Ty::Array(_, 0) => return Ok(()),
+        Ty::Matrix(_, dims) if dims.contains(&0) => return Ok(()),
         Ty::Tuple(items) | Ty::List(items) | Ty::Array(items, _) | Ty::Matrix(items, _) => {
             items.clone()
         }
