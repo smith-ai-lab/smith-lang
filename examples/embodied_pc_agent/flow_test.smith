@@ -1,5 +1,7 @@
 use cortex (attend_patches, init_cortex, predict_patch_tokens)
 use flow (
+  flow_train_and_sample,
+  flow_train_and_sample_gpu,
   flow_train_step,
   flow_train_step_gpu,
   init_flow_head,
@@ -178,4 +180,34 @@ fn test_flow_train_and_sample_cpu_gpu_parity() -> Result[(), Failed] <Gpu> {
   try expect { rgb64x48_bounded(hw_rgb) }
   try expect { abs(cpu_train.velocity_mse - hw_train.velocity_mse) < 0.001 }
   expect { rgb64x48_l1_diff(cpu_rgb, hw_rgb) < 0.05 }
+}
+
+fn test_fused_flow_train_and_sample_matches_separate_steps_cpu_and_gpu() -> Result[(), Failed] <Gpu> {
+  (cx, prev_c, x1_tok, next_c) = gpu.cpu {
+    w0 = init_world(73)
+    cx0 = init_cortex(174)
+    pol0 = init_policy(275)
+    t0 = agent_step(w0, cx0, pol0)
+    t1 = agent_step(t0.world, t0.cortex, t0.policy)
+    (t1.cortex, t0.pred_next_tokens, t1.attended_tokens, t1.pred_next_tokens)
+  }
+
+  head0 = init_flow_head(401)
+  sep_train = flow_train_step(head0, prev_c, x1_tok)
+  sep_rgb = sample_flow_dream(sep_train.head, cx, next_c, 11)
+
+  fused_cpu = flow_train_and_sample(head0, cx, true, prev_c, x1_tok, next_c, 11)
+  fused_gpu = if gpu.available() {
+    flow_train_and_sample_gpu(head0, cx, true, prev_c, x1_tok, next_c, 11)
+  } else {
+    with gpu.cpu()
+    flow_train_and_sample_gpu(head0, cx, true, prev_c, x1_tok, next_c, 11)
+  }
+
+  try expect { rgb64x48_bounded(fused_cpu.rgb) }
+  try expect { rgb64x48_bounded(fused_gpu.rgb) }
+  try expect { abs(sep_train.velocity_mse - fused_cpu.velocity_mse) < 0.0001 }
+  try expect { rgb64x48_l1_diff(sep_rgb, fused_cpu.rgb) < 0.001 }
+  try expect { abs(sep_train.velocity_mse - fused_gpu.velocity_mse) < 0.001 }
+  expect { rgb64x48_l1_diff(sep_rgb, fused_gpu.rgb) < 0.05 }
 }

@@ -1,9 +1,9 @@
-use cortex (Cortex, CortexStep, perceive_and_learn, perceive_and_learn_budgeted, pixel_mse, predict_observation)
+use cortex (Cortex, CortexStep, perceive_and_learn, perceive_and_learn_budgeted, pixel_mse, predict_observation_with_tokens)
 use std.float (abs, clamp)
 use std.int (wrapping_add)
 use std.random (seeded, split, uniform)
 use std.time (Time)
-use world (Action, Obs, WorldState, goal_distance, observe, reached_goal, step_world, uniform_obs, zero_action)
+use world (Action, Obs, WorldState, goal_distance, observe, observe_pure, reached_goal, step_world, uniform_obs, zero_action)
 
 // Zero-backpropagation Pure Homeostatic Active Inference policy.
 //
@@ -100,6 +100,8 @@ pub struct AgentTick {
   pub action: Action
   pub obs: Obs
   pub predicted_next_obs: Obs
+  pub attended_tokens: [48, 16]f32
+  pub pred_next_tokens: [48, 16]f32
   pub pixel_pred_error: f32
   pub free_energy: f32
   pub settle_steps: Nat
@@ -1043,6 +1045,8 @@ struct StepDecision {
   policy: Policy
   action: Action
   predicted_next_obs: Obs
+  attended_tokens: [48, 16]f32
+  pred_next_tokens: [48, 16]f32
   pixel_pred_error: f32
   free_energy: f32
   settle_steps: Nat
@@ -1115,7 +1119,7 @@ fn decide_from_cortex_step(
 
   choice = select_action(pol, c_step.latent, obs)
   pred_next_latent = predict_next(pol, c_step.latent, choice.action)
-  pred_next_obs = predict_observation(c_step.cortex, pred_next_latent)
+  (pred_next_obs, pred_next_tokens) = predict_observation_with_tokens(c_step.cortex, pred_next_latent)
 
   pol.prev_latent = c_step.latent
   pol.prev_sensory = cur_sensory
@@ -1131,6 +1135,8 @@ fn decide_from_cortex_step(
     policy: pol,
     action: choice.action,
     predicted_next_obs: pred_next_obs,
+    attended_tokens: c_step.attended_tokens,
+    pred_next_tokens: pred_next_tokens,
     pixel_pred_error: pixel_err,
     free_energy: c_step.free_energy,
     settle_steps: c_step.settle_steps,
@@ -1169,6 +1175,8 @@ fn finish_tick(world: WorldState, obs: Obs, dec: StepDecision) -> AgentTick {
     action: dec.action,
     obs: obs,
     predicted_next_obs: dec.predicted_next_obs,
+    attended_tokens: dec.attended_tokens,
+    pred_next_tokens: dec.pred_next_tokens,
     pixel_pred_error: dec.pixel_pred_error,
     free_energy: dec.free_energy,
     settle_steps: dec.settle_steps,
@@ -1200,16 +1208,17 @@ pub fn agent_step(
   finish_tick(world, obs, dec)
 }
 
-// GPU-capable closed-loop sensorimotor tick running the cortex + policy core
-// inside `device(gpu) { ... }`.
+// GPU-capable closed-loop sensorimotor tick fusing 64x48 observation rendering,
+// cortex settling + local learning, and Homeostatic Active Inference into a
+// single `device(gpu)` dispatch (eliminating an intermediate host round-trip).
 pub fn agent_step_gpu(
   world: WorldState,
   cortex: Cortex,
   policy: Policy,
 ) -> AgentTick <Gpu> {
-  obs = observe(world)
-  dec = device(gpu) {
-    decide_step(cortex, policy, obs)
+  (obs, dec) = device(gpu) {
+    o = observe_pure(world)
+    (o, decide_step(cortex, policy, o))
   }
   finish_tick(world, obs, dec)
 }

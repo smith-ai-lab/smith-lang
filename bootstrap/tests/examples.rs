@@ -471,6 +471,7 @@ fn example_embodied_pc_agent() {
                 "passed flow_test.smith test_flow_matching_velocity_mse_decreases_online_on_arena_rollout",
                 "passed flow_test.smith test_flow_four_step_ode_dream_produces_bounded_valid_rgb",
                 "passed flow_test.smith test_flow_train_and_sample_cpu_gpu_parity",
+                "passed flow_test.smith test_fused_flow_train_and_sample_matches_separate_steps_cpu_and_gpu",
             ][..],
         ),
         (
@@ -483,6 +484,7 @@ fn example_embodied_pc_agent() {
                 "passed viz_test.smith test_dream_match_pct_and_mse_for_identical_and_differing_frames",
                 "passed viz_test.smith test_decimal_percent_fps_and_sparkline_geometry_bounded",
                 "passed viz_test.smith test_pace_frame_60fps_sleeps_remainder_or_skips_when_over_budget",
+                "passed viz_test.smith test_preallocated_viewports_and_hud_match_full_scene_with_zero_push",
                 "passed viz_test.smith test_run_window_handles_portable_keys_toggles_and_60fps_pacing",
             ][..],
         ),

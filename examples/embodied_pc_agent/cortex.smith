@@ -69,6 +69,7 @@ pub struct SettleResult {
 pub struct CortexStep {
   pub cortex: Cortex
   pub latent: [20]f32
+  pub attended_tokens: [48, 16]f32
   pub memory_pred: [20]f32
   pub free_energy: f32
   pub settle_steps: Nat
@@ -413,10 +414,9 @@ pub fn decode_patch_tokens(cortex: Cortex, tokens: [48, 16]f32) -> [48, 64, 3]f3
   unpatchify(patches_rgb, 8)
 }
 
-// Top-down spatial patch Dream decoding: projects `latent` into 48 spatial
-// patch tokens, decodes every patch via the shared patch decoder into
-// `[48, 64, 3]f32`, and predicts the 8 body channels into `Obs` in [0, 1].
-pub fn predict_observation(cortex: Cortex, latent: [20]f32) -> Obs {
+// Top-down spatial patch Dream decoding returning both the decoded `Obs` and
+// the intermediate 48 predicted spatial patch tokens (`[48, 16]f32`).
+pub fn predict_observation_with_tokens(cortex: Cortex, latent: [20]f32) -> (Obs, [48, 16]f32) {
   tokens = predict_patch_tokens(cortex, latent)
   rgb = decode_patch_tokens(cortex, tokens)
   mut body_hat: [8]f32 = zeros()
@@ -427,7 +427,15 @@ pub fn predict_observation(cortex: Cortex, latent: [20]f32) -> Obs {
     }
     body_hat[i] = clamp(0.5 * (raw + 1.0), 0.0, 1.0)
   }
-  Obs(rgb: rgb, body: body_hat)
+  (Obs(rgb: rgb, body: body_hat), tokens)
+}
+
+// Top-down spatial patch Dream decoding: projects `latent` into 48 spatial
+// patch tokens, decodes every patch via the shared patch decoder into
+// `[48, 64, 3]f32`, and predicts the 8 body channels into `Obs` in [0, 1].
+pub fn predict_observation(cortex: Cortex, latent: [20]f32) -> Obs {
+  (obs, _tokens) = predict_observation_with_tokens(cortex, latent)
+  obs
 }
 
 // Runs adaptive-compute predictive coding inference without modifying weights
@@ -742,6 +750,7 @@ fn learn_from_settled(
   CortexStep(
     cortex: next_cortex,
     latent: latent,
+    attended_tokens: fwd.attended,
     memory_pred: memory_pred,
     free_energy: free_energy,
     settle_steps: settled.settle_steps,

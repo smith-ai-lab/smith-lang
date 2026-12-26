@@ -264,3 +264,68 @@ pub fn sample_flow_dream_gpu(
   tokens = sample_flow_tokens(head, c, x_0)
   decode_patch_tokens(cortex, tokens)
 }
+
+// Output of a fused online Flow Matching train + 4-step ODE Dream sample tick.
+pub struct FlowTickResult {
+  pub head: FlowDreamHead
+  pub rgb: [48, 64, 3]f32
+  pub velocity_mse: f32
+}
+
+fn flow_train_and_sample_with_noise(
+  head: FlowDreamHead,
+  cortex: Cortex,
+  do_train: bool,
+  prev_c: [48, 16]f32,
+  x_1: [48, 16]f32,
+  next_c: [48, 16]f32,
+  tau: f32,
+  x_0_train: [48, 16]f32,
+  x_0_prior: [48, 16]f32,
+) -> FlowTickResult {
+  trained = if do_train {
+    flow_train_step_with_noise(head, prev_c, x_1, tau, x_0_train)
+  } else {
+    FlowTrainStep(head: head, velocity_mse: 0.0, tau: tau)
+  }
+  tokens = sample_flow_tokens(trained.head, next_c, x_0_prior)
+  rgb = decode_patch_tokens(cortex, tokens)
+  FlowTickResult(
+    head: trained.head,
+    rgb: rgb,
+    velocity_mse: trained.velocity_mse,
+  )
+}
+
+// Fuses optional online Flow Matching velocity training with 4-step ODE Dream
+// sampling and patch decoding on CPU.
+pub fn flow_train_and_sample(
+  head: FlowDreamHead,
+  cortex: Cortex,
+  do_train: bool,
+  prev_c: [48, 16]f32,
+  x_1: [48, 16]f32,
+  next_c: [48, 16]f32,
+  sample_step: u64,
+) -> FlowTickResult {
+  (tau, x_0_train) = sample_flow_noise(head.seed, head.step)
+  x_0_prior = sample_prior_noise(head.seed, sample_step)
+  flow_train_and_sample_with_noise(head, cortex, do_train, prev_c, x_1, next_c, tau, x_0_train, x_0_prior)
+}
+
+// Fuses optional online Flow Matching velocity training with 4-step ODE Dream
+// sampling and patch decoding into a single `device(gpu)` dispatch.
+pub fn flow_train_and_sample_gpu(
+  head: FlowDreamHead,
+  cortex: Cortex,
+  do_train: bool,
+  prev_c: [48, 16]f32,
+  x_1: [48, 16]f32,
+  next_c: [48, 16]f32,
+  sample_step: u64,
+) -> FlowTickResult <Gpu> {
+  (tau, x_0_train) = sample_flow_noise(head.seed, head.step)
+  x_0_prior = sample_prior_noise(head.seed, sample_step)
+  with device(gpu)
+  flow_train_and_sample_with_noise(head, cortex, do_train, prev_c, x_1, next_c, tau, x_0_train, x_0_prior)
+}

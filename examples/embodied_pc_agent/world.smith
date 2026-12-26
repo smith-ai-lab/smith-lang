@@ -1082,13 +1082,10 @@ pub fn uniform_obs(v: f32) -> Obs {
   Obs(rgb: rgb, body: body)
 }
 
-// Renders the unified 64x48 RGB first-person camera + 8 body/vital/efference channels
-// inside `device(gpu)` (with exact CPU fallback parity).
-pub fn render_observation(state: WorldState) -> Obs <Gpu> {
-  rgb = device(gpu) {
-    project_frame_64x48(state)
-  }
-
+// Pure fixed-size 64x48 RGB + 8 body observation shared by CPU and fused
+// `device(gpu)` sensorimotor ticks without an extra host-device round-trip.
+pub fn observe_pure(state: WorldState) -> Obs {
+  rgb = project_frame_64x48(state)
   body: [8]f32 = [
     whisker_proximity(state, 0.55),
     whisker_proximity(state, 0.0),
@@ -1099,8 +1096,15 @@ pub fn render_observation(state: WorldState) -> Obs <Gpu> {
     clamp((state.last_turn + 1.0) * 0.5, 0.0, 1.0),
     clamp((state.last_thrust + 1.0) * 0.5, 0.0, 1.0),
   ]
-
   Obs(rgb: rgb, body: body)
+}
+
+// Renders the unified 64x48 RGB first-person camera + 8 body/vital/efference channels
+// inside `device(gpu)` (with exact CPU fallback parity).
+pub fn render_observation(state: WorldState) -> Obs <Gpu> {
+  device(gpu) {
+    observe_pure(state)
+  }
 }
 
 // Alias for downstream cortex/policy modules.
