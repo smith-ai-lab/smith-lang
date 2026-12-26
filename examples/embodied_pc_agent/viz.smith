@@ -7,6 +7,8 @@ use flow (
   flow_train_step,
   flow_train_step_gpu,
   init_flow_head,
+  sample_flow_dream,
+  sample_flow_dream_gpu,
 )
 use policy (AgentTick, Policy, agent_step_budgeted, agent_step_gpu, init_policy)
 use std.alloc (arena)
@@ -1292,6 +1294,7 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
   mut cur_obs = uniform_obs(0.0)
   mut cur_mean_pred = uniform_obs(0.5)
   mut cur_flow_pred = uniform_obs(0.5)
+  mut flow_pred_fresh = false
   mut prev_pred = uniform_obs(0.5)
   mut has_prev = false
   left_pos = init_viewport_positions_64x48(-0.962, -0.638, -0.028, 0.836)
@@ -1384,8 +1387,12 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
               )
               cur_flow = flow_out.head
               cur_flow_pred = Obs(rgb: flow_out.rgb, body: cur_mean_pred.body)
-            } else if has_prev_cond {
-              cur_flow = train_flow_only(cur_flow, prev_cond_tokens, tick.attended_tokens, use_gpu)
+              flow_pred_fresh = true
+            } else {
+              if has_prev_cond {
+                cur_flow = train_flow_only(cur_flow, prev_cond_tokens, tick.attended_tokens, use_gpu)
+              }
+              flow_pred_fresh = false
             }
             prev_cond_tokens = tick.pred_next_tokens
             has_prev_cond = true
@@ -1416,6 +1423,15 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
                 cur_w = reset_beacon(cur_w, beacon_seed)
               }
             }
+          }
+          if use_flow_dream and not flow_pred_fresh and has_prev_cond {
+            rgb = if use_gpu {
+              sample_flow_dream_gpu(cur_flow, cur_cx, prev_cond_tokens, step_idx)
+            } else {
+              sample_flow_dream(cur_flow, cur_cx, prev_cond_tokens, step_idx)
+            }
+            cur_flow_pred = Obs(rgb: rgb, body: cur_mean_pred.body)
+            flow_pred_fresh = true
           }
           display_pred = if use_flow_dream { cur_flow_pred } else { cur_mean_pred }
           telem = VizTelemetry(
