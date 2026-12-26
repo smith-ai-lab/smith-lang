@@ -5,7 +5,7 @@ use std.gpu
 use std.int (wrapping_add, wrapping_mul)
 use std.time (Time)
 use std.window
-use viz (run_window)
+use viz (profile_frame_stages, run_window)
 use world (WorldState, goal_distance, init_world, reset_beacon, set_phase)
 
 // Per-phase continual-learning summary collected during one unbroken lifetime.
@@ -279,29 +279,47 @@ pub fn main(args: List[str]) <window.Window, Gpu, Console, Time, Alloc, Diverge>
   seed: u64 = 42
   if has_flag(args, "--window") {
     run_window(seed)
-    return ()
-  }
-  steps_per_phase: Nat = 64
-  force_cpu = has_flag(args, "--cpu")
-  has_gpu = gpu.available()
-  use_gpu = has_gpu and not force_cpu
-  device_label = if force_cpu {
-    "cpu"
-  } else if has_gpu {
-    "gpu"
+  } else if has_flag(args, "--profile") {
+    force_cpu = has_flag(args, "--cpu")
+    has_gpu = gpu.available()
+    use_gpu = has_gpu and not force_cpu
+    device_label = if force_cpu {
+      "cpu"
+    } else if has_gpu {
+      "gpu"
+    } else {
+      "cpu (fallback via gpu.cpu)"
+    }
+    rep = if use_gpu {
+      profile_frame_stages(32, seed, true)
+    } else {
+      with gpu.cpu()
+      profile_frame_stages(32, seed, false)
+    }
+    print("embodied_pc_agent --profile | device={device_label} | frames={rep.frames} | total={rep.total_ms}ms | avg={rep.avg_frame_ms}ms/frame | tick={rep.tick_ms}ms | flow={rep.flow_ms}ms | render={rep.render_ms}ms")
   } else {
-    "cpu (fallback via gpu.cpu)"
-  }
+    steps_per_phase: Nat = 64
+    force_cpu = has_flag(args, "--cpu")
+    has_gpu = gpu.available()
+    use_gpu = has_gpu and not force_cpu
+    device_label = if force_cpu {
+      "cpu"
+    } else if has_gpu {
+      "gpu"
+    } else {
+      "cpu (fallback via gpu.cpu)"
+    }
 
-  report = if use_gpu {
-    run_lifetime_gpu(steps_per_phase, seed)
-  } else {
-    run_lifetime_cpu(steps_per_phase, seed)
-  }
+    report = if use_gpu {
+      run_lifetime_gpu(steps_per_phase, seed)
+    } else {
+      run_lifetime_cpu(steps_per_phase, seed)
+    }
 
-  print("embodied_pc_agent | 3-phase unbroken lifetime (pure homeostatic Active Inference, zero backprop, zero resets) | device={device_label} | steps/phase={steps_per_phase} | seed={seed}")
-  print_phase("Phase 1 (static food + patrol)  ", report.phase1)
-  print_phase("Phase 2 (orbit + chase + pillar)", report.phase2)
-  print_phase("Phase 3 (ecology + steer flip)  ", report.phase3)
-  print("Shift onset (Phase 3 window)    | free_energy={report.shift_energy_spike} | settle_steps={report.shift_settle_steps} | titans_gate={report.shift_memory_gate} | p3_forage/100={report.phase3.forage_rate_100}")
+    print("embodied_pc_agent | 3-phase unbroken lifetime (pure homeostatic Active Inference, zero backprop, zero resets) | device={device_label} | steps/phase={steps_per_phase} | seed={seed}")
+    print_phase("Phase 1 (static food + patrol)  ", report.phase1)
+    print_phase("Phase 2 (orbit + chase + pillar)", report.phase2)
+    print_phase("Phase 3 (ecology + steer flip)  ", report.phase3)
+    print("Shift onset (Phase 3 window)    | free_energy={report.shift_energy_spike} | settle_steps={report.shift_settle_steps} | titans_gate={report.shift_memory_gate} | p3_forage/100={report.phase3.forage_rate_100}")
+  }
 }

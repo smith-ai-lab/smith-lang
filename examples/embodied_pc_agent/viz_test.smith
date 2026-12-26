@@ -8,11 +8,17 @@ use std.window
 use viz (
   VizTelemetry,
   VizVertex,
+  build_chrome_and_hud_vertices,
+  build_minimap_vertices,
+  build_rgb_viewport_64x48,
   build_scene_vertices,
+  build_surprise_viewport_64x48,
   dream_match_pct,
   dream_mse,
   heat_color,
+  init_viewport_positions_64x48,
   pace_frame_60fps,
+  profile_frame_stages,
   push_fixed_f32,
   push_nat,
   push_sparkline,
@@ -334,7 +340,7 @@ fn test_decimal_percent_fps_and_sparkline_geometry_bounded() -> Result[(), Faile
 }
 
 fn test_pace_frame_60fps_sleeps_remainder_or_skips_when_over_budget() -> Result[(), Failed] {
-  // Fast frame: elapsed = 6 ms, must sleep 10 ms to hit 16 ms target.
+  // Fast frame: elapsed = 6 ms (< 12), sleeps 8 ms to hit conservative 14 ms target.
   mut sleep_calls_fast: Nat = 0
   mut slept_ms_fast: u64 = 0
   Time(
@@ -346,7 +352,18 @@ fn test_pace_frame_60fps_sleeps_remainder_or_skips_when_over_budget() -> Result[
     body: { pace_frame_60fps(instant(100)) },
   )
   try expect { sleep_calls_fast == 1 }
-  try expect { slept_ms_fast == 10 }
+  try expect { slept_ms_fast == 8 }
+
+  // Near-deadline 12 ms frame: skips sleep so VSync never misses 16.67 ms boundary.
+  mut sleep_calls_near: Nat = 0
+  Time(
+    now: { instant(112) },
+    sleep: fn(_d) {
+      sleep_calls_near = wrapping_add(sleep_calls_near, 1)
+    },
+    body: { pace_frame_60fps(instant(100)) },
+  )
+  try expect { sleep_calls_near == 0 }
 
   // Exact 16 ms frame: must skip sleep.
   mut sleep_calls_exact: Nat = 0
@@ -369,6 +386,76 @@ fn test_pace_frame_60fps_sleeps_remainder_or_skips_when_over_budget() -> Result[
     body: { pace_frame_60fps(instant(100)) },
   )
   expect { sleep_calls_slow == 0 }
+}
+
+fn viewport_array_valid(verts: [18432]VizVertex) -> bool {
+  mut ok = true
+  loop i in 0..18432 {
+    v = verts[i]
+    if is_nan(v.pos.x) or not is_finite(v.pos.x) or v.pos.x < -1.0 or v.pos.x > 1.0 {
+      ok = false
+    }
+    if is_nan(v.pos.y) or not is_finite(v.pos.y) or v.pos.y < -1.0 or v.pos.y > 1.0 {
+      ok = false
+    }
+    if is_nan(v.color.x) or not is_finite(v.color.x) or v.color.x < 0.0 or v.color.x > 1.0 {
+      ok = false
+    }
+    if is_nan(v.color.y) or not is_finite(v.color.y) or v.color.y < 0.0 or v.color.y > 1.0 {
+      ok = false
+    }
+    if is_nan(v.color.z) or not is_finite(v.color.z) or v.color.z < 0.0 or v.color.z > 1.0 {
+      ok = false
+    }
+  }
+  ok
+}
+
+fn test_preallocated_viewports_and_hud_match_full_scene_with_zero_push() -> Result[(), Failed] <Alloc> {
+  w = init_world(42)
+  obs = make_gradient_obs(false)
+  pred = make_gradient_obs(true)
+  prev_pred = uniform_obs(0.4)
+  telem = default_telem()
+
+  left_pos = init_viewport_positions_64x48(-0.962, -0.638, -0.028, 0.836)
+  right_pos = init_viewport_positions_64x48(0.028, -0.638, 0.962, 0.836)
+
+  left_verts = build_rgb_viewport_64x48(left_pos, obs)
+  right_verts = build_rgb_viewport_64x48(right_pos, pred)
+  try expect { viewport_array_valid(left_verts) }
+  try expect { viewport_array_valid(right_verts) }
+
+  // Verify exact color parity on sample pixels and black-at-zero surprise mode.
+  try expect { abs(left_verts[0].color.x - obs.rgb[0, 0, 0]) < 0.0001 }
+  try expect { abs(left_verts[18431].color.z - obs.rgb[47, 63, 2]) < 0.0001 }
+  try expect { abs(right_verts[0].color.x - pred.rgb[0, 0, 0]) < 0.0001 }
+
+  surp_zero = build_surprise_viewport_64x48(right_pos, prev_pred, prev_pred, true)
+  try expect { viewport_array_valid(surp_zero) }
+  try expect { surp_zero[0].color.x == 0.0 and surp_zero[0].color.y == 0.0 and surp_zero[0].color.z == 0.0 }
+
+  surp_err = build_surprise_viewport_64x48(right_pos, uniform_obs(0.9), prev_pred, true)
+  try expect { surp_err[0].color.x > 0.8 and surp_err[0].color.y > 0.5 }
+
+  // Verify split HUD chrome + minimap stay lightweight (far smaller than 36,864 viewport verts).
+  chrome = build_chrome_and_hud_vertices(w, obs, prev_pred, true, telem)
+  minimap = build_minimap_vertices(w)
+  try expect { vertices_valid(chrome) }
+  try expect { vertices_valid(minimap) }
+  try expect { chrome.size < 10000 }
+  try expect { minimap.size > 0 and minimap.size < 200 }
+
+  // Verify headless profile helper runs cleanly under mock Time + gpu.cpu().
+  rep = gpu.cpu {
+    Time(
+      now: { instant(100) },
+      sleep: fn(_d) {},
+      body: { profile_frame_stages(3, 42, false) },
+    )
+  }
+  try expect { rep.frames == 3 }
+  expect { is_finite(rep.avg_frame_ms) and rep.avg_frame_ms >= 0.0 }
 }
 
 fn test_run_window_handles_portable_keys_toggles_and_60fps_pacing() -> Result[(), Failed] <Alloc, Diverge> {
@@ -439,9 +526,9 @@ fn test_run_window_handles_portable_keys_toggles_and_60fps_pacing() -> Result[()
   try expect { rendered == 4 }
   // 3 unpaused redraws + 3 phase switches ('2','3','1') + 'm' + 2 'f' toggles + 's' + 2 space toggles = 12 redraw requests.
   try expect { redraw_requests == 12 }
-  // Each of the 4 redraws completed in 0 ms under the mock clock and slept 16 ms.
+  // Each of the 4 redraws completed in 0 ms under the mock clock and slept 14 ms.
   try expect { sleep_calls == 4 }
-  try expect { total_slept_ms == 64 }
+  try expect { total_slept_ms == 56 }
   try expect { captured.stdout.size == 1 }
   expect { closed }
 }
