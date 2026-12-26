@@ -293,6 +293,7 @@ impl<'a> Checker<'a> {
     pub(super) fn piece(
         &mut self,
         body: &mut Body<'a>,
+        expr: &Expr,
         of: &Expr,
         ends: (Option<&Expr>, Option<&Expr>),
         pos: Pos,
@@ -319,6 +320,8 @@ impl<'a> Checker<'a> {
             }
         }
         match slice {
+            Ty::Array(elem, n) => self.array_piece(body, expr, elem, vec![n], ends, pos),
+            Ty::Matrix(elem, sizes) => self.array_piece(body, expr, elem, sizes, ends, pos),
             Ty::Slice(_) => {
                 self.in_piece(body, of, ends, pos, false);
                 slice
@@ -337,11 +340,83 @@ impl<'a> Checker<'a> {
                 self.errors.push(Error::new(
                     pos,
                     format!(
-                        "a piece is taken from a list, a slice, or a text, and this is {given}"
+                        "a piece is taken from an array, a list, a slice, or a text, and this is \
+                         {given}"
                     ),
                 ));
                 Ty::Unknown
             }
+        }
+    }
+
+    /// Checks a static slice `a[start..end]` (or `a[..end]`, `a[start..]`, `a[..]`)
+    /// along axis 0 of a fixed-size array or matrix, verifying `0 <= start <= end <= axis0`
+    /// at compile time.
+    fn array_piece(
+        &mut self,
+        body: &Body<'a>,
+        expr: &Expr,
+        elem: Vec<Ty>,
+        mut sizes: Vec<u64>,
+        ends: (Option<&Expr>, Option<&Expr>),
+        pos: Pos,
+    ) -> Ty {
+        let axis0 = sizes[0];
+        let mut parse_bound = |bound: Option<&Expr>, default: u64| -> Option<u64> {
+            let Some(e) = bound else {
+                return Some(default);
+            };
+            if self.types.get(&addr(e)).is_some_and(Ty::unknown) {
+                return None;
+            }
+            let val = for_arrays::eval_const_nat(
+                e,
+                &|sub| self.types.get(&addr(sub)).cloned(),
+                &|name| body.lookup_const_int(name),
+            );
+            match val {
+                Some(v) if v >= 0 && u64::try_from(v).is_ok() => Some(v as u64),
+                Some(v) => {
+                    self.errors.push(Error::new(
+                        e.pos(),
+                        format!("array slice bound ({v}) must be non-negative"),
+                    ));
+                    None
+                }
+                None => {
+                    self.errors.push(Error::new(
+                        e.pos(),
+                        "an array slice bound must be a compile-time constant integer",
+                    ));
+                    None
+                }
+            }
+        };
+        let start = parse_bound(ends.0, 0);
+        let end = parse_bound(ends.1, axis0);
+        let (Some(start), Some(end)) = (start, end) else {
+            return Ty::Unknown;
+        };
+        if start > end {
+            self.errors.push(Error::new(
+                pos,
+                format!("array slice start ({start}) must not exceed end ({end})"),
+            ));
+            return Ty::Unknown;
+        }
+        if end > axis0 {
+            self.errors.push(Error::new(
+                pos,
+                format!("array slice end ({end}) is out of bounds for axis of size {axis0}"),
+            ));
+            return Ty::Unknown;
+        }
+        self.array_slices.insert(addr(expr), (start, end));
+        sizes[0] = end - start;
+        if sizes.len() == 1 {
+            Ty::Array(elem, sizes[0])
+        } else {
+            Ty::Matrix(elem, sizes)
         }
     }
 

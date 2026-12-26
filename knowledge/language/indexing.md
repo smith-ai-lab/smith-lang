@@ -10,6 +10,7 @@ built:
   - "`Index` in the prelude, as a trait a program implements for a type of its own: `x[i]` of that type is a call of the `at` its `impl` gives, which compiles where `valid` is proven, at the index, from a `valid` that is `true`, for a generic `impl` too, or a comparison of the index, and a type with no `impl` is refused with an error that names `Index`; a literal index is of the index type of the one `impl` the type has"
   - "an element of a `mut` list assigned as `xs[i] = e`, of a field as `v.f[i] = e`, or of a `mut` parameter, which compiles where `i < xs.size` is proven as a read is, writes the list where it is, and keeps what is known of `xs.size` and `v.f.size`; one that is lent, or whose elements have no `Discard`, is refused at the list"
   - "`x[i]` of a type parameter bounded by `Index[C, I, T]`, compiling where `Index.valid(x, i)` is proven (such as from `requires Index.valid(c, i)`), with `Index` implemented in the prelude for `List[T]`, `Slice[T]`, and `str`"
+  - "compile-time static slicing `a[start..end]` (and `a[..end]`, `a[start..]`, `a[..]`) along axis 0 of a fixed-size array `[N]T` or matrix `[N, D1, ...]T`, where `start` and `end` are compile-time constant integers verified to satisfy `0 <= start <= end <= N`, producing `[end - start]T` or `[end - start, D1, ...]T` across CPU, `device(gpu)`, and `std.autodiff`"
 ---
 
 # Indexing
@@ -191,6 +192,18 @@ fn frame_at(frames: [4, 8, 8]f32, idx: 0..4) -> [8, 8]f32 {
 
 For `a: [d0, d1, d2]f32`, `a[i]` has type `[d1, d2]f32`, `a[i, j]` has type `[d2]f32`, and `a[i][j, k] == a[i, j, k]` and `a[i, j][k] == a[i, j, k]` for every valid `i`, `j`, and `k`. A sub-array of a `mut` multi-dimensional array can be assigned in the same way, as `frames[idx] = next_frame`. Supplying more indices than the array has sizes is refused.
 
+## Static array slicing
+
+A fixed-size array `x: [N]T` or multi-dimensional array `m: [N, D1, ...]T` may be sliced along axis 0 with compile-time constant integer bounds `start..end` (or `..end`, `start..`, `..`). The compiler checks `0 <= start <= end <= N` at compile time and gives the slice type `[end - start]T` (or `[end - start, D1, ...]T`):
+
+```
+fn split_obs(obs: [195]f32) -> ([192]f32, [3]f32) {
+  (obs[0..192], obs[192..195])
+}
+```
+
+Bounds that are not compile-time constants, reversed (`start > end`), or out of bounds (`end > N`) are refused at compile time.
+
 ## The forms
 
 | Written | Means |
@@ -198,6 +211,7 @@ For `a: [d0, d1, d2]f32`, `a[i]` has type `[d1, d2]f32`, `a[i, j]` has type `[d2
 | `x[i]` | `Index.at(x, i)`, the element at place `i`, compiled when `Index.valid(x, i)` is proven |
 | `a[r, c]` | The element of a matrix at row `r` and column `c` |
 | `frames[i]`, `frames[i, j]` | The sub-array along the leading axes of a multi-dimensional array |
+| `x[start..end]`, `x[..end]`, `x[start..]` | Static slice along axis 0 of a fixed-size array with compile-time bounds |
 | `a[0] = e`, `frames[i] = sub` | Assigns an element or sub-array of a `mut` array or list |
 | `Index.valid(x, i)` | Whether `x` has the index `i`, used to prove and never run |
 | `i: 0..n` on an index of size `n` | An index whose type proves it |

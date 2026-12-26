@@ -10,6 +10,7 @@ built:
   - "a size that is a whole number parameter in brackets after the name of a function or a struct, `[n]f32` with `[n: Nat]`, which a call settles from an argument or from the type the call must give, as [A whole number a call leaves out](inference.md#a-whole-number-a-call-leaves-out) says, and a size written as `+`, `-`, `*`, `/` and `%` of such sizes and numbers, in brackets or not, as `[n + w - 1]f32` or `[h / p, w / p]f32`, worked out exactly and refused where it is below zero or divides by zero; the item is checked and built once for each choice of sizes, as if each size were written as a number there, so two sizes are the same exactly when their numbers are, and a read or a write is refused at an index `arith` does not prove below the size"
   - "a matrix, `[2, 3]f32`, with a size for each axis written as the size of an array is, as a parameter, a result, a binding and a `mut`, built by a [`for`](for.md) over its indices, which is the same type as another exactly when every size and the element are, and held row after row in the frame (or in the two-stack region when large in a program carrying `<Alloc>`, as [Memory](../compiler/memory.md) says)"
   - "the built-in array construction helpers `zeros()`, `concat(a, b)`, and `stack(a, b, ...)` / `stack([a, b, ...])`, which build an all-zero fixed-size numeric array of the expected shape, join two fixed-size arrays of matching element type and trailing dimensions along axis 0, and stack fixed-size arrays of matching shape along a new leading axis"
+  - "the built-in `reshape[d0, d1, ...](x)` and context-inferred `reshape(x)` for fixed-size arrays, verifying at compile time that source and destination shapes have the same total element count and reinterpreting elements in row-major order across CPU, `device(gpu)`, and `std.autodiff`"
   - "not a size that is an ordinary parameter, a binding, or a field, a size that uses an operation other than `+`, `-`, `*`, `/` and `%`, a matrix written out in brackets, or `Fmt` and `Repr` of a matrix"
 ---
 
@@ -130,6 +131,13 @@ Three built-in helpers construct fixed-size arrays without writing element-by-el
   batch: [2, 4]f32 = stack(p0, p1)
   ```
 
+- `reshape[d0, d1, ...](x)` (or `reshape(x)` when the target array type is given by context) reinterprets a fixed-size array with a new shape in row-major order without changing its element type. Each dimension in brackets is a compile-time constant integer, and the compiler verifies that the product of the source dimensions equals the product of the destination dimensions; a mismatch is a compile error naming both shapes and element counts.
+
+  ```
+  img = reshape[8, 8, 3](pixels)
+  flat: [192]f32 = reshape(img)
+  ```
+
 A function of the same name in scope shadows any of these helpers.
 
 ## The forms
@@ -143,6 +151,7 @@ A function of the same name in scope shadows any of these helpers.
 | `zeros()` | An all-zero fixed-size numeric array of the expected shape |
 | `concat(a, b)` | Two fixed-size arrays joined along axis 0 |
 | `stack(a, b, ...)` / `stack([a, b, ...])` | Fixed-size arrays stacked along a new leading axis |
+| `reshape[d0, d1, ...](x)` / `reshape(x)` | A fixed-size array reinterpreted in row-major order with equal element count |
 | `List[f32]` | Floats kept together with their size |
 
 Next: [Indexing](indexing.md)

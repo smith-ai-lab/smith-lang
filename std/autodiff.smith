@@ -110,6 +110,8 @@ enum TapeOp {
   for_tensor: (Nat, List[Nat], List[str], Nat, Option[Nat])
   reduce_for: (Nat, List[Nat], List[str], Nat, Option[Nat], bool)
   tensor_reduce: (Nat, Nat, List[Nat], bool)
+  tensor_slice: (Nat, Nat, Nat, List[Nat])
+  tensor_reshape: (Nat, Nat, str, List[Nat])
   branch: (SymVal, Code[()], Code[()], List[Nat], List[SymVal])
 }
 
@@ -428,6 +430,12 @@ fn clone_op(op: TapeOp, ctx: Code[()]) -> TapeOp {
     }
     .tensor_reduce((slot, arr_slot, dims, is_mean)) {
       .tensor_reduce((slot, arr_slot, clone_nat_list(dims), is_mean))
+    }
+    .tensor_slice((out_slot, src_slot, start, out_dims)) {
+      .tensor_slice((out_slot, src_slot, start, clone_nat_list(out_dims)))
+    }
+    .tensor_reshape((out_slot, src_slot, src_ty, src_dims)) {
+      .tensor_reshape((out_slot, src_slot, src_ty, clone_nat_list(src_dims)))
     }
     .branch((res_sym, orig, scrut, tids, outs)) {
       res_c = clone_sym(res_sym, ctx, 64)
@@ -1893,6 +1901,100 @@ fn diff_expr(
       }
     }
 
+    if label == "slice" {
+      args = __code_args(expr)
+      if args.size == 3 {
+        src_dims = __code_type_dims(__code_type(args[0]))
+        if src_dims.size >= 1 {
+          src_sym = diff_expr(args[0], env, in_for, mut tape, mut st, fuel - 1)
+          out_ty = __code_type(expr)
+          start_opt = eval_const_nat(args[1], env, 32)
+          end_opt = eval_const_nat(args[2], env, 32)
+          match (start_opt, end_opt) {
+            (.some(start), .some(end)) {
+              out_dims = __code_type_dims(out_ty)
+              elem_kind = __code_type_kind(__code_type_elem(out_ty))
+              mut call_a: List[Code[()]] = []
+              push(mut call_a, sym_to_code(src_sym, 64))
+              push(mut call_a, __code_lit_int(start))
+              push(mut call_a, __code_lit_int(end))
+              slice_code = __code_call(expr, call_a)
+              if not sym_has_active_slot(src_sym, expr, 64) {
+                return make_const_sym(slice_code, out_ty, mut tape, mut st, 64)
+              }
+              match src_sym {
+                .tensor((.some(s_src), _, _, _, _)) {
+                  s_out = alloc_tensor_slot(out_ty, out_dims, elem_kind, mut tape, mut st, expr)
+                  vname = fresh_tmp(mut st, expr)
+                  push(mut tape.bindings, .typed((vname, out_ty, slice_code)))
+                  push(mut tape.ops, .tensor_slice((s_out, s_src, start, clone_nat_list(out_dims))))
+                  return .tensor((.some(s_out), out_ty, out_dims, elem_kind, __code_var(vname)))
+                }
+                other {
+                  mut tail_dims: List[Nat] = []
+                  loop k in 1..src_dims.size {
+                    push(mut tail_dims, src_dims[k])
+                  }
+                  tail_elems = dims_product(tail_dims)
+                  slice_total = dims_product(out_dims)
+                  if start < 100000 and tail_elems < 100000 {
+                    start_flat = bounded_mul(start, tail_elems)
+                    mut flat_elems: List[SymVal] = []
+                    loop j in 0..slice_total {
+                      if start_flat < 10000000000 and j < 10000000000 {
+                        el = sym_array_elem_flat(other, start_flat + j, src_dims, elem_kind, mut tape, mut st, expr)
+                        push(mut flat_elems, take el)
+                      }
+                    }
+                    return .array_val((out_dims, flat_elems))
+                  }
+                }
+              }
+            }
+            _ { }
+          }
+        }
+      }
+    }
+
+    if label == "reshape" and not __code_has_fn_body(expr) {
+      args = __code_args(expr)
+      if args.size == 1 {
+        src_sym = diff_expr(args[0], env, in_for, mut tape, mut st, fuel - 1)
+        out_ty = __code_type(expr)
+        out_dims = __code_type_dims(out_ty)
+        elem_kind = __code_type_kind(__code_type_elem(out_ty))
+        mut call_a: List[Code[()]] = []
+        push(mut call_a, sym_to_code(src_sym, 64))
+        reshape_code = __code_call(expr, call_a)
+        if not sym_has_active_slot(src_sym, expr, 64) {
+          rname = fresh_tmp(mut st, expr)
+          push(mut tape.bindings, .typed((rname, out_ty, reshape_code)))
+          return make_const_sym(__code_var(rname), out_ty, mut tape, mut st, 64)
+        }
+        src_ty = __code_type(args[0])
+        src_dims = __code_type_dims(src_ty)
+        match src_sym {
+          .tensor((.some(s_src), _, _, _, _)) {
+            s_out = alloc_tensor_slot(out_ty, out_dims, elem_kind, mut tape, mut st, expr)
+            vname = fresh_tmp(mut st, expr)
+            push(mut tape.bindings, .typed((vname, out_ty, reshape_code)))
+            push(mut tape.ops, .tensor_reshape((s_out, s_src, src_ty, src_dims)))
+            return .tensor((.some(s_out), out_ty, out_dims, elem_kind, __code_var(vname)))
+          }
+          other {
+            total = dims_product(out_dims)
+            mut flat_elems: List[SymVal] = []
+            loop flat in 0..total {
+              el = sym_array_elem_flat(other, flat, src_dims, elem_kind, mut tape, mut st, expr)
+              push(mut flat_elems, take el)
+            }
+            return .array_val((out_dims, flat_elems))
+          }
+        }
+      }
+    }
+
     if (label == "sum" or label == "mean") and not __code_has_fn_body(expr) {
       args = __code_args(expr)
       if args.size == 1 {
@@ -2866,6 +2968,46 @@ fn emit_ops_backward(
           inner = emit_add_tensor_index(arr_slot, ivars, d_raw, __code_tuple([]))
           wrap_nested_loops(dims, inames, inner, cur)
         }
+      }
+      .tensor_slice((out_slot, src_slot, start, out_dims)) {
+        mut inames: List[str] = []
+        mut out_ivars: List[Code[()]] = []
+        mut src_ivars: List[Code[()]] = []
+        loop k in 0..out_dims.size {
+          iname = fresh_idx(mut st, ctx)
+          push(mut inames, iname)
+          ivar = __code_var(iname)
+          push(mut out_ivars, ivar)
+          if k == 0 {
+            if start == 0 {
+              push(mut src_ivars, ivar)
+            } else {
+              push(mut src_ivars, __code_binop("+", ivar, __code_lit_int(start)))
+            }
+          } else {
+            push(mut src_ivars, ivar)
+          }
+        }
+        d_el = __code_index(__code_var(slot_grad_name(out_slot)), out_ivars)
+        inner = emit_add_tensor_index(src_slot, src_ivars, d_el, __code_tuple([]))
+        wrap_nested_loops(out_dims, inames, inner, cur)
+      }
+      .tensor_reshape((out_slot, src_slot, src_ty, src_dims)) {
+        rname = fresh_adj_tmp(mut st, ctx)
+        mut call_a: List[Code[()]] = []
+        push(mut call_a, __code_var(slot_grad_name(out_slot)))
+        reshaped_adj = __code_call(__code_var("reshape"), call_a)
+        mut inames: List[str] = []
+        mut ivars: List[Code[()]] = []
+        loop _ in 0..src_dims.size {
+          iname = fresh_idx(mut st, ctx)
+          push(mut inames, iname)
+          push(mut ivars, __code_var(iname))
+        }
+        d_el = __code_index(__code_var(rname), clone_code_list(ivars))
+        inner = emit_add_tensor_index(src_slot, ivars, d_el, __code_tuple([]))
+        looped = wrap_nested_loops(src_dims, inames, inner, cur)
+        __code_bind_typed(rname, src_ty, reshaped_adj, looped)
       }
       .branch((res_sym, orig_match, scrut, arm_tids, arm_outs)) {
         mut bwd_arms: List[Code[()]] = []

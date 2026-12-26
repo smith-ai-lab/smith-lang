@@ -4499,6 +4499,7 @@ fn finish_check_file(
         proof_names: checker.proof_names,
         field_receivers: checker.field_receivers,
         type_args: checker.type_args,
+        array_slices: checker.array_slices,
         core_vars: RefCell::new(Vec::new()),
         extended: checker
             .extended
@@ -4953,6 +4954,7 @@ struct CachedBody {
     proof_names: Set<usize>,
     field_receivers: Map<usize, Ty>,
     type_args: Map<usize, Vec<Ty>>,
+    array_slices: Map<usize, (u64, u64)>,
     comptime_known: Set<usize>,
     comptime_alloc: Map<usize, ComptimeSite>,
     code_calls: Vec<code::CodeCallSite>,
@@ -4984,6 +4986,7 @@ impl CachedBody {
             proof_names: std::mem::take(&mut checker.proof_names),
             field_receivers: std::mem::take(&mut checker.field_receivers),
             type_args: std::mem::take(&mut checker.type_args),
+            array_slices: std::mem::take(&mut checker.array_slices),
             comptime_known: std::mem::take(&mut checker.comptime_known),
             comptime_alloc: std::mem::take(&mut checker.comptime_alloc),
             code_calls: std::mem::take(&mut checker.code_calls),
@@ -5033,6 +5036,7 @@ impl CachedBody {
         checker.proof_names.extend(self.proof_names);
         checker.field_receivers.extend(self.field_receivers);
         checker.type_args.extend(self.type_args);
+        checker.array_slices.extend(self.array_slices);
         checker.comptime_known.extend(self.comptime_known);
         checker.comptime_alloc.extend(self.comptime_alloc);
         checker.code_calls.extend(self.code_calls);
@@ -9195,6 +9199,8 @@ enum Callee {
     Concat,
     /// `stack(...)` stacking fixed-size arrays along a new leading axis.
     Stack,
+    /// `reshape(...)` / `reshape[...](...)` reinterpreting a fixed-size array's shape.
+    Reshape,
     /// The name of an effect, called with a lambda for each operation and the
     /// body to run with them in force: the effect, by its place among the
     /// file's.
@@ -9518,6 +9524,7 @@ struct Typed<'a> {
     /// The types a call of a trait's function writes in brackets after the
     /// trait, by the address of the call.
     type_args: Map<usize, Vec<Ty>>,
+    pub(super) array_slices: Map<usize, (u64, u64)>,
     /// The `mut`s in scope while a core term is made, with their types.
     core_vars: RefCell<Vec<(String, core::Type)>>,
     /// For each function with a handler of an operation that has type
@@ -9871,6 +9878,9 @@ impl<'a> Typed<'a> {
                 if for_arrays::is_stack_call(defs, call) {
                     return Callee::Stack;
                 }
+                if for_arrays::is_reshape_call(defs, call) {
+                    return Callee::Reshape;
+                }
                 let by_type = self.named_calls.get(&addr(call)).copied();
                 if let Some(f) = by_type.or_else(|| defs.function(call.name_pos, name)) {
                     return run(f);
@@ -9981,6 +9991,7 @@ impl<'a> Typed<'a> {
             | Callee::Zeros
             | Callee::Concat
             | Callee::Stack
+            | Callee::Reshape
             | Callee::Narrow(_) => Vec::new(),
         }
     }
@@ -10244,6 +10255,7 @@ impl<'a> Checker<'a> {
             proof_names: Set::default(),
             field_receivers: Map::default(),
             type_args: Map::default(),
+            array_slices: Map::default(),
             comptime_known: Set::default(),
             comptime_alloc: Map::default(),
             code_calls: Vec::new(),
@@ -10423,6 +10435,8 @@ struct Checker<'a> {
     field_receivers: Map<usize, Ty>,
     /// The types a call writes in brackets after its trait.
     type_args: Map<usize, Vec<Ty>>,
+    /// Resolved compile-time `(start, end)` bounds for fixed-size array slices.
+    array_slices: Map<usize, (u64, u64)>,
     /// Expressions whose inputs are all known at compile time (final pass).
     comptime_known: Set<usize>,
     /// Expressions (`Interp` or `<Alloc>`-only `Call`) evaluated at compile time.
@@ -10593,6 +10607,9 @@ struct Body<'a> {
     /// Indices into `names` for immutable bindings whose initializers are
     /// known at compile time.
     comptime_names: Vec<usize>,
+    /// Immutable local bindings whose value is a compile-time constant integer,
+    /// keyed by their index in `names`.
+    const_ints: Vec<(usize, i128)>,
     /// Expression addresses in this body known to be compile-time-evaluable.
     comptime_known: Set<usize>,
     /// Nesting depth inside `code { ... }` expressions.
@@ -10655,6 +10672,18 @@ impl<'a> Body<'a> {
         self.parts.retain(|&(at, _)| at < n);
         self.props.retain(|(at, _, _)| *at < n);
         self.comptime_names.retain(|&at| at < n);
+        self.const_ints.retain(|&(at, _)| at < n);
+    }
+
+    /// Returns the compile-time constant integer bound to `name` in the current
+    /// lexical scope, if any (and not shadowed by a runtime or `mut` binding).
+    pub(super) fn lookup_const_int(&self, name: &str) -> Option<i128> {
+        let active = self.names.iter().rposition(|(n, _)| n == name)?;
+        self.const_ints
+            .iter()
+            .rev()
+            .find(|&&(at, _)| at == active)
+            .map(|&(_, v)| v)
     }
 
     /// Records a compound statement `prop` for the most recently bound `name`.
@@ -11549,6 +11578,7 @@ impl<'a> Checker<'a> {
             has_hole: false,
             skip_proofs: self.defs.skip_proofs(f.pos),
             comptime_names: Vec::new(),
+            const_ints: Vec::new(),
             comptime_known: Set::default(),
             in_code: 0,
             is_code_fn: match template {
@@ -12010,6 +12040,13 @@ impl<'a> Checker<'a> {
                                     if body.comptime_known.contains(&addr(value)) {
                                         body.comptime_names.push(body.names.len() - 1);
                                     }
+                                    if let Some(v) = for_arrays::eval_const_nat(
+                                        value,
+                                        &|e| self.types.get(&addr(e)).cloned(),
+                                        &|n| body.lookup_const_int(n),
+                                    ) {
+                                        body.const_ints.push((body.names.len() - 1, v));
+                                    }
                                     self.assume_binding(body, value);
                                     self.note_bounds(body, &named);
                                     self.hold_called_proof(body, name, value);
@@ -12357,7 +12394,7 @@ impl<'a> Checker<'a> {
             Expr::List { pos, items } => self.list_literal(body, *pos, items, want),
             Expr::Index { of, index, pos } => self.index(body, of, index, *pos),
             Expr::Slice { of, from, to, pos } => {
-                self.piece(body, of, (from.as_deref(), to.as_deref()), *pos)
+                self.piece(body, expr, of, (from.as_deref(), to.as_deref()), *pos)
             }
             Expr::Field { of, name, pos } => {
                 let ty = self.field_expr(body, of, name, *pos, want);

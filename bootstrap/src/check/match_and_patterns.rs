@@ -707,6 +707,7 @@ impl<'a> Checker<'a> {
             has_hole: false,
             skip_proofs: true,
             comptime_names: Vec::new(),
+            const_ints: Vec::new(),
             comptime_known: Set::default(),
             in_code: body.in_code,
             is_code_fn: body.is_code_fn,
