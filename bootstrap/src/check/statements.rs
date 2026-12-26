@@ -1946,6 +1946,7 @@ impl<'a> Checker<'a> {
             has_hole: false,
             skip_proofs: false,
             comptime_names: Vec::new(),
+            const_ints: Vec::new(),
             comptime_known: Set::default(),
             in_code: 0,
             is_code_fn: false,

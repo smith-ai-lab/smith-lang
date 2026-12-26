@@ -4224,25 +4224,56 @@ impl<'a> Evaluator<'a> {
                                     self.value_calls,
                                 )));
                             }
-                            Expr::Slice { of, from, to, .. } => {
+                            Expr::Slice { of, from, to, pos } => {
                                 out.push(Val::Code(CodeVal::from_expr(
                                     (**of).clone(),
                                     self.defs,
                                     self.value_calls,
                                 )));
-                                if let Some(f) = from {
-                                    out.push(Val::Code(CodeVal::from_expr(
+                                let array_axis0 = match self.expr_types.get(&expr_key(of)) {
+                                    Some(Ty::Array(_, n)) => Some(*n),
+                                    Some(Ty::Matrix(_, sizes)) => sizes.first().copied(),
+                                    _ => None,
+                                };
+                                match from {
+                                    Some(f) => out.push(Val::Code(CodeVal::from_expr(
                                         (**f).clone(),
                                         self.defs,
                                         self.value_calls,
-                                    )));
+                                    ))),
+                                    None if array_axis0.is_some() => {
+                                        out.push(Val::Code(CodeVal::from_expr(
+                                            Expr::Number {
+                                                magnitude: 0,
+                                                negative: false,
+                                                text: "0".to_string(),
+                                                pos: *pos,
+                                            },
+                                            self.defs,
+                                            self.value_calls,
+                                        )));
+                                    }
+                                    None => {}
                                 }
-                                if let Some(t) = to {
-                                    out.push(Val::Code(CodeVal::from_expr(
+                                match to {
+                                    Some(t) => out.push(Val::Code(CodeVal::from_expr(
                                         (**t).clone(),
                                         self.defs,
                                         self.value_calls,
-                                    )));
+                                    ))),
+                                    None if let Some(n) = array_axis0 => {
+                                        out.push(Val::Code(CodeVal::from_expr(
+                                            Expr::Number {
+                                                magnitude: u128::from(n),
+                                                negative: false,
+                                                text: n.to_string(),
+                                                pos: *pos,
+                                            },
+                                            self.defs,
+                                            self.value_calls,
+                                        )));
+                                    }
+                                    None => {}
                                 }
                             }
                             Expr::Lambda(l) => {
@@ -5216,6 +5247,22 @@ impl<'a> Evaluator<'a> {
                             args,
                             end: pos,
                         }
+                    }
+                    Some(Expr::Slice { pos: spos, .. }) if args.len() == 3 => {
+                        let mut it = args.into_iter();
+                        let of = it.next().unwrap().value;
+                        let from = it.next().unwrap().value;
+                        let to = it.next().unwrap().value;
+                        return Ok(Val::Code(CodeVal::from_expr(
+                            Expr::Slice {
+                                of: Box::new(of),
+                                from: Some(Box::new(from)),
+                                to: Some(Box::new(to)),
+                                pos: *spos,
+                            },
+                            self.defs,
+                            self.value_calls,
+                        )));
                     }
                     _ => {
                         return Err(Control::Error(Error::new(

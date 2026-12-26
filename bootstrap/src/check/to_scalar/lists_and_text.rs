@@ -454,6 +454,9 @@ impl<'a> Lowering<'a> {
         (of, from, to): (&'a Expr, Option<&'a Expr>, Option<&'a Expr>),
         env: &[Ty],
     ) -> (Ty, Vec<form::Value>) {
+        if matches!(self.typed.type_of(of, env), Ty::Array(..) | Ty::Matrix(..)) {
+            return self.array_slice(out, expr, (of, from, to), env);
+        }
         let (ty, values) = self.expr(out, of, env);
         let (_, stride) = form::element(&self.element(&ty));
         let (address, size) = (values[0], values[1]);
@@ -477,6 +480,77 @@ impl<'a> Lowering<'a> {
             None => address,
         };
         (self.typed.type_of(expr, env), vec![address, count])
+    }
+
+    /// Lowers a compile-time static slice `of[start..end]` (or `of[..end]`,
+    /// `of[start..]`, `of[..]`) on a fixed-size array or matrix.
+    fn array_slice(
+        &mut self,
+        out: &mut Out<'a>,
+        expr: &'a Expr,
+        (of, _from, _to): (&'a Expr, Option<&'a Expr>, Option<&'a Expr>),
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let src_ty = self.typed.type_of(of, env);
+        let result_ty = self.typed.type_of(expr, env);
+        let tail_elems: u64 = match &src_ty {
+            Ty::Array(_, _) => 1,
+            Ty::Matrix(_, sizes) => sizes[1..].iter().product(),
+            _ => unreachable!("checked"),
+        };
+        let (start, end) = self.typed.array_slices[&addr(expr)];
+        let slice_elems = (end - start) * tail_elems;
+        let start_elem = start * tail_elems;
+        if slice_elems == 0 {
+            let _ = self.expr(out, of, env);
+            return (result_ty, Vec::new());
+        }
+        if let Expr::Name { name, .. } = of
+            && (self.in_gpu_kernel || !out.gpu_handles.contains_key(name))
+            && let Some(at) = out.find(name)
+            && let Some(home) = out.names()[at].home.clone()
+        {
+            let address = out.moved(home.frame, start_elem * home.stride);
+            let loaded = self.load_subarray(
+                out,
+                address,
+                &home.scalars,
+                home.stride,
+                slice_elems,
+                &result_ty,
+            );
+            return (result_ty, loaded);
+        }
+        if self.in_gpu_kernel
+            && let Some(path) = super::for_arrays::field_access_path(of)
+            && let Some(home) = out.field_homes.get(&path).cloned()
+        {
+            let address = out.moved(home.frame, start_elem * home.stride);
+            let loaded = self.load_subarray(
+                out,
+                address,
+                &home.scalars,
+                home.stride,
+                slice_elems,
+                &result_ty,
+            );
+            return (result_ty, loaded);
+        }
+        let (array_ty, values) = self.expr(out, of, env);
+        let (element, _) = array_ty.elements().expect("checked");
+        if self.is_boxed_array(&array_ty) {
+            let kinds = self.scalars(element);
+            let (places, stride) = form::element(&kinds);
+            let scalars: Vec<(form::Type, u64)> = kinds.into_iter().zip(places).collect();
+            let address = out.moved(values[0], start_elem * stride);
+            let loaded =
+                self.load_subarray(out, address, &scalars, stride, slice_elems, &result_ty);
+            return (result_ty, loaded);
+        }
+        let leaf_size = self.size(element);
+        let from_idx = start_elem as usize * leaf_size;
+        let len = slice_elems as usize * leaf_size;
+        (result_ty, values[from_idx..from_idx + len].to_vec())
     }
 
     /// Lowers `push`, which gives the list with the item after its last
@@ -564,7 +638,7 @@ impl<'a> Lowering<'a> {
     /// Loads either a single element (`slice_elems == 1`) or a sub-array
     /// starting at `address`. When the sub-array itself is boxed, returns
     /// `address` directly with zero copy; otherwise loads each leaf element.
-    fn load_subarray(
+    pub(super) fn load_subarray(
         &mut self,
         out: &mut Out<'a>,
         address: form::Value,

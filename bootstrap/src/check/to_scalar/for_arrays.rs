@@ -5871,6 +5871,39 @@ impl<'a> Lowering<'a> {
         }
         (ty, vec![ptr])
     }
+
+    /// Lowers `reshape(...)` / `reshape[d0, d1, ...](...)` by zero-copy
+    /// row-major reinterpretation when source and destination share the same
+    /// boxing representation, or boxing/unboxing when crossing the threshold.
+    pub(super) fn reshape_call(
+        &mut self,
+        out: &mut Out<'a>,
+        expr: &'a Expr,
+        call: &'a crate::parser::Call,
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let dst_ty = self.typed.type_of(expr, env);
+        let (src_ty, src_vals) = self.expr(out, &call.args[0].value, env);
+        let (elem, total) = dst_ty.elements().expect("checked");
+        if total == 0 {
+            return (dst_ty, Vec::new());
+        }
+        let src_boxed = self.is_boxed_array(&src_ty);
+        let dst_boxed = self.is_boxed_array(&dst_ty);
+        if src_boxed == dst_boxed {
+            return (dst_ty, src_vals);
+        }
+        let kinds = self.scalars(elem);
+        let (places, stride) = form::element(&kinds);
+        let scalars: Vec<(form::Type, u64)> = kinds.into_iter().zip(places).collect();
+        if src_boxed {
+            let loaded = self.load_subarray(out, src_vals[0], &scalars, stride, total, &dst_ty);
+            return (dst_ty, loaded);
+        }
+        let (ptr, scalars, stride) = self.alloc_boxed_array(out, elem, total);
+        self.store_subarray(out, ptr, (&scalars, stride), total, (&src_ty, &src_vals));
+        (dst_ty, vec![ptr])
+    }
 }
 
 struct EwOperand {

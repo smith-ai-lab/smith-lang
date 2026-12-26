@@ -502,6 +502,7 @@ impl<'a> Checker<'a> {
             has_hole: false,
             skip_proofs: self.defs.skip_proofs(value.pos()),
             comptime_names: Vec::new(),
+            const_ints: Vec::new(),
             comptime_known: Set::default(),
             in_code: 0,
             is_code_fn,
@@ -1836,6 +1837,12 @@ impl<'a> Checker<'a> {
         if for_arrays::is_stack_call(defs, call) {
             let errors_before = self.errors.len();
             let ty = self.stack_of(body, call, want);
+            self.mark_pure_call_comptime(body, call, &ty, errors_before);
+            return ty;
+        }
+        if for_arrays::is_reshape_call(defs, call) {
+            let errors_before = self.errors.len();
+            let ty = self.reshape_of(body, call, want);
             self.mark_pure_call_comptime(body, call, &ty, errors_before);
             return ty;
         }

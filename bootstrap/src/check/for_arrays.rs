@@ -47,9 +47,9 @@ pub(crate) fn is_map_call(defs: &Defs, call: &Call) -> bool {
         && is_unshadowed_builtin(defs, at, name)
 }
 
-/// Whether `name` is a built-in array construction helper (`zeros`, `concat`, or `stack`).
+/// Whether `name` is a built-in array construction/shape helper (`zeros`, `concat`, `stack`, or `reshape`).
 pub(crate) fn is_array_helper_name(name: &str) -> bool {
-    matches!(name, "zeros" | "concat" | "stack")
+    matches!(name, "zeros" | "concat" | "stack" | "reshape")
 }
 
 /// Whether `call` is `zeros()` and no user function, struct, trait function,
@@ -80,6 +80,65 @@ pub(crate) fn is_stack_call(defs: &Defs, call: &Call) -> bool {
         && call.qualifier.is_none()
         && call.through.is_none()
         && is_unshadowed_builtin(defs, at, name)
+}
+
+/// Whether `call` is `reshape(...)` or `reshape[d0, d1, ...](...)` and no user
+/// function, struct, trait function, or value-generic template shadows `reshape`
+/// in scope.
+pub(crate) fn is_reshape_call(defs: &Defs, call: &Call) -> bool {
+    let (at, name) = (call.name_pos, call.callee.as_str());
+    name == "reshape"
+        && call.qualifier.is_none()
+        && call.through.is_none()
+        && is_unshadowed_builtin(defs, at, name)
+}
+
+/// Evaluates a compile-time constant integer expression (literals, immutable
+/// constant integer bindings such as `[n: Nat]` parameters, singleton integer
+/// range expressions, and `+`, `-`, `*`, `/`, `%` over them).
+pub(crate) fn eval_const_nat<F, G>(expr: &Expr, ty_of: &F, const_of: &G) -> Option<i128>
+where
+    F: Fn(&Expr) -> Option<Ty>,
+    G: Fn(&str) -> Option<i128>,
+{
+    match expr {
+        Expr::Number {
+            magnitude,
+            negative,
+            ..
+        } => {
+            let v = i128::try_from(*magnitude).ok()?;
+            if *negative { v.checked_neg() } else { Some(v) }
+        }
+        Expr::Name { name, .. } => const_of(name).or_else(|| match ty_of(expr) {
+            Some(Ty::Int(t)) if t.min() == t.max() => Some(t.min()),
+            _ => None,
+        }),
+        Expr::Arith {
+            op, left, right, ..
+        } => {
+            let l = eval_const_nat(left, ty_of, const_of)?;
+            let r = eval_const_nat(right, ty_of, const_of)?;
+            match op {
+                crate::parser::ArithOp::Add => l.checked_add(r),
+                crate::parser::ArithOp::Sub => l.checked_sub(r),
+                crate::parser::ArithOp::Mul => l.checked_mul(r),
+                crate::parser::ArithOp::Div if r != 0 => l.checked_div(r),
+                crate::parser::ArithOp::Rem if r != 0 => l.checked_rem(r),
+                _ => None,
+            }
+        }
+        _ => match ty_of(expr) {
+            Some(Ty::Int(t)) if t.min() == t.max() => Some(t.min()),
+            _ => None,
+        },
+    }
+}
+
+/// Formats an array shape as `[d0, d1, ...]`.
+pub(super) fn format_shape(sizes: &[u64]) -> String {
+    let parts: Vec<String> = sizes.iter().map(u64::to_string).collect();
+    format!("[{}]", parts.join(", "))
 }
 
 /// Element type and shape of a fixed-size array (`[n]T`) or matrix (`[m, n]T`, ...).
@@ -788,6 +847,166 @@ impl<'a> Checker<'a> {
         out_shape.push(items.len() as u64);
         out_shape.extend(shape_0);
         with_array_shape(elem_0, &out_shape)
+    }
+
+    /// Checks `reshape[d0, d1, ...](x)` or `reshape(x)` (with target shape
+    /// inferred from the expected array type), verifying at compile time that
+    /// source and destination shapes have the exact same total element count.
+    pub(super) fn reshape_of(&mut self, body: &mut Body<'a>, call: &Call, want: &Want) -> Ty {
+        let plain = call.args.iter().all(|a| a.name.is_none() && !a.after);
+        if call.args.len() != 1 || !plain {
+            self.errors.push(Error::new(
+                call.pos,
+                "`reshape` takes one fixed-size array argument",
+            ));
+            return self.unknown_call(body, call);
+        }
+        let arg = &call.args[0].value;
+
+        let (dst_dims, want_elem): (Vec<u64>, Option<Ty>) = if !call.type_args.is_empty() {
+            let mut dims = Vec::with_capacity(call.type_args.len());
+            let mut ok = true;
+            for dim_expr in &call.type_args {
+                let val = eval_const_nat(
+                    dim_expr,
+                    &|e| match e {
+                        Expr::Name { name, .. } => body
+                            .names
+                            .iter()
+                            .rev()
+                            .find(|(n, _)| n == name)
+                            .map(|(_, t)| t.clone()),
+                        _ => None,
+                    },
+                    &|name| body.lookup_const_int(name),
+                );
+                match val {
+                    Some(v) if v >= 0 && u64::try_from(v).is_ok() => dims.push(v as u64),
+                    Some(v) => {
+                        self.errors.push(Error::new(
+                            dim_expr.pos(),
+                            format!("`reshape` dimension ({v}) must be a non-negative integer"),
+                        ));
+                        ok = false;
+                    }
+                    None => {
+                        self.errors.push(Error::new(
+                            dim_expr.pos(),
+                            "`reshape` dimension must be a compile-time constant integer",
+                        ));
+                        ok = false;
+                    }
+                }
+            }
+            if !ok {
+                self.expr(body, arg, &Want::Any);
+                return Ty::Unknown;
+            }
+            let we = match want {
+                Want::Ty(w) => array_shape(w).map(|(e, _)| e.clone()),
+                _ => None,
+            };
+            (dims, we)
+        } else {
+            match want {
+                Want::Ty(Ty::Unknown) => {
+                    self.expr(body, arg, &Want::Any);
+                    return Ty::Unknown;
+                }
+                Want::Ty(w) => match array_shape(w) {
+                    Some((we, ws)) => (ws, Some(we.clone())),
+                    None => {
+                        let got = self.defs.describe(w, body.scope);
+                        self.errors.push(Error::new(
+                            call.pos,
+                            format!(
+                                "`reshape` produces a fixed-size array, and {got} is needed here"
+                            ),
+                        ));
+                        self.expr(body, arg, &Want::Any);
+                        return Ty::Unknown;
+                    }
+                },
+                _ => {
+                    self.errors.push(
+                        Error::new(
+                            call.pos,
+                            "`reshape` needs a target shape, either in brackets as \
+                             `reshape[2, 3](x)` or from the expected array type",
+                        )
+                        .with_fix("write `reshape[2, 3](x)` or annotate the binding type"),
+                    );
+                    self.expr(body, arg, &Want::Any);
+                    return Ty::Unknown;
+                }
+            }
+        };
+
+        let arg_want = match (&want_elem, arg) {
+            (Some(we), Expr::List { items, .. }) => {
+                Want::Ty(Ty::Array(vec![we.clone()], items.len() as u64))
+            }
+            _ => Want::Any,
+        };
+        let src_ty = self.expr(body, arg, &arg_want);
+        if src_ty.unknown() {
+            return Ty::Unknown;
+        }
+        let Some((src_elem_ref, src_shape)) = array_shape(&src_ty) else {
+            let got = self.defs.describe(&src_ty, body.scope);
+            self.errors.push(Error::new(
+                arg.pos(),
+                format!("`reshape` needs a fixed-size array, and this is {got}"),
+            ));
+            return Ty::Unknown;
+        };
+        let src_elem = src_elem_ref.clone();
+
+        if call.type_args.is_empty()
+            && let Some(we) = &want_elem
+            && we != &src_elem
+        {
+            let expected = self.defs.text(we, body.scope);
+            let got = self.defs.text(&src_elem, body.scope);
+            self.errors.push(Error::new(
+                arg.pos(),
+                format!("`reshape` cannot change element type from `{got}` to `{expected}`"),
+            ));
+            return Ty::Unknown;
+        }
+
+        let src_total = src_shape
+            .iter()
+            .try_fold(1u128, |acc, &d| acc.checked_mul(d as u128));
+        let dst_total = dst_dims
+            .iter()
+            .try_fold(1u128, |acc, &d| acc.checked_mul(d as u128));
+        match (src_total, dst_total) {
+            (Some(st), Some(dt)) if st == dt => {}
+            (Some(st), Some(dt)) => {
+                self.errors.push(Error::new(
+                    call.pos,
+                    format!(
+                        "cannot reshape `{}` ({st} elements) to `{}` ({dt} elements)",
+                        format_shape(&src_shape),
+                        format_shape(&dst_dims),
+                    ),
+                ));
+                return Ty::Unknown;
+            }
+            _ => {
+                self.errors.push(Error::new(
+                    call.pos,
+                    format!(
+                        "cannot reshape `{}` to `{}`: element count overflows",
+                        format_shape(&src_shape),
+                        format_shape(&dst_dims),
+                    ),
+                ));
+                return Ty::Unknown;
+            }
+        }
+        with_array_shape(src_elem, &dst_dims)
     }
 
     /// Checks `keys[i]` (or `keys[i, j]`) where `keys` is a `SplitKeys` from

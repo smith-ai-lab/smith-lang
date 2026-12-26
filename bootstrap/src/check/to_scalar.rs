@@ -3870,6 +3870,7 @@ impl<'a> Lowering<'a> {
                     Callee::Zeros => self.zeros_call(out, expr, env),
                     Callee::Concat => self.concat_call(out, expr, call, env),
                     Callee::Stack => self.stack_call(out, expr, call, env),
+                    Callee::Reshape => self.reshape_call(out, expr, call, env),
                     Callee::Value => self.call_value(out, call, env),
                     Callee::Handle(effect) => self.handle(out, expr, call, effect, env),
                     Callee::Arena => self.arena(out, expr, call, env),
