@@ -1,7 +1,7 @@
 use std.float (abs, is_finite, is_nan, sqrt)
 use std.gpu
 use std.test (Failed, expect)
-use world (Action, WorldState, food_touch_radius, goal_distance, init_world, observation_l1_diff, observe, predator_distance, preferred_observation, reached_goal, render_observation, render_offscreen_frame, reset_beacon, set_phase, step_world, whisker_proximity, zero_action)
+use world (Action, WorldState, food_touch_radius, goal_distance, init_world, observation_l1_diff, observe, predator_distance, reached_goal, render_observation, render_offscreen_frame, reset_beacon, set_phase, step_world, whisker_proximity, zero_action)
 
 fn obs_bounded(obs: [200]f32) -> bool {
   mut ok = true
@@ -66,33 +66,28 @@ fn test_distinct_poses_produce_distinct_observations() -> Result[(), Failed] <Al
   )
   w_turned = WorldState(..w0, heading: 1.57)
   w_moved = step_world(w0, Action(turn: 0.0, thrust: 1.0))
-  w_goal = preferred_observation_state_check(w0)
+  w_close = WorldState(..w0, x: w0.bx - 0.5, y: w0.by)
 
-  (o0, o_turned, o_moved, o_pref) = gpu.cpu {
+  (o0, o_turned, o_moved, o_close) = gpu.cpu {
     (
       render_observation(w0),
       render_observation(w_turned),
       render_observation(w_moved),
-      preferred_observation(w0)
+      render_observation(w_close)
     )
   }
 
   try expect { obs_bounded(o0) }
   try expect { obs_bounded(o_turned) }
   try expect { obs_bounded(o_moved) }
-  try expect { obs_bounded(o_pref) }
+  try expect { obs_bounded(o_close) }
   try expect { observation_l1_diff(o0, o_turned) > 0.5 }
   try expect { visual_l1_diff(o0, o_turned) > 0.2 }
   try expect { observation_l1_diff(o0, o_moved) > 0.05 }
   try expect { visual_l1_diff(o0, o_moved) > 0.02 }
-  try expect { observation_l1_diff(o0, o_pref) > 0.5 }
-  try expect { visual_l1_diff(o0, o_pref) > 0.2 }
-  expect { w_goal }
-}
-
-fn preferred_observation_state_check(w: WorldState) -> bool {
-  close_state = WorldState(..w, x: w.bx - 0.5, y: w.by)
-  reached_goal(close_state) and goal_distance(close_state) < 0.6
+  try expect { observation_l1_diff(o0, o_close) > 0.5 }
+  try expect { visual_l1_diff(o0, o_close) > 0.2 }
+  expect { reached_goal(w_close) and goal_distance(w_close) < 0.6 }
 }
 
 fn test_three_phase_curriculum_and_rule_shift() -> Result[(), Failed] <Alloc> {

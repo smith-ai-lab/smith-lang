@@ -993,28 +993,6 @@ pub fn observe(state: WorldState) -> [200]f32 <Gpu, Alloc> {
   render_observation(state)
 }
 
-// Target goal observation z* (agent close to and facing the current food orb, healthy & nourished).
-pub fn preferred_observation(state: WorldState) -> [200]f32 <Gpu, Alloc> {
-  limit = state.arena_half - agent_radius()
-  goal_x = clamp(state.bx - 0.75, -limit, limit)
-  goal_state = WorldState(
-    ..state,
-    x: goal_x,
-    y: state.by,
-    heading: 0.0,
-    speed: 0.0,
-    px: -100.0,
-    py: -100.0,
-    obstacle_active: false,
-    last_turn: 0.0,
-    last_thrust: 0.0,
-    energy: 1.0,
-    health: 1.0,
-    shock: 0.0,
-  )
-  render_observation(goal_state)
-}
-
 pub fn observation_l1_diff(a: [200]f32, b: [200]f32) -> f32 {
   sum(for i { abs(a[i] - b[i]) })
 }
