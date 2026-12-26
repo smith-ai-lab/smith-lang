@@ -428,6 +428,8 @@ fn example_embodied_pc_agent() {
                 "passed policy_test.smith test_cpu_and_gpu_agent_step_paths_match",
                 "passed policy_test.smith test_closed_loop_pixel_prediction_error_decreases_online",
                 "passed policy_test.smith test_agent_step_budgeted_propagates_time_budget_to_tick",
+                "passed policy_test.smith test_sensory_and_homeostatic_policy_is_rgb_symmetric",
+                "passed policy_test.smith test_three_phase_survival_forages_across_phases_with_low_deaths",
             ][..],
         ),
         (
