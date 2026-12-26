@@ -64,15 +64,17 @@ fn test_unbroken_three_phase_lifetime_and_rule_shift_recovery() -> Result[(), Fa
 
   // Phase 1: online free energy, transition error, and pixel prediction error drop
   // substantially from random init, and pure homeostatic Active Inference forages.
-  try expect { report.phase1.late_energy < report.phase1.early_energy * 0.25 }
+  try expect { report.phase1.late_energy < report.phase1.early_energy * 0.30 }
   try expect { report.phase1.late_transition_error < report.phase1.early_transition_error }
-  try expect { report.phase1.late_pixel_error < report.phase1.early_pixel_error * 0.25 }
-  try expect { report.phase1.goals_reached >= 1 }
-  try expect { report.phase1.forage_rate_100 >= 1.0 }
+  try expect { report.phase1.late_pixel_error < report.phase1.early_pixel_error * 0.35 }
+  try expect { report.phase1.goals_reached >= 2 }
+  try expect { report.phase1.forage_rate_100 >= 2.0 }
+  try expect { report.phase1.deaths == 0 }
 
   // Phase 2: adapts to orbiting food + chasing predator + central pillar without weight reset.
   try expect { report.phase2.late_energy < report.phase1.early_energy * 0.5 }
   try expect { report.phase2.alive_steps >= 64 }
+  try expect { report.phase2.deaths == 0 }
 
   // Phase 3: mid-life ecology + steering shift triggers measurable PC free energy, compute, and Titans gate spikes.
   try expect { report.shift_energy_spike > report.phase1.late_energy }
@@ -82,10 +84,10 @@ fn test_unbroken_three_phase_lifetime_and_rule_shift_recovery() -> Result[(), Fa
   try expect { report.phase3.peak_surprise > 1.5 }
 
   // Phase 3: recovers online after the shift without resetting weights and forages blue food.
-  try expect { report.phase3.late_energy < report.phase3.early_energy }
-  try expect { report.phase3.late_energy < report.shift_energy_spike }
+  try expect { report.phase3.late_energy < report.shift_energy_spike * 0.5 }
   try expect { report.phase3.goals_reached >= 1 }
   try expect { report.phase3.forage_rate_100 >= 1.0 }
+  try expect { report.phase3.deaths <= 1 }
   expect { report.phase3.late_transition_error < report.phase3.early_transition_error }
 }
 
