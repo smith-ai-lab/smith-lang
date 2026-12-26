@@ -1,14 +1,17 @@
 #!/bin/sh
 # Runs on a pull request, in `bootstrap/`, after a run wrote the time of each
 # test to <times>: compares them with the history of the kind of runner on the
-# `times` branch as `check-times.sh` says, runs the slow tests once more, and
-# fails when a test is slow in both. The summary is printed as Markdown.
+# `times` branch as `check-times.sh` says, runs the slow tests once more one
+# at a time (`--test-threads=1`) so flagged tests do not contend with each
+# other on a noisy runner, and fails when a test is slow in both. The summary
+# is printed as Markdown.
 # Usage: slow-tests.sh <runner> <times> <cargo test arguments>...
 # The arguments are those of the run that made <times>, so that the tests run
-# again are given what they were given the first time, with the names of the
-# slow tests added. When $DESCRIPTION names the file holding the description of
-# the pull request and it has a line that starts `Takes more time.` and goes on
-# with the reason, the tests slow in both runs are named and the check passes.
+# again are given what they were given the first time, with `--test-threads=1`
+# and the names of the slow tests added. When $DESCRIPTION names the file
+# holding the description of the pull request and it has a line that starts
+# `Takes more time.` and goes on with the reason, the tests slow in both runs
+# are named and the check passes.
 set -eu
 
 runner=$1
@@ -36,7 +39,7 @@ fi
 echo "Running again, to see whether it was the machine: $names" >&2
 rm -f "$temp/again"
 # shellcheck disable=SC2086
-cargo test --locked -- "$@" --times="$temp/again" $names >&2 || true
+cargo test --locked -- "$@" --test-threads=1 --times="$temp/again" $names >&2 || true
 if [ ! -f "$temp/again" ]; then
   : > "$temp/again"
 fi
