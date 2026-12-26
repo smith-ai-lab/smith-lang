@@ -438,6 +438,14 @@ fn example_embodied_pc_agent() {
             ][..],
         ),
         (
+            "flow_test.smith",
+            &[
+                "passed flow_test.smith test_flow_matching_velocity_mse_decreases_online_on_arena_rollout",
+                "passed flow_test.smith test_flow_four_step_ode_dream_produces_bounded_valid_rgb",
+                "passed flow_test.smith test_flow_train_and_sample_cpu_gpu_parity",
+            ][..],
+        ),
+        (
             "viz_test.smith",
             &[
                 "passed viz_test.smith test_scene_vertices_bounded_and_non_empty",

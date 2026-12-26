@@ -72,6 +72,7 @@ fn default_telem() -> VizTelemetry {
     paused: false,
     show_minimap: true,
     show_surprise: false,
+    use_flow_dream: true,
   )
 }
 
@@ -85,7 +86,7 @@ fn test_scene_vertices_bounded_and_non_empty() -> Result[(), Failed] <Alloc> {
   prev_pred: [200]f32 = for _ { 0.25 }
 
   t1 = default_telem()
-  t2 = VizTelemetry(..t1, free_energy: 1.9, settle_ms: 6, memory_gate: 0.85, forage_rate_100: 24.0)
+  t2 = VizTelemetry(..t1, free_energy: 1.9, settle_ms: 6, memory_gate: 0.85, forage_rate_100: 24.0, use_flow_dream: false)
   t3 = VizTelemetry(..t2, paused: true, show_minimap: false, show_surprise: true)
 
   v1 = build_scene_vertices(w1, obs, pred, prev_pred, false, t1)
@@ -112,17 +113,20 @@ fn test_distinct_inputs_produce_distinct_scene_geometry_and_colors() -> Result[(
   prev_a: [200]f32 = for _ { 0.1 }
 
   t_dream = default_telem()
+  t_mean = VizTelemetry(..t_dream, use_flow_dream: false)
   t_surp = VizTelemetry(..t_dream, show_surprise: true)
   t_telem = VizTelemetry(..t_dream, free_energy: 2.4, settle_ms: 8, memory_gate: 0.9, forage_rate_100: 22.0)
   t_paused = VizTelemetry(..t_dream, paused: true)
 
   base = build_scene_vertices(w1, obs_a, pred_a, prev_a, true, t_dream)
+  diff_mean = build_scene_vertices(w1, obs_a, pred_a, prev_a, true, t_mean)
   diff_pred = build_scene_vertices(w1, obs_a, pred_b, prev_a, true, t_dream)
   diff_surp = build_scene_vertices(w1, obs_b, pred_a, prev_a, true, t_surp)
   diff_telem = build_scene_vertices(w1, obs_a, pred_a, prev_a, true, t_telem)
   diff_paused = build_scene_vertices(w1, obs_a, pred_a, prev_a, true, t_paused)
   diff_phase = build_scene_vertices(w3, obs_a, pred_a, prev_a, true, t_dream)
 
+  try expect { scene_l1_diff(base, diff_mean) > 0.5 }
   try expect { scene_l1_diff(base, diff_pred) > 1.0 }
   try expect { scene_l1_diff(base, diff_surp) > 1.0 }
   try expect { scene_l1_diff(base, diff_telem) > 0.5 }
@@ -271,14 +275,16 @@ fn test_run_window_handles_portable_keys_toggles_and_60fps_pacing() -> Result[()
             0 { .redraw }
             1 { .key_down(.char('2')) }
             2 { .key_down(.char('m')) }
-            3 { .key_down(.char('s')) }
+            3 { .key_down(.char('f')) }
             4 { .redraw }
-            5 { .key_down(.space) }
-            6 { .redraw }
-            7 { .key_down(.space) }
-            8 { .key_down(.char('3')) }
-            9 { .key_down(.char('1')) }
-            10 { .redraw }
+            5 { .key_down(.char('s')) }
+            6 { .key_down(.space) }
+            7 { .redraw }
+            8 { .key_down(.char('f')) }
+            9 { .key_down(.space) }
+            10 { .key_down(.char('3')) }
+            11 { .key_down(.char('1')) }
+            12 { .redraw }
             _ { .key_down(.escape) }
           }
         },
@@ -305,8 +311,8 @@ fn test_run_window_handles_portable_keys_toggles_and_60fps_pacing() -> Result[()
   try expect { opened }
   try expect { opened_w == 1280 and opened_h == 560 }
   try expect { rendered == 4 }
-  // 3 unpaused redraws + 3 phase switches ('2','3','1') + 'm' + 's' + 2 space toggles = 10 redraw requests.
-  try expect { redraw_requests == 10 }
+  // 3 unpaused redraws + 3 phase switches ('2','3','1') + 'm' + 2 'f' toggles + 's' + 2 space toggles = 12 redraw requests.
+  try expect { redraw_requests == 12 }
   // Each of the 4 redraws completed in 0 ms under the mock clock and slept 16 ms.
   try expect { sleep_calls == 4 }
   try expect { total_slept_ms == 64 }

@@ -1,5 +1,13 @@
-use cortex (Cortex, init_cortex)
-use policy (AgentTick, Policy, agent_step_budgeted, agent_step_gpu, init_policy)
+use cortex (Cortex, attend_patches, init_cortex, predict_patch_tokens)
+use flow (
+  FlowDreamHead,
+  flow_train_step,
+  flow_train_step_gpu,
+  init_flow_head,
+  sample_flow_dream,
+  sample_flow_dream_gpu,
+)
+use policy (AgentTick, Policy, agent_step_budgeted, agent_step_gpu, init_policy, predict_next)
 use std.alloc (arena)
 use std.bits (bit_and, shift_right)
 use std.console (Console, print)
@@ -37,6 +45,7 @@ pub struct VizTelemetry {
   pub paused: bool
   pub show_minimap: bool
   pub show_surprise: bool
+  pub use_flow_dream: bool
 }
 
 fn clamp_pos(p: Vec2) -> Vec2 {
@@ -1101,6 +1110,13 @@ pub fn build_scene_vertices(
     push_surprise_grid(mut verts, 0.028, -0.638, 0.962, 0.836, obs, prev_pred_obs, has_prev)
   } else {
     push_text(mut verts, 0.040, 0.866, 0.0042, 0.0110, "DREAM", vec3(0.46, 0.92, 0.98))
+    if telem.use_flow_dream {
+      push_rect(mut verts, 0.850, 0.855, 0.958, 0.933, vec3(0.14, 0.66, 0.62))
+      push_text(mut verts, 0.889, 0.866, 0.0042, 0.0110, "FM", vec3(0.96, 1.00, 0.98))
+    } else {
+      push_rect(mut verts, 0.820, 0.855, 0.958, 0.933, vec3(0.32, 0.36, 0.46))
+      push_text(mut verts, 0.858, 0.866, 0.0042, 0.0110, "MEAN", vec3(0.92, 0.94, 0.98))
+    }
     push_rgb_grid(mut verts, 0.028, -0.638, 0.962, 0.836, pred_obs)
   }
 
@@ -1142,6 +1158,36 @@ fn run_agent_tick(
   }
 }
 
+fn train_flow_step(
+  head: FlowDreamHead,
+  c: [16, 16]f32,
+  x_1: [16, 16]f32,
+  use_gpu_device: bool,
+) -> FlowDreamHead <Gpu> {
+  if use_gpu_device {
+    flow_train_step_gpu(head, c, x_1).head
+  } else {
+    flow_train_step(head, c, x_1).head
+  }
+}
+
+fn sample_flow_obs(
+  head: FlowDreamHead,
+  cortex: Cortex,
+  c: [16, 16]f32,
+  mean_obs: [200]f32,
+  sample_step: u64,
+  use_gpu_device: bool,
+) -> [200]f32 <Gpu> {
+  rgb = if use_gpu_device {
+    sample_flow_dream_gpu(head, cortex, c, sample_step)
+  } else {
+    sample_flow_dream(head, cortex, c, sample_step)
+  }
+  body: [8]f32 = mean_obs[192..200]
+  concat(rgb, body)
+}
+
 fn build_scene_mesh(
   world: WorldState,
   obs: [200]f32,
@@ -1173,9 +1219,10 @@ fn render_scene_frame(
 }
 
 // Opens a 1280x560 live native window rendering True 3D First-Person Camera
-// alongside the Agent's Dream / Black=0 Surprise Heatmap and a 60 FPS paced HUD.
+// alongside the Agent's Dream (4-step Flow Matching / Mean) or Black=0 Surprise
+// Heatmap and a 60 FPS paced HUD.
 pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
-  print("embodied_pc_agent --window | [1/2/3] Phase  [M] Minimap  [S] Surprise  [Space] Pause  [Esc] Quit")
+  print("embodied_pc_agent --window | [1/2/3] Phase  [F] Flow/Mean  [M] Minimap  [S] Surprise  [Space] Pause  [Esc] Quit")
   pipe = gpu.pipeline(
     vertex: viz_vertex_shader,
     fragment: viz_fragment_shader,
@@ -1186,8 +1233,12 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
   mut cur_w = init_world(seed)
   mut cur_cx = init_cortex(wrapping_add(seed, 101))
   mut cur_pol = init_policy(wrapping_add(seed, 202))
+  mut cur_flow = init_flow_head(wrapping_add(seed, 303))
+  mut prev_cond_tokens: [16, 16]f32 = for _p, _d { 0.0 }
+  mut has_prev_cond = false
   mut cur_obs: [200]f32 = for _ { 0.0 }
-  mut cur_pred: [200]f32 = for _ { 0.5 }
+  mut cur_mean_pred: [200]f32 = for _ { 0.5 }
+  mut cur_flow_pred: [200]f32 = for _ { 0.5 }
   mut prev_pred: [200]f32 = for _ { 0.5 }
   mut has_prev = false
   mut cur_fe: f32 = 0.0
@@ -1198,6 +1249,7 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
   mut paused = false
   mut show_minimap = true
   mut show_surprise = false
+  mut use_flow_dream = true
   mut step_idx: u64 = 0
 
   window.open("Smith Embodied PC Agent — True 3D | Dream", 1280, 560) { win: mut window.Win ->
@@ -1230,6 +1282,14 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
           show_surprise = not show_surprise
           window.request_redraw(mut win)
         }
+        .key_down(.char('f')) {
+          use_flow_dream = not use_flow_dream
+          window.request_redraw(mut win)
+        }
+        .key_down(.char('F')) {
+          use_flow_dream = not use_flow_dream
+          window.request_redraw(mut win)
+        }
         .redraw {
           frame_start = now()
           if not paused {
@@ -1237,8 +1297,26 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
             had_prev = cur_pol.has_prev
             prev_foraged = cur_w.foraged_count
             tick = run_agent_tick(cur_w, cur_cx, cur_pol, use_gpu, budget_ms)
+
+            if has_prev_cond {
+              x_1 = attend_patches(tick.cortex, tick.obs)
+              cur_flow = train_flow_step(cur_flow, prev_cond_tokens, x_1, use_gpu)
+            }
+            pred_next_latent = predict_next(tick.policy, tick.policy.prev_latent, tick.action)
+            next_cond_tokens = predict_patch_tokens(tick.cortex, pred_next_latent)
+            prev_cond_tokens = next_cond_tokens
+            has_prev_cond = true
+
             cur_obs = tick.obs
-            cur_pred = tick.predicted_next_obs
+            cur_mean_pred = tick.predicted_next_obs
+            cur_flow_pred = sample_flow_obs(
+              cur_flow,
+              tick.cortex,
+              next_cond_tokens,
+              cur_mean_pred,
+              step_idx,
+              use_gpu,
+            )
             has_prev = had_prev
             cur_fe = tick.free_energy
             cur_settle_ms = tick.settle_ms
@@ -1258,6 +1336,7 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
               }
             }
           }
+          display_pred = if use_flow_dream { cur_flow_pred } else { cur_mean_pred }
           telem = VizTelemetry(
             free_energy: cur_fe,
             settle_ms: cur_settle_ms,
@@ -1267,13 +1346,14 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
             paused: paused,
             show_minimap: show_minimap,
             show_surprise: show_surprise,
+            use_flow_dream: use_flow_dream,
           )
           render_scene_frame(
             mut win,
             pipe,
             cur_w,
             cur_obs,
-            cur_pred,
+            display_pred,
             prev_pred,
             has_prev,
             telem,

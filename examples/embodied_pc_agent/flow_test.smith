@@ -1,0 +1,182 @@
+use cortex (attend_patches, init_cortex, predict_patch_tokens)
+use flow (
+  flow_train_step,
+  flow_train_step_gpu,
+  init_flow_head,
+  sample_flow_dream,
+  sample_flow_dream_gpu,
+)
+use policy (agent_step, init_policy, predict_next)
+use std.float (abs, is_finite, is_nan)
+use std.gpu
+use std.test (Failed, expect)
+use world (init_world, set_phase)
+
+fn rgb192_bounded(rgb: [192]f32) -> bool {
+  mut ok = true
+  loop i in 0..192 {
+    if is_nan(rgb[i]) or not is_finite(rgb[i]) or rgb[i] < 0.0 or rgb[i] > 1.0 {
+      ok = false
+    }
+  }
+  ok
+}
+
+fn rgb192_l1_diff(a: [192]f32, b: [192]f32) -> f32 {
+  mut diff: f32 = 0.0
+  loop i in 0..192 {
+    diff = diff + abs(a[i] - b[i])
+  }
+  diff
+}
+
+fn mat16x16_l1_diff(a: [16, 16]f32, b: [16, 16]f32) -> f32 {
+  mut diff: f32 = 0.0
+  loop r in 0..16 {
+    loop c in 0..16 {
+      diff = diff + abs(a[r, c] - b[r, c])
+    }
+  }
+  diff
+}
+
+fn test_flow_matching_velocity_mse_decreases_online_on_arena_rollout() -> Result[(), Failed] <Alloc> {
+  with gpu.cpu()
+  mut w = init_world(42)
+  mut cx = init_cortex(143)
+  mut pol = init_policy(244)
+  mut head = init_flow_head(345)
+
+  // First tick establishes initial conditioning patch tokens `c_prev`.
+  first = agent_step(w, cx, pol)
+  w = first.world
+  cx = first.cortex
+  pol = first.policy
+  z_hat0 = predict_next(pol, pol.prev_latent, first.action)
+  mut prev_c = predict_patch_tokens(cx, z_hat0)
+
+  mut early_mse_sum: f32 = 0.0
+  mut late_mse_sum: f32 = 0.0
+  mut all_finite = true
+  total_steps: Nat = 64
+  win: Nat = 8
+  late_start: Nat = total_steps - win
+
+  loop i in 0..total_steps {
+    // Switch to Phase 2 mid-rollout with zero weight resets.
+    if i == 24 {
+      w = set_phase(w, 2)
+    }
+    tick = agent_step(w, cx, pol)
+    x_1 = attend_patches(tick.cortex, tick.obs)
+    train = flow_train_step(head, prev_c, x_1)
+    head = train.head
+    if is_nan(train.velocity_mse) or not is_finite(train.velocity_mse) or train.velocity_mse < 0.0 {
+      all_finite = false
+    }
+    if i < win {
+      early_mse_sum = early_mse_sum + train.velocity_mse
+    }
+    if i >= late_start {
+      late_mse_sum = late_mse_sum + train.velocity_mse
+    }
+
+    w = tick.world
+    cx = tick.cortex
+    pol = tick.policy
+    z_hat = predict_next(pol, pol.prev_latent, tick.action)
+    prev_c = predict_patch_tokens(cx, z_hat)
+  }
+
+  early_mse = early_mse_sum / float(win)
+  late_mse = late_mse_sum / float(win)
+
+  try expect { all_finite }
+  try expect { head.step == total_steps }
+  try expect { early_mse > 0.01 }
+  expect { late_mse < early_mse * 0.70 }
+}
+
+fn test_flow_four_step_ode_dream_produces_bounded_valid_rgb() -> Result[(), Failed] <Alloc> {
+  with gpu.cpu()
+  mut w = init_world(19)
+  mut cx = init_cortex(120)
+  mut pol = init_policy(221)
+  mut head = init_flow_head(322)
+
+  first = agent_step(w, cx, pol)
+  w = first.world
+  cx = first.cortex
+  pol = first.policy
+  mut prev_c = predict_patch_tokens(cx, predict_next(pol, pol.prev_latent, first.action))
+
+  loop _ in 0..16 {
+    tick = agent_step(w, cx, pol)
+    x_1 = attend_patches(tick.cortex, tick.obs)
+    head = flow_train_step(head, prev_c, x_1).head
+    w = tick.world
+    cx = tick.cortex
+    pol = tick.policy
+    prev_c = predict_patch_tokens(cx, predict_next(pol, pol.prev_latent, tick.action))
+  }
+
+  c_a = prev_c
+  c_b: [16, 16]f32 = for p, d { -prev_c[p, d] }
+
+  rgb_a = sample_flow_dream(head, cx, c_a, 7)
+  rgb_b = sample_flow_dream(head, cx, c_b, 7)
+
+  try expect { rgb192_bounded(rgb_a) }
+  try expect { rgb192_bounded(rgb_b) }
+  expect { rgb192_l1_diff(rgb_a, rgb_b) > 0.05 }
+}
+
+fn test_flow_train_and_sample_cpu_gpu_parity() -> Result[(), Failed] <Gpu, Alloc> {
+  (cx, c_tok, x1_tok) = gpu.cpu {
+    w0 = init_world(73)
+    cx0 = init_cortex(174)
+    pol0 = init_policy(275)
+    t0 = agent_step(w0, cx0, pol0)
+    t1 = agent_step(t0.world, t0.cortex, t0.policy)
+    c0 = predict_patch_tokens(t0.cortex, predict_next(t0.policy, t0.policy.prev_latent, t0.action))
+    x1 = attend_patches(t1.cortex, t1.obs)
+    (t1.cortex, c0, x1)
+  }
+
+  head0 = init_flow_head(401)
+  cpu_train = flow_train_step(head0, c_tok, x1_tok)
+  gpu_cpu_train = gpu.cpu { flow_train_step_gpu(head0, c_tok, x1_tok) }
+
+  try expect { is_finite(cpu_train.velocity_mse) }
+  try expect { abs(cpu_train.velocity_mse - gpu_cpu_train.velocity_mse) < 0.0001 }
+  try expect { abs(cpu_train.tau - gpu_cpu_train.tau) < 0.0001 }
+  try expect { cpu_train.head.step == gpu_cpu_train.head.step }
+  try expect { mat16x16_l1_diff(cpu_train.head.w_x, gpu_cpu_train.head.w_x) < 0.0001 }
+  try expect { mat16x16_l1_diff(cpu_train.head.w_c, gpu_cpu_train.head.w_c) < 0.0001 }
+  try expect { mat16x16_l1_diff(cpu_train.head.b_patch, gpu_cpu_train.head.b_patch) < 0.0001 }
+
+  cpu_rgb = sample_flow_dream(cpu_train.head, cx, c_tok, 11)
+  gpu_cpu_rgb = gpu.cpu { sample_flow_dream_gpu(gpu_cpu_train.head, cx, c_tok, 11) }
+
+  try expect { rgb192_bounded(cpu_rgb) }
+  try expect { rgb192_bounded(gpu_cpu_rgb) }
+  try expect { rgb192_l1_diff(cpu_rgb, gpu_cpu_rgb) < 0.0001 }
+
+  // Hardware GPU path when available, or explicit gpu.cpu() fallback otherwise.
+  hw_train = if gpu.available() {
+    flow_train_step_gpu(head0, c_tok, x1_tok)
+  } else {
+    with gpu.cpu()
+    flow_train_step_gpu(head0, c_tok, x1_tok)
+  }
+  hw_rgb = if gpu.available() {
+    sample_flow_dream_gpu(hw_train.head, cx, c_tok, 11)
+  } else {
+    with gpu.cpu()
+    sample_flow_dream_gpu(hw_train.head, cx, c_tok, 11)
+  }
+
+  try expect { rgb192_bounded(hw_rgb) }
+  try expect { abs(cpu_train.velocity_mse - hw_train.velocity_mse) < 0.001 }
+  expect { rgb192_l1_diff(cpu_rgb, hw_rgb) < 0.001 }
+}
