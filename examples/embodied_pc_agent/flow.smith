@@ -1,0 +1,265 @@
+use cortex (Cortex, decode_patch_tokens)
+use std.float (clamp, cos, sin)
+use std.int (wrapping_add, wrapping_mul)
+use std.random (seeded, split, uniform)
+
+// Lightweight 4-step Conditional Flow Matching Dream head operating over the
+// 16x16 spatial patch tokens (`[16, 16]f32`) of `PatchPcTransformer`.
+//
+// 100% local online continual learning with zero global backpropagation, zero
+// backprop through ODE steps, and zero weight resets:
+//   - Straight-line OT-CFM path: `x_tau = (1 - tau) * x_0 + tau * x_1`
+//   - Constant target velocity:  `u = x_1 - x_0`
+//   - Time-modulated shared-patch velocity field:
+//       v_theta(x_tau, tau, c) = (w_x + t_c * w_tx) @ x_tau
+//                              + (w_c + t_c * w_tc) @ c
+//                              + w_ctx @ mean_p(c)
+//                              + w_t @ tau_emb(tau)
+//                              + b_patch[p]
+//     where `t_c = tau - 0.5`.
+//   - Single-step contractive NLMS velocity-matching delta update online.
+//   - 4-step Euler ODE sampler (`dt = 0.25`, `tau = 0, 0.25, 0.5, 0.75`)
+//     decoded through `cortex.decode_patch_tokens`.
+pub struct FlowDreamHead {
+  pub w_x: [16, 16]f32
+  pub w_c: [16, 16]f32
+  pub w_tx: [16, 16]f32
+  pub w_tc: [16, 16]f32
+  pub w_ctx: [16, 16]f32
+  pub w_t: [16, 4]f32
+  pub b_patch: [16, 16]f32
+  pub lr: f32
+  pub seed: u64
+  pub step: u64
+}
+
+// Output of a single local online Conditional Flow Matching training step.
+pub struct FlowTrainStep {
+  pub head: FlowDreamHead
+  pub velocity_mse: f32
+  pub tau: f32
+}
+
+fn scale_16x16(u: [16, 16]f32, scale: f32) -> [16, 16]f32 {
+  for r, c { (u[r, c] - 0.5) * scale }
+}
+
+// Deterministically initializes a `FlowDreamHead` with small random velocity
+// weights and zero per-patch biases.
+pub fn init_flow_head(seed: u64) -> FlowDreamHead {
+  (k_a, k_b) = split(seeded(seed))
+  (k_x, k_c) = split(take k_a)
+  (k_tx, k_tc) = split(take k_b)
+  (k_ctx, k_t) = split(seeded(wrapping_add(seed, 1009)))
+
+  u_x: [16, 16]f32 = uniform(take k_x)
+  u_c: [16, 16]f32 = uniform(take k_c)
+  u_tx: [16, 16]f32 = uniform(take k_tx)
+  u_tc: [16, 16]f32 = uniform(take k_tc)
+  u_ctx: [16, 16]f32 = uniform(take k_ctx)
+  u_t: [16, 4]f32 = uniform(take k_t)
+
+  w_t: [16, 4]f32 = for r, c { (u_t[r, c] - 0.5) * 0.10 }
+  b_patch: [16, 16]f32 = zeros()
+
+  FlowDreamHead(
+    w_x: scale_16x16(u_x, 0.10),
+    w_c: scale_16x16(u_c, 0.10),
+    w_tx: scale_16x16(u_tx, 0.08),
+    w_tc: scale_16x16(u_tc, 0.08),
+    w_ctx: scale_16x16(u_ctx, 0.08),
+    w_t: w_t,
+    b_patch: b_patch,
+    lr: 1.15,
+    seed: seed,
+    step: 0,
+  )
+}
+
+fn tau_embed(tau: f32) -> [4]f32 {
+  pi: f32 = 3.14159265
+  [tau, 1.0 - tau, sin(pi * tau), cos(pi * tau)]
+}
+
+fn patch_mean_c(c: [16, 16]f32) -> [16]f32 {
+  for d { mean(for p { c[p, d] }) }
+}
+
+// Evaluates the conditional velocity field `v_theta(x_tau, tau, c)` over all
+// 16 spatial patch tokens (`[16, 16]f32`).
+pub fn velocity_forward(
+  head: FlowDreamHead,
+  x_tau: [16, 16]f32,
+  tau: f32,
+  c: [16, 16]f32,
+) -> [16, 16]f32 {
+  t_c = tau - 0.5
+  te = tau_embed(tau)
+  c_mean = patch_mean_c(c)
+  ctx_t: [16]f32 = for d {
+    sum(for j { head.w_ctx[d, j] * c_mean[j] }) + sum(for k { head.w_t[d, k] * te[k] })
+  }
+  for p, d {
+    vx = sum(for j { (head.w_x[d, j] + t_c * head.w_tx[d, j]) * x_tau[p, j] })
+    vc = sum(for j { (head.w_c[d, j] + t_c * head.w_tc[d, j]) * c[p, j] })
+    clamp(vx + vc + ctx_t[d] + head.b_patch[p, d], -4.0, 4.0)
+  }
+}
+
+// Deterministically samples interpolation time `tau in [0, 1]` and zero-mean
+// Gaussian-like base noise `x_0` (`[16, 16]f32`) for online flow matching.
+pub fn sample_flow_noise(seed: u64, step: u64) -> (f32, [16, 16]f32) {
+  s = wrapping_add(wrapping_mul(step, 2654435761), wrapping_add(seed, 17))
+  (k_tau, k_noise) = split(seeded(s))
+  (k_u0, k_u1) = split(take k_noise)
+  u_tau: [1]f32 = uniform(take k_tau)
+  u0: [16, 16]f32 = uniform(take k_u0)
+  u1: [16, 16]f32 = uniform(take k_u1)
+  x_0: [16, 16]f32 = for p, d { (u0[p, d] + u1[p, d] - 1.0) * 0.25 }
+  (u_tau[0], x_0)
+}
+
+// Deterministically samples a low-variance zero-mean prior `x_0` (`[16, 16]f32`)
+// for 4-step Euler ODE Dream sampling.
+pub fn sample_prior_noise(seed: u64, sample_step: u64) -> [16, 16]f32 {
+  s = wrapping_add(wrapping_mul(sample_step, 2246822519), wrapping_add(seed, 97))
+  (k_u0, k_u1) = split(seeded(s))
+  u0: [16, 16]f32 = uniform(take k_u0)
+  u1: [16, 16]f32 = uniform(take k_u1)
+  for p, d { (u0[p, d] + u1[p, d] - 1.0) * 0.25 }
+}
+
+// Pure fixed-size local online velocity-matching delta update shared by CPU
+// and `device(gpu)` paths (zero global backprop, zero backprop through ODE).
+fn flow_train_step_with_noise(
+  head: FlowDreamHead,
+  c: [16, 16]f32,
+  x_1: [16, 16]f32,
+  tau: f32,
+  x_0: [16, 16]f32,
+) -> FlowTrainStep {
+  x_tau: [16, 16]f32 = for p, d { (1.0 - tau) * x_0[p, d] + tau * x_1[p, d] }
+  u: [16, 16]f32 = for p, d { x_1[p, d] - x_0[p, d] }
+  v = velocity_forward(head, x_tau, tau, c)
+  err: [16, 16]f32 = for p, d { u[p, d] - v[p, d] }
+  mse = mean(for p, d { err[p, d] * err[p, d] })
+
+  t_c = tau - 0.5
+  tc2 = t_c * t_c
+  c_mean = patch_mean_c(c)
+  te = tau_embed(tau)
+  x_norm2 = sum(for p, d { x_tau[p, d] * x_tau[p, d] }) / 16.0
+  c_norm2 = sum(for p, d { c[p, d] * c[p, d] }) / 16.0
+  cm_norm2 = sum(for d { c_mean[d] * c_mean[d] })
+  te_norm2 = sum(for k { te[k] * te[k] })
+  total_norm2 = (1.0 + tc2) * (x_norm2 + c_norm2) + cm_norm2 + te_norm2 + 1.0
+  step_w = head.lr / (0.5 + total_norm2)
+  step_b = 0.55 * step_w
+
+  err_mean: [16]f32 = for d { mean(for p { err[p, d] }) }
+  next_mats: [6, 16, 16]f32 = for kind, d, j {
+    if kind == 0 {
+      grad = mean(for p { err[p, d] * x_tau[p, j] })
+      clamp(head.w_x[d, j] + step_w * grad, -2.5, 2.5)
+    } else if kind == 1 {
+      grad = mean(for p { err[p, d] * c[p, j] })
+      clamp(head.w_c[d, j] + step_w * grad, -2.5, 2.5)
+    } else if kind == 2 {
+      grad = mean(for p { err[p, d] * t_c * x_tau[p, j] })
+      clamp(head.w_tx[d, j] + step_w * grad, -2.5, 2.5)
+    } else if kind == 3 {
+      grad = mean(for p { err[p, d] * t_c * c[p, j] })
+      clamp(head.w_tc[d, j] + step_w * grad, -2.5, 2.5)
+    } else if kind == 4 {
+      clamp(head.w_ctx[d, j] + step_w * err_mean[d] * c_mean[j], -2.5, 2.5)
+    } else {
+      clamp(head.b_patch[d, j] + step_b * err[d, j], -2.5, 2.5)
+    }
+  }
+  next_w_t: [16, 4]f32 = for d, k {
+    clamp(head.w_t[d, k] + step_w * err_mean[d] * te[k], -2.5, 2.5)
+  }
+
+  next_head = FlowDreamHead(
+    w_x: next_mats[0],
+    w_c: next_mats[1],
+    w_tx: next_mats[2],
+    w_tc: next_mats[3],
+    w_ctx: next_mats[4],
+    w_t: next_w_t,
+    b_patch: next_mats[5],
+    lr: head.lr,
+    seed: head.seed,
+    step: wrapping_add(head.step, 1),
+  )
+
+  FlowTrainStep(
+    head: next_head,
+    velocity_mse: mse,
+    tau: tau,
+  )
+}
+
+// Performs one local online Conditional Flow Matching training step on CPU.
+pub fn flow_train_step(
+  head: FlowDreamHead,
+  c: [16, 16]f32,
+  x_1: [16, 16]f32,
+) -> FlowTrainStep {
+  (tau, x_0) = sample_flow_noise(head.seed, head.step)
+  flow_train_step_with_noise(head, c, x_1, tau, x_0)
+}
+
+// GPU-capable wrapper running the local velocity-matching update inside `device(gpu)`.
+pub fn flow_train_step_gpu(
+  head: FlowDreamHead,
+  c: [16, 16]f32,
+  x_1: [16, 16]f32,
+) -> FlowTrainStep <Gpu> {
+  (tau, x_0) = sample_flow_noise(head.seed, head.step)
+  with device(gpu)
+  flow_train_step_with_noise(head, c, x_1, tau, x_0)
+}
+
+// Runs 4 Euler ODE integration steps from `x_0` conditioned on `c`:
+//   x_{k+1} = clamp(x_k + 0.25 * v_theta(x_k, k / 4.0, c), -2.5, 2.5)
+// for k = 0, 1, 2, 3.
+pub fn sample_flow_tokens(
+  head: FlowDreamHead,
+  c: [16, 16]f32,
+  x_0: [16, 16]f32,
+) -> [16, 16]f32 {
+  v0 = velocity_forward(head, x_0, 0.0, c)
+  x1: [16, 16]f32 = for p, d { clamp(x_0[p, d] + 0.25 * v0[p, d], -2.5, 2.5) }
+  v1 = velocity_forward(head, x1, 0.25, c)
+  x2: [16, 16]f32 = for p, d { clamp(x1[p, d] + 0.25 * v1[p, d], -2.5, 2.5) }
+  v2 = velocity_forward(head, x2, 0.50, c)
+  x3: [16, 16]f32 = for p, d { clamp(x2[p, d] + 0.25 * v2[p, d], -2.5, 2.5) }
+  v3 = velocity_forward(head, x3, 0.75, c)
+  for p, d { clamp(x3[p, d] + 0.25 * v3[p, d], -2.5, 2.5) }
+}
+
+// Samples a 4-step Flow Matching Dream RGB frame (`[192]f32` in [0, 1]) on CPU.
+pub fn sample_flow_dream(
+  head: FlowDreamHead,
+  cortex: Cortex,
+  c: [16, 16]f32,
+  sample_step: u64,
+) -> [192]f32 {
+  x_0 = sample_prior_noise(head.seed, sample_step)
+  tokens = sample_flow_tokens(head, c, x_0)
+  decode_patch_tokens(cortex, tokens)
+}
+
+// Samples a 4-step Flow Matching Dream RGB frame (`[192]f32` in [0, 1]) inside `device(gpu)`.
+pub fn sample_flow_dream_gpu(
+  head: FlowDreamHead,
+  cortex: Cortex,
+  c: [16, 16]f32,
+  sample_step: u64,
+) -> [192]f32 <Gpu> {
+  x_0 = sample_prior_noise(head.seed, sample_step)
+  with device(gpu)
+  tokens = sample_flow_tokens(head, c, x_0)
+  decode_patch_tokens(cortex, tokens)
+}
