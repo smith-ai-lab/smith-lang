@@ -31,13 +31,12 @@ pub struct TransitionModel {
 // sensory-salience vector `[sal_r[0..4], sal_g[0..4], sal_b[0..4], w_l, w_c, w_r]`.
 // Visual optical-flow weights (`w_vis`, `w_va`) are shared identically across
 // R, G, and B (exact RGB equivariance and zero whisker-to-color leakage), while
-// whisker dynamics (`w_w`, `w_wa`, `b_w`) model wall/pillar proximity cleanly.
+// whisker dynamics (`w_w`, `w_wa`) model wall/pillar proximity cleanly.
 pub struct SensoryTransition {
   pub w_vis: [4, 4]f32
   pub w_va: [4, 5]f32
   pub w_w: [3, 3]f32
   pub w_wa: [3, 4]f32
-  pub b_w: [3]f32
   pub lr_s: f32
   pub lr_a: f32
   pub decay: f32
@@ -153,13 +152,11 @@ pub fn init_policy(seed: Nat) -> Policy {
   w_va: [4, 5]f32 = for _r, _c { 0.0 }
   w_w: [3, 3]f32 = for _r, _c { 0.0 }
   w_wa: [3, 4]f32 = for _r, _c { 0.0 }
-  b_w: [3]f32 = for _ { 0.0 }
   sensory_model = SensoryTransition(
     w_vis: w_vis,
     w_va: w_va,
     w_w: w_w,
     w_wa: w_wa,
-    b_w: b_w,
     lr_s: 0.12,
     lr_a: 0.85,
     decay: 0.002,
@@ -609,9 +606,6 @@ pub fn update_sensory_transition(
   next_w_wa: [3, 4]f32 = for i, k {
     clamp(st.w_wa[i, k] * keep + step_wa * err[12 + i] * uw[k], -1.5, 1.5)
   }
-  next_b_w: [3]f32 = for i {
-    clamp(st.b_w[i] * keep + step_w * err[12 + i], -0.5, 0.5)
-  }
 
   policy.sensory_transition = SensoryTransition(
     ..st,
@@ -619,7 +613,6 @@ pub fn update_sensory_transition(
     w_va: next_w_va,
     w_w: next_w_w,
     w_wa: next_w_wa,
-    b_w: next_b_w,
   )
   mse
 }
