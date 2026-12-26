@@ -309,7 +309,9 @@ pub struct Chunks[b: Pos, I, T] {
   seed: Option[T]
 }
 
-impl[b: Pos, I: Iterate[I, T], T: Copy] Iterate[Chunks[b, I, T], [b]T] {
+impl[b: Pos, I: Iterate[I, T], T: Copy] Iterate[Chunks[b, I, T], [b]T]
+  requires Discard[T]
+{
   fn each(c: Chunks[b, I, T], body: fn([b]T) -> Flow) -> Flow {
     mut count: Nat = 0
     mut buf: Option[[b]T] = .none
@@ -336,6 +338,7 @@ impl[b: Pos, I: Iterate[I, T], T: Copy] Iterate[Chunks[b, I, T], [b]T] {
 
 pub fn chunks[b: Pos, I: Iterate[I, T], T: Copy](inner: I) -> Chunks[b, I, T]
   requires Copy[I]
+  requires Discard[T]
 {
   Chunks[b](inner: inner, seed: .none)
 }
