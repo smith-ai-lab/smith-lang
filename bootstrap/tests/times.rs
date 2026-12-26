@@ -52,6 +52,14 @@ pub const ONCE: &[Test] = &[
         "a_description_takes_more_time_only_with_a_line_that_starts_so_and_gives_a_reason",
         a_description_takes_more_time_only_with_a_line_that_starts_so_and_gives_a_reason,
     ),
+    (
+        "a_noisy_test_tolerates_routine_upper_tail_jitter_but_fails_a_genuine_slowdown",
+        a_noisy_test_tolerates_routine_upper_tail_jitter_but_fails_a_genuine_slowdown,
+    ),
+    (
+        "the_harness_runs_with_test_threads_one_and_slow_tests_passes_it_on_retry",
+        the_harness_runs_with_test_threads_one_and_slow_tests_passes_it_on_retry,
+    ),
 ];
 
 fn github() -> PathBuf {
@@ -297,4 +305,56 @@ fn a_description_takes_more_time_only_with_a_line_that_starts_so_and_gives_a_rea
     }
     let (said, _) = run("takes-more-time.sh", &[], &["no such file"]);
     assert!(!said);
+}
+
+fn a_noisy_test_tolerates_routine_upper_tail_jitter_but_fails_a_genuine_slowdown() {
+    // Twenty merges where `noisy` naturally fluctuates from 600 ms to 1500 ms
+    // around an 850 ms median (75th percentile 1150 ms), while `stable` is
+    // steady at 850 ms.
+    let noisy_times: [u64; 20] = [
+        600, 630, 670, 700, 730, 760, 790, 810, 830, 845, 855, 900, 960, 1050, 1150, 1250, 1320,
+        1380, 1450, 1500,
+    ];
+    let mut past = String::from("commit,date,test,milliseconds\n");
+    for (merge, time) in noisy_times.iter().enumerate() {
+        past += &format!("c{merge},2026-11-01,noisy,{time}\n");
+        past += &format!("c{merge},2026-11-01,stable,850\n");
+    }
+    // Routine upper-tail jitter (~1900 ms) is over 2 * median (1700 ms) but
+    // within 2 * upper quartile (2300 ms), so `noisy` is not flagged, while
+    // `stable` at the same time is still flagged.
+    assert_eq!(slow_in(&past, "noisy,1900\n"), "");
+    assert_eq!(slow_in(&past, "stable,1900\n"), "stable\n");
+    // A genuine slowdown well above the noisy test's tail fails when slow in
+    // both runs.
+    let files = [
+        ("h", past),
+        ("t", "noisy,3000\n".to_string()),
+        ("u", "noisy,3100\n".to_string()),
+    ];
+    let (passed, said) = run("check-times.sh", &files, &["h", "t", "u"]);
+    assert!(!passed, "{said}");
+    assert!(
+        said.contains("- noisy: 3000 ms and 3100 ms, where the median of its last times is 850 ms"),
+        "{said}"
+    );
+}
+
+fn the_harness_runs_with_test_threads_one_and_slow_tests_passes_it_on_retry() {
+    for flag in ["--test-threads=1", "--test-threads=0"] {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args([
+            flag,
+            "a_description_takes_more_time_only_with_a_line_that_starts_so_and_gives_a_reason",
+        ]);
+        let output = crate::clock::output_within(&mut command, false).unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{flag}: {stdout}");
+        assert!(stdout.contains("1 passed, 0 failed"), "{flag}: {stdout}");
+    }
+    let script = std::fs::read_to_string(github().join("slow-tests.sh")).unwrap();
+    assert!(
+        script.contains("--test-threads=1"),
+        "slow-tests.sh must pass --test-threads=1 on retry"
+    );
 }

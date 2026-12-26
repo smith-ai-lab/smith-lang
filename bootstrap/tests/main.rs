@@ -22,6 +22,7 @@
 //! `--hang=<ms>` sets that limit, which the tests of the limit itself make
 //! small, and `--group=hang` runs the tests they run. `--wait=<ms>` runs
 //! nothing and ends after that long, as a program for them to start.
+//! `--test-threads=<n>` sets how many tests run at once (at least one).
 //!
 //! `--fingerprint` runs nothing. It prints, for each target, a hash of
 //! everything the group that depends on the machine would run for it, as
@@ -135,7 +136,12 @@ fn main() -> ExitCode {
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::new());
     let failures: Mutex<Failed> = Mutex::new(Vec::new());
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let workers = args
+        .iter()
+        .rev()
+        .find_map(|a| a.strip_prefix("--test-threads="))
+        .map(|n| n.parse::<usize>().unwrap().max(1))
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let workers = workers.min(tests.len());
     // What each worker is running, and when it last made progress.
     let running: Vec<Mutex<Option<(&'static str, clock::Progress)>>> =
