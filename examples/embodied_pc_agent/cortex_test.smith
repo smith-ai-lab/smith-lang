@@ -1,4 +1,4 @@
-use cortex (infer_latent, init_cortex, perceive_and_learn, perceive_and_learn_budgeted, perceive_and_learn_gpu, pixel_mse, predict_observation, settle_within_budget)
+use cortex (attend_patches, decode_patch_tokens, infer_latent, init_cortex, perceive_and_learn, perceive_and_learn_budgeted, perceive_and_learn_gpu, pixel_mse, predict_observation, predict_patch_tokens, settle_within_budget)
 use std.float (abs, is_finite, is_nan)
 use std.gpu
 use std.test (Failed, expect)
@@ -288,3 +288,97 @@ fn test_perceive_and_learn_budgeted_decreases_free_energy_online() -> Result[(),
   try expect { not last_step.budget_hit }
   expect { last_step.settle_ms < 20 }
 }
+
+fn test_spatial_attention_distant_patch_sensitivity() -> Result[(), Failed] <Alloc> {
+  pose = WorldState(
+    ..init_world(47),
+    x: -1.4,
+    y: 0.2,
+    heading: 0.05,
+    bx: 1.6,
+    by: -0.2,
+  )
+  obs_base = gpu.cpu { observe(pose) }
+  mut obs_far = obs_base
+  // Perturb only the bottom-right 2x2 patch (rows 6..8, cols 6..8 -> patch 15).
+  loop row in 6..8 {
+    loop col in 6..8 {
+      base = (row * 8 + col) * 3
+      obs_far[base] = 1.0 - obs_far[base]
+      obs_far[base + 1] = 1.0 - obs_far[base + 1]
+      obs_far[base + 2] = 1.0 - obs_far[base + 2]
+    }
+  }
+
+  cx = init_cortex(107)
+  tok_base = attend_patches(cx, obs_base)
+  tok_far = attend_patches(cx, obs_far)
+
+  // Patch 0 (top-left) has identical raw pixels in both frames, so any change
+  // in attended token 0 proves global spatial self-attention across distant patches.
+  mut top_left_diff: f32 = 0.0
+  loop d in 0..16 {
+    top_left_diff = top_left_diff + abs(tok_base[0, d] - tok_far[0, d])
+  }
+
+  (_z0, fe_base, _s0) = infer_latent(cx, obs_base)
+  (_z1, fe_far, _s1) = infer_latent(cx, obs_far)
+
+  try expect { is_finite(top_left_diff) and top_left_diff > 0.0001 }
+  expect { abs(fe_base - fe_far) > 0.0001 }
+}
+
+fn test_patch_token_dream_decoding_bounded_and_cpu_gpu_parity() -> Result[(), Failed] <Gpu, Alloc> {
+  pose = WorldState(
+    ..init_world(59),
+    x: -1.2,
+    y: -0.1,
+    heading: 0.12,
+    bx: 1.4,
+    by: 0.3,
+  )
+  obs = gpu.cpu { observe(pose) }
+
+  mut cx = init_cortex(137)
+  mut last = perceive_and_learn(cx, obs)
+  cx = last.cortex
+  loop _ in 0..10 {
+    last = perceive_and_learn(cx, obs)
+    cx = last.cortex
+  }
+
+  cpu_tokens = predict_patch_tokens(cx, last.latent)
+  cpu_rgb = decode_patch_tokens(cx, cpu_tokens)
+  cpu_obs = predict_observation(cx, last.latent)
+
+  gpu_obs = gpu.cpu {
+    with device(gpu)
+    predict_observation(cx, last.latent)
+  }
+  gpu_rgb = gpu.cpu {
+    with device(gpu)
+    t = predict_patch_tokens(cx, last.latent)
+    decode_patch_tokens(cx, t)
+  }
+
+  mut rgb_ok = true
+  mut rgb_diff: f32 = 0.0
+  loop i in 0..192 {
+    if is_nan(cpu_rgb[i]) or not is_finite(cpu_rgb[i]) or cpu_rgb[i] < 0.0 or cpu_rgb[i] > 1.0 {
+      rgb_ok = false
+    }
+    rgb_diff = rgb_diff + abs(cpu_rgb[i] - gpu_rgb[i])
+  }
+
+  mut obs_diff: f32 = 0.0
+  loop i in 0..200 {
+    obs_diff = obs_diff + abs(cpu_obs[i] - gpu_obs[i])
+  }
+
+  try expect { rgb_ok }
+  try expect { vec200_bounded(cpu_obs) }
+  try expect { vec200_bounded(gpu_obs) }
+  try expect { rgb_diff < 0.0001 }
+  expect { obs_diff < 0.0001 }
+}
+

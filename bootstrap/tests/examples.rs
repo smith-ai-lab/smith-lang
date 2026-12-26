@@ -413,6 +413,8 @@ fn example_embodied_pc_agent() {
                 "passed cortex_test.smith test_settle_within_budget_early_convergence",
                 "passed cortex_test.smith test_settle_within_budget_deadline_expiration",
                 "passed cortex_test.smith test_perceive_and_learn_budgeted_decreases_free_energy_online",
+                "passed cortex_test.smith test_spatial_attention_distant_patch_sensitivity",
+                "passed cortex_test.smith test_patch_token_dream_decoding_bounded_and_cpu_gpu_parity",
             ][..],
         ),
         (
