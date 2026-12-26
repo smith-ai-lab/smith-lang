@@ -423,6 +423,7 @@ pub fn update_homeostasis(
 
   prev_e = prev_obs[195]
   prev_h = prev_obs[196]
+  prev_shock = prev_obs[197]
   cur_e = obs[195]
   cur_h = obs[196]
   cur_shock = obs[197]
@@ -443,7 +444,8 @@ pub fn update_homeostasis(
   actual_shock = cur_shock
 
   food_event = actual_de > 0.05
-  pain_event = actual_dh < -0.05 or actual_shock > 0.45
+  shock_onset = is_respawn or (actual_shock > 0.45 and actual_shock > prev_shock + 0.05)
+  pain_event = actual_dh < -0.05 or shock_onset
   homeo_event = food_event or pain_event
 
   // Local 3-factor synaptic eligibility trace (decays smoothly, zero replay buffer).
@@ -456,7 +458,7 @@ pub fn update_homeostasis(
   target_de: f32 = if food_event {
     food_target_de
   } else if pain_event {
-    -0.15
+    -0.30
   } else {
     actual_de
   }
@@ -490,8 +492,16 @@ pub fn update_homeostasis(
   keep = clamp(1.0 - decay_val, 0.85, 1.0)
 
   elig_norm2 = sum(for j { next_elig[j] * next_elig[j] })
+  mut vis_elig_norm2: f32 = 0.0
+  loop j in 0..9 {
+    vis_elig_norm2 = vis_elig_norm2 + next_elig[j] * next_elig[j]
+  }
   feat_norm2 = sum(for j { feat[j] * feat[j] })
-  step_event = event_lr / (0.15 + elig_norm2)
+  step_event: f32 = if pain_event {
+    event_lr / (2.5 + vis_elig_norm2)
+  } else {
+    event_lr / (0.15 + elig_norm2)
+  }
   step_calm = calm_lr / (0.50 + feat_norm2)
   step_wall = wall_lr / (0.50 + feat_norm2)
 
