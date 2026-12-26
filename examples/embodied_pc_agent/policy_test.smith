@@ -1,5 +1,5 @@
 use cortex (init_cortex, perceive_and_learn)
-use policy (agent_step, agent_step_budgeted, agent_step_gpu, candidate_actions, epistemic_curiosity, init_policy, predict_homeostasis, predict_next, record_forage, rolling_forage_rate, update_transition)
+use policy (HomeostaticModel, Policy, agent_step, agent_step_budgeted, agent_step_gpu, candidate_actions, epistemic_curiosity, init_policy, predict_homeostasis, predict_next, record_forage, rolling_forage_rate, update_homeostasis, update_transition)
 use std.float (abs, is_finite, is_nan)
 use std.gpu
 use std.random (seeded, uniform)
@@ -217,6 +217,69 @@ fn test_rolling_forage_rate_wraps_past_100_steps_and_never_caps_at_10() -> Resul
     record_forage(mut pol, i % 4 == 0 and i < 48)
   }
   expect { abs(rolling_forage_rate(pol) - 12.0) < 0.0001 }
+}
+
+fn test_decaying_shock_does_not_trigger_phantom_pain_event() -> Result[(), Failed] {
+  // Decaying post-respawn / post-hit shock (1.0 -> 0.72 -> 0.5184) with zero
+  // health loss must NOT trigger a phantom pain_event on a safe pose:
+  // color_visits must not decay by 0.55 and visual energy weights must not be
+  // pushed negative. Genuine shock onset (0.0 -> 0.85) must still trigger pain.
+  base = init_policy(88)
+  mut pol = Policy(
+    ..base,
+    homeostasis: HomeostaticModel(
+      ..base.homeostasis,
+      color_visits: [4.0, 4.0, 4.0],
+    ),
+  )
+
+  // Construct a latent with strong center-green visual salience so any phantom
+  // pain_event would push visual energy weights (cols 1, 4, 7) negative.
+  mut latent: [20]f32 = for _ { -1.0 }
+  latent[5] = 1.0
+  latent[6] = 1.0
+  act = Action(turn: 0.0, thrust: 1.0)
+
+  // Safe step right after respawn: shock decays 1.0 -> 0.72, dh = 0.0, de = -0.009.
+  mut prev_obs: [200]f32 = for _ { 0.0 }
+  prev_obs[195] = 0.80
+  prev_obs[196] = 1.0
+  prev_obs[197] = 1.0
+
+  mut cur_obs: [200]f32 = for _ { 0.0 }
+  cur_obs[195] = 0.791
+  cur_obs[196] = 1.0
+  cur_obs[197] = 0.72
+
+  _ = update_homeostasis(mut pol, latent, act, prev_obs, cur_obs, 0.0)
+
+  try expect { abs(pol.homeostasis.color_visits[0] - 4.0) < 0.0001 }
+  try expect { abs(pol.homeostasis.color_visits[1] - 4.0) < 0.0001 }
+  try expect { abs(pol.homeostasis.color_visits[2] - 4.0) < 0.0001 }
+  try expect { abs(pol.homeostasis.w[0, 1]) < 0.0001 }
+  try expect { abs(pol.homeostasis.w[0, 4]) < 0.0001 }
+  try expect { abs(pol.homeostasis.w[0, 7]) < 0.0001 }
+  try expect { pol.eligibility[4] > 0.5 }
+
+  // Second decaying step (0.72 -> 0.5184, still > 0.45): also must not fire pain.
+  prev_obs[195] = 0.791
+  prev_obs[197] = 0.72
+  cur_obs[195] = 0.782
+  cur_obs[197] = 0.5184
+  _ = update_homeostasis(mut pol, latent, act, prev_obs, cur_obs, 0.0)
+
+  try expect { abs(pol.homeostasis.color_visits[0] - 4.0) < 0.0001 }
+  try expect { abs(pol.homeostasis.color_visits[1] - 4.0) < 0.0001 }
+  try expect { abs(pol.homeostasis.w[0, 4]) < 0.0001 }
+
+  // Genuine shock onset (0.0 -> 0.85) MUST fire pain_event: decays color_visits
+  // by 0.55 and pushes center-green visual energy weight negative.
+  prev_obs[197] = 0.0
+  cur_obs[197] = 0.85
+  _ = update_homeostasis(mut pol, latent, act, prev_obs, cur_obs, 0.0)
+
+  try expect { pol.homeostasis.color_visits[0] < 2.5 }
+  expect { pol.homeostasis.w[0, 4] < -0.01 }
 }
 
 fn test_cpu_and_gpu_agent_step_paths_match() -> Result[(), Failed] <Gpu, Alloc> {

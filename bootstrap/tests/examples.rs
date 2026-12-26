@@ -410,6 +410,7 @@ fn example_embodied_pc_agent() {
         "passed policy_test.smith test_homeostatic_active_inference_forages_and_beats_random_baseline",
         "passed policy_test.smith test_phase3_ecology_flip_spikes_surprise_and_recovers_online",
         "passed policy_test.smith test_rolling_forage_rate_wraps_past_100_steps_and_never_caps_at_10",
+        "passed policy_test.smith test_decaying_shock_does_not_trigger_phantom_pain_event",
         "passed policy_test.smith test_cpu_and_gpu_agent_step_paths_match",
         "passed policy_test.smith test_closed_loop_pixel_prediction_error_decreases_online",
         "passed policy_test.smith test_agent_step_budgeted_propagates_time_budget_to_tick",
