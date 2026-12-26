@@ -97,7 +97,9 @@ fn has(
             .collect(),
         // A list is never copied unasked, whatever its elements are.
         Ty::List(_) if which == COPY => return Err(None),
-        Ty::Tuple(items) | Ty::List(items) => items.clone(),
+        Ty::Tuple(items) | Ty::List(items) | Ty::Array(items, _) | Ty::Matrix(items, _) => {
+            items.clone()
+        }
         _ => return Ok(()),
     };
     // A type that holds itself, which is reported elsewhere, has what its
@@ -1889,13 +1891,32 @@ impl<'a> Walk<'a> {
                 for end in [from, to].into_iter().flatten() {
                     self.eval(st, end, Flow::Lend);
                 }
-                if matches!(self.types.get(&addr(&**of)), Some(Ty::List(_)))
+                let is_array = matches!(
+                    self.types.get(&addr(&**of)),
+                    Some(Ty::Array(..) | Ty::Matrix(..))
+                );
+                if (matches!(self.types.get(&addr(&**of)), Some(Ty::List(_)))
+                    || (is_array && !self.copies(e)))
                     && let Some(path) = self.borrow_place(of)
                 {
                     merge_borrows(&mut inner.borrows, vec![path]);
                 }
+                let lent = if is_array && !self.copies(e) {
+                    let temp_container = self.borrow_place(of).is_none()
+                        && self
+                            .types
+                            .get(&addr(&**of))
+                            .is_some_and(|ty| self.holds(ty));
+                    if temp_container {
+                        Some("a temporary container".to_string())
+                    } else {
+                        inner.lent.or_else(|| Some("this container".to_string()))
+                    }
+                } else {
+                    None
+                };
                 Eval {
-                    lent: None,
+                    lent,
                     borrows: inner.borrows,
                 }
             }
@@ -2038,7 +2059,10 @@ impl<'a> Walk<'a> {
         };
         if !projected
             && !matches!(flow, Flow::Lend)
-            && matches!(e, Expr::Index { .. } | Expr::Field { .. })
+            && matches!(
+                e,
+                Expr::Index { .. } | Expr::Field { .. } | Expr::Slice { .. }
+            )
             && !self.copies(e)
         {
             if out.lent.as_deref() == Some("a temporary container") {
@@ -3232,8 +3256,14 @@ impl<'a> Walk<'a> {
                 {
                     Flow::Taken(written)
                 }
-                // `push` takes its list and its item, `append` its list.
-                _ if super::lists_and_text::gives_away(defs, call, arg) => Flow::Taken(written),
+                // `push` takes its list and its item, `append` its list, and
+                // `reshape` takes its array (a no-op for `Copy` arrays, and an
+                // ownership transfer for non-`Copy` arrays).
+                _ if super::lists_and_text::gives_away(defs, call, arg)
+                    || super::for_arrays::is_reshape_call(defs, call) =>
+                {
+                    Flow::Taken(written)
+                }
                 (Some(p), _) if p.take => Flow::Taken(written),
                 (None, Some(f)) => {
                     let at = if arg.name.is_none() && !arg.after {

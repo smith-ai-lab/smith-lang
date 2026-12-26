@@ -5883,13 +5883,46 @@ impl<'a> Lowering<'a> {
         env: &[Ty],
     ) -> (Ty, Vec<form::Value>) {
         let dst_ty = self.typed.type_of(expr, env);
-        let (src_ty, src_vals) = self.expr(out, &call.args[0].value, env);
+        let arg = &call.args[0].value;
         let (elem, total) = dst_ty.elements().expect("checked");
         if total == 0 {
+            let _ = self.expr(out, arg, env);
             return (dst_ty, Vec::new());
         }
-        let src_boxed = self.is_boxed_array(&src_ty);
         let dst_boxed = self.is_boxed_array(&dst_ty);
+        let home = if let Expr::Name { name, .. } = arg
+            && (self.in_gpu_kernel || !out.gpu_handles.contains_key(name))
+            && let Some(at) = out.find(name)
+        {
+            out.names()[at].home.clone()
+        } else if self.in_gpu_kernel
+            && let Some(path) = field_access_path(arg)
+        {
+            out.field_homes.get(&path).cloned()
+        } else {
+            None
+        };
+        if let Some(home) = home {
+            if dst_boxed {
+                if self.in_gpu_kernel {
+                    return (dst_ty, vec![home.frame]);
+                }
+                let (ptr, _, stride) = self.alloc_boxed_array(out, elem, total);
+                let byte_len = out.int(form::Bits::B64, i128::from(total * stride));
+                let _ = self.call_runtime(
+                    out,
+                    Runtime::Copy,
+                    vec![ptr, home.frame, byte_len],
+                    Vec::new(),
+                );
+                return (dst_ty, vec![ptr]);
+            }
+            let loaded =
+                self.load_subarray(out, home.frame, &home.scalars, home.stride, total, &dst_ty);
+            return (dst_ty, loaded);
+        }
+        let (src_ty, src_vals) = self.expr(out, arg, env);
+        let src_boxed = self.is_boxed_array(&src_ty);
         if src_boxed == dst_boxed {
             return (dst_ty, src_vals);
         }
@@ -5900,7 +5933,16 @@ impl<'a> Lowering<'a> {
             let loaded = self.load_subarray(out, src_vals[0], &scalars, stride, total, &dst_ty);
             return (dst_ty, loaded);
         }
-        let (ptr, scalars, stride) = self.alloc_boxed_array(out, elem, total);
+        let ptr = if self.in_gpu_kernel {
+            out.emit(
+                form::Op::Frame {
+                    bytes: (total * stride).max(1),
+                },
+                vec![form::Type::Address],
+            )[0]
+        } else {
+            self.alloc_boxed_array(out, elem, total).0
+        };
         self.store_subarray(out, ptr, (&scalars, stride), total, (&src_ty, &src_vals));
         (dst_ty, vec![ptr])
     }
