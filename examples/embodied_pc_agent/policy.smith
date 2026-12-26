@@ -568,11 +568,12 @@ pub fn rolling_forage_rate(policy: Policy) -> f32 {
   sum(for i { ring[i] })
 }
 
-// Epistemic curiosity (predicted information gain) for taking `action` from `latent`.
-// Combines action transition uncertainty (decays with visits), color-agnostic
-// curiosity toward salient visual objects whose homeostatic outcome is unknown,
-// and active visual sweeping when no salient object is in view.
-pub fn epistemic_curiosity(policy: Policy, latent: [20]f32, action: Action) -> f32 {
+fn epistemic_curiosity_at(
+  policy: Policy,
+  latent: [20]f32,
+  action: Action,
+  z_next: [20]f32,
+) -> f32 {
   idx = nearest_action_index(action)
   mut act_err: f32 = policy.error_ema
   mut visits: f32 = 0.0
@@ -587,7 +588,6 @@ pub fn epistemic_curiosity(policy: Policy, latent: [20]f32, action: Action) -> f
   motor_epistemic = (0.65 * act_err + 0.35 * policy.error_ema) * visit_bonus * state_scale
 
   // Visual epistemic curiosity: exploring an untested color in the predicted next view.
-  z_next = predict_next(policy, latent, action)
   nf = homeostatic_features(z_next, action)
   cv = policy.homeostasis.color_visits
   unc_r = (nf[3] + 0.8 * nf[6]) / (1.0 + 4.0 * cv[0])
@@ -610,6 +610,15 @@ pub fn epistemic_curiosity(policy: Policy, latent: [20]f32, action: Action) -> f
   spatial_epistemic = 0.12 * empty_scene * sweep_drive
 
   motor_epistemic + visual_epistemic + spatial_epistemic
+}
+
+// Epistemic curiosity (predicted information gain) for taking `action` from `latent`.
+// Combines action transition uncertainty (decays with visits), color-agnostic
+// curiosity toward salient visual objects whose homeostatic outcome is unknown,
+// and active visual sweeping when no salient object is in view.
+pub fn epistemic_curiosity(policy: Policy, latent: [20]f32, action: Action) -> f32 {
+  z_next = predict_next(policy, latent, action)
+  epistemic_curiosity_at(policy, latent, action, z_next)
 }
 
 // Homeostatic pragmatic cost for predicted internal vitals `(energy, health, shock, wall_prox)`.
@@ -660,8 +669,8 @@ pub fn expected_free_energy_plan(
   c3 = homeostatic_step_cost(e3, h3, p3.next_shock, p3.next_wall_prox)
 
   pragmatic = 0.20 * c1 + 0.30 * c2 + 0.50 * c3
-  ep1 = epistemic_curiosity(policy, latent, a1)
-  ep2 = epistemic_curiosity(policy, z1, a2)
+  ep1 = epistemic_curiosity_at(policy, latent, a1, z1)
+  ep2 = epistemic_curiosity_at(policy, z1, a2, z2)
   epistemic = 0.65 * ep1 + 0.35 * ep2
   pragmatic - policy.beta * epistemic
 }
