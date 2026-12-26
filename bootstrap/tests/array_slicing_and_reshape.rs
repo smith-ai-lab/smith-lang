@@ -30,6 +30,14 @@ pub const ONCE: &[Test] = &[
         "slicing_and_reshape_compile_errors_reject_invalid_bounds_and_shapes",
         slicing_and_reshape_compile_errors_reject_invalid_bounds_and_shapes,
     ),
+    (
+        "non_copy_array_slicing_and_reshape_enforce_ownership",
+        non_copy_array_slicing_and_reshape_enforce_ownership,
+    ),
+    (
+        "gpu_kernel_reshape_captured_and_unboxed_to_boxed_emit_spirv_and_msl",
+        gpu_kernel_reshape_captured_and_unboxed_to_boxed_emit_spirv_and_msl,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -247,6 +255,163 @@ fn slicing_and_reshape_compile_errors_reject_invalid_bounds_and_shapes() {
             "expected `{expected_phrase}` in `{msg}` for:\n{source}"
         );
     }
+}
+
+/// Checks ownership rules on non-`Copy` fixed-size arrays (`[4]List[i64]`):
+/// - `reshape` without `take` is a compile error;
+/// - `reshape` on a lent array is a compile error;
+/// - using the source array after `reshape[2, 2](take xs)` is a compile error;
+/// - returning, storing, or taking a static slice `xs[1..3]` is a compile error;
+/// - mutating/moving `xs` while a lent slice binding `ys = xs[1..3]` is live is a compile error;
+/// - valid `reshape[2, 2](take xs)` transfers ownership cleanly and runs without UAF/double-free.
+fn non_copy_array_slicing_and_reshape_enforce_ownership() {
+    let invalid: &[(&str, &str)] = &[
+        // Returning a static slice of a non-Copy array directly
+        (
+            "fn bad_slice_ret(xs: [4]List[i64]) -> [2]List[i64] {\n\
+             \x20 xs[1..3]\n\
+             }\n\
+             fn main() <Alloc> {\n\
+             \x20 xs: [4]List[i64] = [[1], [2], [3], [4]]\n\
+             \x20 _ = bad_slice_ret(xs)\n\
+             }\n",
+            "lent",
+        ),
+        // Binding and returning a static slice of a non-Copy array
+        (
+            "fn bad_slice_bind_ret(xs: [4]List[i64]) -> [2]List[i64] {\n\
+             \x20 ys = xs[1..3]\n\
+             \x20 ys\n\
+             }\n\
+             fn main() <Alloc> {\n\
+             \x20 xs: [4]List[i64] = [[1], [2], [3], [4]]\n\
+             \x20 _ = bad_slice_bind_ret(xs)\n\
+             }\n",
+            "lent",
+        ),
+        // Moving source array while a non-Copy static slice binding is still used
+        (
+            "fn consume(xs: take [4]List[i64]) { _ = xs }\n\
+             fn bad_slice_uaf(xs: take [4]List[i64]) -> Nat {\n\
+             \x20 ys = xs[1..3]\n\
+             \x20 consume(take xs)\n\
+             \x20 ys[0].size\n\
+             }\n\
+             fn main() <Alloc> {\n\
+             \x20 xs: [4]List[i64] = [[1], [2], [3], [4]]\n\
+             \x20 _ = bad_slice_uaf(take xs)\n\
+             }\n",
+            "borrows",
+        ),
+        // Calling reshape on a non-Copy array without `take`
+        (
+            "fn main() <Alloc> {\n\
+             \x20 xs: [4]List[i64] = [[1], [2], [3], [4]]\n\
+             \x20 ys = reshape[2, 2](xs)\n\
+             \x20 _ = ys\n\
+             }\n",
+            "take",
+        ),
+        // Calling reshape on a lent non-Copy parameter
+        (
+            "fn bad_reshape_lent(xs: [4]List[i64]) -> [2, 2]List[i64] {\n\
+             \x20 reshape[2, 2](take xs)\n\
+             }\n\
+             fn main() <Alloc> {\n\
+             \x20 xs: [4]List[i64] = [[1], [2], [3], [4]]\n\
+             \x20 _ = bad_reshape_lent(xs)\n\
+             }\n",
+            "lent",
+        ),
+        // Using source array after ownership transfer via `reshape[2, 2](take xs)`
+        (
+            "fn main() <Alloc> {\n\
+             \x20 xs: [4]List[i64] = [[1], [2], [3], [4]]\n\
+             \x20 ys = reshape[2, 2](take xs)\n\
+             \x20 _ = xs[0].size + ys[0, 0].size\n\
+             }\n",
+            "given away",
+        ),
+    ];
+    for &(source, expected_phrase) in invalid {
+        let errs = check(source.as_bytes()).expect_err(&format!("should fail:\n{source}"));
+        let msg = errs
+            .iter()
+            .map(|e| e.message.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            msg.contains(expected_phrase),
+            "expected `{expected_phrase}` in `{msg}` for:\n{source}"
+        );
+    }
+
+    // Valid ownership transfer via `reshape[2, 2](take xs)` and lent read of `xs[1..3]`.
+    let valid = "use std.console (Console, print)\n\n\
+                 fn read_slice_sizes(xs: [4]List[i64]) -> Nat {\n\
+                 \x20 ys = xs[1..3]\n\
+                 \x20 ys[0].size + ys[1].size\n\
+                 }\n\n\
+                 fn main() <Console, Alloc> {\n\
+                 \x20 xs: [4]List[i64] = [[10], [20, 21], [30, 31, 32], [40]]\n\
+                 \x20 s = read_slice_sizes(xs)\n\
+                 \x20 mat = reshape[2, 2](take xs)\n\
+                 \x20 print(\"{s} {mat[0, 1].size} {mat[1, 0].size} {mat[1, 1].size}\")\n\
+                 }\n";
+    assert_eq!(stdout(valid), "5 2 3 1\n");
+}
+
+/// Checks `reshape` directly inside `device(gpu)` `for` kernels:
+/// 1. Captured boxed array `xs: [64]f32` reshaped to `[8, 8]f32` inside `for r, c`.
+/// 2. Captured unboxed array `xs: [20]i32` reshaped to boxed `[4, 5]i32` inside `for r, c`.
+/// 3. Local unboxed array `[20]i32` reshaped to boxed `[4, 5]i32` inside `for r, c` (uses `Op::Frame`, not `System::Allocate`).
+///
+/// Verifies both SPIR-V and MSL emission succeed and `with gpu.cpu()` matches expected output.
+fn gpu_kernel_reshape_captured_and_unboxed_to_boxed_emit_spirv_and_msl() {
+    let source = "use std.console (Console, print)\n\
+                  use std.gpu\n\n\
+                  fn captured_reshape_f32(xs: [64]f32) -> [8, 8]f32 <Gpu> {\n\
+                  \x20 device(gpu) {\n\
+                  \x20   for r, c { reshape[8, 8](xs)[r, c] + 1.0 }\n\
+                  \x20 }\n\
+                  }\n\n\
+                  fn unboxed_to_boxed_captured_i32(xs: [20]i32) -> [4, 5]i32 <Gpu> {\n\
+                  \x20 device(gpu) {\n\
+                  \x20   for r, c { reshape[4, 5](xs)[r, c] }\n\
+                  \x20 }\n\
+                  }\n\n\
+                  fn unboxed_to_boxed_local_i32(base: 0..1000) -> [4, 5]i32 <Gpu> {\n\
+                  \x20 device(gpu) {\n\
+                  \x20   for r, c {\n\
+                  \x20     local: [20]i32 = for k { base + k }\n\
+                  \x20     reshape[4, 5](local)[r, c]\n\
+                  \x20   }\n\
+                  \x20 }\n\
+                  }\n\n\
+                  fn main() <Console, Alloc> {\n\
+                  \x20 xs_f32: [64]f32 = for i { float(i) }\n\
+                  \x20 xs_i32: [20]i32 = for i { i }\n\
+                  \x20 with gpu.cpu()\n\
+                  \x20 a = captured_reshape_f32(xs_f32)\n\
+                  \x20 b = unboxed_to_boxed_captured_i32(xs_i32)\n\
+                  \x20 c = unboxed_to_boxed_local_i32(100)\n\
+                  \x20 print(\"{a[0, 0]} {a[2, 5]} {a[7, 7]} {b[0, 0]} {b[3, 2]} {b[3, 4]} {c[0, 0]} {c[3, 2]} {c[3, 4]}\")\n\
+                  }\n";
+    let spirv = emit_gpu_kernels(source.as_bytes())
+        .unwrap_or_else(|e| panic!("SPIR-V emission failed: {e:?}"));
+    assert!(
+        spirv.len() >= 3,
+        "expected at least 3 SPIR-V kernels, got {}",
+        spirv.len()
+    );
+    let msl = emit_gpu_msl_kernels(source.as_bytes())
+        .unwrap_or_else(|e| panic!("MSL emission failed: {e:?}"));
+    assert!(
+        msl.len() >= 3,
+        "expected at least 3 MSL kernels, got {}",
+        msl.len()
+    );
+    assert_eq!(stdout(source), "1.0 22.0 64.0 0 17 19 100 117 119\n");
 }
 
 /// Checks static slicing, reshape, `with gpu.cpu()`, and `std.autodiff.grad`
