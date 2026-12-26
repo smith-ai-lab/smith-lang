@@ -9,9 +9,13 @@ use viz (
   VizTelemetry,
   VizVertex,
   build_scene_vertices,
+  dream_match_pct,
+  dream_mse,
   heat_color,
   pace_frame_60fps,
+  push_fixed_f32,
   push_nat,
+  push_sparkline,
   push_text,
   run_window,
 )
@@ -63,12 +67,18 @@ fn scene_l1_diff(a: List[VizVertex], b: List[VizVertex]) -> f32 {
 }
 
 fn default_telem() -> VizTelemetry {
+  zero_ring: [64]f32 = for _ { 0.0 }
   VizTelemetry(
     free_energy: 0.8,
     settle_ms: 4,
     budget_ms: 8,
     memory_gate: 0.4,
     forage_rate_100: 14.0,
+    fps: 60.0,
+    err_ring: zero_ring,
+    forage_ring: zero_ring,
+    ring_head: 0,
+    ring_len: 0,
     paused: false,
     show_minimap: true,
     show_surprise: false,
@@ -205,6 +215,94 @@ fn test_pixel_bitmap_text_and_numbers_emit_bounded_vertices() -> Result[(), Fail
   try expect { vertices_valid(nat_zero) }
   try expect { vertices_valid(nat_big) }
   expect { nat_big.size > nat_zero.size }
+}
+
+fn test_dream_match_pct_and_mse_for_identical_and_differing_frames() -> Result[(), Failed] {
+  obs: [200]f32 = for i { float(i % 16) / 15.0 }
+  shifted: [200]f32 = for i {
+    v: f32 = float(i % 16) / 15.0
+    if v >= 0.25 { v - 0.25 } else { v + 0.25 }
+  }
+  zeros: [200]f32 = for _ { 0.0 }
+  ones: [200]f32 = for _ { 1.0 }
+
+  // Identical frames produce 100% match and 0.0 MSE.
+  try expect { abs(dream_match_pct(obs, obs, true) - 100.0) < 0.001 }
+  try expect { dream_mse(obs, obs, true) == 0.0 }
+
+  // Constant 0.25 per-channel difference produces 75% match and 0.0625 MSE.
+  try expect { abs(dream_match_pct(obs, shifted, true) - 75.0) < 0.01 }
+  try expect { abs(dream_mse(obs, shifted, true) - 0.0625) < 0.001 }
+
+  // Opposite frames (0.0 vs 1.0) produce 0% match and 1.0 MSE.
+  try expect { dream_match_pct(zeros, ones, true) == 0.0 }
+  try expect { abs(dream_mse(zeros, ones, true) - 1.0) < 0.001 }
+
+  // Without a prior prediction, both metrics report 0.0.
+  try expect { dream_match_pct(obs, obs, false) == 0.0 }
+  expect { dream_mse(zeros, ones, false) == 0.0 }
+}
+
+fn test_decimal_percent_fps_and_sparkline_geometry_bounded() -> Result[(), Failed] <Alloc> {
+  // Verify `.` and `%` glyphs and decimal `push_fixed_f32` emit non-zero bounded vertices.
+  mut pct_verts: List[VizVertex] = []
+  push_text(mut pct_verts, -0.9, 0.2, 0.004, 0.012, "% . MATCH 94.2% ERR 0.014 FPS 60", vec3(0.9, 0.96, 1.0))
+  try expect { vertices_valid(pct_verts) }
+  try expect { pct_verts.size > 60 }
+
+  mut dec_small: List[VizVertex] = []
+  end_small = push_fixed_f32(mut dec_small, -0.5, 0.0, 0.004, 0.012, 0.014, 3, vec3(1.0, 1.0, 1.0))
+  mut dec_large: List[VizVertex] = []
+  end_large = push_fixed_f32(mut dec_large, -0.5, 0.0, 0.004, 0.012, 12.345, 3, vec3(1.0, 1.0, 1.0))
+  mut dec_one: List[VizVertex] = []
+  _end_one = push_fixed_f32(mut dec_one, -0.5, 0.0, 0.004, 0.012, 94.2, 1, vec3(1.0, 1.0, 1.0))
+  mut dec_int: List[VizVertex] = []
+  _end_int = push_fixed_f32(mut dec_int, -0.5, 0.0, 0.004, 0.012, 0.0, 0, vec3(1.0, 1.0, 1.0))
+
+  try expect { vertices_valid(dec_small) }
+  try expect { vertices_valid(dec_large) }
+  try expect { vertices_valid(dec_one) }
+  try expect { vertices_valid(dec_int) }
+  // `0.014` renders dot + 3 fractional digits so it emits more vertices than integer `0`.
+  try expect { dec_small.size > dec_int.size }
+  // `12.345` advances cursor further than `0.014` without overflow.
+  try expect { end_large > end_small }
+
+  // Verify sparkline rendering for empty, partial, and wrapped full 64-sample rings.
+  ring: [64]f32 = for i { 0.01 + float(i % 16) * 0.015 }
+  mut sp_empty: List[VizVertex] = []
+  push_sparkline(mut sp_empty, 0.196, -0.820, 0.550, -0.712, ring, 0, 0, 0.02, vec3(0.98, 0.44, 0.24))
+  mut sp_partial: List[VizVertex] = []
+  push_sparkline(mut sp_partial, 0.196, -0.820, 0.550, -0.712, ring, 16, 16, 0.02, vec3(0.98, 0.44, 0.24))
+  mut sp_full: List[VizVertex] = []
+  push_sparkline(mut sp_full, 0.196, -0.820, 0.550, -0.712, ring, 23, 64, 0.02, vec3(0.98, 0.44, 0.24))
+
+  try expect { vertices_valid(sp_empty) }
+  try expect { vertices_valid(sp_partial) }
+  try expect { vertices_valid(sp_full) }
+  try expect { sp_partial.size == sp_empty.size + 16 * 6 }
+  try expect { sp_full.size == sp_empty.size + 64 * 6 }
+
+  // Verify full scene reflects FPS and populated sparkline rings cleanly within [-1, 1].
+  w = init_world(11)
+  obs: [200]f32 = for i { float(i % 8) / 7.0 }
+  pred: [200]f32 = for i { float((i + 1) % 8) / 7.0 }
+  t_base = VizTelemetry(
+    ..default_telem(),
+    free_energy: 0.014,
+    fps: 60.0,
+    err_ring: ring,
+    forage_ring: ring,
+    ring_head: 23,
+    ring_len: 64,
+  )
+  t_fps30 = VizTelemetry(..t_base, fps: 30.0)
+  v_60 = build_scene_vertices(w, obs, pred, pred, true, t_base)
+  v_30 = build_scene_vertices(w, obs, pred, pred, true, t_fps30)
+
+  try expect { vertices_valid(v_60) }
+  try expect { vertices_valid(v_30) }
+  expect { scene_l1_diff(v_60, v_30) > 0.1 }
 }
 
 fn test_pace_frame_60fps_sleeps_remainder_or_skips_when_over_budget() -> Result[(), Failed] {
