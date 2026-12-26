@@ -532,3 +532,53 @@ fn test_run_window_handles_portable_keys_toggles_and_60fps_pacing() -> Result[()
   try expect { captured.stdout.size == 1 }
   expect { closed }
 }
+
+fn test_paused_f_toggle_after_mean_tick_refreshes_flow_dream() -> Result[(), Failed] <Alloc, Diverge> {
+  mut step: u64 = 0
+  mut rendered: u64 = 0
+  mut redraw_requests: u64 = 0
+  mut closed = false
+
+  captured = capture {
+    gpu.cpu {
+      window.Window(
+        create: fn(_title, _w, _h) { window.handle(1) },
+        close: fn(_win) { closed = true },
+        next_event: fn(_win: mut window.Win) -> window.Event {
+          s = step
+          step = wrapping_add(s, 1)
+          match s {
+            0 { .key_down(.char('f')) }
+            1 { .redraw }
+            2 { .key_down(.space) }
+            3 { .redraw }
+            4 { .key_down(.char('F')) }
+            5 { .redraw }
+            6 { .redraw }
+            _ { .key_down(.escape) }
+          }
+        },
+        request_redraw: fn(_win: mut window.Win) {
+          redraw_requests = wrapping_add(redraw_requests, 1)
+        },
+        render: fn(_win: mut window.Win, _draw) {
+          rendered = wrapping_add(rendered, 1)
+        },
+        body: {
+          Time(
+            now: { instant(0) },
+            sleep: fn(_d) {},
+            body: { run_window(42) },
+          )
+        },
+      )
+    }
+  }
+
+  // 1 unpaused MEAN tick + 3 paused redraws (MEAN, on-demand FM refresh, cached FM).
+  try expect { rendered == 4 }
+  // 'f' + unpaused redraw + 'space' + 'F' = 4 redraw requests.
+  try expect { redraw_requests == 4 }
+  try expect { captured.stdout.size == 1 }
+  expect { closed }
+}
