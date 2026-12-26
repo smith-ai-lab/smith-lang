@@ -511,7 +511,6 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
                 beacon_seed: u64 = wrapping_add(seed, wrapping_add(phase_offset, step_offset))
                 cur_w = reset_beacon(cur_w, beacon_seed)
               }
-              cur_pol = Policy(..cur_pol, has_prev: false)
             }
           }
           render_scene_frame(

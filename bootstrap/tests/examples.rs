@@ -407,7 +407,9 @@ fn example_embodied_pc_agent() {
         "passed cortex_test.smith test_settle_within_budget_deadline_expiration",
         "passed cortex_test.smith test_perceive_and_learn_budgeted_decreases_free_energy_online",
         "passed policy_test.smith test_transition_model_prediction_error_decreases_online",
-        "passed policy_test.smith test_active_inference_approaches_beacon_and_beats_random_baseline",
+        "passed policy_test.smith test_homeostatic_active_inference_forages_and_beats_random_baseline",
+        "passed policy_test.smith test_phase3_ecology_flip_spikes_surprise_and_recovers_online",
+        "passed policy_test.smith test_rolling_forage_rate_wraps_past_100_steps_and_never_caps_at_10",
         "passed policy_test.smith test_cpu_and_gpu_agent_step_paths_match",
         "passed policy_test.smith test_closed_loop_pixel_prediction_error_decreases_online",
         "passed policy_test.smith test_agent_step_budgeted_propagates_time_budget_to_tick",
@@ -438,9 +440,12 @@ fn example_embodied_pc_agent() {
             stdout.contains("embodied_pc_agent | 3-phase unbroken lifetime")
                 && stdout.contains("device=cpu |")
                 && stdout.contains("px:")
-                && stdout.contains("Phase 1 (static beacon)")
-                && stdout.contains("Phase 2 (moving + obstacle)")
-                && stdout.contains("Phase 3 (color+steer rule shift)")
+                && stdout.contains("forage/100:")
+                && stdout.contains("alive:")
+                && stdout.contains("deaths:")
+                && stdout.contains("Phase 1 (static food + patrol)")
+                && stdout.contains("Phase 2 (orbit + chase + pillar)")
+                && stdout.contains("Phase 3 (ecology + steer flip)")
                 && stdout.contains("Shift onset (Phase 3 window)"),
             "unexpected stdout:\n{stdout}"
         );

@@ -1,11 +1,11 @@
 use cortex (init_cortex, perceive_and_learn)
-use policy (Policy, agent_step, agent_step_budgeted, agent_step_gpu, candidate_actions, epistemic_curiosity, init_policy, predict_next, update_transition)
+use policy (agent_step, agent_step_budgeted, agent_step_gpu, candidate_actions, epistemic_curiosity, init_policy, predict_homeostasis, predict_next, record_forage, rolling_forage_rate, update_transition)
 use std.float (abs, is_finite, is_nan)
 use std.gpu
 use std.random (seeded, uniform)
 use std.test (Failed, expect)
 use std.time (Time, instant)
-use world (Action, WorldState, goal_distance, init_world, observe, reached_goal, step_world)
+use world (Action, WorldState, init_world, observe, set_phase, step_world)
 
 fn vec20_finite(v: [20]f32) -> bool {
   mut ok = true
@@ -65,8 +65,7 @@ fn test_transition_model_prediction_error_decreases_online() -> Result[(), Faile
     obs = gpu.cpu { observe(w) }
     c_step = perceive_and_learn(cx, obs)
     cx = c_step.cortex
-    (next_pol, err) = update_transition(pol, prev_z, act, c_step.latent)
-    pol = next_pol
+    err = update_transition(mut pol, prev_z, act, c_step.latent)
     prev_z = c_step.latent
 
     if step < 8 {
@@ -92,110 +91,132 @@ fn test_transition_model_prediction_error_decreases_online() -> Result[(), Faile
   expect { visited_curiosity < unvisited_curiosity }
 }
 
-fn run_random_baseline(start_world: WorldState, seed: Nat, horizon: Nat) -> (f32, f32) {
-  u: [128]f32 = uniform(seeded(seed))
+fn run_random_survival_baseline(
+  start_world: WorldState,
+  seed: Nat,
+  steps: Nat,
+) -> (Nat, Nat, Nat) {
+  u: [256]f32 = uniform(seeded(seed))
   mut w = start_world
-  mut min_dist = goal_distance(w)
-  mut final_dist = min_dist
-  loop step in 0..horizon {
-    base = (step * 2) % 126
+  mut max_alive: Nat = 0
+  loop step in 0..steps {
+    base = (step * 2) % 254
     turn = u[base] * 2.0 - 1.0
     thrust = u[base + 1] * 2.0 - 1.0
-    prev_foraged = w.foraged_count
     w = step_world(w, Action(turn: turn, thrust: thrust))
-    foraged = w.foraged_count > prev_foraged
-    d: f32 = if foraged { 0.0 } else { goal_distance(w) }
-    final_dist = d
-    if d < min_dist {
-      min_dist = d
-    }
-    if foraged or reached_goal(w) {
-      break
+    if w.alive_steps > max_alive {
+      max_alive = w.alive_steps
     }
   }
-  (final_dist, min_dist)
+  (w.foraged_count, max_alive, w.deaths)
 }
 
-fn test_active_inference_approaches_beacon_and_beats_random_baseline() -> Result[(), Failed] <Alloc> {
-  // Run closed-loop Active Inference across 3 distinct beacon approaches with a
-  // continual-learning cortex + policy (zero backprop) and compare against an
-  // unbiased deterministic random-action baseline in [-1, 1] x [-1, 1].
-  mut cx = init_cortex(42)
-  mut pol = init_policy(84)
+fn test_homeostatic_active_inference_forages_and_beats_random_baseline() -> Result[(), Failed] <Alloc> {
+  // Run pure Homeostatic Active Inference (zero hardcoded visual goal) across
+  // 200 steps in the survival arena and verify it learns online to forage food
+  // and survive better than an unbiased random-action baseline.
+  start_w = init_world(42)
+  mut w = start_w
+  mut cx = init_cortex(143)
+  mut pol = init_policy(244)
+  mut max_alive: Nat = 0
+  mut last_rate: f32 = 0.0
 
-  mut efe_final_sum: f32 = 0.0
-  mut efe_min_sum: f32 = 0.0
-  mut rand_final_sum: f32 = 0.0
-  mut rand_min_sum: f32 = 0.0
-  mut start_dist_sum: f32 = 0.0
-
-  loop trial in 0..3 {
-    start_w = if trial == 0 {
-      WorldState(
-        ..init_world(101),
-        x: -2.0,
-        y: -0.4,
-        heading: 0.15,
-        bx: 1.4,
-        by: 0.2,
-      )
-    } else if trial == 1 {
-      WorldState(
-        ..init_world(202),
-        x: -1.8,
-        y: -0.5,
-        heading: -0.15,
-        bx: 1.4,
-        by: 0.6,
-      )
-    } else {
-      WorldState(
-        ..init_world(303),
-        x: -1.8,
-        y: 0.5,
-        heading: 0.15,
-        bx: 1.4,
-        by: -0.6,
-      )
+  loop _ in 0..200 {
+    tick = gpu.cpu { agent_step(w, cx, pol) }
+    w = tick.world
+    cx = tick.cortex
+    pol = tick.policy
+    last_rate = tick.forage_rate_100
+    if w.alive_steps > max_alive {
+      max_alive = w.alive_steps
     }
-
-    start_dist = goal_distance(start_w)
-    start_dist_sum = start_dist_sum + start_dist
-
-    mut w = start_w
-    mut min_d = start_dist
-    mut final_d = start_dist
-    // Clear previous transition across teleportation to a new trial start pose.
-    pol = Policy(..pol, has_prev: false)
-
-    loop _ in 0..45 {
-      tick = gpu.cpu { agent_step(w, cx, pol) }
-      w = tick.world
-      cx = tick.cortex
-      pol = tick.policy
-      final_d = tick.goal_dist
-      if tick.goal_dist < min_d {
-        min_d = tick.goal_dist
-      }
-      if tick.reached {
-        break
-      }
-    }
-
-    efe_final_sum = efe_final_sum + final_d
-    efe_min_sum = efe_min_sum + min_d
-
-    (r_final, r_min) = run_random_baseline(start_w, 500 + trial, 45)
-    rand_final_sum = rand_final_sum + r_final
-    rand_min_sum = rand_min_sum + r_min
   }
 
-  // Active Inference must substantially close distance to the 3D beacon
-  // and outperform the random-action baseline on both closest and final distance.
-  try expect { efe_min_sum < start_dist_sum * 0.55 }
-  try expect { efe_final_sum < start_dist_sum * 0.65 }
-  try expect { efe_min_sum < rand_min_sum * 0.70 }
-  expect { efe_final_sum < rand_final_sum * 0.70 }
+  (rand_foraged, rand_alive, _rand_deaths) = run_random_survival_baseline(start_w, 500, 200)
+
+  try expect { w.foraged_count >= 2 }
+  try expect { w.foraged_count > rand_foraged }
+  try expect { last_rate >= 1.0 }
+  expect { max_alive >= rand_alive }
+}
+
+fn test_phase3_ecology_flip_spikes_surprise_and_recovers_online() -> Result[(), Failed] <Alloc> {
+  // Train in Phase 1 (green food, red predator), then flip to Phase 3
+  // (blue food, green toxic predator, inverted steering) with ZERO weight resets.
+  mut w = init_world(77)
+  mut cx = init_cortex(178)
+  mut pol = init_policy(279)
+
+  mut p1_late_surprise: f32 = 0.0
+  loop step in 0..90 {
+    tick = gpu.cpu { agent_step(w, cx, pol) }
+    w = tick.world
+    cx = tick.cortex
+    pol = tick.policy
+    if step >= 70 {
+      p1_late_surprise = p1_late_surprise + tick.surprise
+    }
+  }
+  p1_late_mean = p1_late_surprise / 20.0
+  p1_foraged = w.foraged_count
+
+  // Mid-life ecology flip without resetting cortex or policy weights.
+  w = set_phase(w, 3)
+  mut p3_peak_surprise: f32 = 0.0
+  mut p3_peak_fe: f32 = 0.0
+  mut p3_late_fe: f32 = 0.0
+  loop step in 0..120 {
+    tick = gpu.cpu { agent_step(w, cx, pol) }
+    w = tick.world
+    cx = tick.cortex
+    pol = tick.policy
+    if tick.surprise > p3_peak_surprise {
+      p3_peak_surprise = tick.surprise
+    }
+    if tick.free_energy > p3_peak_fe {
+      p3_peak_fe = tick.free_energy
+    }
+    if step >= 100 {
+      p3_late_fe = p3_late_fe + tick.free_energy
+    }
+  }
+  p3_late_mean_fe = p3_late_fe / 20.0
+  p3_foraged: Nat = if w.foraged_count >= p1_foraged {
+    w.foraged_count - p1_foraged
+  } else {
+    0
+  }
+
+  // Surprise and free energy must spike on the ecology flip, recover online
+  // well below the shift peak, and forage in Phase 3 without any weight reset.
+  try expect { is_finite(p1_late_mean) and is_finite(p3_peak_surprise) }
+  try expect { p3_peak_surprise > 1.5 }
+  try expect { p3_late_mean_fe < p3_peak_fe * 0.5 }
+  expect { p3_foraged >= 1 }
+}
+
+fn test_rolling_forage_rate_wraps_past_100_steps_and_never_caps_at_10() -> Result[(), Failed] {
+  mut pol = init_policy(99)
+  try expect { abs(rolling_forage_rate(pol)) < 0.0001 }
+
+  // Record 15 forages across the first 100 steps: must report 15.0 (never capped at 10).
+  loop i in 0..100 {
+    record_forage(mut pol, i < 15)
+  }
+  try expect { abs(rolling_forage_rate(pol) - 15.0) < 0.0001 }
+
+  // Advance 100 non-forage steps: ring wraps cleanly back to 0.0.
+  loop _ in 0..100 {
+    record_forage(mut pol, false)
+  }
+  try expect { abs(rolling_forage_rate(pol)) < 0.0001 }
+
+  // Advance 50 steps with 12 forages: ring reports 12.0.
+  loop i in 0..50 {
+    record_forage(mut pol, i % 4 == 0 and i < 48)
+  }
+  expect { abs(rolling_forage_rate(pol) - 12.0) < 0.0001 }
 }
 
 fn test_cpu_and_gpu_agent_step_paths_match() -> Result[(), Failed] <Gpu, Alloc> {
@@ -210,7 +231,7 @@ fn test_cpu_and_gpu_agent_step_paths_match() -> Result[(), Failed] <Gpu, Alloc> 
   cx0 = init_cortex(123)
   pol0 = init_policy(456)
 
-  // Two ticks on CPU (so tick 2 also exercises the local transition update path).
+  // Two ticks on CPU (so tick 2 also exercises local transition + homeostatic updates).
   cpu_t1 = gpu.cpu { agent_step(w0, cx0, pol0) }
   cpu_t2 = gpu.cpu { agent_step(cpu_t1.world, cpu_t1.cortex, cpu_t1.policy) }
 
@@ -218,8 +239,13 @@ fn test_cpu_and_gpu_agent_step_paths_match() -> Result[(), Failed] <Gpu, Alloc> 
   gpu_cpu_t1 = gpu.cpu { agent_step_gpu(w0, cx0, pol0) }
   gpu_cpu_t2 = gpu.cpu { agent_step_gpu(gpu_cpu_t1.world, gpu_cpu_t1.cortex, gpu_cpu_t1.policy) }
 
+  h_pred = predict_homeostasis(cpu_t2.policy, cpu_t2.policy.prev_latent, cpu_t2.action)
+  try expect { is_finite(h_pred.delta_energy) and is_finite(h_pred.delta_health) }
+  try expect { is_finite(h_pred.next_shock) and is_finite(h_pred.next_wall_prox) }
   try expect { is_finite(cpu_t2.free_energy) }
   try expect { is_finite(cpu_t2.transition_error) }
+  try expect { is_finite(cpu_t2.homeostatic_error) and cpu_t2.homeostatic_error >= 0.0 }
+  try expect { is_finite(cpu_t2.forage_rate_100) and cpu_t2.forage_rate_100 >= 0.0 }
   try expect { is_finite(cpu_t2.pixel_pred_error) and cpu_t2.pixel_pred_error >= 0.0 }
   try expect { is_finite(cpu_t2.goal_dist) }
   try expect { vec20_finite(cpu_t2.policy.prev_latent) }
@@ -227,6 +253,8 @@ fn test_cpu_and_gpu_agent_step_paths_match() -> Result[(), Failed] <Gpu, Alloc> 
   try expect { vec200_bounded(cpu_t2.predicted_next_obs) }
   try expect { abs(cpu_t2.free_energy - gpu_cpu_t2.free_energy) < 0.0001 }
   try expect { abs(cpu_t2.transition_error - gpu_cpu_t2.transition_error) < 0.0001 }
+  try expect { abs(cpu_t2.homeostatic_error - gpu_cpu_t2.homeostatic_error) < 0.0001 }
+  try expect { abs(cpu_t2.forage_rate_100 - gpu_cpu_t2.forage_rate_100) < 0.0001 }
   try expect { abs(cpu_t2.pixel_pred_error - gpu_cpu_t2.pixel_pred_error) < 0.0001 }
   try expect { abs(cpu_t2.goal_dist - gpu_cpu_t2.goal_dist) < 0.0001 }
   try expect { abs(cpu_t2.action.turn - gpu_cpu_t2.action.turn) < 0.0001 }
@@ -244,9 +272,11 @@ fn test_cpu_and_gpu_agent_step_paths_match() -> Result[(), Failed] <Gpu, Alloc> 
   }
   try expect { is_finite(hw_t2.free_energy) }
   try expect { is_finite(hw_t2.transition_error) }
+  try expect { is_finite(hw_t2.homeostatic_error) }
   try expect { is_finite(hw_t2.pixel_pred_error) }
   try expect { abs(cpu_t2.free_energy - hw_t2.free_energy) < 0.001 }
   try expect { abs(cpu_t2.pixel_pred_error - hw_t2.pixel_pred_error) < 0.001 }
+  try expect { abs(cpu_t2.homeostatic_error - hw_t2.homeostatic_error) < 0.001 }
   expect { abs(cpu_t2.transition_error - hw_t2.transition_error) < 0.001 }
 }
 
@@ -265,14 +295,14 @@ fn test_closed_loop_pixel_prediction_error_decreases_online() -> Result[(), Fail
   mut early_px: f32 = 0.0
   mut late_px: f32 = 0.0
 
-  loop step in 0..32 {
+  loop step in 0..48 {
     tick = gpu.cpu { agent_step(w, cx, pol) }
     try expect { vec200_bounded(tick.obs) }
     try expect { vec200_bounded(tick.predicted_next_obs) }
     if step >= 1 and step < 7 {
       early_px = early_px + tick.pixel_pred_error
     }
-    if step >= 26 {
+    if step >= 42 {
       late_px = late_px + tick.pixel_pred_error
     }
     w = tick.world

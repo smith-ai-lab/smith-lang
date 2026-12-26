@@ -19,11 +19,17 @@ fn summary_finite(s: PhaseSummary) -> bool {
   if not is_finite(s.early_pixel_error) or not is_finite(s.late_pixel_error) {
     return false
   }
+  if not is_finite(s.forage_rate_100) or not is_finite(s.final_energy) or not is_finite(s.final_health) {
+    return false
+  }
   is_finite(s.avg_goal_dist) and is_finite(s.min_goal_dist)
 }
 
 fn summaries_close(a: PhaseSummary, b: PhaseSummary, tol: f32) -> bool {
   if a.phase != b.phase or a.steps != b.steps or a.goals_reached != b.goals_reached {
+    return false
+  }
+  if a.alive_steps != b.alive_steps or a.deaths != b.deaths {
     return false
   }
   if abs(a.early_energy - b.early_energy) >= tol or abs(a.late_energy - b.late_energy) >= tol {
@@ -41,6 +47,9 @@ fn summaries_close(a: PhaseSummary, b: PhaseSummary, tol: f32) -> bool {
   if abs(a.early_pixel_error - b.early_pixel_error) >= tol or abs(a.late_pixel_error - b.late_pixel_error) >= tol {
     return false
   }
+  if abs(a.forage_rate_100 - b.forage_rate_100) >= tol or abs(a.final_energy - b.final_energy) >= tol or abs(a.final_health - b.final_health) >= tol {
+    return false
+  }
   abs(a.avg_goal_dist - b.avg_goal_dist) < tol and abs(a.min_goal_dist - b.min_goal_dist) < tol
 }
 
@@ -54,26 +63,29 @@ fn test_unbroken_three_phase_lifetime_and_rule_shift_recovery() -> Result[(), Fa
   try expect { is_finite(report.shift_memory_gate) }
 
   // Phase 1: online free energy, transition error, and pixel prediction error drop
-  // substantially from random init, and Active Inference catches at least one beacon.
+  // substantially from random init, and pure homeostatic Active Inference forages.
   try expect { report.phase1.late_energy < report.phase1.early_energy * 0.25 }
   try expect { report.phase1.late_transition_error < report.phase1.early_transition_error }
   try expect { report.phase1.late_pixel_error < report.phase1.early_pixel_error * 0.25 }
   try expect { report.phase1.goals_reached >= 1 }
+  try expect { report.phase1.forage_rate_100 >= 1.0 }
 
-  // Phase 2: adapts to moving beacon + obstacle without weight reset.
-  try expect { report.phase2.late_energy < report.phase1.early_energy * 0.2 }
+  // Phase 2: adapts to orbiting food + chasing predator + central pillar without weight reset.
+  try expect { report.phase2.late_energy < report.phase1.early_energy * 0.5 }
+  try expect { report.phase2.alive_steps >= 64 }
 
-  // Phase 3: mid-life rule shift triggers measurable PC free energy, compute, and Titans gate spikes.
+  // Phase 3: mid-life ecology + steering shift triggers measurable PC free energy, compute, and Titans gate spikes.
   try expect { report.shift_energy_spike > report.phase1.late_energy }
   try expect { report.shift_energy_spike > report.phase2.late_energy }
   try expect { report.shift_settle_steps > 0 }
   try expect { report.shift_memory_gate > 0.7 }
   try expect { report.phase3.peak_surprise > 1.5 }
 
-  // Phase 3: recovers online after the shift without resetting weights and re-learns steering.
+  // Phase 3: recovers online after the shift without resetting weights and forages blue food.
   try expect { report.phase3.late_energy < report.phase3.early_energy }
   try expect { report.phase3.late_energy < report.shift_energy_spike }
   try expect { report.phase3.goals_reached >= 1 }
+  try expect { report.phase3.forage_rate_100 >= 1.0 }
   expect { report.phase3.late_transition_error < report.phase3.early_transition_error }
 }
 
