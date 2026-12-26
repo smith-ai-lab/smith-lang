@@ -452,6 +452,8 @@ fn example_embodied_pc_agent() {
                 "passed viz_test.smith test_distinct_inputs_produce_distinct_scene_geometry_and_colors",
                 "passed viz_test.smith test_surprise_heatmap_black_at_zero_and_warm_on_error",
                 "passed viz_test.smith test_pixel_bitmap_text_and_numbers_emit_bounded_vertices",
+                "passed viz_test.smith test_dream_match_pct_and_mse_for_identical_and_differing_frames",
+                "passed viz_test.smith test_decimal_percent_fps_and_sparkline_geometry_bounded",
                 "passed viz_test.smith test_pace_frame_60fps_sleeps_remainder_or_skips_when_over_budget",
                 "passed viz_test.smith test_run_window_handles_portable_keys_toggles_and_60fps_pacing",
             ][..],
