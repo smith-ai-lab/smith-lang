@@ -22,7 +22,7 @@ const USAGE: &str =
        smith [--timings] run [--target <target>] [<file>.smith [<word>...]]
        smith [--timings] check [<file>.smith]
        smith [--timings] hole [<file>.smith]
-       smith [--timings] test [<file>_test.smith] [--name <text>] [--seed <n>]
+       smith [--timings] test [<file>_test.smith | <dir>...] [--name <text>] [--seed <n>]
        smith new [--web | --mcp | --native | --cli | --ml | --os] <dir>
        smith [--timings] --watch <command>
        smith --version";
@@ -394,30 +394,61 @@ fn hole(args: &[OsString], timings: bool) -> Result<ExitCode, String> {
 }
 
 /// `smith test`: runs the tests of every file of tests below the folder,
-/// `x_test.smith`, or of the file given, and of those the ones whose name
-/// holds the text after `--name`, as tasks of one process. It says of each
-/// test whether it passed and what each failure says, how many passed and
-/// failed, and the slowest, and fails when a test fails or a file of tests is
-/// refused.
+/// `x_test.smith`, of the file given, or of one or more folders given, and of
+/// those the ones whose name holds the text after `--name`, as tasks of one
+/// process. It says of each test whether it passed and what each failure says,
+/// how many passed and failed, and the slowest, and fails when a test fails or
+/// a file of tests is refused.
 fn test(args: &[OsString], timings: bool) -> Result<ExitCode, String> {
     let root = std::env::current_dir().map_err(|e| format!("cannot find this folder: {e}"))?;
-    let Chosen { file, name, seed } = tests_chosen(args, &root)?;
+    let Chosen { target, name, seed } = tests_chosen(args, &root)?;
     let seed = seed.unwrap_or_else(fresh_seed);
-    let found = match file {
-        Some(file) => vec![file],
-        None => {
+    let runs: Vec<(PathBuf, Vec<String>)> = match target {
+        TestTarget::Here => {
             let mut found = Vec::new();
             test_files(&root, &mut Vec::new(), &mut found);
             found.sort();
-            found
+            vec![(root, found)]
+        }
+        TestTarget::File(file) => vec![(root, vec![file])],
+        TestTarget::Dirs(dirs) => {
+            let mut runs = Vec::with_capacity(dirs.len());
+            for (shown, dir) in dirs {
+                let mut found = Vec::new();
+                test_files(&dir, &mut Vec::new(), &mut found);
+                found.sort();
+                if found.is_empty() {
+                    return Err(format!("{shown}: no files of tests (`*_test.smith`) found"));
+                }
+                runs.push((dir, found));
+            }
+            runs
         }
     };
     let folder = std::env::temp_dir().join(format!("smith-test-{}", std::process::id()));
-    let ran = test_in(&found, name.as_deref(), seed, &root, &folder, timings);
+    let mut total = Ran {
+        passed: 0,
+        failed: 0,
+        times: Vec::new(),
+    };
+    let result = (|| -> Result<(), String> {
+        for (i, (dir, found)) in runs.iter().enumerate() {
+            let sub = if runs.len() == 1 {
+                folder.clone()
+            } else {
+                folder.join(i.to_string())
+            };
+            let ran = test_in(found, name.as_deref(), seed, dir, &sub, timings)?;
+            total.passed += ran.passed;
+            total.failed += ran.failed;
+            total.times.extend(ran.times);
+        }
+        Ok(())
+    })();
     let _ = std::fs::remove_dir_all(&folder);
-    let ran = ran?;
-    println!("{} passed, {} failed", ran.passed, ran.failed);
-    let mut slowest = ran.times;
+    result?;
+    println!("{} passed, {} failed", total.passed, total.failed);
+    let mut slowest = total.times;
     slowest.sort_by_key(|(ms, _)| std::cmp::Reverse(*ms));
     if !slowest.is_empty() {
         println!("slowest:");
@@ -425,7 +456,7 @@ fn test(args: &[OsString], timings: bool) -> Result<ExitCode, String> {
             println!("  {ms} ms {test}");
         }
     }
-    Ok(if ran.failed > 0 {
+    Ok(if total.failed > 0 {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -444,17 +475,25 @@ fn fresh_seed() -> u64 {
     (now as u64) ^ u64::from(std::process::id()).rotate_left(32)
 }
 
-/// What `smith test` is given, each when it is: the file of tests, by its path
-/// from the folder, as a run names it, the text of `--name`, and the seed of
-/// `--seed`.
+/// What `smith test` is asked to run: every test below the current folder,
+/// one file of tests, or one or more folders of tests (each with the argument
+/// as given and its absolute path).
+enum TestTarget {
+    Here,
+    File(String),
+    Dirs(Vec<(String, PathBuf)>),
+}
+
+/// What `smith test` is given, each when it is: the target of tests, the text
+/// of `--name`, and the seed of `--seed`.
 struct Chosen {
-    file: Option<String>,
+    target: TestTarget,
     name: Option<String>,
     seed: Option<u64>,
 }
 
 fn tests_chosen(args: &[OsString], root: &Path) -> Result<Chosen, String> {
-    let (mut file, mut name, mut seed) = (None, None, None);
+    let (mut target, mut name, mut seed) = (TestTarget::Here, None, None);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let arg = text(arg)?;
@@ -484,13 +523,37 @@ fn tests_chosen(args: &[OsString], root: &Path) -> Result<Chosen, String> {
                     "unknown flag `{arg}`; the flags of `smith test` are --name and --seed\n{USAGE}"
                 ));
             }
-            _ if file.is_some() => {
-                return Err(format!("`smith test` takes one file of tests\n{USAGE}"));
+            _ => {
+                let given = Path::new(arg);
+                if given.is_dir() {
+                    let dir = (arg.to_string(), absolute(given));
+                    match &mut target {
+                        TestTarget::Here => target = TestTarget::Dirs(vec![dir]),
+                        TestTarget::Dirs(dirs) => dirs.push(dir),
+                        TestTarget::File(_) => {
+                            return Err(format!(
+                                "`smith test` takes one file of tests or one or more folders\n{USAGE}"
+                            ));
+                        }
+                    }
+                } else {
+                    match &target {
+                        TestTarget::Here => target = TestTarget::File(test_file(arg, root)?),
+                        TestTarget::File(_) => {
+                            return Err(format!("`smith test` takes one file of tests\n{USAGE}"));
+                        }
+                        TestTarget::Dirs(_) => {
+                            let _ = test_file(arg, root)?;
+                            return Err(format!(
+                                "`smith test` takes one file of tests or one or more folders\n{USAGE}"
+                            ));
+                        }
+                    }
+                }
             }
-            _ => file = Some(test_file(arg, root)?),
         }
     }
-    Ok(Chosen { file, name, seed })
+    Ok(Chosen { target, name, seed })
 }
 
 /// The path from the folder of a file of tests that `smith test` is given.
@@ -706,7 +769,7 @@ fn test_in(
         std::fs::create_dir_all(folder)
             .and_then(|()| write_executable(&executable, &built.executable, true))
             .map_err(|e| format!("{}: {e}", executable.display()))?;
-        run_tests(&executable, &unproved, &mut ran)?;
+        run_tests(&executable, root, &unproved, &mut ran)?;
     }
     Ok(ran)
 }
@@ -717,6 +780,7 @@ fn test_in(
 /// took the time from the record that it began to the one that it is done.
 fn run_tests(
     executable: &Path,
+    cwd: &Path,
     named: &BTreeMap<usize, (String, bool)>,
     ran: &mut Ran,
 ) -> Result<(), String> {
@@ -725,6 +789,7 @@ fn run_tests(
     let mut child = run(
         executable,
         &[],
+        Some(cwd),
         None,
         None,
         None,
@@ -1106,6 +1171,7 @@ fn write_executable(path: &Path, bytes: &[u8], runs: bool) -> std::io::Result<()
 fn run(
     executable: &Path,
     words: &[OsString],
+    cwd: Option<&Path>,
     control: Option<&Control>,
     gpu: Option<&Control>,
     window: Option<&Control>,
@@ -1113,6 +1179,9 @@ fn run(
 ) -> std::io::Result<std::process::Child> {
     let mut command = std::process::Command::new(executable);
     command.args(words).stdout(output);
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
     if let Ok(exe) = std::env::current_exe() {
         if std::env::var_os("SMITH_BIN").is_none() {
             command.env("SMITH_BIN", &exe);
@@ -1223,6 +1292,7 @@ fn run_to_the_end(
     let mut child = run(
         executable,
         words,
+        None,
         None,
         None,
         win_client.as_ref(),
@@ -1389,6 +1459,7 @@ fn watch_command(name: &str, rest: &[OsString], timings: bool) -> Result<ExitCod
         run(
             executable,
             words,
+            None,
             Some(control),
             None,
             None,
