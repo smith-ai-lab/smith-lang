@@ -370,7 +370,7 @@ pub(super) fn withouts(defs: &Defs, errors: &mut Vec<Error>) -> Vec<(usize, Def)
             }
         };
         let ty = w.ty.as_str();
-        let targets: Vec<Def> = if let Some(Item::Struct(s)) = defs.type_at(w.ty_pos, ty) {
+        let d = if let Some(Item::Struct(s)) = defs.type_at(w.ty_pos, ty) {
             if let Some(named) = &defs.file.structs[s].alias {
                 errors.push(
                     Error::new(
@@ -385,87 +385,55 @@ pub(super) fn withouts(defs: &Defs, errors: &mut Vec<Error>) -> Vec<(usize, Def)
                 );
                 continue;
             }
-            vec![Def::Struct(s)]
+            Def::Struct(s)
         } else if let Some(e) = defs.enum_at(w.ty_pos, ty) {
-            vec![Def::Enum(e)]
+            Def::Enum(e)
+        } else if of_std(w.pos) && !defs.whole {
+            // A module of the library is read for what a program reaches, so
+            // the type may be one that it does not reach. A check of the
+            // library reads each module whole.
+            continue;
         } else {
-            let here = module_of(w.ty_pos);
-            let specialized: Vec<Def> = defs
-                .file
-                .structs
-                .iter()
-                .enumerate()
-                .filter(|(_, st)| {
-                    module_of(st.pos) == here
-                        && crate::values::copy_of(&st.name).is_some_and(|(base, _)| base == ty)
-                })
-                .map(|(s, _)| Def::Struct(s))
-                .chain(
-                    defs.file
-                        .enums
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, en)| {
-                            module_of(en.pos) == here
-                                && crate::values::copy_of(&en.name)
-                                    .is_some_and(|(base, _)| base == ty)
-                        })
-                        .map(|(e, _)| Def::Enum(e)),
+            errors.push(if TYPES_NOT_BUILT.contains(&ty) {
+                Error::unsupported(w.ty_pos, &format!("the type `{ty}`"))
+            } else if ty == TEXT {
+                Error::new(
+                    w.ty_pos,
+                    format!(
+                        "`without` takes a trait from a struct or an enum, and `{ty}` is neither"
+                    ),
                 )
-                .collect();
-            if !specialized.is_empty() {
-                specialized
-            } else if of_std(w.pos) && !defs.whole {
-                // A module of the library is read for what a program reaches, so
-                // the type may be one that it does not reach. A check of the
-                // library reads each module whole.
-                continue;
+            } else if defs.trait_at(w.ty_pos, ty).is_some() {
+                Error::new(w.ty_pos, format!("`{ty}` is a trait, which is not a type"))
             } else {
-                errors.push(if TYPES_NOT_BUILT.contains(&ty) {
-                    Error::unsupported(w.ty_pos, &format!("the type `{ty}`"))
-                } else if ty == TEXT {
-                    Error::new(
-                        w.ty_pos,
-                        format!(
-                            "`without` takes a trait from a struct or an enum, and `{ty}` is neither"
-                        ),
-                    )
-                } else if defs.trait_at(w.ty_pos, ty).is_some() {
-                    Error::new(w.ty_pos, format!("`{ty}` is a trait, which is not a type"))
-                } else {
-                    Error::new(w.ty_pos, format!("there is no type named `{ty}`"))
-                });
-                continue;
-            }
+                Error::new(w.ty_pos, format!("there is no type named `{ty}`"))
+            });
+            continue;
         };
         // A conversion is given to the enum it goes to.
         let at = usize::from(k == defs.convert());
-        for d in targets {
-            if at == 1 && !matches!(d, Def::Enum(_)) {
-                errors.push(Error::new(
-                    w.ty_pos,
-                    format!("`Convert` is given to an enum, and `{ty}` is not one"),
-                ));
-                break;
-            }
-            let written = (defs.impls_of.get(k).into_iter().flatten())
-                .filter_map(|&i| defs.impls[i].as_ref())
-                .any(|info| head(&info.args[at]) == Some(d));
-            if out.contains(&(k, d)) {
-                errors.push(Error::new(
-                    w.pos,
-                    format!("`{name}` is already taken away from `{ty}`"),
-                ));
-                break;
-            } else if written {
-                errors.push(Error::new(
-                    w.pos,
-                    format!("`{ty}` implements `{name}` itself, so nothing is given to take away"),
-                ));
-                break;
-            } else {
-                out.push((k, d));
-            }
+        if at == 1 && !matches!(d, Def::Enum(_)) {
+            errors.push(Error::new(
+                w.ty_pos,
+                format!("`Convert` is given to an enum, and `{ty}` is not one"),
+            ));
+            continue;
+        }
+        let written = (defs.impls_of.get(k).into_iter().flatten())
+            .filter_map(|&i| defs.impls[i].as_ref())
+            .any(|info| head(&info.args[at]) == Some(d));
+        if out.contains(&(k, d)) {
+            errors.push(Error::new(
+                w.pos,
+                format!("`{name}` is already taken away from `{ty}`"),
+            ));
+        } else if written {
+            errors.push(Error::new(
+                w.pos,
+                format!("`{ty}` implements `{name}` itself, so nothing is given to take away"),
+            ));
+        } else {
+            out.push((k, d));
         }
     }
     out
