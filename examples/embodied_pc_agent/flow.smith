@@ -1231,3 +1231,36 @@ pub fn flow_train_and_sample_gpu[h: Pos, w: Pos](
     curvature: sampled.curvature,
   )
 }
+
+// Default 64x48 wrappers for standalone module checking and fixed-size callers.
+pub fn flow_train_step_64x48(
+  head: FlowDreamHead,
+  prev_obs: Obs[48, 64],
+  prev_action: Action,
+  pred_next_obs: Obs[48, 64],
+  next_obs: Obs[48, 64],
+) -> FlowTrainStep {
+  flow_train_step[48, 64](head, prev_obs, prev_action, pred_next_obs, next_obs)
+}
+
+pub fn sample_flow_dream_64x48(
+  head: FlowDreamHead,
+  cur_obs: Obs[48, 64],
+  action: Action,
+  pred_next_obs: Obs[48, 64],
+  surprise: f32,
+  budget_ms: Nat,
+  sample_step: u64,
+  use_gpu_device: bool,
+) -> FlowSample[48, 64] <Gpu, Time> {
+  sample_flow_dream_device[48, 64](
+    head,
+    cur_obs,
+    action,
+    pred_next_obs,
+    surprise,
+    budget_ms,
+    sample_step,
+    use_gpu_device,
+  )
+}

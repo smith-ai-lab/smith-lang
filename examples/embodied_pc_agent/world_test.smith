@@ -1,4 +1,4 @@
-use std.float (abs, is_finite, is_nan, sqrt)
+use std.float (abs, is_finite, sqrt)
 use std.gpu
 use std.test (Failed, expect)
 use world (Action, WorldState, food_touch_radius, goal_distance, init_world, obs_bounded, observation_l1_diff, observe, observe_160x120, predator_distance, reached_goal, render_observation, render_offscreen_frame, reset_beacon, set_phase, step_world, visual_l1_diff, whisker_proximity, zero_action)

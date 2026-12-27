@@ -1707,3 +1707,24 @@ pub fn agent_step_budgeted[h: Pos = 48, w: Pos = 64](
   dec = decide_from_cortex_step_budgeted(c_step, policy, obs48, rem_plan)
   finish_tick[h, w](world, obs, dec)
 }
+
+// Default 64x48 wrappers for standalone module checking and fixed-size callers.
+pub fn agent_step_gpu_64x48(
+  world: WorldState,
+  cortex: Cortex,
+  policy: Policy,
+) -> AgentTick[48, 64] <Gpu> {
+  agent_step_gpu[48, 64](world, cortex, policy)
+}
+
+pub fn agent_step_framed_64x48(
+  world: WorldState,
+  cortex: Cortex,
+  policy: Policy,
+  ai_start: Instant,
+  ai_budget_ms: Nat,
+  perception_cap_ms: Nat,
+  plan_cap_ms: Nat,
+) -> AgentTick[48, 64] <Gpu, Time> {
+  agent_step_framed[48, 64](world, cortex, policy, ai_start, ai_budget_ms, perception_cap_ms, plan_cap_ms)
+}
