@@ -28,6 +28,10 @@ pub const ONCE: &[Test] = &[
         "non_test_module_importing_main_is_still_refused",
         non_test_module_importing_main_is_still_refused,
     ),
+    (
+        "a_folder_with_no_test_files_or_a_non_test_file_is_refused_with_a_clear_message",
+        a_folder_with_no_test_files_or_a_non_test_file_is_refused_with_a_clear_message,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -58,6 +62,14 @@ pub const MACHINE: &[Test] = &[
     (
         "test_importing_pub_item_from_main_with_hardware_effect_or_result_main",
         test_importing_pub_item_from_main_with_hardware_effect_or_result_main,
+    ),
+    (
+        "a_folder_runs_the_same_tests_as_running_inside_it",
+        a_folder_runs_the_same_tests_as_running_inside_it,
+    ),
+    (
+        "multiple_folders_run_each_with_its_own_module_root",
+        multiple_folders_run_each_with_its_own_module_root,
     ),
 ];
 
@@ -625,4 +637,174 @@ fn non_test_module_importing_main_is_still_refused() {
     let checked = smith(&dir_stray, &["check"]);
     assert!(!checked.status.success());
     assert!(stderr(&checked).contains("main"), "{}", stderr(&checked));
+}
+
+/// For every directory path `d` containing no `*_test.smith` files,
+/// `smith test d` exits non-zero with a message naming `d`, and for every
+/// non-directory file path not ending in `_test.smith`, `smith test <file>`
+/// continues to exit non-zero naming it and `_test.smith`.
+fn a_folder_with_no_test_files_or_a_non_test_file_is_refused_with_a_clear_message() {
+    let generate = |g: &mut Gen| {
+        let dir_name = format!(
+            "{}/{}",
+            g.pick(&["empty", "pkg", "examples"]),
+            g.pick(&["no_tests", "lib", "app"])
+        );
+        let has_non_test_file = g.one_in(2);
+        let file_name = (*g.pick(&["add.smith", "main.smith", "notes.txt", "readme"])).to_string();
+        let file_exists = g.one_in(2);
+        (dir_name, has_non_test_file, file_name, file_exists)
+    };
+    generate::check(
+        12484,
+        4,
+        generate,
+        |(dir_name, has_non_test_file, file_name, file_exists)| {
+            let root = crate::cli::folder("empty-dir-or-file");
+            let empty_dir = root.join(dir_name);
+            std::fs::create_dir_all(&empty_dir).unwrap();
+            if *has_non_test_file {
+                std::fs::write(empty_dir.join("helper.smith"), "\npub fn one() -> u64 { 1 }\n")
+                    .unwrap();
+            }
+            let ran_dir = smith(&root, &["test", dir_name]);
+            assert!(!ran_dir.status.success(), "{}", stdout(&ran_dir));
+            let err_dir = stderr(&ran_dir);
+            assert!(err_dir.contains(dir_name.as_str()), "{err_dir}");
+            assert!(err_dir.contains("_test.smith"), "{err_dir}");
+
+            if *file_exists {
+                std::fs::write(root.join(file_name), "\npub fn one() -> u64 { 1 }\n").unwrap();
+            }
+            let ran_file = smith(&root, &["test", file_name]);
+            assert!(!ran_file.status.success(), "{}", stdout(&ran_file));
+            let err_file = stderr(&ran_file);
+            assert!(err_file.contains(file_name.as_str()), "{err_file}");
+            assert!(err_file.contains("_test.smith"), "{err_file}");
+        },
+    );
+}
+
+/// For every directory path `d` containing `*_test.smith` files, `smith test d`
+/// runs the same tests as running `smith test` inside `d`, resolving local
+/// modules relative to `d`.
+fn a_folder_runs_the_same_tests_as_running_inside_it() {
+    let generate = |g: &mut Gen| {
+        let dir_name = format!(
+            "{}/{}",
+            g.pick(&["examples", "packages", "work"]),
+            g.pick(&["app", "demo", "agent"])
+        );
+        let with_project = g.one_in(2);
+        let with_second = g.one_in(2);
+        let n1 = g.below(5);
+        let fail1 = g.one_in(3);
+        let n2 = g.below(5);
+        let fail2 = g.one_in(3);
+        (dir_name, with_project, with_second, n1, fail1, n2, fail2)
+    };
+    generate::check(
+        12485,
+        1,
+        generate,
+        |(dir_name, with_project, with_second, n1, fail1, n2, fail2)| {
+            let mut files = vec![
+                (
+                    format!("{dir_name}/calc/double.smith"),
+                    "\npub fn double(n: u32) -> u64 { n + n }\n".to_string(),
+                ),
+                (
+                    format!("{dir_name}/calc/double_test.smith"),
+                    format!(
+                        "use calc.double (double)\nuse std.test (Failed, expect)\n\nfn test_one() -> Result[(), Failed] {{\n  expect {{ double({n1}) == {} }}\n}}\n",
+                        2 * if *fail1 { n1 + 1 } else { *n1 }
+                    ),
+                ),
+            ];
+            let mut all = vec![("calc/double_test.smith test_one".to_string(), !fail1)];
+            if *with_second {
+                files.push((
+                    format!("{dir_name}/more_test.smith"),
+                    format!(
+                        "use calc.double (double)\nuse std.test (Failed, expect)\n\nfn test_two() -> Result[(), Failed] {{\n  expect {{ double({n2}) == {} }}\n}}\n",
+                        2 * if *fail2 { n2 + 1 } else { *n2 }
+                    ),
+                ));
+                all.push(("more_test.smith test_two".to_string(), !fail2));
+            }
+            if *with_project {
+                files.push((
+                    format!("{dir_name}/project.smith"),
+                    "use std.project (Package)\n\npackage = Package(name: \"demo\")\n".to_string(),
+                ));
+            }
+            let parent = project("dir-run", &files);
+            let from_parent = smith(&parent, &["test", dir_name]);
+            let inside = smith(&parent.join(dir_name), &["test"]);
+            assert_eq!(
+                from_parent.status.code(),
+                inside.status.code(),
+                "parent: {}{}\ninside: {}{}",
+                stdout(&from_parent),
+                stderr(&from_parent),
+                stdout(&inside),
+                stderr(&inside),
+            );
+            assert_eq!(
+                results(&stdout(&from_parent)),
+                results(&stdout(&inside)),
+                "parent: {}\ninside: {}",
+                stdout(&from_parent),
+                stdout(&inside),
+            );
+            assert_eq!(
+                results(&stdout(&from_parent)),
+                all,
+                "{}",
+                stdout(&from_parent)
+            );
+            ends_as_a_run(&from_parent, &all);
+        },
+    );
+}
+
+/// Passing multiple directory paths to `smith test` runs each directory's
+/// tests with its own module root and combines the results.
+fn multiple_folders_run_each_with_its_own_module_root() {
+    let parent = project(
+        "multi-dir-run",
+        &[
+            (
+                "alpha/helper.smith".to_string(),
+                "\npub fn val() -> u64 { 10 }\n".to_string(),
+            ),
+            (
+                "alpha/helper_test.smith".to_string(),
+                "use helper (val)\nuse std.test (Failed, expect)\n\nfn test_alpha() -> Result[(), Failed] {\n  expect { val() == 10 }\n}\n"
+                    .to_string(),
+            ),
+            (
+                "beta/helper.smith".to_string(),
+                "\npub fn val() -> u64 { 20 }\n".to_string(),
+            ),
+            (
+                "beta/helper_test.smith".to_string(),
+                "use helper (val)\nuse std.test (Failed, expect)\n\nfn test_beta() -> Result[(), Failed] {\n  expect { val() == 20 }\n}\n"
+                    .to_string(),
+            ),
+        ],
+    );
+    let ran = smith(&parent, &["test", "alpha", "beta"]);
+    let expected_results = vec![
+        ("helper_test.smith test_alpha".to_string(), true),
+        ("helper_test.smith test_beta".to_string(), true),
+    ];
+    assert_eq!(
+        results(&stdout(&ran)),
+        expected_results,
+        "{}{}",
+        stdout(&ran),
+        stderr(&ran)
+    );
+    ends_as_a_run(&ran, &expected_results);
 }
