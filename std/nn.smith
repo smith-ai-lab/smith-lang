@@ -1,5 +1,6 @@
 use std.autodiff (Differentiable, stop_grad)
-use std.float (exp, ln, sqrt)
+use std.float (clamp, exp, floor, ln, sqrt)
+use std.int
 use std.list (push)
 
 // Rectified linear unit activation.
@@ -923,4 +924,55 @@ pub fn unpatchify[P, Out](patches: Code[P], patch: Pos) -> Code[Out] {
   out_name = nn_fresh(mut gen, pc)
   push(mut gen.binds, .typed((out_name, out_ty, __code_for(out_idxs, body))))
   __code_cast(nn_wrap_binds(gen.binds, __code_var(out_name)))
+}
+
+// Clamped-border 2D bilinear sampling at floating-point `(y, x)` for channel `ch`.
+// Exact identity at integer coordinates and safe for out-of-bounds coordinates.
+pub fn bilinear_sample[h: Pos, w: Pos, c: Pos](
+  img: [h, w, c]f32,
+  y: f32,
+  x: f32,
+  ch: 0..c,
+) -> f32 {
+  max_y: f32 = float(h - 1)
+  max_x: f32 = float(w - 1)
+  sy = clamp(y, 0.0, max_y)
+  sx = clamp(x, 0.0, max_x)
+  y0_f = floor(sy)
+  x0_f = floor(sx)
+  fy = sy - y0_f
+  fx = sx - x0_f
+  y0: 0..h = int.clamp(y0_f)
+  x0: 0..w = int.clamp(x0_f)
+  y1: 0..h = if y0 + 1 < h { y0 + 1 } else { h - 1 }
+  x1: 0..w = if x0 + 1 < w { x0 + 1 } else { w - 1 }
+  top = (1.0 - fx) * img[y0, x0, ch] + fx * img[y0, x1, ch]
+  bot = (1.0 - fx) * img[y1, x0, ch] + fx * img[y1, x1, ch]
+  (1.0 - fy) * top + fy * bot
+}
+
+// Non-overlapping 2D block average pooling over `ph x pw` tiles.
+pub fn avg_pool_2d[h: Pos, w: Pos, c: Pos, ph: Pos, pw: Pos](
+  img: [h, w, c]f32,
+) -> [h / ph, w / pw, c]f32 {
+  area: f32 = float(ph) * float(pw)
+  ph_n: Nat = ph
+  pw_n: Nat = pw
+  for r, col, ch {
+    r_n: Nat = r
+    c_n: Nat = col
+    r0 = int.wrapping_mul(r_n, ph_n)
+    c0 = int.wrapping_mul(c_n, pw_n)
+    mut acc: f32 = 0.0
+    loop dr in 0..ph {
+      dr_n: Nat = dr
+      ri: 0..h = int.clamp(int.wrapping_add(r0, dr_n))
+      loop dc in 0..pw {
+        dc_n: Nat = dc
+        ci: 0..w = int.clamp(int.wrapping_add(c0, dc_n))
+        acc = acc + img[ri, ci, ch]
+      }
+    }
+    acc / area
+  }
 }
