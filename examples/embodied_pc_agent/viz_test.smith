@@ -386,7 +386,7 @@ fn test_pace_frame_60fps_sleeps_remainder_or_skips_when_over_budget() -> Result[
   expect { sleep_calls_slow == 0 }
 }
 
-fn test_gpu_texture_viewports_and_profile_stages_across_resolutions() -> Result[(), Failed] <Alloc> {
+fn test_preallocated_viewports_and_hud_match_full_scene_with_zero_push() -> Result[(), Failed] <Alloc> {
   w = init_world(42)
   telem = default_telem()
 
