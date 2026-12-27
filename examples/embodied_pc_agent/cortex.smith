@@ -1,24 +1,28 @@
-use std.float (clamp, cos, exp, sin, sqrt)
+use std.float (abs, clamp, cos, exp, sin, sqrt)
+use std.int (wrapping_add)
 use std.nn (patchify, rms_norm, sigmoid, tanh, unpatchify)
 use std.nn.pc
 use std.nn.titans
-use std.random (seeded, split, uniform)
+use std.random (Key, seeded, split, uniform)
 use std.time
 use std.time (Time)
 use world (Obs)
 
-// Zero-backpropagation Patch-Token Predictive Coding Transformer + surprise-gated
-// Titans continual-learning visual cortex for the embodied 3D survival agent.
+// Zero-backpropagation Patch-Token Predictive Coding Transformer + 3-tier
+// Continuum Memory System (`HOPE`-style fast/medium/slow Titans) visual cortex
+// for the embodied 3D survival agent.
 //
 // Architecture (100% local continual learning, zero `std.autodiff`):
 //   - Shared Patch Tokenizer: partitions the 64x48x3 RGB frame (`obs.rgb`)
 //     into an 8x6 grid of 48 spatial 8x8x3 RGB patches (`[48, 192]f32`) encoded
 //     and decoded through shared weights (`w_enc`, `b_enc`, `w_dec`, `b_dec`).
-//   - 2D Sinusoidal Positional Embeddings + DEQ Fixed-Point 2-Head Spatial Self-Attention:
-//     48 spatial patch tokens x 16 dims (2 heads x 8 dims) with damped fixed-point
-//     equilibrium relaxation `h_{k+1} = clamp((1 - alpha) * h_k + alpha * (tok_in + Attn(h_k)), -2, 2)`,
-//     early exit on fixed-point residual `rms(h_{k+1} - h_k) < eff_tol` or wall-clock budget,
-//     trained strictly via local predictive-coding token errors.
+//   - 2D Sinusoidal Positional Embeddings + Forget-Gated DEQ Fixed-Point 2-Head
+//     Spatial Self-Attention: 48 spatial patch tokens x 16 dims (2 heads x 8 dims)
+//     with sigmoid-bounded learnable forget gate `g in (0, 1)` and damped
+//     fixed-point equilibrium relaxation
+//     `h_{k+1} = clamp((1 - alpha * g) * h_k + (alpha * g) * (tok_in + Attn(h_k)), -2, 2)`,
+//     early exit on fixed-point residual `rms(h_{k+1} - h_k) < eff_tol` or
+//     wall-clock budget, trained strictly via local predictive-coding token errors.
 //   - Predictive Coding Latent Hierarchy: pools attended tokens across 4
 //     horizontal visual bands (each 2 cols x 6 rows = 12 patches, 4 x 16 = 64)
 //     + 8 body channels (`obs.body`) into `[72]f32` settled by
@@ -26,7 +30,9 @@ use world (Obs)
 //   - Top-Down Patch Dream Decoder: projects `z` into 48 predicted patch tokens
 //     decoded through the shared patch decoder (`w_dec`, `b_dec`) and
 //     `unpatchify` back to `[48, 64, 3]f32`.
-//   - Surprise-Gated Associative Memory: `titans.Titans[20, 20]` attached to `z`.
+//   - 3-Tier Continuum Memory System: fast/medium/slow surprise-gated
+//     `titans.Titans[20, 20]` memories attached to `z` with strictly ordered
+//     adaptation and retention timescales.
 pub struct PatchPcTransformer {
   pub w_enc: [16, 192]f32
   pub b_enc: [16]f32
@@ -37,6 +43,8 @@ pub struct PatchPcTransformer {
   pub w_k: [16, 16]f32
   pub w_v: [16, 16]f32
   pub w_o: [16, 16]f32
+  pub w_fg: [16, 16]f32
+  pub b_fg: [16]f32
   pub head: pc.PcNet[72, 48, 20]
   pub w_td: [768, 20]f32
   pub b_td: [48, 16]f32
@@ -44,10 +52,32 @@ pub struct PatchPcTransformer {
   pub b_body_dec: [8]f32
 }
 
+// 3-tier HOPE-style Continuum Memory System (`fast`, `medium`, `slow`) with
+// strictly ordered adaptation and retention timescales:
+//   - fast:   rapidly adapts to acute rule shifts (highest lr and decay)
+//   - medium: tracks episode-scale context (intermediate lr and decay)
+//   - slow:   drifts minimally to preserve long-term visual/physics structure
+pub struct ContinuumMemory {
+  pub fast: titans.Titans[20, 20]
+  pub medium: titans.Titans[20, 20]
+  pub slow: titans.Titans[20, 20]
+  pub tier_weights: [3]f32
+  pub tier_lr: f32
+  pub fast_lr: f32
+  pub fast_momentum: f32
+  pub fast_decay: f32
+  pub medium_lr: f32
+  pub medium_momentum: f32
+  pub medium_decay: f32
+  pub slow_lr: f32
+  pub slow_momentum: f32
+  pub slow_decay: f32
+}
+
 // Complete continual-learning visual cortex state.
 pub struct Cortex {
   pub pc: PatchPcTransformer
-  pub memory: titans.Titans[20, 20]
+  pub memory: ContinuumMemory
   pub last_latent: [20]f32
   pub baseline_energy: f32
   pub state_lr: f32
@@ -63,6 +93,7 @@ pub struct Cortex {
 // Output of bounded or real-time-budgeted DEQ fixed-point spatial patch attention.
 pub struct DeqResult {
   pub attended: [48, 16]f32
+  pub forget_gate: [48, 16]f32
   pub deq_iters: Nat
   pub deq_residual: f32
   pub deq_ms: Nat
@@ -94,6 +125,7 @@ pub struct CortexStep {
   pub deq_residual: f32
   pub surprise: f32
   pub memory_gate: f32
+  pub forget_gate_mean: f32
 }
 
 struct DeqStepOut {
@@ -101,6 +133,8 @@ struct DeqStepOut {
   h_next: [48, 16]f32
   attn: [2, 48, 48]f32
   ctx: [48, 16]f32
+  attn_out: [48, 16]f32
+  forget_gate: [48, 16]f32
   residual: f32
 }
 
@@ -108,6 +142,8 @@ struct AttentionForward {
   tok_in: [48, 16]f32
   attn: [2, 48, 48]f32
   ctx: [48, 16]f32
+  attn_out: [48, 16]f32
+  forget_gate: [48, 16]f32
   attended: [48, 16]f32
   deq_iters: Nat
   deq_residual: f32
@@ -150,10 +186,150 @@ fn scale_16x16(u: [16, 16]f32, scale: f32) -> [16, 16]f32 {
   for r, c { (u[r, c] - 0.5) * scale }
 }
 
+// Deterministically initializes a 3-tier HOPE-style Continuum Memory System
+// (`fast`, `medium`, `slow`) with strictly ordered adaptation/retention timescales.
+fn init_continuum_memory(key: take Key) -> ContinuumMemory {
+  base: titans.Titans[20, 20] = titans.init(take key)
+  ContinuumMemory(
+    fast: base,
+    medium: base,
+    slow: base,
+    tier_weights: [0.78, 0.14, 0.08],
+    tier_lr: 0.25,
+    fast_lr: 0.08,
+    fast_momentum: 0.80,
+    fast_decay: 0.01,
+    medium_lr: 0.032,
+    medium_momentum: 0.85,
+    medium_decay: 0.0025,
+    slow_lr: 0.006,
+    slow_momentum: 0.88,
+    slow_decay: 0.0003,
+  )
+}
+
+// Queries all three Continuum Memory tiers and combines their predictions cleanly
+// using the normalized tier weights.
+pub fn query_continuum_memory(mem: ContinuumMemory, q: [20]f32) -> [20]f32 {
+  p_fast = titans.query(mem.fast, q)
+  p_med = titans.query(mem.medium, q)
+  p_slow = titans.query(mem.slow, q)
+  w0 = mem.tier_weights[0]
+  w1 = mem.tier_weights[1]
+  w2 = mem.tier_weights[2]
+  w_sum = w0 + w1 + w2
+  inv = if w_sum > 0.00001 { 1.0 / w_sum } else { 1.0 }
+  nw0 = w0 * inv
+  nw1 = w1 * inv
+  nw2 = w2 * inv
+  for k {
+    nw0 * p_fast[k] + nw1 * p_med[k] + nw2 * p_slow[k]
+  }
+}
+
+fn vec20_mse(a: [20]f32, b: [20]f32) -> f32 {
+  mean(for k {
+    d = a[k] - b[k]
+    d * d
+  })
+}
+
+// Updates the 3-tier Continuum Memory System with strictly ordered timescales
+// and local online responsibility weighting across tiers (zero `std.autodiff`).
+fn update_continuum_memory(
+  mem: ContinuumMemory,
+  key: [20]f32,
+  value: [20]f32,
+  memory_gate: f32,
+) -> ContinuumMemory {
+  med_gate = 0.20 + 0.80 * memory_gate
+  slow_gate = 0.20 + 0.80 * (1.0 - memory_gate)
+  next_fast = titans.update(
+    mem.fast,
+    key,
+    value,
+    lr: mem.fast_lr * memory_gate,
+    momentum: mem.fast_momentum * memory_gate,
+    decay: mem.fast_decay * memory_gate,
+  )
+  next_med = titans.update(
+    mem.medium,
+    key,
+    value,
+    lr: mem.medium_lr * med_gate,
+    momentum: mem.medium_momentum * med_gate,
+    decay: mem.medium_decay * med_gate,
+  )
+  next_slow = titans.update(
+    mem.slow,
+    key,
+    value,
+    lr: mem.slow_lr * slow_gate,
+    momentum: mem.slow_momentum * slow_gate,
+    decay: mem.slow_decay * slow_gate,
+  )
+
+  next_weights: [3]f32 = if mem.tier_lr > 0.0 {
+    p_f = titans.query(mem.fast, key)
+    p_m = titans.query(mem.medium, key)
+    p_s = titans.query(mem.slow, key)
+    e_f = clamp(vec20_mse(p_f, value), 0.0, 4.0)
+    e_m = clamp(vec20_mse(p_m, value), 0.0, 4.0)
+    e_s = clamp(vec20_mse(p_s, value), 0.0, 4.0)
+    pr_f = 0.72 + 0.20 * memory_gate
+    pr_m = 0.18 - 0.12 * memory_gate
+    pr_s = 0.10 - 0.08 * memory_gate
+    s_f = pr_f * exp(-10.0 * e_f)
+    s_m = pr_m * exp(-10.0 * e_m)
+    s_s = pr_s * exp(-10.0 * e_s)
+    inv_s = 1.0 / (s_f + s_m + s_s + 0.00001)
+    t0 = clamp(s_f * inv_s, 0.05, 0.90)
+    t1 = clamp(s_m * inv_s, 0.05, 0.90)
+    t2 = clamp(s_s * inv_s, 0.05, 0.90)
+    t_sum = t0 + t1 + t2
+    a = clamp(mem.tier_lr, 0.0, 1.0)
+    b = 1.0 - a
+    w0 = b * mem.tier_weights[0] + a * (t0 / t_sum)
+    w1 = b * mem.tier_weights[1] + a * (t1 / t_sum)
+    w2 = b * mem.tier_weights[2] + a * (t2 / t_sum)
+    w_tot = w0 + w1 + w2
+    [w0 / w_tot, w1 / w_tot, w2 / w_tot]
+  } else {
+    mem.tier_weights
+  }
+
+  ContinuumMemory(
+    ..mem,
+    fast: next_fast,
+    medium: next_med,
+    slow: next_slow,
+    tier_weights: next_weights,
+  )
+}
+
+// Computes the L1 parameter update magnitude between two `Titans[20, 20]` tiers.
+pub fn titans_param_delta(a: titans.Titans[20, 20], b: titans.Titans[20, 20]) -> f32 {
+  aw1 = a.w1
+  bw1 = b.w1
+  ab1 = a.b1
+  bb1 = b.b1
+  aw2 = a.w2
+  bw2 = b.w2
+  ab2 = a.b2
+  bb2 = b.b2
+  dw1 = sum(for r, c { abs(aw1[r, c] - bw1[r, c]) })
+  db1 = sum(for r { abs(ab1[r] - bb1[r]) })
+  dw2 = sum(for r, c { abs(aw2[r, c] - bw2[r, c]) })
+  db2 = sum(for r { abs(ab2[r] - bb2[r]) })
+  dw1 + db1 + dw2 + db2
+}
+
 // Deterministically initializes a `Cortex` with random `PatchPcTransformer`
-// and `Titans[20, 20]` weights and adaptive-compute hyperparameters.
+// (including learnable attention forget gate) and 3-tier `ContinuumMemory`
+// weights and adaptive-compute hyperparameters.
 pub fn init_cortex(seed: Nat) -> Cortex {
   (k_vis, k_mem) = split(seeded(seed))
+  k_fg = seeded(wrapping_add(seed, 7919))
   (k_front, k_back) = split(take k_vis)
   (k_patch, k_attn) = split(take k_front)
   (k_enc, k_dec) = split(take k_patch)
@@ -169,6 +345,7 @@ pub fn init_cortex(seed: Nat) -> Cortex {
   u_k: [16, 16]f32 = uniform(take k_k)
   u_v: [16, 16]f32 = uniform(take k_v)
   u_o: [16, 16]f32 = uniform(take k_o)
+  u_fg: [16, 16]f32 = uniform(take k_fg)
   u_td: [768, 20]f32 = uniform(take k_td)
   u_body: [8, 20]f32 = uniform(take k_body)
 
@@ -180,6 +357,8 @@ pub fn init_cortex(seed: Nat) -> Cortex {
   w_k = scale_16x16(u_k, 0.35)
   w_v = scale_16x16(u_v, 0.35)
   w_o = scale_16x16(u_o, 0.15)
+  w_fg = scale_16x16(u_fg, 0.15)
+  b_fg: [16]f32 = for _ { 2.0 }
   head: pc.PcNet[72, 48, 20] = pc.init(take k_head)
   w_td: [768, 20]f32 = for r, c { (u_td[r, c] - 0.5) * 0.65 }
   b_td: [48, 16]f32 = zeros()
@@ -196,13 +375,15 @@ pub fn init_cortex(seed: Nat) -> Cortex {
     w_k: w_k,
     w_v: w_v,
     w_o: w_o,
+    w_fg: w_fg,
+    b_fg: b_fg,
     head: head,
     w_td: w_td,
     b_td: b_td,
     w_body_dec: w_body_dec,
     b_body_dec: b_body_dec,
   )
-  mem: titans.Titans[20, 20] = titans.init(take k_mem)
+  mem = init_continuum_memory(take k_mem)
   zero_latent: [20]f32 = zeros()
   Cortex(
     pc: net,
@@ -362,9 +543,12 @@ fn encode_patch_tokens(
   }
 }
 
-// Single pure damped Deep Equilibrium (DEQ) 2-head spatial self-attention step:
-//   h_{k+1} = clamp((1 - alpha) * h_k + alpha * (tok_in + Attn(rms_norm(h_k + pos_emb))), -2.0, 2.0)
-// Returns the normalized QKV input, next iterate, attention weights, context, and RMS fixed-point residual.
+// Single pure damped Deep Equilibrium (DEQ) 2-head spatial self-attention step
+// with a learnable sigmoid-bounded attention forget gate `g in (0, 1)`:
+//   g = sigmoid(clamp(b_fg + W_fg * h_norm, -6.0, 6.0))
+//   h_{k+1} = clamp((1 - alpha * g) * h_k + (alpha * g) * (tok_in + Attn(h_norm)), -2.0, 2.0)
+// Returns the normalized QKV input, next iterate, attention weights, context,
+// gate sensitivity `(tok_in + Attn(h_norm) - h_k)`, forget gate, and RMS fixed-point residual.
 fn deq_attention_step(
   pc_net: PatchPcTransformer,
   tok_in: [48, 16]f32,
@@ -404,10 +588,22 @@ fn deq_attention_step(
     sum(for j { attn[h, i, j] * qkv[2, j, d] })
   }
 
-  one_minus_a: f32 = 1.0 - alpha
+  attn_out: [48, 16]f32 = for p, d {
+    sum(for j { pc_net.w_o[d, j] * ctx[p, j] })
+  }
+
+  forget_gate: [48, 16]f32 = for p, d {
+    logit = pc_net.b_fg[d] + sum(for j { pc_net.w_fg[d, j] * h_norm[p, j] })
+    sigmoid(clamp(logit, -6.0, 6.0))
+  }
+
   h_next: [48, 16]f32 = for p, d {
-    attn_out = sum(for j { pc_net.w_o[d, j] * ctx[p, j] })
-    clamp(one_minus_a * h_cur[p, d] + alpha * (tok_in[p, d] + attn_out), -2.0, 2.0)
+    eff_alpha = alpha * forget_gate[p, d]
+    target_h = tok_in[p, d] + attn_out[p, d]
+    clamp((1.0 - eff_alpha) * h_cur[p, d] + eff_alpha * target_h, -2.0, 2.0)
+  }
+  fg_sens: [48, 16]f32 = for p, d {
+    tok_in[p, d] + attn_out[p, d] - h_cur[p, d]
   }
 
   diff_sq = mean(for p, d {
@@ -420,6 +616,8 @@ fn deq_attention_step(
     h_next: h_next,
     attn: attn,
     ctx: ctx,
+    attn_out: fg_sens,
+    forget_gate: forget_gate,
     residual: sqrt(diff_sq),
   )
 }
@@ -428,7 +626,7 @@ fn deq_min_iters_and_tol(base_tol: f32, novelty: f32) -> (Nat, f32) {
   nov = clamp(novelty, 0.0, 2.0)
   min_iters: Nat = if nov > 0.22 {
     3
-  } else if nov > 0.12 {
+  } else if nov > 0.08 {
     2
   } else {
     1
@@ -455,6 +653,8 @@ fn forward_patch_attention_deq(
   mut h_cur = tok_in
   mut last_attn: [2, 48, 48]f32 = zeros()
   mut last_ctx: [48, 16]f32 = zeros()
+  mut last_attn_out: [48, 16]f32 = zeros()
+  mut last_fg: [48, 16]f32 = for _p, _d { 0.5 }
   mut last_res: f32 = 0.0
   mut iters: Nat = 0
 
@@ -464,6 +664,8 @@ fn forward_patch_attention_deq(
     h_cur = step.h_next
     last_attn = step.attn
     last_ctx = step.ctx
+    last_attn_out = step.attn_out
+    last_fg = step.forget_gate
     last_res = step.residual
     iters = k + 1
     if iters >= min_iters and last_res < eff_tol {
@@ -475,6 +677,8 @@ fn forward_patch_attention_deq(
     tok_in: last_norm,
     attn: last_attn,
     ctx: last_ctx,
+    attn_out: last_attn_out,
+    forget_gate: last_fg,
     attended: h_cur,
     deq_iters: iters,
     deq_residual: last_res,
@@ -504,6 +708,8 @@ fn forward_patch_attention_deq_budgeted(
   mut h_cur = tok_in
   mut last_attn: [2, 48, 48]f32 = zeros()
   mut last_ctx: [48, 16]f32 = zeros()
+  mut last_attn_out: [48, 16]f32 = zeros()
+  mut last_fg: [48, 16]f32 = for _p, _d { 0.5 }
   mut last_res: f32 = 0.0
   mut iters: Nat = 0
   mut elapsed: Nat = 0
@@ -515,6 +721,8 @@ fn forward_patch_attention_deq_budgeted(
     h_cur = step.h_next
     last_attn = step.attn
     last_ctx = step.ctx
+    last_attn_out = step.attn_out
+    last_fg = step.forget_gate
     last_res = step.residual
     iters = k + 1
     elapsed = time.elapsed_ms(start)
@@ -531,6 +739,8 @@ fn forward_patch_attention_deq_budgeted(
     tok_in: last_norm,
     attn: last_attn,
     ctx: last_ctx,
+    attn_out: last_attn_out,
+    forget_gate: last_fg,
     attended: h_cur,
     deq_iters: iters,
     deq_residual: last_res,
@@ -554,7 +764,7 @@ pub fn attend_patches(cortex: Cortex, obs: Obs) -> [48, 16]f32 {
 }
 
 // Runs pure DEQ fixed-point spatial patch attention and returns equilibrium
-// tokens together with iteration count and fixed-point residual.
+// tokens together with forget gate, iteration count, and fixed-point residual.
 pub fn attend_patches_deq(cortex: Cortex, obs: Obs, novelty: f32) -> DeqResult {
   (patches_c, _body_c) = split_centered_obs(obs)
   fwd = forward_patch_attention_deq(
@@ -567,6 +777,7 @@ pub fn attend_patches_deq(cortex: Cortex, obs: Obs, novelty: f32) -> DeqResult {
   )
   DeqResult(
     attended: fwd.attended,
+    forget_gate: fwd.forget_gate,
     deq_iters: fwd.deq_iters,
     deq_residual: fwd.deq_residual,
     deq_ms: 0,
@@ -599,6 +810,7 @@ pub fn attend_patches_budgeted(
   )
   DeqResult(
     attended: fwd.attended,
+    forget_gate: fwd.forget_gate,
     deq_iters: fwd.deq_iters,
     deq_residual: fwd.deq_residual,
     deq_ms: fwd.deq_ms,
@@ -676,7 +888,7 @@ pub fn predict_observation(cortex: Cortex, latent: [20]f32) -> Obs {
 // Runs adaptive-compute predictive coding inference without modifying weights
 // or memory. Returns `(top_latent, free_energy, settle_steps)`.
 pub fn infer_latent(cortex: Cortex, obs: Obs) -> ([20]f32, f32, Nat) {
-  memory_pred = titans.query(cortex.memory, cortex.last_latent)
+  memory_pred = query_continuum_memory(cortex.memory, cortex.last_latent)
   anchor = sensory_anchor(obs)
   novelty = compute_anchor_novelty(anchor, cortex.last_latent)
   target = compose_target(anchor, memory_pred)
@@ -720,7 +932,7 @@ fn settle_state_within_budget(
   max_safety_steps: Nat,
   budget_deq: bool,
 ) -> SettledBudget <Time> {
-  memory_pred = titans.query(cortex.memory, cortex.last_latent)
+  memory_pred = query_continuum_memory(cortex.memory, cortex.last_latent)
   anchor = sensory_anchor(obs)
   novelty = compute_anchor_novelty(anchor, cortex.last_latent)
   target = compose_target(anchor, memory_pred)
@@ -827,11 +1039,12 @@ pub fn settle_within_budget(
 
 // Shared 100% local continual-learning update applied after predictive coding
 // settling (zero `std.autodiff`, zero global backprop):
-//   1. Surprise-gated Titans fast-weight memory update.
+//   1. Surprise-gated 3-tier Continuum Memory (`fast`, `medium`, `slow`) update.
 //   2. Local Hebbian `pc.PcNet[72, 48, 20]` update with contractive norm-normalized steps.
 //   3. Local shared patch decoder + encoder update from patch reconstruction error.
-//   4. Local 2-head Self-Attention projection updates (`w_o`, `w_v`, `w_q`, `w_k`)
-//      from local top-down vs attended token predictive-coding residuals.
+//   4. Local 2-head Self-Attention projection (`w_o`, `w_v`, `w_q`, `w_k`) and
+//      attention forget gate (`w_fg`, `b_fg`) updates from local top-down vs
+//      attended token predictive-coding residuals.
 //   5. Local top-down patch token predictor (`w_td`, `b_td`) and body decoder update.
 fn learn_from_settled(
   cortex: Cortex,
@@ -854,13 +1067,11 @@ fn learn_from_settled(
     cortex.surprise_threshold,
   )
 
-  next_memory = titans.update(
+  next_memory = update_continuum_memory(
     cortex.memory,
     cortex.last_latent,
     latent,
-    lr: 0.08 * memory_gate,
-    momentum: 0.8 * memory_gate,
-    decay: 0.01 * memory_gate,
+    memory_gate,
   )
 
   // 1. Local Hebbian update of the `PcNet[72, 48, 20]` latent hierarchy
@@ -888,6 +1099,8 @@ fn learn_from_settled(
   // 2. Local top-down patch token predictor + shared patch decoder update.
   dream_tokens = predict_patch_tokens(cortex, latent)
   att = fwd.attended
+  fg = fwd.forget_gate
+  a_out = fwd.attn_out
   e_patch: [2, 48, 192]f32 = for kind, p, c {
     if kind == 0 {
       patches_c[p, c] - (pc_net.b_dec[c] + sum(for d { pc_net.w_dec[c, d] * att[p, d] }))
@@ -922,6 +1135,7 @@ fn learn_from_settled(
   step_wo = 0.006 / (1.0 + ctx_norm2)
   step_wv = 0.005 / (1.0 + tin_norm2)
   step_qk = 0.003 / (1.0 + tin_norm2)
+  step_fg = 0.02 / (1.0 + tin_norm2)
 
   // Fused local token errors: [0] e_td, [1] e_enc, [2] e_ctx.
   // Scale the 192-dim patch back-projection by 12/192 (`12.0 * mean`) to match
@@ -956,13 +1170,19 @@ fn learn_from_settled(
     clamp(pc_net.b_enc[d] + step_enc * g, -2.0, 2.0)
   }
 
-  // 4. Local 2-head spatial Self-Attention projection updates (`w_o`, `w_v`, `w_q`, `w_k`),
-  //    driven by the local predictive-coding token residual (`dream_tokens - attended`).
+  // 4. Local 2-head spatial Self-Attention projection updates (`w_o`, `w_v`, `w_q`, `w_k`)
+  //    and learnable attention forget gate (`w_fg`, `b_fg`), driven strictly by the
+  //    local predictive-coding token residual (`dream_tokens - attended`, zero `std.autodiff`).
   e_v: [48, 16]f32 = for q_idx, j {
     h = j / 8
     sum(for p { fwd.attn[h, p, q_idx] * e_tok[2, p, j] })
   }
-  next_mats: [4, 16, 16]f32 = for kind, d, j {
+  fg_scale: f32 = cortex.deq_alpha
+  e_fg: [48, 16]f32 = for p, d {
+    g = fg[p, d]
+    (dream_tokens[p, d] - att[p, d]) * fg_scale * a_out[p, d] * g * (1.0 - g)
+  }
+  next_mats: [5, 16, 16]f32 = for kind, d, j {
     if kind == 0 {
       grad = mean(for p { (dream_tokens[p, d] - att[p, d]) * ctx[p, j] })
       clamp(pc_net.w_o[d, j] + step_wo * grad, -2.0, 2.0)
@@ -972,15 +1192,23 @@ fn learn_from_settled(
     } else if kind == 2 {
       grad = mean(for p { e_v[p, d] * tok_in[p, j] })
       clamp(pc_net.w_k[d, j] + step_qk * grad, -2.0, 2.0)
-    } else {
+    } else if kind == 3 {
       grad = mean(for p { e_v[p, d] * tok_in[p, j] })
       clamp(pc_net.w_v[d, j] + step_wv * grad, -2.0, 2.0)
+    } else {
+      grad = mean(for p { e_fg[p, d] * tok_in[p, j] })
+      clamp(pc_net.w_fg[d, j] + step_fg * grad, -2.0, 2.0)
     }
   }
   next_w_o = next_mats[0]
   next_w_q = next_mats[1]
   next_w_k = next_mats[2]
   next_w_v = next_mats[3]
+  next_w_fg = next_mats[4]
+  next_b_fg: [16]f32 = for d {
+    grad = mean(for p { e_fg[p, d] })
+    clamp(pc_net.b_fg[d] + step_fg * grad, -2.0, 2.0)
+  }
 
   // 5. Local body decoder update.
   step_body = 0.25 / (1.0 + z_norm2)
@@ -1008,6 +1236,8 @@ fn learn_from_settled(
     w_k: next_w_k,
     w_v: next_w_v,
     w_o: next_w_o,
+    w_fg: next_w_fg,
+    b_fg: next_b_fg,
     head: next_head,
     w_td: next_w_td,
     b_td: next_b_td,
@@ -1024,6 +1254,7 @@ fn learn_from_settled(
     baseline_energy: next_baseline,
   )
 
+  fg_mean = mean(for p, d { fg[p, d] })
   CortexStep(
     cortex: next_cortex,
     latent: latent,
@@ -1037,17 +1268,18 @@ fn learn_from_settled(
     deq_residual: settled.deq_residual,
     surprise: surprise,
     memory_gate: memory_gate,
+    forget_gate_mean: fg_mean,
   )
 }
 
 // Performs one full zero-backprop perception and continual learning step:
-// 1. Queries Titans memory from `last_latent` for top-down temporal prior.
-// 2. Tokenizes the 64x48x3 frame into 48 shared 8x8x3 patches + DEQ fixed-point spatial attention.
+// 1. Queries 3-tier Continuum Memory from `last_latent` for top-down temporal prior.
+// 2. Tokenizes the 64x48x3 frame into 48 shared 8x8x3 patches + forget-gated DEQ spatial attention.
 // 3. Settles `PcNet[72, 48, 20]` over pooled tokens + body via `pc.settle_until`.
-// 4. Updates Titans memory (surprise-gated) and all PatchPcTransformer weights
-//    strictly via local predictive-coding errors (zero `std.autodiff`).
+// 4. Updates 3-tier Continuum Memory (surprise-gated) and all PatchPcTransformer weights
+//    (including attention forget gate) strictly via local predictive-coding errors (zero `std.autodiff`).
 pub fn perceive_and_learn(cortex: Cortex, obs: Obs) -> CortexStep {
-  memory_pred = titans.query(cortex.memory, cortex.last_latent)
+  memory_pred = query_continuum_memory(cortex.memory, cortex.last_latent)
   anchor = sensory_anchor(obs)
   novelty = compute_anchor_novelty(anchor, cortex.last_latent)
   target = compose_target(anchor, memory_pred)
@@ -1096,7 +1328,7 @@ pub fn perceive_and_learn(cortex: Cortex, obs: Obs) -> CortexStep {
 
 // Real-time wall-clock budgeted perception and continual learning step using
 // `std.time.Time`. Shares `budget_ms` across DEQ attention and PC settling,
-// then applies the shared local predictive-coding and surprise-gated Titans updates.
+// then applies the shared local predictive-coding and 3-tier Continuum Memory updates.
 pub fn perceive_and_learn_budgeted(
   cortex: Cortex,
   obs: Obs,

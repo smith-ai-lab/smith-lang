@@ -1,4 +1,4 @@
-use main (PhaseSummary, run_lifetime_cpu, run_lifetime_gpu)
+use main (PhaseSummary, run_lifetime_cpu, run_lifetime_gpu, run_return_lifetime_cpu)
 use std.float (abs, is_finite)
 use std.gpu
 use std.test (Failed, expect)
@@ -61,6 +61,7 @@ fn test_unbroken_three_phase_lifetime_and_rule_shift_recovery() -> Result[(), Fa
   try expect { summary_finite(report.phase3) }
   try expect { is_finite(report.shift_energy_spike) }
   try expect { is_finite(report.shift_memory_gate) }
+  try expect { is_finite(report.shift_fast_delta) and is_finite(report.shift_slow_delta) }
 
   // Phase 1: online free energy, transition error, and pixel prediction error drop
   // substantially from random init, and pure homeostatic Active Inference forages.
@@ -75,10 +76,12 @@ fn test_unbroken_three_phase_lifetime_and_rule_shift_recovery() -> Result[(), Fa
   try expect { report.phase2.late_energy < report.phase1.early_energy * 0.65 }
   try expect { report.phase2.deaths <= 1 }
 
-  // Phase 3: mid-life ecology + steering shift triggers measurable PC free energy, compute, and Titans gate spikes.
+  // Phase 3: mid-life ecology + steering shift triggers measurable PC free energy, compute,
+  // Titans gate spikes, and strictly larger fast-tier vs slow-tier parameter updates.
   try expect { report.shift_energy_spike > report.phase1.late_energy }
   try expect { report.shift_settle_steps > 0 }
   try expect { report.shift_memory_gate > 0.5 }
+  try expect { report.shift_fast_delta > report.shift_slow_delta }
   try expect { report.phase3.peak_surprise > 1.5 }
 
   // Phase 3: recovers online after the shift without resetting weights and forages blue food.
@@ -99,6 +102,8 @@ fn test_cpu_and_gpu_lifetime_reports_match() -> Result[(), Failed] <Gpu> {
   try expect { abs(cpu_rep.shift_energy_spike - gpu_cpu_rep.shift_energy_spike) < 0.0001 }
   try expect { cpu_rep.shift_settle_steps == gpu_cpu_rep.shift_settle_steps }
   try expect { abs(cpu_rep.shift_memory_gate - gpu_cpu_rep.shift_memory_gate) < 0.0001 }
+  try expect { abs(cpu_rep.shift_fast_delta - gpu_cpu_rep.shift_fast_delta) < 0.001 }
+  try expect { abs(cpu_rep.shift_slow_delta - gpu_cpu_rep.shift_slow_delta) < 0.001 }
 
   // Exercise hardware GPU path when available; reuse the identical gpu.cpu() report otherwise.
   hw_rep = if gpu.available() {
@@ -111,10 +116,25 @@ fn test_cpu_and_gpu_lifetime_reports_match() -> Result[(), Failed] <Gpu> {
   try expect { summary_finite(hw_rep.phase3) }
   try expect { is_finite(hw_rep.shift_energy_spike) }
   try expect { is_finite(hw_rep.shift_memory_gate) }
+  try expect { is_finite(hw_rep.shift_fast_delta) and is_finite(hw_rep.shift_slow_delta) }
   try expect { summaries_close(cpu_rep.phase1, hw_rep.phase1, 0.01) }
   try expect { summaries_close(cpu_rep.phase2, hw_rep.phase2, 0.01) }
   try expect { summaries_close(cpu_rep.phase3, hw_rep.phase3, 0.01) }
   try expect { abs(cpu_rep.shift_energy_spike - hw_rep.shift_energy_spike) < 0.01 }
   try expect { cpu_rep.shift_settle_steps == hw_rep.shift_settle_steps }
-  expect { abs(cpu_rep.shift_memory_gate - hw_rep.shift_memory_gate) < 0.01 }
+  try expect { abs(cpu_rep.shift_memory_gate - hw_rep.shift_memory_gate) < 0.01 }
+  try expect { abs(cpu_rep.shift_fast_delta - hw_rep.shift_fast_delta) < 0.05 }
+  expect { abs(cpu_rep.shift_slow_delta - hw_rep.shift_slow_delta) < 0.05 }
+}
+
+fn test_continuum_memory_return_to_phase1_beats_fast_only_ablation() -> Result[(), Failed] {
+  cms = run_return_lifetime_cpu(12, 42, false)
+  fast_only = run_return_lifetime_cpu(12, 42, true)
+
+  try expect { summary_finite(cms.phase1) }
+  try expect { summary_finite(cms.phase3) }
+  try expect { summary_finite(cms.return_phase1) }
+  try expect { summary_finite(fast_only.return_phase1) }
+  try expect { cms.shift_fast_delta > cms.shift_slow_delta }
+  expect { cms.return_phase1.early_energy < fast_only.return_phase1.early_energy }
 }
