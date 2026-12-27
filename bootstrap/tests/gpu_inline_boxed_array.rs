@@ -281,7 +281,8 @@ fn gpu_inlined_helper_boxed_array_smith_run_matches_cpu() {
     let run_out = crate::clock::output_within(
         Command::new(env!("CARGO_BIN_EXE_smith"))
             .args(["run"])
-            .arg(&run_file),
+            .arg(&run_file)
+            .current_dir(&dir),
         true,
     )
     .expect("smith run");
