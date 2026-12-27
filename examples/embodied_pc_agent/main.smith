@@ -357,6 +357,16 @@ pub fn main(args: List[str]) <window.Window, Gpu, Console, Time, Alloc, Diverge>
       profile_frame_stages(32, seed, false)
     }
     print("embodied_pc_agent --profile | device={device_label} | frames={rep.frames} | total={rep.total_ms}ms | avg={rep.avg_frame_ms}ms/frame | tick={rep.tick_ms}ms | flow={rep.flow_ms}ms | render={rep.render_ms}ms")
+  } else if has_flag(args, "--return") {
+    steps_per_phase: Nat = 64
+    fast_only = has_flag(args, "--fast-only")
+    mode_label = if fast_only { "fast-only" } else { "continuum-memory" }
+    report = run_return_lifetime_cpu(steps_per_phase, seed, fast_only)
+    print("embodied_pc_agent --return | mode={mode_label} | steps/phase={steps_per_phase} | seed={seed}")
+    print_phase("Phase 1 (static food + patrol)  ", report.phase1)
+    print_phase("Phase 3 (ecology + steer flip)  ", report.phase3)
+    print_phase("Return Phase 1 (retention)      ", report.return_phase1)
+    print("Shift onset (Phase 3 window)    | fast_delta={report.shift_fast_delta} | slow_delta={report.shift_slow_delta}")
   } else {
     steps_per_phase: Nat = 64
     force_cpu = has_flag(args, "--cpu")
