@@ -17,7 +17,7 @@ use std.gpu
 use std.int (wrapping_add)
 use std.test (Failed, expect)
 use std.time (Time, instant)
-use world (Action, init_world, observe_pure, set_phase, step_world, uniform_obs)
+use world (Action, Obs, init_world, observe_pure, set_phase, step_world, uniform_obs)
 
 fn rgb64x48_bounded(rgb: [48, 64, 3]f32) -> bool {
   mut ok = true
@@ -553,4 +553,103 @@ fn test_optical_flow_respects_max_ode_steps_and_budget() -> Result[(), Failed] {
   try expect { rgb64x48_bounded(f_cap.rgb) }
   try expect { s_cap.ode_steps >= 1 and s_cap.ode_steps <= 3 }
   expect { f_cap.ode_steps >= 1 and f_cap.ode_steps <= 3 }
+}
+
+fn test_patch_wise_ode_early_exit_background_vs_foreground_budget_and_gpu_parity() -> Result[(), Failed] <Gpu> {
+  // Uniform background observation (0.15) with a localized high-contrast
+  // foreground change in patch 19 (row 2, col 3 -> pixels [16..24, 24..32]).
+  obs_bg = uniform_obs(0.15)
+  mut pred_rgb = obs_bg.rgb
+  loop r in 16..24 {
+    loop c in 24..32 {
+      pred_rgb[r, c, 0] = 0.95
+      pred_rgb[r, c, 1] = 0.25
+      pred_rgb[r, c, 2] = 0.85
+    }
+  }
+  pred_local = Obs(rgb: pred_rgb, body: obs_bg.body)
+  act = Action(turn: 0.4, thrust: 0.2)
+
+  head0 = init_flow_head(607)
+  head = flow_train_step(head0, obs_bg, act, obs_bg, pred_local).head
+
+  (samp, gpu_samp, fused) = Time(
+    now: { instant(0) },
+    sleep: fn(_d) {},
+    body: {
+      s = sample_flow_dream(head, obs_bg, act, pred_local, 0.50, 10, 7)
+      gs = gpu.cpu { sample_flow_dream_gpu(head, obs_bg, act, pred_local, 0.50, 10, 7) }
+      ft = flow_train_and_sample(head0, true, obs_bg, act, obs_bg, obs_bg, act, pred_local, 0.50, 10, 7)
+      (s, gs, ft)
+    },
+  )
+
+  try expect { rgb64x48_bounded(samp.rgb) }
+  try expect { not samp.budget_hit }
+
+  // Verify every patch step count is in 1..=max_ode_steps, peaks at ode_steps,
+  // and matches device(gpu) and fused flow_train_and_sample identically.
+  mut max_p: Nat = 0
+  mut all_in_range = true
+  mut gpu_parity = true
+  mut fused_parity = true
+  loop p in 0..48 {
+    ps = samp.patch_ode_steps[p]
+    if ps < 1 or ps > head.max_ode_steps {
+      all_in_range = false
+    }
+    if ps > max_p {
+      max_p = ps
+    }
+    if ps != gpu_samp.patch_ode_steps[p] {
+      gpu_parity = false
+    }
+    if ps != fused.patch_ode_steps[p] {
+      fused_parity = false
+    }
+  }
+  try expect { all_in_range }
+  try expect { max_p == samp.ode_steps }
+  try expect { gpu_parity }
+  try expect { fused_parity }
+
+  // Uniform background patches (rows 0, 4, 5) must freeze early and average
+  // strictly fewer ODE steps than active foreground patch 19.
+  mut bg_sum: f32 = 0.0
+  loop p in 0..8 {
+    bg_sum = bg_sum + float(samp.patch_ode_steps[p])
+  }
+  loop p in 32..48 {
+    bg_sum = bg_sum + float(samp.patch_ode_steps[p])
+  }
+  bg_avg: f32 = bg_sum / 24.0
+  fg_steps = samp.patch_ode_steps[19]
+  fg_f: f32 = float(fg_steps)
+  try expect { samp.patch_ode_steps[0] <= 2 }
+  try expect { fg_steps >= 4 }
+  try expect { bg_avg < fg_f }
+
+  // Scripted Time budget expiring at 2 ms stops all patches cleanly at <= 2 steps.
+  mut tick_k: u64 = 0
+  capped = Time(
+    now: {
+      t = tick_k
+      tick_k = wrapping_add(t, 1)
+      if t == 0 {
+        instant(100)
+      } else if t == 1 {
+        instant(101)
+      } else {
+        instant(103)
+      }
+    },
+    sleep: fn(_d) {},
+    body: {
+      sample_flow_dream(head, obs_bg, act, pred_local, 1.25, 2, 7)
+    },
+  )
+  try expect { rgb64x48_bounded(capped.rgb) }
+  try expect { capped.budget_hit }
+  try expect { capped.ode_steps == 2 }
+  expect { capped.patch_ode_steps[19] == 2 }
 }
