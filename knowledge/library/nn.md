@@ -9,6 +9,7 @@ built:
   - "`std.nn.norm`: `LayerNorm[d: Nat]` (`init_layer`, `layer_norm`, `Call`) and `RMSNorm[d: Nat]` (`init_rms`, N-D `rms_norm`, 1D `Call`)"
   - "`std.nn.swiglu`: `SwiGLU[i: Nat, h: Nat]`, `init`, N-D `apply`, and 1D `Call`"
   - "`std.nn.conv`: generalized N-dimensional `Conv[W, B]`, `init`, and `apply` (with `stride` and `pad`)"
+  - "2D spatial primitives in `std.nn`: `bilinear_sample` and `avg_pool_2d` (pure and GPU-legal)"
 ---
 
 # Neural networks
@@ -64,6 +65,8 @@ Scalar activations (`relu`, `sigmoid`, `silu`, `tanh`, `gelu`) apply to `f32` va
 
 `std.nn.patchify(x, patch)` reshapes any `[s_0, ..., s_{d-1}, C]F` tensor (`F` in `f32`, `f64`, with every `s_m` divisible by `patch`) into `[prod(s_m / patch), patch^d * C]F` patches. `std.nn.unpatchify(patches, patch)` is its exact inverse, reconstructing `[s_0, ..., s_{d-1}, C]F` from the expected target type.
 
+`std.nn.bilinear_sample(img, y, x, ch)` samples a `[h, w, c]f32` image at floating-point `(y, x)` for channel `ch: 0..c` with clamped borders, returning exact pixel values at integer coordinates and interpolating linearly between neighbors. `std.nn.avg_pool_2d[h, w, c, ph, pw](img)` computes exact non-overlapping `ph x pw` block averages into `[h / ph, w / pw, c]f32`. Both are pure and run identically on CPU and inside [`with device(gpu)`](../language/devices.md).
+
 ## What it holds
 
 ### `std.nn`
@@ -89,6 +92,8 @@ Scalar activations (`relu`, `sigmoid`, `silu`, `tanh`, `gelu`) apply to `f32` va
 | `vicreg_loss` | `fn vicreg_loss[b: Pos, d: Pos](z_pred: [b, d]f32, z_target: [b, d]f32; inv: f32 = 25.0, var: f32 = 25.0, cov: f32 = 1.0) -> f32` | Full VICReg invariance, variance, and covariance loss |
 | `patchify` | `fn patchify[X, Out](x: Code[X], patch: Pos) -> Code[Out]` | Generalized N-D tensor to `[N, P]f32` or `[N, P]f64` patch sequence |
 | `unpatchify` | `fn unpatchify[P, Out](patches: Code[P], patch: Pos) -> Code[Out]` | Exact inverse of `patchify` into target `[s_0, ..., s_{d-1}, C]f32` or `f64` shape |
+| `bilinear_sample` | `fn bilinear_sample[h: Pos, w: Pos, c: Pos](img: [h, w, c]f32, y: f32, x: f32, ch: 0..c) -> f32` | Clamped-border 2D bilinear sampling at `(y, x)` for channel `ch` |
+| `avg_pool_2d` | `fn avg_pool_2d[h: Pos, w: Pos, c: Pos, ph: Pos, pw: Pos](img: [h, w, c]f32) -> [h / ph, w / pw, c]f32` | Exact non-overlapping `ph x pw` 2D block average pooling |
 
 ### `std.nn.linear`, `std.nn.norm`, `std.nn.swiglu`, `std.nn.conv`
 
