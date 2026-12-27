@@ -1,10 +1,13 @@
-use cortex (init_cortex)
+use cortex (init_cortex, perceive_and_learn, predict_observation)
 use flow (
+  FlowDreamHead,
+  advect_frame_64x48,
   flow_train_and_sample,
   flow_train_and_sample_gpu,
   flow_train_step,
   flow_train_step_gpu,
   init_flow_head,
+  optical_flow_at,
   sample_flow_dream,
   sample_flow_dream_gpu,
 )
@@ -14,7 +17,7 @@ use std.gpu
 use std.int (wrapping_add)
 use std.test (Failed, expect)
 use std.time (Time, instant)
-use world (Action, init_world, set_phase, uniform_obs)
+use world (Action, init_world, observe_pure, set_phase, step_world, uniform_obs)
 
 fn rgb64x48_bounded(rgb: [48, 64, 3]f32) -> bool {
   mut ok = true
@@ -70,6 +73,10 @@ fn rgb64x48_mse_and_match(obs: [48, 64, 3]f32, pred: [48, 64, 3]f32) -> (f32, f3
 
 fn mat3x16_l1_diff(a: [3, 16]f32, b: [3, 16]f32) -> f32 {
   sum(for r, c { abs(a[r, c] - b[r, c]) })
+}
+
+fn vec4_l1_diff(a: [4]f32, b: [4]f32) -> f32 {
+  sum(for i { abs(a[i] - b[i]) })
 }
 
 fn test_spatial_flow_velocity_mse_decreases_and_beats_mean_dream() -> Result[(), Failed] {
@@ -312,6 +319,8 @@ fn test_spatial_flow_train_and_sample_cpu_gpu_parity() -> Result[(), Failed] <Gp
   try expect { abs(cpu_train.tau - gpu_cpu_train.tau) < 0.0001 }
   try expect { cpu_train.head.step == gpu_cpu_train.head.step }
   try expect { mat3x16_l1_diff(cpu_train.head.w, gpu_cpu_train.head.w) < 0.0001 }
+  try expect { vec4_l1_diff(cpu_train.head.flow_x, gpu_cpu_train.head.flow_x) < 0.0001 }
+  try expect { vec4_l1_diff(cpu_train.head.flow_y, gpu_cpu_train.head.flow_y) < 0.0001 }
 
   (cpu_samp, gpu_cpu_samp) = Time(
     now: { instant(0) },
@@ -350,6 +359,8 @@ fn test_spatial_flow_train_and_sample_cpu_gpu_parity() -> Result[(), Failed] <Gp
 
   try expect { rgb64x48_bounded(hw_samp.rgb) }
   try expect { abs(cpu_train.velocity_mse - hw_train.velocity_mse) < 0.001 }
+  try expect { vec4_l1_diff(cpu_train.head.flow_x, hw_train.head.flow_x) < 0.01 }
+  try expect { vec4_l1_diff(cpu_train.head.flow_y, hw_train.head.flow_y) < 0.01 }
   try expect { cpu_samp.ode_steps == hw_samp.ode_steps }
   expect { rgb64x48_l1_diff(cpu_samp.rgb, hw_samp.rgb) < 0.05 }
 }
@@ -390,4 +401,156 @@ fn test_fused_spatial_flow_train_and_sample_matches_separate_steps() -> Result[(
   try expect { abs(sep_train.velocity_mse - fused_gpu.velocity_mse) < 0.001 }
   try expect { sep_samp.ode_steps == fused_gpu.ode_steps }
   expect { rgb64x48_l1_diff(sep_samp.rgb, fused_gpu.rgb) < 0.05 }
+}
+
+fn test_optical_flow_learns_yaw_and_looming_and_beats_static_and_mean() -> Result[(), Failed] {
+  mut w = init_world(55)
+  mut cx = init_cortex(156)
+  mut head = init_flow_head(357)
+
+  // Verify optical-flow parameters start at zero (no hardcoded pixel-per-radian constants).
+  z4: [4]f32 = zeros()
+  try expect { vec4_l1_diff(head.flow_x, z4) == 0.0 }
+  try expect { vec4_l1_diff(head.flow_y, z4) == 0.0 }
+
+  // Online warmup on the 3D arena with both large turns and forward thrust (zero weight resets).
+  warmup_actions: [12]Action = [
+    Action(turn: 1.0, thrust: 0.0),
+    Action(turn: -1.0, thrust: 0.0),
+    Action(turn: 0.0, thrust: 0.8),
+    Action(turn: 0.9, thrust: 0.0),
+    Action(turn: -0.9, thrust: 0.0),
+    Action(turn: 0.0, thrust: 0.9),
+    Action(turn: 0.85, thrust: 0.5),
+    Action(turn: -0.85, thrust: 0.5),
+    Action(turn: 1.0, thrust: 0.0),
+    Action(turn: -1.0, thrust: 0.0),
+    Action(turn: 0.0, thrust: 0.8),
+    Action(turn: 0.0, thrust: 0.7),
+  ]
+
+  mut cur_obs = observe_pure(w)
+  mut cstep = perceive_and_learn(cx, cur_obs)
+  cx = cstep.cortex
+  mut cur_pred = predict_observation(cx, cstep.latent)
+
+  loop i in 0..12 {
+    act = warmup_actions[i]
+    w = step_world(w, act)
+    next_obs = observe_pure(w)
+    head = flow_train_step(head, cur_obs, act, cur_pred, next_obs).head
+    cstep = perceive_and_learn(cx, next_obs)
+    cx = cstep.cortex
+    cur_obs = next_obs
+    cur_pred = predict_observation(cx, cstep.latent)
+  }
+
+  // Learned optical flow should recover substantial positive yaw shift and finite looming/bias.
+  (dx_turn, _dy_turn) = optical_flow_at(head.flow_x, head.flow_y, 0.0, 0.0, Action(turn: 1.0, thrust: 0.0))
+  (dx_loom, dy_loom) = optical_flow_at(head.flow_x, head.flow_y, 0.75, 0.75, Action(turn: 0.0, thrust: 1.0))
+  try expect { is_finite(dx_turn) and dx_turn > 6.0 }
+  try expect { is_finite(dx_loom) and is_finite(dy_loom) }
+  try expect { head.flow_x[2] > 0.0 or head.flow_y[0] > 0.0 }
+
+  // Evaluate every turn step (`abs(turn) >= 0.75`) and forward thrust step (`thrust >= 0.5`).
+  eval_actions: [5]Action = [
+    Action(turn: 1.0, thrust: 0.0),
+    Action(turn: -1.0, thrust: 0.0),
+    Action(turn: -0.75, thrust: 0.0),
+    Action(turn: 0.0, thrust: 0.8),
+    Action(turn: 0.85, thrust: 0.5),
+  ]
+
+  mut all_bounded = true
+  mut all_beat_static_mse = true
+  mut all_beat_mean_mse = true
+  mut all_beat_static_match = true
+  mut all_beat_mean_match = true
+
+  Time(
+    now: { instant(0) },
+    sleep: fn(_d) {},
+    body: {
+      loop i in 0..5 {
+        act = eval_actions[i]
+        samp = sample_flow_dream(head, cur_obs, act, cur_pred, 0.25, 50, i)
+        if not rgb64x48_bounded(samp.rgb) {
+          all_bounded = false
+        }
+        w = step_world(w, act)
+        next_obs = observe_pure(w)
+        (fm_mse, fm_match) = rgb64x48_mse_and_match(next_obs.rgb, samp.rgb)
+        (st_mse, st_match) = rgb64x48_mse_and_match(next_obs.rgb, cur_obs.rgb)
+        (mn_mse, mn_match) = rgb64x48_mse_and_match(next_obs.rgb, cur_pred.rgb)
+        if not (fm_mse < st_mse) {
+          all_beat_static_mse = false
+        }
+        if not (fm_mse < mn_mse) {
+          all_beat_mean_mse = false
+        }
+        if not (fm_match > st_match) {
+          all_beat_static_match = false
+        }
+        if not (fm_match > mn_match) {
+          all_beat_mean_match = false
+        }
+        // Continue online learning with zero resets.
+        head = flow_train_step(head, cur_obs, act, cur_pred, next_obs).head
+        cstep = perceive_and_learn(cx, next_obs)
+        cx = cstep.cortex
+        cur_obs = next_obs
+        cur_pred = predict_observation(cx, cstep.latent)
+      }
+    },
+  )
+
+  try expect { all_bounded }
+  try expect { all_beat_static_mse }
+  try expect { all_beat_mean_mse }
+  try expect { all_beat_static_match }
+  try expect { all_beat_mean_match }
+
+  // Verify bilinear advection itself is bounded and calm frames have zero static speckle.
+  warped = advect_frame_64x48(head.flow_x, head.flow_y, cur_obs.rgb, Action(turn: 1.0, thrust: 0.0))
+  try expect { rgb64x48_bounded(warped) }
+  dark_wall = uniform_obs(0.12)
+  (c0, c1, cw) = Time(
+    now: { instant(0) },
+    sleep: fn(_d) {},
+    body: {
+      s0 = sample_flow_dream(head, cur_obs, Action(turn: 0.0, thrust: 0.0), cur_obs, 0.20, 50, 3)
+      s1 = sample_flow_dream(head, cur_obs, Action(turn: 0.0, thrust: 0.0), cur_obs, 0.20, 50, 777)
+      sw = sample_flow_dream(head, dark_wall, Action(turn: 0.0, thrust: 0.0), dark_wall, 0.15, 50, 3)
+      (s0, s1, sw)
+    },
+  )
+  try expect { rgb64x48_l1_diff(c0.rgb, c1.rgb) == 0.0 }
+  expect { rgb64x48_max_adjacent_diff(cw.rgb) == 0.0 }
+}
+
+fn test_optical_flow_respects_max_ode_steps_and_budget() -> Result[(), Failed] {
+  w0 = init_world(91)
+  obs0 = observe_pure(w0)
+  act = Action(turn: 1.0, thrust: 0.5)
+  w1 = step_world(w0, act)
+  obs1 = observe_pure(w1)
+
+  head0 = init_flow_head(501)
+  trained = flow_train_step(head0, obs0, act, obs0, obs1).head
+  head_cap = FlowDreamHead(..trained, max_ode_steps: 3)
+
+  (s_cap, f_cap) = Time(
+    now: { instant(0) },
+    sleep: fn(_d) {},
+    body: {
+      sc = sample_flow_dream(head_cap, obs1, act, obs1, 1.30, 50, 5)
+      fc = flow_train_and_sample(head_cap, true, obs0, act, obs0, obs1, act, obs1, 1.30, 50, 5)
+      (sc, fc)
+    },
+  )
+
+  try expect { rgb64x48_bounded(s_cap.rgb) }
+  try expect { rgb64x48_bounded(f_cap.rgb) }
+  try expect { s_cap.ode_steps >= 1 and s_cap.ode_steps <= 3 }
+  expect { f_cap.ode_steps >= 1 and f_cap.ode_steps <= 3 }
 }
