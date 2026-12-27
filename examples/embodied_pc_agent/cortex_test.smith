@@ -689,6 +689,19 @@ fn test_mor_deq_patch_early_exit_kv_context_budget_and_gpu_parity() -> Result[()
   try expect { fg_iters >= 3 }
   try expect { bg_avg < fg_f }
 
+  // Converged background patch 0 (exited at iter 1) must freeze its token state
+  // identically to a 1-iteration run, while active foreground patch 19 keeps
+  // refining on subsequent iterations.
+  res_1iter = attend_patches_deq(Cortex(..cx, max_deq_iters: 1), obs_local, 0.35)
+  mut bg_freeze_diff: f32 = 0.0
+  mut fg_refine_diff: f32 = 0.0
+  loop d in 0..16 {
+    bg_freeze_diff = bg_freeze_diff + abs(res.attended[0, d] - res_1iter.attended[0, d])
+    fg_refine_diff = fg_refine_diff + abs(res.attended[19, d] - res_1iter.attended[19, d])
+  }
+  try expect { bg_freeze_diff == 0.0 }
+  try expect { is_finite(fg_refine_diff) and fg_refine_diff > 0.0001 }
+
   // Frozen background patch 0 must remain available as K/V context for active
   // foreground patch 19: shifting uniform patch 0 slightly keeps patch 0 frozen
   // at 1 iter while changing patch 19's equilibrium token.

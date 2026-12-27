@@ -629,6 +629,40 @@ fn test_patch_wise_ode_early_exit_background_vs_foreground_budget_and_gpu_parity
   try expect { fg_steps >= 4 }
   try expect { bg_avg < fg_f }
 
+  // Converged background patch 0 must freeze its clean prediction at its early-exit
+  // step identically to an ODE stopped at that step, while active foreground patch 19
+  // continues refining on later steps.
+  exit_step = samp.patch_ode_steps[0]
+  mut stop_k: u64 = 0
+  samp_at_exit = Time(
+    now: {
+      t = stop_k
+      stop_k = wrapping_add(t, 1)
+      if t < exit_step {
+        instant(100)
+      } else {
+        instant(105)
+      }
+    },
+    sleep: fn(_d) {},
+    body: {
+      sample_flow_dream(head, obs_bg, act, pred_local, 0.50, 2, 7)
+    },
+  )
+  try expect { samp_at_exit.ode_steps == exit_step }
+  mut bg_freeze_diff: f32 = 0.0
+  mut fg_refine_diff: f32 = 0.0
+  loop dr in 0..8 {
+    loop dc in 0..8 {
+      loop ch in 0..3 {
+        bg_freeze_diff = bg_freeze_diff + abs(samp.rgb[dr, dc, ch] - samp_at_exit.rgb[dr, dc, ch])
+        fg_refine_diff = fg_refine_diff + abs(samp.rgb[16 + dr, 24 + dc, ch] - samp_at_exit.rgb[16 + dr, 24 + dc, ch])
+      }
+    }
+  }
+  try expect { bg_freeze_diff == 0.0 }
+  try expect { is_finite(fg_refine_diff) and fg_refine_diff > 0.0001 }
+
   // Scripted Time budget expiring at 2 ms stops all patches cleanly at <= 2 steps.
   mut tick_k: u64 = 0
   capped = Time(
