@@ -107,6 +107,7 @@ pub struct AgentTick {
   pub pixel_pred_error: f32
   pub free_energy: f32
   pub deq_iters: Nat
+  pub patch_deq_iters: [48]Nat
   pub deq_residual: f32
   pub settle_steps: Nat
   pub settle_ms: Nat
@@ -1415,6 +1416,7 @@ struct StepDecision {
   pixel_pred_error: f32
   free_energy: f32
   deq_iters: Nat
+  patch_deq_iters: [48]Nat
   deq_residual: f32
   settle_steps: Nat
   settle_ms: Nat
@@ -1529,6 +1531,7 @@ fn finalize_decision(
     pixel_pred_error: learned.pixel_pred_error,
     free_energy: c_step.free_energy,
     deq_iters: c_step.deq_iters,
+    patch_deq_iters: c_step.patch_deq_iters,
     deq_residual: c_step.deq_residual,
     settle_steps: c_step.settle_steps,
     settle_ms: c_step.settle_ms,
@@ -1596,6 +1599,7 @@ fn finish_tick(world: WorldState, obs: Obs, dec: StepDecision) -> AgentTick {
     pixel_pred_error: dec.pixel_pred_error,
     free_energy: dec.free_energy,
     deq_iters: dec.deq_iters,
+    patch_deq_iters: dec.patch_deq_iters,
     deq_residual: dec.deq_residual,
     settle_steps: dec.settle_steps,
     settle_ms: dec.settle_ms,

@@ -54,6 +54,7 @@ pub struct FlowTrainStep {
 pub struct FlowSample {
   pub rgb: [48, 64, 3]f32
   pub ode_steps: Nat
+  pub patch_ode_steps: [48]Nat
   pub budget_hit: bool
   pub curvature: f32
 }
@@ -64,6 +65,7 @@ pub struct FlowTickResult {
   pub rgb: [48, 64, 3]f32
   pub velocity_mse: f32
   pub ode_steps: Nat
+  pub patch_ode_steps: [48]Nat
   pub budget_hit: bool
   pub curvature: f32
 }
@@ -73,6 +75,7 @@ struct OdeStepOut {
   x_next: [48, 64, 3]f32
   x_best: [48, 64, 3]f32
   curv: f32
+  patch_curv: [48]f32
 }
 
 struct FlowParams {
@@ -657,11 +660,124 @@ fn advect_frame_64x48_gpu(
   advect_frame_64x48(flow_x, flow_y, x_t, action)
 }
 
-// Pure single ODE velocity evaluation + Heun-corrected step + anytime
-// full-horizon `tau = 1.0` estimate shared identically by CPU and `device(gpu)`.
+// Computes RGB-symmetric per-patch motion + disocclusion activity over the 6x8
+// (8x8-pixel) patch grid. Uniform static background patches score ~0 while
+// moving or disoccluded foreground patches score high.
+fn compute_ode_patch_activity(
+  x_warp: [48, 64, 3]f32,
+  c_rgb: [48, 64, 3]f32,
+  action: Action,
+) -> [48]f32 {
+  motion = abs(clamp(action.turn, -1.0, 1.0)) + abs(clamp(action.thrust, -1.0, 1.0))
+  for p {
+    r0 = (p / 8) * 8
+    c0 = (p % 8) * 8
+    mut m0: f32 = 0.0
+    mut m1: f32 = 0.0
+    mut m2: f32 = 0.0
+    mut pred_sq: f32 = 0.0
+    loop dr in 0..8 {
+      loop dc in 0..8 {
+        r = r0 + dr
+        c = c0 + dc
+        w0 = x_warp[r, c, 0]
+        w1 = x_warp[r, c, 1]
+        w2 = x_warp[r, c, 2]
+        m0 = m0 + w0
+        m1 = m1 + w1
+        m2 = m2 + w2
+        d0 = c_rgb[r, c, 0] - w0
+        d1 = c_rgb[r, c, 1] - w1
+        d2 = c_rgb[r, c, 2] - w2
+        pred_sq = pred_sq + d0 * d0 + d1 * d1 + d2 * d2
+      }
+    }
+    m0 = m0 / 64.0
+    m1 = m1 / 64.0
+    m2 = m2 / 64.0
+    mut grad_sq: f32 = 0.0
+    loop dr in 0..8 {
+      loop dc in 0..8 {
+        r = r0 + dr
+        c = c0 + dc
+        g0 = x_warp[r, c, 0] - m0
+        g1 = x_warp[r, c, 1] - m1
+        g2 = x_warp[r, c, 2] - m2
+        grad_sq = grad_sq + g0 * g0 + g1 * g1 + g2 * g2
+      }
+    }
+    pred_rms = sqrt(pred_sq / 192.0)
+    grad_rms = sqrt(grad_sq / 192.0)
+    clamp(pred_rms + 0.5 * motion * grad_rms, 0.0, 2.0)
+  }
+}
+
+fn velocity_forward_masked(
+  head: FlowDreamHead,
+  x_tau: [48, 64, 3]f32,
+  tau: f32,
+  x_t: [48, 64, 3]f32,
+  c_rgb: [48, 64, 3]f32,
+  action: Action,
+  active_mask: [48]f32,
+  v_prev: [48, 64, 3]f32,
+) -> [48, 64, 3]f32 {
+  turn = clamp(action.turn, -1.0, 1.0)
+  thrust = clamp(action.thrust, -1.0, 1.0)
+  aturn = abs(turn)
+  athrust = abs(thrust)
+  t_c = tau - 0.5
+
+  for r, c, ch {
+    p = (r / 8) * 8 + (c / 8)
+    if active_mask[p] <= 0.5 {
+      v_prev[r, c, ch]
+    } else {
+      r_up: 0..48 = if r > 0 { r - 1 } else { 0 }
+      r_dn: 0..48 = if r < 47 { r + 1 } else { 47 }
+      c_lt1: 0..64 = if c > 0 { c - 1 } else { 0 }
+      c_rt1: 0..64 = if c < 63 { c + 1 } else { 63 }
+      c_lt2: 0..64 = if c >= 2 { c - 2 } else { 0 }
+      c_rt2: 0..64 = if c < 62 { c + 2 } else { 63 }
+      r_in: 0..48 = if r < 23 { r + 1 } else if r > 24 { r - 1 } else { r }
+      c_in: 0..64 = if c < 31 { c + 1 } else if c > 32 { c - 1 } else { c }
+      r_out: 0..48 = if r < 24 { r_up } else { r_dn }
+      c_out: 0..64 = if c < 32 { c_lt1 } else { c_rt1 }
+
+      xc = x_t[r, c, ch]
+      xt = x_tau[r, c, ch]
+      xl1 = x_t[r, c_lt1, ch]
+      xr1 = x_t[r, c_rt1, ch]
+      xu = x_t[r_up, c, ch]
+      xd = x_t[r_dn, c, ch]
+      xl2 = x_t[r, c_lt2, ch]
+      xr2 = x_t[r, c_rt2, ch]
+      xin = x_t[r_in, c_in, ch]
+      xout = x_t[r_out, c_out, ch]
+      cp = c_rgb[r, c, ch]
+
+      dx_t = xc - xt
+      dc = 0.25 * (cp - xc)
+      h_diff1 = xr1 - xl1
+      h_diff2 = xr2 - xl2
+      in_diff = xin - xc
+
+      v0 = head.w[ch, 0] * dx_t + head.w[ch, 1] * (t_c * dx_t) + head.w[ch, 2] * dc + head.w[ch, 3] * (t_c * dc)
+      v1 = head.w[ch, 4] * (turn * h_diff1) + head.w[ch, 5] * (aturn * (xl1 + xr1 - 2.0 * xc)) + head.w[ch, 6] * (turn * h_diff2) + head.w[ch, 7] * (aturn * (xl2 + xr2 - 2.0 * xc))
+      v2 = head.w[ch, 8] * (thrust * in_diff) + head.w[ch, 9] * (thrust * (xout - xc)) + head.w[ch, 10] * (athrust * (xin + xout - 2.0 * xc)) + head.w[ch, 11] * (0.25 * (xl1 + xr1 + xu + xd) - xc)
+      v3 = head.w[ch, 12] * (xu - xd) + head.w[ch, 13] * (t_c * turn * h_diff1) + head.w[ch, 14] * (t_c * thrust * in_diff) + head.w[ch, 15] * 0.02
+      clamp(v0 + v1 + v2 + v3, -2.0, 2.0)
+    }
+  }
+}
+
+// Pure single patch-masked ODE velocity evaluation + Heun-corrected step +
+// anytime full-horizon `tau = 1.0` estimate + per-patch curvature over the 6x8
+// patch grid, shared identically by CPU and `device(gpu)`.
 fn ode_velocity_step(
   head: FlowDreamHead,
   x: [48, 64, 3]f32,
+  prev_x_best: [48, 64, 3]f32,
   tau: f32,
   dt: f32,
   x_base: [48, 64, 3]f32,
@@ -669,33 +785,60 @@ fn ode_velocity_step(
   action: Action,
   has_prev: bool,
   v_prev: [48, 64, 3]f32,
+  active_mask: [48]f32,
 ) -> OdeStepOut {
-  v = velocity_forward(head, x, tau, x_base, c_rgb, action)
+  v = velocity_forward_masked(head, x, tau, x_base, c_rgb, action, active_mask, v_prev)
   rem = clamp(1.0 - tau, 0.0, 1.0)
-  x_next: [48, 64, 3]f32 = if has_prev {
-    for r, c, ch { clamp(x[r, c, ch] + dt * (0.5 * v_prev[r, c, ch] + 0.5 * v[r, c, ch]), 0.0, 1.0) }
-  } else {
-    for r, c, ch { clamp(x[r, c, ch] + dt * v[r, c, ch], 0.0, 1.0) }
+  x_next: [48, 64, 3]f32 = for r, c, ch {
+    p = (r / 8) * 8 + (c / 8)
+    if active_mask[p] <= 0.5 {
+      x[r, c, ch]
+    } else if has_prev {
+      clamp(x[r, c, ch] + dt * (0.5 * v_prev[r, c, ch] + 0.5 * v[r, c, ch]), 0.0, 1.0)
+    } else {
+      clamp(x[r, c, ch] + dt * v[r, c, ch], 0.0, 1.0)
+    }
   }
-  x_best: [48, 64, 3]f32 = if has_prev {
-    for r, c, ch { clamp(x[r, c, ch] + rem * (0.25 * v_prev[r, c, ch] + 0.75 * v[r, c, ch]), 0.0, 1.0) }
-  } else {
-    for r, c, ch { clamp(x[r, c, ch] + rem * v[r, c, ch], 0.0, 1.0) }
+  x_best: [48, 64, 3]f32 = for r, c, ch {
+    p = (r / 8) * 8 + (c / 8)
+    if active_mask[p] <= 0.5 {
+      prev_x_best[r, c, ch]
+    } else if has_prev {
+      clamp(x[r, c, ch] + rem * (0.25 * v_prev[r, c, ch] + 0.75 * v[r, c, ch]), 0.0, 1.0)
+    } else {
+      clamp(x[r, c, ch] + rem * v[r, c, ch], 0.0, 1.0)
+    }
   }
-  curv = if has_prev {
-    sqrt(mean(for r, c, ch {
-      dv = v[r, c, ch] - v_prev[r, c, ch]
-      dv * dv
-    }))
-  } else {
-    1.0
+  patch_curv: [48]f32 = for p {
+    if active_mask[p] <= 0.5 {
+      0.0
+    } else if not has_prev {
+      1.0
+    } else {
+      r0 = (p / 8) * 8
+      c0 = (p % 8) * 8
+      mut sq: f32 = 0.0
+      loop dr in 0..8 {
+        loop dc in 0..8 {
+          r = r0 + dr
+          c = c0 + dc
+          d0 = v[r, c, 0] - v_prev[r, c, 0]
+          d1 = v[r, c, 1] - v_prev[r, c, 1]
+          d2 = v[r, c, 2] - v_prev[r, c, 2]
+          sq = sq + d0 * d0 + d1 * d1 + d2 * d2
+        }
+      }
+      sqrt(sq / 192.0)
+    }
   }
-  OdeStepOut(v: v, x_next: x_next, x_best: x_best, curv: curv)
+  curv = sqrt(mean(for p { patch_curv[p] * patch_curv[p] }))
+  OdeStepOut(v: v, x_next: x_next, x_best: x_best, curv: curv, patch_curv: patch_curv)
 }
 
 fn ode_velocity_step_gpu(
   head: FlowDreamHead,
   x: [48, 64, 3]f32,
+  prev_x_best: [48, 64, 3]f32,
   tau: f32,
   dt: f32,
   x_base: [48, 64, 3]f32,
@@ -703,9 +846,10 @@ fn ode_velocity_step_gpu(
   action: Action,
   has_prev: bool,
   v_prev: [48, 64, 3]f32,
+  active_mask: [48]f32,
 ) -> OdeStepOut <Gpu> {
   with device(gpu)
-  ode_velocity_step(head, x, tau, dt, x_base, c_rgb, action, has_prev, v_prev)
+  ode_velocity_step(head, x, prev_x_best, tau, dt, x_base, c_rgb, action, has_prev, v_prev, active_mask)
 }
 
 fn run_adaptive_ode(
@@ -743,14 +887,28 @@ fn run_adaptive_ode(
     head.max_ode_steps
   }
 
-  // Surprise-driven minimum refinement steps:
-  //   - Calm frames (`surprise <= 0.35`): clean prior (`noise_scale == 0.0`),
-  //     min 2 steps (can exit at 2 if curvature < ode_tol)
-  //   - Active/surprise/rule-shift frames (`surprise > 0.35`): min 5..10 steps
-  //     up to `max_steps`
+  // Per-patch motion/disocclusion activity over the 6x8 (8x8-pixel) patch grid.
+  patch_activity = compute_ode_patch_activity(x_warp, c_rgb, action)
+  mut max_act: f32 = 0.0
+  loop p in 0..48 {
+    if patch_activity[p] > max_act {
+      max_act = patch_activity[p]
+    }
+  }
+  has_active_fg = max_act > 0.06
+
+  // Surprise- and patch-activity-driven refinement schedules:
+  //   - Converged background patches (`activity < 0.02`): freeze early once
+  //     per-patch velocity curvature drops below `head.ode_tol`.
+  //   - Moving/disoccluded foreground patches: refine deeper up to `max_steps`
+  //     within `budget_ms`.
   surp_high = surprise > 0.35
-  min_steps: Nat = if not surp_high {
-    2
+  fg_min_steps: Nat = if not surp_high {
+    if has_active_fg {
+      if max_steps < 4 { max_steps } else { 4 }
+    } else {
+      if max_steps < 2 { max_steps } else { 2 }
+    }
   } else if surprise >= 1.20 {
     if max_steps < 10 { max_steps } else { 10 }
   } else if surprise >= 0.70 {
@@ -759,8 +917,30 @@ fn run_adaptive_ode(
     if max_steps < 5 { max_steps } else { 5 }
   }
 
+  bg_min: Nat = if max_steps < 2 { max_steps } else { 2 }
+  patch_min_steps: [48]Nat = for p {
+    act = patch_activity[p]
+    if act < 0.02 {
+      bg_min
+    } else if act < 0.06 {
+      if fg_min_steps > 3 { 3 } else { fg_min_steps }
+    } else {
+      fg_min_steps
+    }
+  }
+  patch_tol: [48]f32 = for p {
+    act = patch_activity[p]
+    if act < 0.02 {
+      head.ode_tol
+    } else {
+      head.ode_tol / (1.0 + 16.0 * act * act)
+    }
+  }
+
+  mut active_mask: [48]f32 = for _ { 1.0 }
+  mut patch_steps: [48]Nat = for _ { 0 }
   mut tau: f32 = 0.0
-  mut dt: f32 = if surp_high { 1.0 / float(max_steps) } else { 0.5 }
+  mut dt: f32 = if surp_high or has_active_fg { 1.0 / float(max_steps) } else { 0.5 }
   mut steps_taken: Nat = 0
   mut budget_hit = false
   mut last_curv: f32 = 0.0
@@ -773,14 +953,20 @@ fn run_adaptive_ode(
     step_dt = if dt > rem { rem } else { dt }
     has_prev = k > 0
     step_out = if use_gpu_device {
-      ode_velocity_step_gpu(head, x, tau, step_dt, x_warp, c_rgb, action, has_prev, v_prev)
+      ode_velocity_step_gpu(head, x, x_best, tau, step_dt, x_warp, c_rgb, action, has_prev, v_prev, active_mask)
     } else {
-      ode_velocity_step(head, x, tau, step_dt, x_warp, c_rgb, action, has_prev, v_prev)
+      ode_velocity_step(head, x, x_best, tau, step_dt, x_warp, c_rgb, action, has_prev, v_prev, active_mask)
     }
 
     steps_taken = wrapping_add(steps_taken, 1)
     x_best = step_out.x_best
     last_curv = step_out.curv
+
+    loop p in 0..48 {
+      if active_mask[p] > 0.5 {
+        patch_steps[p] = steps_taken
+      }
+    }
 
     // Anytime wall-clock check: always finishes at least 1 step and submits
     // the full-horizon `x_best` immediately if `budget_ms` has elapsed.
@@ -789,18 +975,37 @@ fn run_adaptive_ode(
       break
     }
 
-    // Early curvature convergence once `min_steps` have run.
-    if has_prev and steps_taken >= min_steps and step_out.curv < head.ode_tol {
-      break
+    // Patch-wise curvature convergence: freeze converged background patches
+    // while active foreground patches continue refining.
+    if has_prev {
+      mut any_active = false
+      loop p in 0..48 {
+        if active_mask[p] > 0.5 {
+          if steps_taken >= patch_min_steps[p] and step_out.patch_curv[p] < patch_tol[p] {
+            active_mask[p] = 0.0
+          } else {
+            any_active = true
+          }
+        }
+      }
+      if not any_active {
+        break
+      }
     }
 
     // If a calm frame turned out to have high velocity curvature at step 2,
     // subdivide the remaining horizon into fine steps instead of jumping.
-    if not surp_high and k == 1 and step_out.curv >= head.ode_tol {
+    if not surp_high and not has_active_fg and k == 1 and step_out.curv >= head.ode_tol {
       rem_steps: Nat = if max_steps > 2 { max_steps - 2 } else { 1 }
       fine_dt = rem / float(rem_steps)
+      cur_mask = active_mask
       x = for r, c, ch {
-        clamp(x[r, c, ch] + fine_dt * (0.5 * v_prev[r, c, ch] + 0.5 * step_out.v[r, c, ch]), 0.0, 1.0)
+        p = (r / 8) * 8 + (c / 8)
+        if cur_mask[p] <= 0.5 {
+          x[r, c, ch]
+        } else {
+          clamp(x[r, c, ch] + fine_dt * (0.5 * v_prev[r, c, ch] + 0.5 * step_out.v[r, c, ch]), 0.0, 1.0)
+        }
       }
       tau = tau + fine_dt
       dt = fine_dt
@@ -815,13 +1020,14 @@ fn run_adaptive_ode(
   FlowSample(
     rgb: x_best,
     ode_steps: steps_taken,
+    patch_ode_steps: patch_steps,
     budget_hit: budget_hit,
     curvature: last_curv,
   )
 }
 
 // Samples a pixel-stencil Flow Matching Dream RGB frame (`[48, 64, 3]f32`
-// in `[0, 1]`) on CPU using the anytime adaptive-step ODE solver.
+// in `[0, 1]`) on CPU using the patch-wise adaptive-step ODE solver.
 pub fn sample_flow_dream(
   head: FlowDreamHead,
   cur_obs: Obs,
@@ -860,7 +1066,7 @@ pub fn sample_flow_dream_gpu(
 }
 
 // Fuses optional online Flow Matching velocity training with anytime
-// adaptive-step ODE Dream sampling on CPU.
+// patch-wise adaptive-step ODE Dream sampling on CPU.
 pub fn flow_train_and_sample(
   head: FlowDreamHead,
   do_train: bool,
@@ -893,13 +1099,14 @@ pub fn flow_train_and_sample(
     rgb: sampled.rgb,
     velocity_mse: trained.velocity_mse,
     ode_steps: sampled.ode_steps,
+    patch_ode_steps: sampled.patch_ode_steps,
     budget_hit: sampled.budget_hit,
     curvature: sampled.curvature,
   )
 }
 
 // Fuses optional online Flow Matching velocity training (CPU NLMS reduction)
-// with anytime adaptive-step ODE Dream sampling using `device(gpu)` kernels.
+// with anytime patch-wise adaptive-step ODE Dream sampling using `device(gpu)` kernels.
 pub fn flow_train_and_sample_gpu(
   head: FlowDreamHead,
   do_train: bool,
@@ -932,6 +1139,7 @@ pub fn flow_train_and_sample_gpu(
     rgb: sampled.rgb,
     velocity_mse: trained.velocity_mse,
     ode_steps: sampled.ode_steps,
+    patch_ode_steps: sampled.patch_ode_steps,
     budget_hit: sampled.budget_hit,
     curvature: sampled.curvature,
   )

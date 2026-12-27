@@ -58,8 +58,11 @@ pub struct VizTelemetry {
   pub paused: bool
   pub show_minimap: bool
   pub show_surprise: bool
+  pub show_compute_heatmap: bool
   pub use_flow_dream: bool
   pub flow_ode_steps: Nat
+  pub patch_deq_iters: [48]Nat
+  pub patch_ode_steps: [48]Nat
 }
 
 fn clamp_pos(p: Vec2) -> Vec2 {
@@ -154,6 +157,50 @@ pub fn heat_color(level: f32) -> Vec3 {
       0.52 + (0.98 - 0.52) * s,
       0.05 + (0.88 - 0.05) * s,
     )
+  }
+}
+
+// Maps a normalized per-patch adaptive compute depth in [0, 1] from cool/low
+// (deep blue -> cyan) to warm/high (amber -> hot red-orange).
+pub fn compute_heat_color(level: f32) -> Vec3 {
+  t = clamp(level, 0.0, 1.0)
+  if t < 0.35 {
+    s = t / 0.35
+    vec3(
+      0.08 + (0.10 - 0.08) * s,
+      0.24 + (0.68 - 0.24) * s,
+      0.72 + (0.78 - 0.72) * s,
+    )
+  } else if t < 0.70 {
+    s = (t - 0.35) / 0.35
+    vec3(
+      0.10 + (0.96 - 0.10) * s,
+      0.68 + (0.64 - 0.68) * s,
+      0.78 + (0.14 - 0.78) * s,
+    )
+  } else {
+    s = (t - 0.70) / 0.30
+    vec3(
+      0.96 + (1.00 - 0.96) * s,
+      0.64 + (0.22 - 0.64) * s,
+      0.14 + (0.12 - 0.14) * s,
+    )
+  }
+}
+
+// Normalizes per-patch MoR-DEQ iteration depth (`1..=8`) and optional Flow
+// Matching ODE step depth (`1..=12`) into `[0.0, 1.0]`.
+pub fn patch_compute_level(deq_iter: Nat, ode_step: Nat, use_flow_dream: bool) -> f32 {
+  deq_extra: Nat = if deq_iter > 1 { deq_iter - 1 } else { 0 }
+  deq_f: f32 = float(deq_extra)
+  d_norm: f32 = clamp(deq_f / 7.0, 0.0, 1.0)
+  if use_flow_dream {
+    ode_extra: Nat = if ode_step > 1 { ode_step - 1 } else { 0 }
+    ode_f: f32 = float(ode_extra)
+    o_norm: f32 = clamp(ode_f / 11.0, 0.0, 1.0)
+    clamp(0.5 * d_norm + 0.5 * o_norm, 0.0, 1.0)
+  } else {
+    d_norm
   }
 }
 
@@ -474,6 +521,44 @@ fn push_rgb_image_64x48(
         clamp(obs.rgb[row, col, 0], 0.0, 1.0),
         clamp(obs.rgb[row, col, 1], 0.0, 1.0),
         clamp(obs.rgb[row, col, 2], 0.0, 1.0),
+      )
+      push_rect(mut verts, px0, py0, px1, py1, c)
+    }
+  }
+}
+
+// Renders a 64x48 RGB frame blended with a per-patch (6x8 grid) cool-to-warm
+// adaptive compute depth heatmap overlay borderless inside `[x0, x1] x [y0, y1]`.
+fn push_compute_heatmap_image_64x48(
+  verts: mut List[VizVertex],
+  x0: f32,
+  y0: f32,
+  x1: f32,
+  y1: f32,
+  obs: Obs,
+  patch_deq_iters: [48]Nat,
+  patch_ode_steps: [48]Nat,
+  use_flow_dream: bool,
+) <Alloc> {
+  patch_colors: [48]Vec3 = for p {
+    level = patch_compute_level(patch_deq_iters[p], patch_ode_steps[p], use_flow_dream)
+    compute_heat_color(level)
+  }
+  cw = (x1 - x0) / 64.0
+  ch = (y1 - y0) / 48.0
+  loop row in 0..48 {
+    py1 = y1 - float(row) * ch
+    py0 = y1 - float(row + 1) * ch
+    pr = row / 8
+    loop col in 0..64 {
+      px0 = x0 + float(col) * cw
+      px1 = x0 + float(col + 1) * cw
+      p: 0..48 = pr * 8 + (col / 8)
+      hc = patch_colors[p]
+      c = vec3(
+        clamp(0.45 * obs.rgb[row, col, 0] + 0.55 * hc.x, 0.0, 1.0),
+        clamp(0.45 * obs.rgb[row, col, 1] + 0.55 * hc.y, 0.0, 1.0),
+        clamp(0.45 * obs.rgb[row, col, 2] + 0.55 * hc.z, 0.0, 1.0),
       )
       push_rect(mut verts, px0, py0, px1, py1, c)
     }
@@ -877,6 +962,33 @@ pub fn build_rgb_viewport_64x48(
   }
 }
 
+// Builds the 18,432 borderless 64x48 RGB + per-patch (6x8 grid) cool-to-warm
+// Compute Heatmap overlay viewport vertices in a single fixed-size comprehension.
+pub fn build_compute_heatmap_viewport_64x48(
+  positions: [18432]Vec2,
+  obs: Obs,
+  patch_deq_iters: [48]Nat,
+  patch_ode_steps: [48]Nat,
+  use_flow_dream: bool,
+) -> [18432]VizVertex {
+  patch_colors: [48]Vec3 = for p {
+    level = patch_compute_level(patch_deq_iters[p], patch_ode_steps[p], use_flow_dream)
+    compute_heat_color(level)
+  }
+  colors: [48, 64]Vec3 = for r, c {
+    hc = patch_colors[(r / 8) * 8 + (c / 8)]
+    vec3(
+      clamp(0.45 * obs.rgb[r, c, 0] + 0.55 * hc.x, 0.0, 1.0),
+      clamp(0.45 * obs.rgb[r, c, 1] + 0.55 * hc.y, 0.0, 1.0),
+      clamp(0.45 * obs.rgb[r, c, 2] + 0.55 * hc.z, 0.0, 1.0),
+    )
+  }
+  for idx {
+    cell = idx / 6
+    VizVertex(pos: positions[idx], color: colors[cell / 64, cell % 64])
+  }
+}
+
 // Builds the 18,432 borderless 64x48 Black=0 surprise heatmap viewport vertices
 // in a single fixed-size array comprehension using precomputed positions (zero `list.push`).
 pub fn build_surprise_viewport_64x48(
@@ -926,8 +1038,8 @@ pub fn remaining_budget_ms(
 }
 
 // Emits live per-stage adaptive compute depths (`DEQ`, `PC`, `PLN`, `ODE`)
-// cleanly inside the right side of the left viewport header (`x in [-0.680, -0.10]`),
-// strictly non-overlapping with `"TRUE 64X48"` (`x <= -0.802`).
+// and optional `HEAT` badge cleanly inside the right side of the left viewport
+// header (`x in [-0.680, -0.030]`), strictly non-overlapping with `"TRUE 64X48"`.
 fn push_compute_hud(
   verts: mut List[VizVertex],
   telem: VizTelemetry,
@@ -955,6 +1067,11 @@ fn push_compute_hud(
 
   push_text(mut verts, -0.200, cy, cpw, cph, "ODE", lbl_c)
   push_nat(mut verts, -0.150, cy, cpw, cph, telem.flow_ode_steps, ode_c)
+
+  if telem.show_compute_heatmap {
+    push_rect(mut verts, -0.106, 0.855, -0.030, 0.933, vec3(0.92, 0.36, 0.14))
+    push_text(mut verts, -0.098, cy, cpw, cph, "HEAT", vec3(0.98, 0.98, 1.00))
+  }
 }
 
 // Builds the lightweight panel chrome, headers, readouts, and bottom HUD
@@ -1048,7 +1165,21 @@ pub fn build_scene_vertices(
   push_rect(mut verts, -0.968, 0.848, -0.022, 0.940, vec3(0.09, 0.12, 0.18))
   push_text(mut verts, -0.954, 0.866, 0.0038, 0.0110, "TRUE 64X48", vec3(0.76, 0.92, 1.00))
   push_compute_hud(mut verts, telem)
-  push_rgb_image_64x48(mut verts, -0.962, -0.638, -0.028, 0.836, obs)
+  if telem.show_compute_heatmap {
+    push_compute_heatmap_image_64x48(
+      mut verts,
+      -0.962,
+      -0.638,
+      -0.028,
+      0.836,
+      obs,
+      telem.patch_deq_iters,
+      telem.patch_ode_steps,
+      telem.use_flow_dream,
+    )
+  } else {
+    push_rgb_image_64x48(mut verts, -0.962, -0.638, -0.028, 0.836, obs)
+  }
 
   // Optional corner PiP minimap (`M` key toggle).
   if telem.show_minimap {
@@ -1223,6 +1354,18 @@ fn build_rgb_viewport_mesh(
   gpu.mesh(verts)
 }
 
+fn build_compute_heatmap_viewport_mesh(
+  positions: [18432]Vec2,
+  obs: Obs,
+  patch_deq_iters: [48]Nat,
+  patch_ode_steps: [48]Nat,
+  use_flow_dream: bool,
+) -> Mesh[VizVertex] <Gpu> {
+  with arena()
+  verts = build_compute_heatmap_viewport_64x48(positions, obs, patch_deq_iters, patch_ode_steps, use_flow_dream)
+  gpu.mesh(verts)
+}
+
 fn build_surprise_viewport_mesh(
   positions: [18432]Vec2,
   obs: Obs,
@@ -1246,7 +1389,17 @@ fn render_scene_frame(
   has_prev: bool,
   telem: VizTelemetry,
 ) <window.Window, Gpu> {
-  left_mesh = build_rgb_viewport_mesh(left_pos, obs)
+  left_mesh = if telem.show_compute_heatmap {
+    build_compute_heatmap_viewport_mesh(
+      left_pos,
+      obs,
+      telem.patch_deq_iters,
+      telem.patch_ode_steps,
+      telem.use_flow_dream,
+    )
+  } else {
+    build_rgb_viewport_mesh(left_pos, obs)
+  }
   right_mesh = if telem.show_surprise {
     build_surprise_viewport_mesh(right_pos, obs, prev_pred_obs, has_prev)
   } else {
@@ -1355,8 +1508,11 @@ pub fn profile_frame_stages(
       paused: false,
       show_minimap: true,
       show_surprise: false,
+      show_compute_heatmap: false,
       use_flow_dream: true,
       flow_ode_steps: flow_out.ode_steps,
+      patch_deq_iters: tick.patch_deq_iters,
+      patch_ode_steps: flow_out.patch_ode_steps,
     )
 
     t2 = now()
@@ -1393,7 +1549,7 @@ pub fn profile_frame_stages(
 // Mean) or Black=0 Surprise Heatmap and a 60 FPS paced HUD sharing a single
 // 10 ms wall-clock AI deadline across DEQ, PC, Planner, and Flow ODE.
 pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
-  print("embodied_pc_agent --window | [1/2/3] Phase  [F] Flow/Mean  [M] Minimap  [S] Surprise  [Space] Pause  [Esc] Quit")
+  print("embodied_pc_agent --window | [1/2/3] Phase  [F] Flow/Mean  [H] Heat  [M] Minimap  [S] Surprise  [Space] Pause  [Esc] Quit")
   pipe = gpu.pipeline(
     vertex: viz_vertex_shader,
     fragment: viz_fragment_shader,
@@ -1421,6 +1577,8 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
   mut cur_pc_steps: Nat = 1
   mut cur_plan_depth: Nat = 1
   mut cur_ode_steps: Nat = 2
+  mut cur_patch_deq_iters: [48]Nat = for _ { 1 }
+  mut cur_patch_ode_steps: [48]Nat = for _ { 2 }
   mut cur_ai_ms: Nat = 0
   left_pos = init_viewport_positions_64x48(-0.962, -0.638, -0.028, 0.836)
   right_pos = init_viewport_positions_64x48(0.028, -0.638, 0.962, 0.836)
@@ -1439,6 +1597,7 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
   mut paused = false
   mut show_minimap = true
   mut show_surprise = false
+  mut show_compute_heatmap = false
   mut use_flow_dream = true
   mut step_idx: u64 = 0
 
@@ -1470,6 +1629,14 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
         }
         .key_down(.char('s')) {
           show_surprise = not show_surprise
+          window.request_redraw(mut win)
+        }
+        .key_down(.char('h')) {
+          show_compute_heatmap = not show_compute_heatmap
+          window.request_redraw(mut win)
+        }
+        .key_down(.char('H')) {
+          show_compute_heatmap = not show_compute_heatmap
           window.request_redraw(mut win)
         }
         .key_down(.char('f')) {
@@ -1504,6 +1671,7 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
             cur_mean_pred = tick.predicted_next_obs
             cur_surprise = tick.surprise
             cur_deq_iters = tick.deq_iters
+            cur_patch_deq_iters = tick.patch_deq_iters
             cur_pc_steps = tick.settle_steps
             cur_plan_depth = tick.plan_depth
 
@@ -1526,6 +1694,7 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
               cur_flow = flow_out.head
               cur_flow_pred = Obs(rgb: flow_out.rgb, body: cur_mean_pred.body)
               cur_ode_steps = flow_out.ode_steps
+              cur_patch_ode_steps = flow_out.patch_ode_steps
               flow_pred_fresh = true
             } else {
               if has_prev_obs {
@@ -1577,6 +1746,7 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
             }
             cur_flow_pred = Obs(rgb: sample.rgb, body: cur_mean_pred.body)
             cur_ode_steps = sample.ode_steps
+            cur_patch_ode_steps = sample.patch_ode_steps
             flow_pred_fresh = true
           }
           display_pred = if use_flow_dream { cur_flow_pred } else { cur_mean_pred }
@@ -1601,8 +1771,11 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
             paused: paused,
             show_minimap: show_minimap,
             show_surprise: show_surprise,
+            show_compute_heatmap: show_compute_heatmap,
             use_flow_dream: use_flow_dream,
             flow_ode_steps: cur_ode_steps,
+            patch_deq_iters: cur_patch_deq_iters,
+            patch_ode_steps: cur_patch_ode_steps,
           )
           render_scene_frame(
             mut win,

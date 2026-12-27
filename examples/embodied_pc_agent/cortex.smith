@@ -95,6 +95,7 @@ pub struct DeqResult {
   pub attended: [48, 16]f32
   pub forget_gate: [48, 16]f32
   pub deq_iters: Nat
+  pub patch_deq_iters: [48]Nat
   pub deq_residual: f32
   pub deq_ms: Nat
   pub budget_hit: bool
@@ -108,6 +109,7 @@ pub struct SettleResult {
   pub settle_ms: Nat
   pub budget_hit: bool
   pub deq_iters: Nat
+  pub patch_deq_iters: [48]Nat
   pub deq_residual: f32
 }
 
@@ -122,6 +124,7 @@ pub struct CortexStep {
   pub settle_ms: Nat
   pub budget_hit: bool
   pub deq_iters: Nat
+  pub patch_deq_iters: [48]Nat
   pub deq_residual: f32
   pub surprise: f32
   pub memory_gate: f32
@@ -136,6 +139,7 @@ struct DeqStepOut {
   attn_out: [48, 16]f32
   forget_gate: [48, 16]f32
   residual: f32
+  patch_residuals: [48]f32
 }
 
 struct AttentionForward {
@@ -146,6 +150,7 @@ struct AttentionForward {
   forget_gate: [48, 16]f32
   attended: [48, 16]f32
   deq_iters: Nat
+  patch_deq_iters: [48]Nat
   deq_residual: f32
   deq_ms: Nat
   deq_budget_hit: bool
@@ -500,25 +505,41 @@ fn norm2_20(v: [20]f32) -> f32 {
   acc
 }
 
-fn softmax_heads(scores: [2, 48, 48]f32) -> [2, 48, 48]f32 {
+fn softmax_heads_masked(scores: [2, 48, 48]f32, active: [48]f32) -> [2, 48, 48]f32 {
   row_max: [2, 48]f32 = for h, i {
-    mut m = scores[h, i, 0]
-    loop k in 1..48 {
-      v = scores[h, i, k]
-      if v > m {
-        m = v
+    if active[i] <= 0.5 {
+      0.0
+    } else {
+      mut m = scores[h, i, 0]
+      loop k in 1..48 {
+        v = scores[h, i, k]
+        if v > m {
+          m = v
+        }
       }
+      m
     }
-    m
   }
   exps: [2, 48, 48]f32 = for h, i, j {
-    exp(scores[h, i, j] - row_max[h, i])
+    if active[i] <= 0.5 {
+      0.0
+    } else {
+      exp(scores[h, i, j] - row_max[h, i])
+    }
   }
   row_sum: [2, 48]f32 = for h, i {
-    sum(for k { exps[h, i, k] })
+    if active[i] <= 0.5 {
+      1.0
+    } else {
+      sum(for k { exps[h, i, k] })
+    }
   }
   for h, i, j {
-    exps[h, i, j] / row_sum[h, i]
+    if active[i] <= 0.5 {
+      0.0
+    } else {
+      exps[h, i, j] / row_sum[h, i]
+    }
   }
 }
 
@@ -532,6 +553,43 @@ fn compute_anchor_novelty(anchor: [20]f32, prev_latent: [20]f32) -> f32 {
   sqrt(sq / 20.0)
 }
 
+// Computes RGB-symmetric per-patch spatial salience over the 6x8 patch grid
+// combining within-patch texture RMS and 4-neighbor patch-mean contrast.
+fn compute_patch_salience(patches_c: [48, 192]f32) -> [48]f32 {
+  patch_means: [48, 3]f32 = for p, ch {
+    mut acc: f32 = 0.0
+    loop px in 0..64 {
+      acc = acc + patches_c[p, px * 3 + ch]
+    }
+    acc / 64.0
+  }
+  for p {
+    mut sq: f32 = 0.0
+    loop px in 0..64 {
+      d0 = patches_c[p, px * 3] - patch_means[p, 0]
+      d1 = patches_c[p, px * 3 + 1] - patch_means[p, 1]
+      d2 = patches_c[p, px * 3 + 2] - patch_means[p, 2]
+      sq = sq + d0 * d0 + d1 * d1 + d2 * d2
+    }
+    within_rms = sqrt(sq / 192.0)
+
+    pr = p / 8
+    pc = p % 8
+    p_up: 0..48 = if pr > 0 { p - 8 } else { p }
+    p_dn: 0..48 = if pr < 5 { p + 8 } else { p }
+    p_lt: 0..48 = if pc > 0 { p - 1 } else { p }
+    p_rt: 0..48 = if pc < 7 { p + 1 } else { p }
+    mut nsq: f32 = 0.0
+    loop ch in 0..3 {
+      nb_avg = 0.25 * (patch_means[p_up, ch] + patch_means[p_dn, ch] + patch_means[p_lt, ch] + patch_means[p_rt, ch])
+      dn = patch_means[p, ch] - nb_avg
+      nsq = nsq + dn * dn
+    }
+    nb_rms = sqrt(nsq / 3.0)
+    clamp(within_rms + 1.5 * nb_rms, 0.0, 2.0)
+  }
+}
+
 // Encodes 48 centered 8x8x3 patches into spatial patch tokens.
 fn encode_patch_tokens(
   pc_net: PatchPcTransformer,
@@ -543,16 +601,15 @@ fn encode_patch_tokens(
   }
 }
 
-// Single pure damped Deep Equilibrium (DEQ) 2-head spatial self-attention step
-// with a learnable sigmoid-bounded attention forget gate `g in (0, 1)`:
-//   g = sigmoid(clamp(b_fg + W_fg * h_norm, -6.0, 6.0))
-//   h_{k+1} = clamp((1 - alpha * g) * h_k + (alpha * g) * (tok_in + Attn(h_norm)), -2.0, 2.0)
-// Returns the normalized QKV input, next iterate, attention weights, context,
-// gate sensitivity `(tok_in + Attn(h_norm) - h_k)`, forget gate, and RMS fixed-point residual.
+// Single pure patch-masked Mixture-of-Recursions (MoR-DEQ) 2-head spatial
+// self-attention step with a learnable sigmoid-bounded forget gate `g in (0, 1)`.
+// Converged patches (`active[p] <= 0.5`) freeze their token state `h_cur[p]`
+// while remaining available as K/V context for active patches.
 fn deq_attention_step(
   pc_net: PatchPcTransformer,
   tok_in: [48, 16]f32,
   h_cur: [48, 16]f32,
+  active: [48]f32,
   alpha: f32,
 ) -> DeqStepOut {
   h_pos: [48, 16]f32 = for p, d {
@@ -561,7 +618,11 @@ fn deq_attention_step(
   h_norm = rms_norm(h_pos)
   qkv: [3, 48, 16]f32 = for kind, p, d {
     if kind == 0 {
-      sum(for j { pc_net.w_q[d, j] * h_norm[p, j] })
+      if active[p] <= 0.5 {
+        0.0
+      } else {
+        sum(for j { pc_net.w_q[d, j] * h_norm[p, j] })
+      }
     } else if kind == 1 {
       sum(for j { pc_net.w_k[d, j] * h_norm[p, j] })
     } else {
@@ -571,7 +632,9 @@ fn deq_attention_step(
 
   inv_sqrt_d: f32 = 0.35355338
   scores: [2, 48, 48]f32 = for h, i, j {
-    if h == 0 {
+    if active[i] <= 0.5 {
+      0.0
+    } else if h == 0 {
       s0 = qkv[0, i, 0] * qkv[1, j, 0] + qkv[0, i, 1] * qkv[1, j, 1] + qkv[0, i, 2] * qkv[1, j, 2] + qkv[0, i, 3] * qkv[1, j, 3]
       s1 = qkv[0, i, 4] * qkv[1, j, 4] + qkv[0, i, 5] * qkv[1, j, 5] + qkv[0, i, 6] * qkv[1, j, 6] + qkv[0, i, 7] * qkv[1, j, 7]
       inv_sqrt_d * (s0 + s1)
@@ -581,35 +644,73 @@ fn deq_attention_step(
       inv_sqrt_d * (s0 + s1)
     }
   }
-  attn = softmax_heads(scores)
+  attn = softmax_heads_masked(scores, active)
 
   ctx: [48, 16]f32 = for i, d {
-    h = d / 8
-    sum(for j { attn[h, i, j] * qkv[2, j, d] })
+    if active[i] <= 0.5 {
+      0.0
+    } else {
+      h = d / 8
+      sum(for j { attn[h, i, j] * qkv[2, j, d] })
+    }
   }
 
   attn_out: [48, 16]f32 = for p, d {
-    sum(for j { pc_net.w_o[d, j] * ctx[p, j] })
+    if active[p] <= 0.5 {
+      0.0
+    } else {
+      sum(for j { pc_net.w_o[d, j] * ctx[p, j] })
+    }
   }
 
   forget_gate: [48, 16]f32 = for p, d {
-    logit = pc_net.b_fg[d] + sum(for j { pc_net.w_fg[d, j] * h_norm[p, j] })
-    sigmoid(clamp(logit, -6.0, 6.0))
+    if active[p] <= 0.5 {
+      0.5
+    } else {
+      logit = pc_net.b_fg[d] + sum(for j { pc_net.w_fg[d, j] * h_norm[p, j] })
+      sigmoid(clamp(logit, -6.0, 6.0))
+    }
   }
 
   h_next: [48, 16]f32 = for p, d {
-    eff_alpha = alpha * forget_gate[p, d]
-    target_h = tok_in[p, d] + attn_out[p, d]
-    clamp((1.0 - eff_alpha) * h_cur[p, d] + eff_alpha * target_h, -2.0, 2.0)
+    if active[p] <= 0.5 {
+      h_cur[p, d]
+    } else {
+      eff_alpha = alpha * forget_gate[p, d]
+      target_h = tok_in[p, d] + attn_out[p, d]
+      clamp((1.0 - eff_alpha) * h_cur[p, d] + eff_alpha * target_h, -2.0, 2.0)
+    }
   }
   fg_sens: [48, 16]f32 = for p, d {
-    tok_in[p, d] + attn_out[p, d] - h_cur[p, d]
+    if active[p] <= 0.5 {
+      0.0
+    } else {
+      tok_in[p, d] + attn_out[p, d] - h_cur[p, d]
+    }
   }
 
-  diff_sq = mean(for p, d {
-    delta = h_next[p, d] - h_cur[p, d]
-    delta * delta
-  })
+  patch_residuals: [48]f32 = for p {
+    if active[p] <= 0.5 {
+      0.0
+    } else {
+      mut sq: f32 = 0.0
+      loop d in 0..16 {
+        delta = h_next[p, d] - h_cur[p, d]
+        sq = sq + delta * delta
+      }
+      sqrt(sq / 16.0)
+    }
+  }
+  mut active_sq: f32 = 0.0
+  mut active_cnt: f32 = 0.0
+  loop p in 0..48 {
+    if active[p] > 0.5 {
+      r = patch_residuals[p]
+      active_sq = active_sq + r * r
+      active_cnt = active_cnt + 1.0
+    }
+  }
+  diff_sq = if active_cnt > 0.0 { active_sq / active_cnt } else { 0.0 }
 
   DeqStepOut(
     h_norm: h_norm,
@@ -619,24 +720,45 @@ fn deq_attention_step(
     attn_out: fg_sens,
     forget_gate: forget_gate,
     residual: sqrt(diff_sq),
+    patch_residuals: patch_residuals,
   )
 }
 
-fn deq_min_iters_and_tol(base_tol: f32, novelty: f32) -> (Nat, f32) {
+fn deq_patch_schedules(
+  salience: [48]f32,
+  base_tol: f32,
+  novelty: f32,
+) -> ([48]Nat, [48]f32) {
   nov = clamp(novelty, 0.0, 2.0)
-  min_iters: Nat = if nov > 0.22 {
-    3
-  } else if nov > 0.08 {
-    2
-  } else {
-    1
+  min_iters: [48]Nat = for p {
+    sal = salience[p]
+    if sal < 0.02 {
+      1
+    } else if nov > 0.22 {
+      3
+    } else if nov > 0.08 or sal > 0.85 {
+      2
+    } else {
+      1
+    }
   }
-  eff_tol = base_tol / (1.0 + 12.0 * nov * nov)
-  (min_iters, eff_tol)
+  tols: [48]f32 = for p {
+    sal = salience[p]
+    if sal < 0.02 {
+      base_tol / (1.0 + 1.5 * nov * nov)
+    } else if sal > 0.50 {
+      extra = sal - 0.50
+      base_tol / (1.0 + 12.0 * nov * nov + 2.0 * extra * extra)
+    } else {
+      base_tol / (1.0 + 12.0 * nov * nov)
+    }
+  }
+  (min_iters, tols)
 }
 
-// Pure damped DEQ fixed-point spatial self-attention loop across all 48 patch
-// tokens. Shared identically by CPU and `device(gpu)` paths.
+// Pure patch-level Mixture-of-Recursions (MoR-DEQ) fixed-point spatial
+// self-attention loop across all 48 patch tokens. Converged patches exit early
+// while remaining K/V context for active patches. Shared by CPU and `device(gpu)`.
 fn forward_patch_attention_deq(
   pc_net: PatchPcTransformer,
   patches_c: [48, 192]f32,
@@ -646,7 +768,8 @@ fn forward_patch_attention_deq(
   novelty: f32,
 ) -> AttentionForward {
   tok_in = encode_patch_tokens(pc_net, patches_c)
-  (min_iters, eff_tol) = deq_min_iters_and_tol(base_tol, novelty)
+  salience = compute_patch_salience(patches_c)
+  (patch_min_iters, patch_tol) = deq_patch_schedules(salience, base_tol, novelty)
   limit: Nat = if max_iters == 0 { 1 } else { max_iters }
 
   mut last_norm = tok_in
@@ -655,20 +778,35 @@ fn forward_patch_attention_deq(
   mut last_ctx: [48, 16]f32 = zeros()
   mut last_attn_out: [48, 16]f32 = zeros()
   mut last_fg: [48, 16]f32 = for _p, _d { 0.5 }
+  mut active: [48]f32 = for _ { 1.0 }
+  mut patch_iters: [48]Nat = for _ { 0 }
   mut last_res: f32 = 0.0
   mut iters: Nat = 0
 
   loop k in 0..limit {
-    step = deq_attention_step(pc_net, tok_in, h_cur, alpha)
-    last_norm = step.h_norm
+    step = deq_attention_step(pc_net, tok_in, h_cur, active, alpha)
+    prev_active = active
+    last_norm = for p, d { if prev_active[p] > 0.5 { step.h_norm[p, d] } else { last_norm[p, d] } }
     h_cur = step.h_next
-    last_attn = step.attn
-    last_ctx = step.ctx
-    last_attn_out = step.attn_out
-    last_fg = step.forget_gate
+    last_attn = for h, i, j { if prev_active[i] > 0.5 { step.attn[h, i, j] } else { last_attn[h, i, j] } }
+    last_ctx = for p, d { if prev_active[p] > 0.5 { step.ctx[p, d] } else { last_ctx[p, d] } }
+    last_attn_out = for p, d { if prev_active[p] > 0.5 { step.attn_out[p, d] } else { last_attn_out[p, d] } }
+    last_fg = for p, d { if prev_active[p] > 0.5 { step.forget_gate[p, d] } else { last_fg[p, d] } }
     last_res = step.residual
     iters = k + 1
-    if iters >= min_iters and last_res < eff_tol {
+
+    mut any_active = false
+    loop p in 0..48 {
+      if active[p] > 0.5 {
+        patch_iters[p] = iters
+        if iters >= patch_min_iters[p] and step.patch_residuals[p] < patch_tol[p] {
+          active[p] = 0.0
+        } else {
+          any_active = true
+        }
+      }
+    }
+    if not any_active {
       break
     }
   }
@@ -681,15 +819,17 @@ fn forward_patch_attention_deq(
     forget_gate: last_fg,
     attended: h_cur,
     deq_iters: iters,
+    patch_deq_iters: patch_iters,
     deq_residual: last_res,
     deq_ms: 0,
     deq_budget_hit: false,
   )
 }
 
-// Wall-clock budgeted damped DEQ fixed-point spatial self-attention loop using
-// `std.time.Time`. Always executes at least 1 iteration, then exits early on
-// fixed-point convergence (`res < eff_tol`) or when `elapsed_ms >= budget_ms`.
+// Wall-clock budgeted patch-level Mixture-of-Recursions (MoR-DEQ) spatial
+// self-attention loop using `std.time.Time`. Always executes at least 1
+// iteration; converged patches freeze early while active patches continue
+// iterating up to `max_iters` or until `elapsed_ms >= budget_ms`.
 fn forward_patch_attention_deq_budgeted(
   pc_net: PatchPcTransformer,
   patches_c: [48, 192]f32,
@@ -701,7 +841,8 @@ fn forward_patch_attention_deq_budgeted(
 ) -> AttentionForward <Time> {
   start = time.now()
   tok_in = encode_patch_tokens(pc_net, patches_c)
-  (min_iters, eff_tol) = deq_min_iters_and_tol(base_tol, novelty)
+  salience = compute_patch_salience(patches_c)
+  (patch_min_iters, patch_tol) = deq_patch_schedules(salience, base_tol, novelty)
   limit: Nat = if max_iters == 0 { 1 } else { max_iters }
 
   mut last_norm = tok_in
@@ -710,23 +851,38 @@ fn forward_patch_attention_deq_budgeted(
   mut last_ctx: [48, 16]f32 = zeros()
   mut last_attn_out: [48, 16]f32 = zeros()
   mut last_fg: [48, 16]f32 = for _p, _d { 0.5 }
+  mut active: [48]f32 = for _ { 1.0 }
+  mut patch_iters: [48]Nat = for _ { 0 }
   mut last_res: f32 = 0.0
   mut iters: Nat = 0
   mut elapsed: Nat = 0
   mut hit_budget = false
 
   loop k in 0..limit {
-    step = deq_attention_step(pc_net, tok_in, h_cur, alpha)
-    last_norm = step.h_norm
+    step = deq_attention_step(pc_net, tok_in, h_cur, active, alpha)
+    prev_active = active
+    last_norm = for p, d { if prev_active[p] > 0.5 { step.h_norm[p, d] } else { last_norm[p, d] } }
     h_cur = step.h_next
-    last_attn = step.attn
-    last_ctx = step.ctx
-    last_attn_out = step.attn_out
-    last_fg = step.forget_gate
+    last_attn = for h, i, j { if prev_active[i] > 0.5 { step.attn[h, i, j] } else { last_attn[h, i, j] } }
+    last_ctx = for p, d { if prev_active[p] > 0.5 { step.ctx[p, d] } else { last_ctx[p, d] } }
+    last_attn_out = for p, d { if prev_active[p] > 0.5 { step.attn_out[p, d] } else { last_attn_out[p, d] } }
+    last_fg = for p, d { if prev_active[p] > 0.5 { step.forget_gate[p, d] } else { last_fg[p, d] } }
     last_res = step.residual
     iters = k + 1
     elapsed = time.elapsed_ms(start)
-    if iters >= min_iters and last_res < eff_tol {
+
+    mut any_active = false
+    loop p in 0..48 {
+      if active[p] > 0.5 {
+        patch_iters[p] = iters
+        if iters >= patch_min_iters[p] and step.patch_residuals[p] < patch_tol[p] {
+          active[p] = 0.0
+        } else {
+          any_active = true
+        }
+      }
+    }
+    if not any_active {
       break
     }
     if budget_ms == 0 or elapsed >= budget_ms {
@@ -743,14 +899,15 @@ fn forward_patch_attention_deq_budgeted(
     forget_gate: last_fg,
     attended: h_cur,
     deq_iters: iters,
+    patch_deq_iters: patch_iters,
     deq_residual: last_res,
     deq_ms: elapsed,
     deq_budget_hit: hit_budget,
   )
 }
 
-// Encodes `obs` through the shared patch tokenizer and DEQ fixed-point 2-head
-// spatial Self-Attention, returning the 48 equilibrium spatial tokens (`[48, 16]f32`).
+// Encodes `obs` through the shared patch tokenizer and MoR-DEQ 2-head spatial
+// Self-Attention, returning the 48 equilibrium spatial tokens (`[48, 16]f32`).
 pub fn attend_patches(cortex: Cortex, obs: Obs) -> [48, 16]f32 {
   (patches_c, _body_c) = split_centered_obs(obs)
   forward_patch_attention_deq(
@@ -763,8 +920,8 @@ pub fn attend_patches(cortex: Cortex, obs: Obs) -> [48, 16]f32 {
   ).attended
 }
 
-// Runs pure DEQ fixed-point spatial patch attention and returns equilibrium
-// tokens together with forget gate, iteration count, and fixed-point residual.
+// Runs pure patch-level MoR-DEQ spatial patch attention and returns equilibrium
+// tokens together with forget gate, per-patch and frame iteration counts, and residual.
 pub fn attend_patches_deq(cortex: Cortex, obs: Obs, novelty: f32) -> DeqResult {
   (patches_c, _body_c) = split_centered_obs(obs)
   fwd = forward_patch_attention_deq(
@@ -779,6 +936,7 @@ pub fn attend_patches_deq(cortex: Cortex, obs: Obs, novelty: f32) -> DeqResult {
     attended: fwd.attended,
     forget_gate: fwd.forget_gate,
     deq_iters: fwd.deq_iters,
+    patch_deq_iters: fwd.patch_deq_iters,
     deq_residual: fwd.deq_residual,
     deq_ms: 0,
     budget_hit: false,
@@ -791,7 +949,7 @@ pub fn attend_patches_deq_gpu(cortex: Cortex, obs: Obs, novelty: f32) -> DeqResu
   attend_patches_deq(cortex, obs, novelty)
 }
 
-// Wall-clock budgeted DEQ fixed-point spatial patch attention via `std.time.Time`.
+// Wall-clock budgeted MoR-DEQ spatial patch attention via `std.time.Time`.
 pub fn attend_patches_budgeted(
   cortex: Cortex,
   obs: Obs,
@@ -812,6 +970,7 @@ pub fn attend_patches_budgeted(
     attended: fwd.attended,
     forget_gate: fwd.forget_gate,
     deq_iters: fwd.deq_iters,
+    patch_deq_iters: fwd.patch_deq_iters,
     deq_residual: fwd.deq_residual,
     deq_ms: fwd.deq_ms,
     budget_hit: fwd.deq_budget_hit,
@@ -1019,6 +1178,7 @@ fn settle_state_within_budget(
       settle_ms: elapsed,
       budget_hit: hit_budget,
       deq_iters: fwd.deq_iters,
+      patch_deq_iters: fwd.patch_deq_iters,
       deq_residual: fwd.deq_residual,
     ),
   )
@@ -1265,6 +1425,7 @@ fn learn_from_settled(
     settle_ms: settled.settle_ms,
     budget_hit: settled.budget_hit,
     deq_iters: settled.deq_iters,
+    patch_deq_iters: settled.patch_deq_iters,
     deq_residual: settled.deq_residual,
     surprise: surprise,
     memory_gate: memory_gate,
@@ -1311,6 +1472,7 @@ pub fn perceive_and_learn(cortex: Cortex, obs: Obs) -> CortexStep {
     settle_ms: 0,
     budget_hit: false,
     deq_iters: fwd.deq_iters,
+    patch_deq_iters: fwd.patch_deq_iters,
     deq_residual: fwd.deq_residual,
   )
   learn_from_settled(

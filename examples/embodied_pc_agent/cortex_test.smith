@@ -640,3 +640,93 @@ fn test_attention_forget_gate_bounded_learns_online_and_preserves_deq_convergenc
   try expect { deq1.deq_iters >= 1 and deq1.deq_iters < cx.max_deq_iters }
   expect { is_finite(deq1.deq_residual) and deq1.deq_residual < cx.deq_tol }
 }
+
+fn test_mor_deq_patch_early_exit_kv_context_budget_and_gpu_parity() -> Result[(), Failed] <Gpu> {
+  // Build a frame with a uniform background (0.15) and a localized high-contrast
+  // foreground object in patch 19 (row 2, col 3 -> pixels [16..24, 24..32]).
+  mut rgb_a: [48, 64, 3]f32 = for _r, _c, _ch { 0.15 }
+  loop r in 16..24 {
+    loop c in 24..32 {
+      rgb_a[r, c, 0] = 0.95
+      rgb_a[r, c, 1] = 0.25
+      rgb_a[r, c, 2] = 0.85
+    }
+  }
+  body: [8]f32 = for _ { 0.5 }
+  obs_local = Obs(rgb: rgb_a, body: body)
+
+  cx = init_cortex(211)
+  res = attend_patches_deq(cx, obs_local, 0.35)
+
+  // Every patch iteration count must lie in 1..=max_deq_iters and peak at deq_iters.
+  mut max_p: Nat = 0
+  mut all_in_range = true
+  loop p in 0..48 {
+    pi = res.patch_deq_iters[p]
+    if pi < 1 or pi > cx.max_deq_iters {
+      all_in_range = false
+    }
+    if pi > max_p {
+      max_p = pi
+    }
+  }
+  try expect { all_in_range }
+  try expect { max_p == res.deq_iters }
+
+  // Easy uniform background patches (rows 0, 4, 5 -> patches 0..8 and 32..48)
+  // must average strictly fewer DEQ iterations than the active foreground patch 19.
+  mut bg_sum: f32 = 0.0
+  loop p in 0..8 {
+    bg_sum = bg_sum + float(res.patch_deq_iters[p])
+  }
+  loop p in 32..48 {
+    bg_sum = bg_sum + float(res.patch_deq_iters[p])
+  }
+  bg_avg: f32 = bg_sum / 24.0
+  fg_iters = res.patch_deq_iters[19]
+  fg_f: f32 = float(fg_iters)
+  try expect { res.patch_deq_iters[0] == 1 }
+  try expect { fg_iters >= 3 }
+  try expect { bg_avg < fg_f }
+
+  // Frozen background patch 0 must remain available as K/V context for active
+  // foreground patch 19: shifting uniform patch 0 slightly keeps patch 0 frozen
+  // at 1 iter while changing patch 19's equilibrium token.
+  mut rgb_b = rgb_a
+  loop r in 0..8 {
+    loop c in 0..8 {
+      rgb_b[r, c, 0] = 0.155
+      rgb_b[r, c, 1] = 0.155
+      rgb_b[r, c, 2] = 0.155
+    }
+  }
+  obs_bg_shift = Obs(rgb: rgb_b, body: body)
+  res_shift = attend_patches_deq(cx, obs_bg_shift, 0.35)
+  mut fg_tok_diff: f32 = 0.0
+  loop d in 0..16 {
+    fg_tok_diff = fg_tok_diff + abs(res.attended[19, d] - res_shift.attended[19, d])
+  }
+  try expect { res_shift.patch_deq_iters[0] == 1 }
+  try expect { is_finite(fg_tok_diff) and fg_tok_diff > 0.00001 }
+
+  // CPU and device(gpu) per-patch iteration counts match identically.
+  gpu_res = gpu.cpu { attend_patches_deq_gpu(cx, obs_local, 0.35) }
+  mut parity_ok = true
+  loop p in 0..48 {
+    if res.patch_deq_iters[p] != gpu_res.patch_deq_iters[p] {
+      parity_ok = false
+    }
+  }
+  try expect { parity_ok }
+
+  // Shared 10 ms budgeted perception preserves patch early exit inside the budget,
+  // and an immediately expiring budget stops all patches cleanly at 1 iter.
+  bud_ok = stepping_clock(1) { perceive_and_learn_budgeted(cx, obs_local, 10) }
+  try expect { bud_ok.settle_ms <= 10 }
+  try expect { bud_ok.patch_deq_iters[0] < bud_ok.patch_deq_iters[19] }
+
+  bud_hit = stepping_clock(5) { attend_patches_budgeted(cx, obs_local, 0.35, 1) }
+  try expect { bud_hit.budget_hit }
+  try expect { bud_hit.deq_iters == 1 }
+  expect { bud_hit.patch_deq_iters[19] == 1 }
+}
