@@ -1,5 +1,5 @@
 use cortex (init_cortex, perceive_and_learn)
-use policy (HomeostaticModel, Policy, agent_step, agent_step_budgeted, agent_step_gpu, candidate_actions, epistemic_curiosity, extract_sensory, init_policy, predict_homeostasis, predict_next, record_forage, rolling_forage_rate, select_action, update_homeostasis, update_transition)
+use policy (HomeostaticModel, Policy, SensoryTransition, agent_step, agent_step_budgeted, agent_step_gpu, candidate_actions, epistemic_curiosity, extract_sensory, init_policy, predict_homeostasis, predict_next, record_forage, rolling_forage_rate, select_action, select_action_budgeted, select_action_with_fe, update_homeostasis, update_transition)
 use std.float (abs, is_finite, is_nan)
 use std.gpu
 use std.random (seeded, uniform)
@@ -435,7 +435,9 @@ fn test_agent_step_budgeted_propagates_time_budget_to_tick() -> Result[(), Faile
   }
 
   try expect { tick.budget_hit }
-  try expect { tick.settle_steps == 2 }
+  try expect { tick.deq_iters == 1 }
+  try expect { tick.settle_steps >= 1 and tick.settle_steps <= 2 }
+  try expect { tick.plan_depth == 1 }
   try expect { tick.settle_ms >= 5 }
   try expect { is_finite(tick.free_energy) and tick.free_energy >= 0.0 }
   expect { obs_bounded(tick.predicted_next_obs) }
@@ -529,3 +531,85 @@ fn test_three_phase_survival_forages_across_phases_with_low_deaths() -> Result[(
   try expect { p3_foraged >= 1 }
   expect { w.deaths <= 2 }
 }
+
+fn test_anytime_planner_exits_early_when_calm_deepens_on_threat_and_respects_budget() -> Result[(), Failed] {
+  // Construct a policy with learned positive homeostatic valence and looming
+  // optical flow for a salient centered color (staying below the 0.8 delta_energy
+  // clamp so straight thrust clearly dominates turning in Depth 1).
+  base = init_policy(313)
+  mut hw = base.homeostasis.w
+  hw[0, 7] = 0.6
+  mut w_va = base.sensory_transition.w_va
+  w_va[1, 4] = 0.5
+  w_va[2, 4] = 0.5
+  pol = Policy(
+    ..base,
+    sensory_transition: SensoryTransition(..base.sensory_transition, w_va: w_va),
+    homeostasis: HomeostaticModel(..base.homeostasis, w: hw),
+  )
+
+  mut green_rgb: [48, 64, 3]f32 = for _r, _c, _ch { 0.0 }
+  loop row in 18..30 {
+    loop col in 24..40 {
+      green_rgb[row, col, 1] = 0.35
+    }
+  }
+  calm_body: [8]f32 = [0.0, 0.0, 0.0, 0.65, 1.0, 0.0, 0.5, 0.5]
+  threat_body: [8]f32 = [0.1, 0.55, 0.1, 0.30, 0.75, 0.45, 0.5, 0.5]
+  obs_calm = Obs(rgb: green_rgb, body: calm_body)
+  obs_threat = Obs(rgb: green_rgb, body: threat_body)
+  zero_z: [20]f32 = for _ { 0.0 }
+
+  // Calm, decisive state exits early at Depth 1 (<= 2).
+  calm_choice = select_action_with_fe(pol, zero_z, obs_calm, 0.02)
+  try expect { calm_choice.plan_depth <= 2 }
+
+  // Threatened/uncertain/hungry state deepens to Depth 5 (>= 3).
+  threat_choice = select_action_with_fe(pol, zero_z, obs_threat, 0.25)
+  try expect { threat_choice.plan_depth == 5 }
+  try expect { threat_choice.plan_depth > calm_choice.plan_depth }
+
+  // Budget = 0 ms forces immediate exit at Depth 1 even under high threat.
+  zero_budget_choice = Time(
+    now: { instant(0) },
+    sleep: fn(_d) {},
+    body: { select_action_budgeted(pol, zero_z, obs_threat, 0.25, 0) },
+  )
+  try expect { zero_budget_choice.plan_depth == 1 }
+
+  // Scripted stepping clock (3 ms per call) with 4 ms budget exits at Depth 2.
+  mut now_ms: 0..4611686018427387904 = 0
+  mid_budget_choice = Time(
+    now: {
+      cur = now_ms
+      if cur < 4611686018427387901 {
+        now_ms = cur + 3
+      }
+      instant(cur)
+    },
+    sleep: fn(_d) {},
+    body: { select_action_budgeted(pol, zero_z, obs_threat, 0.25, 4) },
+  )
+  try expect { mid_budget_choice.plan_depth == 2 }
+
+  // Fresh policy preserves exact RGB symmetry across anytime depths.
+  fresh = init_policy(244)
+  w = init_world(42)
+  obs_a = gpu.cpu { observe(w) }
+  rgb_b: [48, 64, 3]f32 = for r, c, ch {
+    if ch == 0 {
+      obs_a.rgb[r, c, 1]
+    } else if ch == 1 {
+      obs_a.rgb[r, c, 2]
+    } else {
+      obs_a.rgb[r, c, 0]
+    }
+  }
+  obs_b = Obs(rgb: rgb_b, body: obs_a.body)
+  ca = select_action_with_fe(fresh, zero_z, obs_a, 0.20)
+  cb = select_action_with_fe(fresh, zero_z, obs_b, 0.20)
+  try expect { ca.idx == cb.idx }
+  try expect { ca.plan_depth == cb.plan_depth }
+  expect { abs(ca.efe - cb.efe) < 0.0001 }
+}
+

@@ -10,7 +10,7 @@ use flow (
   sample_flow_dream,
   sample_flow_dream_gpu,
 )
-use policy (AgentTick, Policy, agent_step_budgeted, agent_step_gpu, init_policy)
+use policy (AgentTick, Policy, agent_step_framed, agent_step_gpu, init_policy)
 use std.alloc (arena)
 use std.bits (bit_and, shift_right)
 use std.console (Console, print)
@@ -44,6 +44,11 @@ pub struct VizTelemetry {
   pub free_energy: f32
   pub settle_ms: Nat
   pub budget_ms: Nat
+  pub ai_ms: Nat
+  pub ai_budget_ms: Nat
+  pub deq_iters: Nat
+  pub pc_steps: Nat
+  pub plan_depth: Nat
   pub memory_gate: f32
   pub forage_rate_100: f32
   pub fps: f32
@@ -731,14 +736,16 @@ fn push_bottom_hud(
   push_hud_bar(mut verts, -0.520, bar2_y0, -0.320, bar2_y1, fe_norm, vec3(0.95, 0.30, 0.22))
   _fe_end = push_fixed_f32(mut verts, -0.312, row2_y, pw, ph, telem.free_energy, 3, num_c)
 
-  // Column 3: BUDGET (`settle_ms / budget_ms`, yellow) & GATE (Titans memory gate, cyan).
-  budget_denom: f32 = if telem.budget_ms > 0 { float(telem.budget_ms) } else { 8.0 }
+  // Column 3: BUDGET (`ai_ms / ai_budget_ms`, yellow) & GATE (Titans memory gate, cyan).
+  shown_ms: Nat = if telem.ai_budget_ms > 0 { telem.ai_ms } else { telem.settle_ms }
+  shown_budget: Nat = if telem.ai_budget_ms > 0 { telem.ai_budget_ms } else { telem.budget_ms }
+  budget_denom: f32 = if shown_budget > 0 { float(shown_budget) } else { 10.0 }
   push_text(mut verts, -0.205, row1_y, pw, ph, "BUDGET", label_c)
-  push_hud_bar(mut verts, -0.120, bar1_y0, 0.055, bar1_y1, float(telem.settle_ms) / budget_denom, vec3(0.96, 0.80, 0.18))
-  push_nat(mut verts, 0.062, row1_y, pw, ph, telem.settle_ms, num_c)
-  slash_x = 0.062 + float(nat_digits(telem.settle_ms)) * (4.0 * pw)
+  push_hud_bar(mut verts, -0.120, bar1_y0, 0.055, bar1_y1, float(shown_ms) / budget_denom, vec3(0.96, 0.80, 0.18))
+  push_nat(mut verts, 0.062, row1_y, pw, ph, shown_ms, num_c)
+  slash_x = 0.062 + float(nat_digits(shown_ms)) * (4.0 * pw)
   push_text(mut verts, slash_x, row1_y, pw, ph, "/", label_c)
-  push_nat(mut verts, slash_x + 4.0 * pw, row1_y, pw, ph, telem.budget_ms, num_c)
+  push_nat(mut verts, slash_x + 4.0 * pw, row1_y, pw, ph, shown_budget, num_c)
 
   push_text(mut verts, -0.205, row2_y, pw, ph, "GATE", label_c)
   push_hud_bar(mut verts, -0.120, bar2_y0, 0.055, bar2_y1, telem.memory_gate, vec3(0.28, 0.84, 0.96))
@@ -895,6 +902,62 @@ pub fn build_surprise_viewport_64x48(
   }
 }
 
+// Computes the remaining milliseconds for a pipeline stage under a shared
+// total wall-clock frame budget, clamped to `[min_ms, cap_ms]`.
+pub fn compute_stage_budget(
+  elapsed: Nat,
+  total_budget_ms: Nat,
+  cap_ms: Nat,
+  min_ms: Nat,
+) -> Nat {
+  rem: Nat = if elapsed < total_budget_ms { total_budget_ms - elapsed } else { 0 }
+  capped: Nat = if rem < cap_ms { rem } else { cap_ms }
+  if capped < min_ms { min_ms } else { capped }
+}
+
+// Queries `std.time.Time` for elapsed wall-clock milliseconds since `start`
+// and computes the remaining stage budget under `total_budget_ms`.
+pub fn remaining_budget_ms(
+  start: Instant,
+  total_budget_ms: Nat,
+  cap_ms: Nat,
+  min_ms: Nat,
+) -> Nat <Time> {
+  compute_stage_budget(elapsed_ms(start), total_budget_ms, cap_ms, min_ms)
+}
+
+// Emits live per-stage adaptive compute depths (`DEQ`, `PC`, `PLN`, `ODE`)
+// cleanly inside the right side of the left viewport header (`x in [-0.680, -0.10]`),
+// strictly non-overlapping with `"TRUE 64X48"` (`x <= -0.802`).
+fn push_compute_hud(
+  verts: mut List[VizVertex],
+  telem: VizTelemetry,
+) <Alloc> {
+  cpw: f32 = 0.0032
+  cph: f32 = 0.0105
+  cy: f32 = 0.868
+  lbl_c = vec3(0.72, 0.82, 0.94)
+  calm_c = vec3(0.42, 0.96, 0.78)
+  spike_c = vec3(0.98, 0.68, 0.24)
+
+  deq_c = if telem.deq_iters > 2 { spike_c } else { calm_c }
+  pc_c = if telem.pc_steps > 4 { spike_c } else { calm_c }
+  pln_c = if telem.plan_depth > 2 { spike_c } else { calm_c }
+  ode_c = if telem.flow_ode_steps > 3 { spike_c } else { calm_c }
+
+  push_text(mut verts, -0.680, cy, cpw, cph, "DEQ", lbl_c)
+  push_nat(mut verts, -0.630, cy, cpw, cph, telem.deq_iters, deq_c)
+
+  push_text(mut verts, -0.520, cy, cpw, cph, "PC", lbl_c)
+  push_nat(mut verts, -0.482, cy, cpw, cph, telem.pc_steps, pc_c)
+
+  push_text(mut verts, -0.370, cy, cpw, cph, "PLN", lbl_c)
+  push_nat(mut verts, -0.320, cy, cpw, cph, telem.plan_depth, pln_c)
+
+  push_text(mut verts, -0.200, cy, cpw, cph, "ODE", lbl_c)
+  push_nat(mut verts, -0.150, cy, cpw, cph, telem.flow_ode_steps, ode_c)
+}
+
 // Builds the lightweight panel chrome, headers, readouts, and bottom HUD
 // vertices (excluding the two 64x48 viewports and corner PiP minimap).
 pub fn build_chrome_and_hud_vertices(
@@ -909,10 +972,11 @@ pub fn build_chrome_and_hud_vertices(
   panel_border = vec3(0.24, 0.30, 0.40)
   panel_bg = vec3(0.06, 0.08, 0.12)
 
-  // Left viewport frame and title header.
+  // Left viewport frame and title header with live adaptive compute depths.
   push_box(mut verts, -0.98, -0.66, -0.01, 0.96, 0.006, 0.014, panel_border, panel_bg)
   push_rect(mut verts, -0.968, 0.848, -0.022, 0.940, vec3(0.09, 0.12, 0.18))
   push_text(mut verts, -0.954, 0.866, 0.0038, 0.0110, "TRUE 64X48", vec3(0.76, 0.92, 1.00))
+  push_compute_hud(mut verts, telem)
 
   // Right viewport frame and header readouts: MATCH %, DREAM ERR (MSE), and live FPS.
   push_box(mut verts, 0.01, -0.66, 0.98, 0.96, 0.006, 0.014, panel_border, panel_bg)
@@ -964,7 +1028,7 @@ pub fn build_minimap_vertices(world: WorldState) -> List[VizVertex] <Alloc> {
 }
 
 // Builds bounded 2D NDC triangle vertices for the 1280x560 side-by-side visualizer:
-//   Left Viewport  (x in [-0.98, -0.01], y in [-0.66, 0.96]): Borderless 64x48 TRUE retina (`obs`) + toggleable corner PiP minimap.
+//   Left Viewport  (x in [-0.98, -0.01], y in [-0.66, 0.96]): Borderless 64x48 TRUE retina (`obs`) + live DEQ/PC/PLN/ODE HUD + toggleable corner PiP minimap.
 //   Right Viewport (x in [+0.01, +0.98], y in [-0.66, 0.96]): Borderless 64x48 DREAM (`pred_obs`) or Black=0 Surprise Heatmap (`S` key), plus MATCH %, ERR, and FPS.
 //   Bottom HUD     (x in [-0.98, +0.98], y in [-0.98, -0.69]): Vital/telemetry bars, live scrolling ERR/FRG sparklines, and 3x5 pixel bitmap text.
 pub fn build_scene_vertices(
@@ -984,6 +1048,7 @@ pub fn build_scene_vertices(
   push_box(mut verts, -0.98, -0.66, -0.01, 0.96, 0.006, 0.014, panel_border, panel_bg)
   push_rect(mut verts, -0.968, 0.848, -0.022, 0.940, vec3(0.09, 0.12, 0.18))
   push_text(mut verts, -0.954, 0.866, 0.0038, 0.0110, "TRUE 64X48", vec3(0.76, 0.92, 1.00))
+  push_compute_hud(mut verts, telem)
   push_rgb_image_64x48(mut verts, -0.962, -0.638, -0.028, 0.836, obs)
 
   // Optional corner PiP minimap (`M` key toggle).
@@ -1062,12 +1127,13 @@ fn run_agent_tick(
   cx: Cortex,
   pol: Policy,
   use_gpu_device: bool,
-  budget_ms: Nat,
+  ai_start: Instant,
+  ai_budget_ms: Nat,
 ) -> AgentTick <Gpu, Time> {
   if use_gpu_device {
     agent_step_gpu(w, cx, pol)
   } else {
-    agent_step_budgeted(w, cx, pol, budget_ms)
+    agent_step_framed(w, cx, pol, ai_start, ai_budget_ms, 5, 3)
   }
 }
 
@@ -1218,15 +1284,14 @@ pub struct ProfileReport {
 }
 
 // Profiles `frames` iterations of the exact live-window per-frame pipeline
-// (tick, fused flow train+sample, and zero-push viewport + HUD vertex builds).
+// (shared 10 ms AI budget across DEQ, PC, Planner, and Flow ODE + zero-push HUD).
 pub fn profile_frame_stages(
   frames: Nat,
   seed: u64,
   use_gpu_device: bool,
 ) -> ProfileReport <Gpu, Time, Alloc> {
   n: Nat = if frames == 0 { 1 } else { frames }
-  budget_ms: Nat = 8
-  ode_budget_ms: Nat = 4
+  ai_budget_ms: Nat = 10
   mut cur_w = init_world(seed)
   mut cur_cx = init_cortex(wrapping_add(seed, 101))
   mut cur_pol = init_policy(wrapping_add(seed, 202))
@@ -1247,11 +1312,12 @@ pub fn profile_frame_stages(
   t_all = now()
 
   loop i in 0..n {
-    t0 = now()
-    tick = run_agent_tick(cur_w, cur_cx, cur_pol, use_gpu_device, budget_ms)
-    tick_ms = wrapping_add(tick_ms, elapsed_ms(t0))
+    ai_start = now()
+    tick = run_agent_tick(cur_w, cur_cx, cur_pol, use_gpu_device, ai_start, ai_budget_ms)
+    tick_ms = wrapping_add(tick_ms, elapsed_ms(ai_start))
 
     t1 = now()
+    rem_3 = remaining_budget_ms(ai_start, ai_budget_ms, ai_budget_ms, 1)
     flow_out = step_flow_fused(
       cur_flow,
       has_prev_obs,
@@ -1262,18 +1328,24 @@ pub fn profile_frame_stages(
       tick.action,
       tick.predicted_next_obs,
       tick.surprise,
-      ode_budget_ms,
+      rem_3,
       i,
       use_gpu_device,
     )
     cur_flow = flow_out.head
     flow_pred = Obs(rgb: flow_out.rgb, body: tick.predicted_next_obs.body)
     flow_ms = wrapping_add(flow_ms, elapsed_ms(t1))
+    ai_elapsed = elapsed_ms(ai_start)
 
     telem = VizTelemetry(
       free_energy: tick.free_energy,
       settle_ms: tick.settle_ms,
-      budget_ms: budget_ms,
+      budget_ms: ai_budget_ms,
+      ai_ms: ai_elapsed,
+      ai_budget_ms: ai_budget_ms,
+      deq_iters: tick.deq_iters,
+      pc_steps: tick.settle_steps,
+      plan_depth: tick.plan_depth,
       memory_gate: tick.memory_gate,
       forage_rate_100: tick.forage_rate_100,
       fps: 60.0,
@@ -1319,7 +1391,8 @@ pub fn profile_frame_stages(
 
 // Opens a 1280x560 live native window rendering borderless 64x48 TRUE retina
 // alongside borderless 64x48 DREAM (adaptive spatial-residual Flow Matching /
-// Mean) or Black=0 Surprise Heatmap and a 60 FPS paced HUD.
+// Mean) or Black=0 Surprise Heatmap and a 60 FPS paced HUD sharing a single
+// 10 ms wall-clock AI deadline across DEQ, PC, Planner, and Flow ODE.
 pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
   print("embodied_pc_agent --window | [1/2/3] Phase  [F] Flow/Mean  [M] Minimap  [S] Surprise  [Space] Pause  [Esc] Quit")
   pipe = gpu.pipeline(
@@ -1328,8 +1401,7 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
   )
 
   use_gpu = gpu.available()
-  budget_ms: Nat = 8
-  ode_budget_ms: Nat = 4
+  ai_budget_ms: Nat = 10
   mut cur_w = init_world(seed)
   mut cur_cx = init_cortex(wrapping_add(seed, 101))
   mut cur_pol = init_policy(wrapping_add(seed, 202))
@@ -1346,7 +1418,11 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
   mut prev_flow_pred = uniform_obs(0.5)
   mut has_prev_flow = false
   mut cur_surprise: f32 = 0.0
+  mut cur_deq_iters: Nat = 1
+  mut cur_pc_steps: Nat = 1
+  mut cur_plan_depth: Nat = 1
   mut cur_ode_steps: Nat = 2
+  mut cur_ai_ms: Nat = 0
   left_pos = init_viewport_positions_64x48(-0.962, -0.638, -0.028, 0.836)
   right_pos = init_viewport_positions_64x48(0.028, -0.638, 0.962, 0.836)
   mut cur_fe: f32 = 0.0
@@ -1417,17 +1493,23 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
           has_prev_frame_time = true
 
           if not paused {
+            ai_start = now()
             prev_mean_pred = cur_pol.prev_predicted_obs
             had_prev_mean = cur_pol.has_prev
             prev_flow_pred = cur_flow_pred
             had_prev_flow = flow_pred_fresh
             prev_foraged = cur_w.foraged_count
-            tick = run_agent_tick(cur_w, cur_cx, cur_pol, use_gpu, budget_ms)
+            tick = run_agent_tick(cur_w, cur_cx, cur_pol, use_gpu, ai_start, ai_budget_ms)
 
             cur_obs = tick.obs
             cur_mean_pred = tick.predicted_next_obs
             cur_surprise = tick.surprise
+            cur_deq_iters = tick.deq_iters
+            cur_pc_steps = tick.settle_steps
+            cur_plan_depth = tick.plan_depth
+
             if use_flow_dream {
+              rem_3 = remaining_budget_ms(ai_start, ai_budget_ms, ai_budget_ms, 1)
               flow_out = step_flow_fused(
                 cur_flow,
                 has_prev_obs,
@@ -1438,7 +1520,7 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
                 tick.action,
                 tick.predicted_next_obs,
                 tick.surprise,
-                ode_budget_ms,
+                rem_3,
                 step_idx,
                 use_gpu,
               )
@@ -1452,6 +1534,7 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
               }
               flow_pred_fresh = false
             }
+            cur_ai_ms = elapsed_ms(ai_start)
             prev_obs = tick.obs
             prev_action = tick.action
             has_prev_obs = true
@@ -1487,10 +1570,11 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
             }
           }
           if use_flow_dream and not flow_pred_fresh and has_prev_obs {
+            sample_budget = remaining_budget_ms(frame_start, ai_budget_ms, 4, 1)
             sample = if use_gpu {
-              sample_flow_dream_gpu(cur_flow, cur_obs, prev_action, cur_mean_pred, cur_surprise, ode_budget_ms, step_idx)
+              sample_flow_dream_gpu(cur_flow, cur_obs, prev_action, cur_mean_pred, cur_surprise, sample_budget, step_idx)
             } else {
-              sample_flow_dream(cur_flow, cur_obs, prev_action, cur_mean_pred, cur_surprise, ode_budget_ms, step_idx)
+              sample_flow_dream(cur_flow, cur_obs, prev_action, cur_mean_pred, cur_surprise, sample_budget, step_idx)
             }
             cur_flow_pred = Obs(rgb: sample.rgb, body: cur_mean_pred.body)
             cur_ode_steps = sample.ode_steps
@@ -1502,7 +1586,12 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
           telem = VizTelemetry(
             free_energy: cur_fe,
             settle_ms: cur_settle_ms,
-            budget_ms: budget_ms,
+            budget_ms: ai_budget_ms,
+            ai_ms: cur_ai_ms,
+            ai_budget_ms: ai_budget_ms,
+            deq_iters: cur_deq_iters,
+            pc_steps: cur_pc_steps,
+            plan_depth: cur_plan_depth,
             memory_gate: cur_gate,
             forage_rate_100: cur_forage_rate,
             fps: cur_fps,
