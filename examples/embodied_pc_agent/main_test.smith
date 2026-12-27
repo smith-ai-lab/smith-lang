@@ -1,7 +1,8 @@
-use main (PhaseSummary, run_lifetime_cpu, run_lifetime_gpu, run_return_lifetime_cpu)
+use main (PhaseSummary, Resolution, parse_resolution, run_lifetime_cpu, run_lifetime_cpu_res, run_lifetime_gpu, run_return_lifetime_cpu)
 use std.float (abs, is_finite)
 use std.gpu
 use std.test (Failed, expect)
+use world (res_160x120)
 
 fn summary_finite(s: PhaseSummary) -> bool {
   if not is_finite(s.early_energy) or not is_finite(s.late_energy) {
@@ -137,4 +138,43 @@ fn test_continuum_memory_return_to_phase1_beats_fast_only_ablation() -> Result[(
   try expect { summary_finite(fast_only.return_phase1) }
   try expect { cms.shift_fast_delta > cms.shift_slow_delta }
   expect { cms.return_phase1.early_energy < fast_only.return_phase1.early_energy }
+}
+
+fn is_res(r: Result[Resolution, str], want: Nat) -> bool {
+  match r {
+    .ok(.r64x48) { want == 64 }
+    .ok(.r160x120) { want == 160 }
+    .ok(.r320x240) { want == 320 }
+    .ok(.r640x480) { want == 640 }
+    .err(_) { false }
+  }
+}
+
+fn is_res_err(r: Result[Resolution, str]) -> bool {
+  match r {
+    .ok(_) { false }
+    .err(msg) { msg.size > 10 }
+  }
+}
+
+fn test_parse_resolution_accepts_supported_values_and_rejects_invalid() -> Result[(), Failed] <Alloc> {
+  try expect { is_res(parse_resolution(["--cpu"]), 64) }
+  try expect { is_res(parse_resolution(["--res", "64x48"]), 64) }
+  try expect { is_res(parse_resolution(["--window", "--res", "160x120"]), 160) }
+  try expect { is_res(parse_resolution(["--profile", "--res", "320x240"]), 320) }
+  try expect { is_res(parse_resolution(["--res", "640x480"]), 640) }
+  try expect { is_res(parse_resolution(["--res=160x120"]), 160) }
+  try expect { is_res(parse_resolution(["--res=640x480"]), 640) }
+  try expect { is_res_err(parse_resolution(["--res", "999x999"])) }
+  try expect { is_res_err(parse_resolution(["--res=100x100"])) }
+  expect { is_res_err(parse_resolution(["--res"])) }
+}
+
+fn test_multi_resolution_160x120_lifetime_is_finite_and_learns() -> Result[(), Failed] {
+  rep = run_lifetime_cpu_res(res_160x120(), 4, 42)
+  try expect { summary_finite(rep.phase1) }
+  try expect { summary_finite(rep.phase2) }
+  try expect { summary_finite(rep.phase3) }
+  try expect { is_finite(rep.shift_energy_spike) and rep.shift_energy_spike >= 0.0 }
+  expect { is_finite(rep.shift_memory_gate) and rep.shift_memory_gate >= 0.0 }
 }

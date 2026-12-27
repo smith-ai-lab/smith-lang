@@ -1,4 +1,4 @@
-use cortex (Cortex, CortexStep, perceive_and_learn, perceive_and_learn_budgeted, pixel_mse, predict_observation_with_tokens)
+use cortex (Cortex, CortexStep, perceive_and_learn_48, perceive_and_learn_budgeted_48, pixel_mse, pool_to_48x64, predict_observation_with_tokens_48, upsample_from_48x64)
 use std.float (abs, clamp)
 use std.int (wrapping_add)
 use std.random (seeded, split, uniform)
@@ -84,8 +84,8 @@ pub struct Policy {
   pub action_visits: [9]f32
   pub prev_latent: [20]f32
   pub prev_sensory: [15]f32
-  pub prev_obs: Obs
-  pub prev_predicted_obs: Obs
+  pub prev_obs: Obs[48, 64]
+  pub prev_predicted_obs: Obs[48, 64]
   pub prev_action: Action
   pub prev_action_idx: Nat
   pub has_prev: bool
@@ -95,13 +95,13 @@ pub struct Policy {
 }
 
 // Output of a single closed-loop sensorimotor tick.
-pub struct AgentTick {
+pub struct AgentTick[h: Pos, w: Pos] {
   pub world: WorldState
   pub cortex: Cortex
   pub policy: Policy
   pub action: Action
-  pub obs: Obs
-  pub predicted_next_obs: Obs
+  pub obs: Obs[h, w]
+  pub predicted_next_obs: Obs[h, w]
   pub attended_tokens: [48, 16]f32
   pub pred_next_tokens: [48, 16]f32
   pub pixel_pred_error: f32
@@ -184,7 +184,7 @@ pub fn init_policy(seed: Nat) -> Policy {
   init_visits: [9]f32 = for _ { 0.0 }
   zero_latent: [20]f32 = for _ { 0.0 }
   zero_sensory: [15]f32 = for _ { 0.0 }
-  mid_obs = uniform_obs(0.5)
+  mid_obs: Obs[48, 64] = uniform_obs(0.5)
   ring: [100]f32 = for _ { 0.0 }
   Policy(
     transition: model,
@@ -223,8 +223,18 @@ fn min4(a: f32, b: f32, c: f32, d: f32) -> f32 {
   if ab < cd { ab } else { cd }
 }
 
+fn map_index_64(i: 0..64, limit: Pos, den: Pos) -> 0..limit {
+  if limit <= 1048576 {
+    idx = (i * limit) / den
+    if idx < limit { idx } else { limit - 1 }
+  } else {
+    0
+  }
+}
+
 // Extracts the 15-dim 100% RGB-symmetric sensory-salience vector directly from
-// the unified 64x48 RGB + 8 body observation `obs`:
+// the unified `[h, w, 3]` RGB + 8 body observation `obs` using a fixed O(1)
+// 12x64 strided horizon band grid (exact identity at 64x48):
 //   [0..4]   4 horizontal bands of Red chromatic salience in [0, 1]
 //   [4..8]   4 horizontal bands of Green chromatic salience in [0, 1]
 //   [8..12]  4 horizontal bands of Blue chromatic salience in [0, 1]
@@ -232,7 +242,7 @@ fn min4(a: f32, b: f32, c: f32, d: f32) -> f32 {
 // Uses dominant-channel excess `ch - max(other1, other2)` combined with
 // horizontal contrast above the 4-band minimum and strong-fill excess.
 // 100% permutation-symmetric across R, G, and B.
-pub fn extract_sensory(obs: Obs) -> [15]f32 {
+pub fn extract_sensory[h: Pos, w: Pos](obs: Obs[h, w]) -> [15]f32 {
   mut raw_r: [4]f32 = [0.0, 0.0, 0.0, 0.0]
   mut raw_g: [4]f32 = [0.0, 0.0, 0.0, 0.0]
   mut raw_b: [4]f32 = [0.0, 0.0, 0.0, 0.0]
@@ -246,9 +256,10 @@ pub fn extract_sensory(obs: Obs) -> [15]f32 {
     mut g_pk: f32 = 0.0
     mut b_pk: f32 = 0.0
     col_start = band * 16
-    loop row in 18..30 {
+    loop row_s in 18..30 {
+      row = map_index_64(row_s, h, 48)
       loop dc in 0..16 {
-        col = col_start + dc
+        col = map_index_64(col_start + dc, w, 64)
         r = obs.rgb[row, col, 0]
         g = obs.rgb[row, col, 1]
         bl = obs.rgb[row, col, 2]
@@ -489,9 +500,9 @@ pub fn predict_homeostasis_sensory(
 
 // Predicts `(delta_energy, delta_health, next_shock, next_wall_prox)` from
 // `(obs, action)` using the locally-learned NLMS homeostatic model.
-pub fn predict_homeostasis(
+pub fn predict_homeostasis[h: Pos, w: Pos](
   policy: Policy,
-  obs: Obs,
+  obs: Obs[h, w],
   action: Action,
 ) -> HomeostaticPrediction {
   predict_homeostasis_sensory(policy, extract_sensory(obs), action)
@@ -644,11 +655,11 @@ pub fn update_sensory_transition(
 // Performs one 100% local 3-factor eligibility-trace NLMS update of the
 // homeostatic outcome predictor from observed internal body vitals and
 // RGB-symmetric sensory salience. Updates `policy` in place and returns MSE.
-pub fn update_homeostasis(
+pub fn update_homeostasis[h: Pos, w: Pos](
   policy: mut Policy,
   action: Action,
-  prev_obs: Obs,
-  obs: Obs,
+  prev_obs: Obs[h, w],
+  obs: Obs[h, w],
   memory_gate: f32,
 ) -> f32 {
   prev_sensory = extract_sensory(prev_obs)
@@ -762,23 +773,23 @@ pub fn update_homeostasis(
   step_calm = calm_lr / (0.50 + feat_norm2)
   step_wall = wall_lr / (0.50 + feat_norm2)
 
-  w = policy.homeostasis.w
+  w_h = policy.homeostasis.w
   b = policy.homeostasis.b
-  metabolic_err = actual_de - (b[0] + w[0, 9] * feat[9])
+  metabolic_err = actual_de - (b[0] + w_h[0, 9] * feat[9])
   next_w: [4, 12]f32 = for r, c {
     if r == 3 {
-      clamp(w[r, c] * keep + step_wall * errs[r] * feat[c], -2.0, 2.0)
+      clamp(w_h[r, c] * keep + step_wall * errs[r] * feat[c], -2.0, 2.0)
     } else if c < 9 {
       if homeo_event {
-        clamp(w[r, c] * keep + step_event * errs[r] * event_elig[c], -3.0, 3.0)
+        clamp(w_h[r, c] * keep + step_event * errs[r] * event_elig[c], -3.0, 3.0)
       } else {
-        w[r, c] * keep
+        w_h[r, c] * keep
       }
     } else if r == 0 and c == 9 {
       if not homeo_event and not is_respawn {
-        clamp(w[0, 9] * keep + step_calm * metabolic_err * feat[9], -0.05, 0.05)
+        clamp(w_h[0, 9] * keep + step_calm * metabolic_err * feat[9], -0.05, 0.05)
       } else {
-        w[0, 9] * keep
+        w_h[0, 9] * keep
       }
     } else {
       0.0
@@ -1073,10 +1084,10 @@ fn expected_free_energy_5step_sensory(
 // Evaluates Expected Free Energy over a 3-step branching action plan `(a1, a2, a3)`
 // starting from `(latent, obs)`:
 //   EFE(plan) = discounted homeostatic pragmatic cost - beta * epistemic curiosity.
-pub fn expected_free_energy_plan(
+pub fn expected_free_energy_plan[h: Pos, w: Pos](
   policy: Policy,
   _latent: [20]f32,
-  obs: Obs,
+  obs: Obs[h, w],
   a1: Action,
   a2: Action,
   a3: Action,
@@ -1317,10 +1328,10 @@ fn plan_depth_5(
 // Exits early at Depth 1 or 2 when calm and decisive, evaluates full 27-branch
 // Depth 3 when uncertain, and deepens top candidates to Depth 5 under threat,
 // high free energy, hunger, or close wall proximity. 100% RGB-symmetric.
-pub fn select_action_with_fe(
+pub fn select_action_with_fe[h: Pos, w: Pos](
   policy: Policy,
   _latent: [20]f32,
-  obs: Obs,
+  obs: Obs[h, w],
   free_energy: f32,
 ) -> ActionChoice {
   actions = candidate_actions()
@@ -1356,10 +1367,10 @@ pub fn select_action_with_fe(
 
 // Pure anytime iterative-deepening Active Inference planner with default calm
 // free energy (`0.0`). 100% RGB-symmetric.
-pub fn select_action(
+pub fn select_action[h: Pos, w: Pos](
   policy: Policy,
   latent: [20]f32,
-  obs: Obs,
+  obs: Obs[h, w],
 ) -> ActionChoice {
   select_action_with_fe(policy, latent, obs, 0.0)
 }
@@ -1367,16 +1378,16 @@ pub fn select_action(
 // Wall-clock budgeted anytime iterative-deepening Active Inference planner via
 // `std.time.Time`. Always executes Depth 1, then deepens to Depth 2, 3, and 5
 // only while remaining time allows and the state is not calm/decisive.
-pub fn select_action_budgeted(
+pub fn select_action_budgeted[h: Pos, w: Pos](
   policy: Policy,
   _latent: [20]f32,
-  obs: Obs,
+  obs: Obs[h, w],
   free_energy: f32,
   budget_ms: Nat,
 ) -> ActionChoice <Time> {
   start = now()
   actions = candidate_actions()
-  s0 = extract_sensory(obs)
+  s0 = extract_sensory[h, w](obs)
   e0 = clamp(obs.body[3], 0.0, 1.0)
   h0 = clamp(obs.body[4], 0.0, 1.0)
   shock = clamp(obs.body[5], 0.0, 1.0)
@@ -1410,7 +1421,7 @@ struct StepDecision {
   cortex: Cortex
   policy: Policy
   action: Action
-  predicted_next_obs: Obs
+  predicted_next_obs48: Obs[48, 64]
   attended_tokens: [48, 16]f32
   pred_next_tokens: [48, 16]f32
   pixel_pred_error: f32
@@ -1439,12 +1450,12 @@ struct PolicyLearnOut {
 fn update_policy_online(
   c_step: CortexStep,
   policy: Policy,
-  obs: Obs,
+  obs48: Obs[48, 64],
 ) -> PolicyLearnOut {
   mut pol = policy
-  cur_sensory = extract_sensory(obs)
+  cur_sensory = extract_sensory[48, 64](obs48)
   pixel_err = if pol.has_prev {
-    pixel_mse(pol.prev_predicted_obs, obs)
+    pixel_mse[48, 64](pol.prev_predicted_obs, obs48)
   } else {
     0.0
   }
@@ -1474,7 +1485,7 @@ fn update_policy_online(
       lr_a: saved_lr_a,
       decay: saved_decay,
     )
-    is_teleport = obs.body[5] >= 0.99 or (obs.body[3] - pol.prev_obs.body[3]) > 0.05
+    is_teleport = obs48.body[5] >= 0.99 or (obs48.body[3] - pol.prev_obs.body[3]) > 0.05
     if not is_teleport {
       _ = update_sensory_transition(
         mut pol,
@@ -1484,11 +1495,11 @@ fn update_policy_online(
         c_step.memory_gate,
       )
     }
-    homeo_err = update_homeostasis(
+    homeo_err = update_homeostasis[48, 64](
       mut pol,
       pol.prev_action,
       pol.prev_obs,
-      obs,
+      obs48,
       c_step.memory_gate,
     )
   }
@@ -1505,17 +1516,17 @@ fn update_policy_online(
 fn finalize_decision(
   c_step: CortexStep,
   learned: PolicyLearnOut,
-  obs: Obs,
+  obs48: Obs[48, 64],
   choice: ActionChoice,
 ) -> StepDecision {
   mut pol = learned.policy
   pred_next_latent = predict_next(pol, c_step.latent, choice.action)
-  (pred_next_obs, pred_next_tokens) = predict_observation_with_tokens(c_step.cortex, pred_next_latent)
+  (pred48, pred_next_tokens) = predict_observation_with_tokens_48(c_step.cortex, pred_next_latent)
 
   pol.prev_latent = c_step.latent
   pol.prev_sensory = learned.cur_sensory
-  pol.prev_obs = obs
-  pol.prev_predicted_obs = pred_next_obs
+  pol.prev_obs = obs48
+  pol.prev_predicted_obs = pred48
   pol.prev_action = choice.action
   pol.prev_action_idx = choice.idx
   pol.has_prev = true
@@ -1525,7 +1536,7 @@ fn finalize_decision(
     cortex: c_step.cortex,
     policy: pol,
     action: choice.action,
-    predicted_next_obs: pred_next_obs,
+    predicted_next_obs48: pred48,
     attended_tokens: c_step.attended_tokens,
     pred_next_tokens: pred_next_tokens,
     pixel_pred_error: learned.pixel_pred_error,
@@ -1549,23 +1560,23 @@ fn finalize_decision(
 fn decide_from_cortex_step(
   c_step: CortexStep,
   policy: Policy,
-  obs: Obs,
+  obs48: Obs[48, 64],
 ) -> StepDecision {
-  learned = update_policy_online(c_step, policy, obs)
-  choice = select_action_with_fe(learned.policy, c_step.latent, obs, c_step.free_energy)
-  finalize_decision(c_step, learned, obs, choice)
+  learned = update_policy_online(c_step, policy, obs48)
+  choice = select_action_with_fe[48, 64](learned.policy, c_step.latent, obs48, c_step.free_energy)
+  finalize_decision(c_step, learned, obs48, choice)
 }
 
 // Wall-clock budgeted Homeostatic Active Inference update and anytime planning.
 fn decide_from_cortex_step_budgeted(
   c_step: CortexStep,
   policy: Policy,
-  obs: Obs,
+  obs48: Obs[48, 64],
   plan_budget_ms: Nat,
 ) -> StepDecision <Time> {
-  learned = update_policy_online(c_step, policy, obs)
-  choice = select_action_budgeted(learned.policy, c_step.latent, obs, c_step.free_energy, plan_budget_ms)
-  finalize_decision(c_step, learned, obs, choice)
+  learned = update_policy_online(c_step, policy, obs48)
+  choice = select_action_budgeted[48, 64](learned.policy, c_step.latent, obs48, c_step.free_energy, plan_budget_ms)
+  finalize_decision(c_step, learned, obs48, choice)
 }
 
 // Pure fixed-size perception + local learning + Homeostatic Active Inference
@@ -1573,13 +1584,13 @@ fn decide_from_cortex_step_budgeted(
 fn decide_step(
   cortex: Cortex,
   policy: Policy,
-  obs: Obs,
+  obs48: Obs[48, 64],
 ) -> StepDecision {
-  c_step = perceive_and_learn(cortex, obs)
-  decide_from_cortex_step(c_step, policy, obs)
+  c_step = perceive_and_learn_48(cortex, obs48)
+  decide_from_cortex_step(c_step, policy, obs48)
 }
 
-fn finish_tick(world: WorldState, obs: Obs, dec: StepDecision) -> AgentTick {
+fn finish_tick[h: Pos, w: Pos](world: WorldState, obs: Obs[h, w], dec: StepDecision) -> AgentTick[h, w] {
   next_world = step_world(world, dec.action)
   foraged = next_world.foraged_count > world.foraged_count
   reached = foraged or reached_goal(next_world)
@@ -1587,13 +1598,17 @@ fn finish_tick(world: WorldState, obs: Obs, dec: StepDecision) -> AgentTick {
   mut pol = dec.policy
   record_forage(mut pol, foraged)
   rate = rolling_forage_rate(pol)
+  pred_obs: Obs[h, w] = Obs(
+    rgb: upsample_from_48x64[h, w](dec.predicted_next_obs48.rgb),
+    body: dec.predicted_next_obs48.body,
+  )
   AgentTick(
     world: next_world,
     cortex: dec.cortex,
     policy: pol,
     action: dec.action,
     obs: obs,
-    predicted_next_obs: dec.predicted_next_obs,
+    predicted_next_obs: pred_obs,
     attended_tokens: dec.attended_tokens,
     pred_next_tokens: dec.pred_next_tokens,
     pixel_pred_error: dec.pixel_pred_error,
@@ -1616,40 +1631,42 @@ fn finish_tick(world: WorldState, obs: Obs, dec: StepDecision) -> AgentTick {
 }
 
 // Closed-loop sensorimotor tick:
-//   1. Render current 64x48 RGB 3D camera + whisker + internal vitals observation.
-//   2. Settle DEQ attention + Predictive Coding cortex + surprise-gated Titans update.
+//   1. Render current `[h, w, 3]` RGB 3D camera + whisker + internal vitals observation.
+//   2. Pool into 48x64, settle DEQ attention + Predictive Coding cortex + surprise-gated Titans update.
 //   3. Update local transition model and local homeostatic outcome predictor.
 //   4. Select action via anytime iterative-deepening Homeostatic Active Inference.
-//   5. Imagine next 64x48 observation via top-down `PatchPcTransformer` weights and step world.
-pub fn agent_step(
+//   5. Imagine next `[h, w, 3]` observation via top-down `PatchPcTransformer` weights and step world.
+pub fn agent_step[h: Pos = 48, w: Pos = 64](
   world: WorldState,
   cortex: Cortex,
   policy: Policy,
-) -> AgentTick <Gpu> {
-  obs = observe(world)
-  dec = decide_step(cortex, policy, obs)
-  finish_tick(world, obs, dec)
+) -> AgentTick[h, w] <Gpu> {
+  obs: Obs[h, w] = observe[h, w](world)
+  obs48: Obs[48, 64] = Obs(rgb: pool_to_48x64[h, w](obs.rgb), body: obs.body)
+  dec = decide_step(cortex, policy, obs48)
+  finish_tick[h, w](world, obs, dec)
 }
 
-// GPU-capable closed-loop sensorimotor tick fusing 64x48 observation rendering,
+// GPU-capable closed-loop sensorimotor tick fusing `[h, w, 3]` observation rendering,
 // DEQ + PC cortex settling + local learning, and anytime Active Inference into
 // a single `device(gpu)` dispatch (eliminating an intermediate host round-trip).
-pub fn agent_step_gpu(
+pub fn agent_step_gpu[h: Pos = 48, w: Pos = 64](
   world: WorldState,
   cortex: Cortex,
   policy: Policy,
-) -> AgentTick <Gpu> {
+) -> AgentTick[h, w] <Gpu> {
   (obs, dec) = device(gpu) {
-    o = observe_pure(world)
-    (o, decide_step(cortex, policy, o))
+    o: Obs[h, w] = observe_pure[h, w](world)
+    o48: Obs[48, 64] = Obs(rgb: pool_to_48x64[h, w](o.rgb), body: o.body)
+    (o, decide_step(cortex, policy, o48))
   }
-  finish_tick(world, obs, dec)
+  finish_tick[h, w](world, obs, dec)
 }
 
 // Real-time wall-clock budgeted closed-loop sensorimotor tick using `std.time.Time`
 // cascading remaining time from a single shared frame deadline (`ai_start`,
 // `ai_budget_ms`) across Stage 1 (DEQ + PC) and Stage 2 (Anytime Planner).
-pub fn agent_step_framed(
+pub fn agent_step_framed[h: Pos = 48, w: Pos = 64](
   world: WorldState,
   cortex: Cortex,
   policy: Policy,
@@ -1657,34 +1674,36 @@ pub fn agent_step_framed(
   ai_budget_ms: Nat,
   perception_cap_ms: Nat,
   plan_cap_ms: Nat,
-) -> AgentTick <Gpu, Time> {
-  obs = observe(world)
+) -> AgentTick[h, w] <Gpu, Time> {
+  obs: Obs[h, w] = observe[h, w](world)
+  obs48: Obs[48, 64] = Obs(rgb: pool_to_48x64[h, w](obs.rgb), body: obs.body)
   used_0 = elapsed_ms(ai_start)
   rem_0: Nat = if used_0 < ai_budget_ms { ai_budget_ms - used_0 } else { 0 }
   rem_1_raw: Nat = if rem_0 < perception_cap_ms { rem_0 } else { perception_cap_ms }
   rem_1: Nat = if rem_1_raw < 1 { 1 } else { rem_1_raw }
-  c_step = perceive_and_learn_budgeted(cortex, obs, rem_1)
+  c_step = perceive_and_learn_budgeted_48(cortex, obs48, rem_1)
 
   used_1 = elapsed_ms(ai_start)
   rem_after_1: Nat = if used_1 < ai_budget_ms { ai_budget_ms - used_1 } else { 0 }
   rem_2: Nat = if rem_after_1 < plan_cap_ms { rem_after_1 } else { plan_cap_ms }
-  dec = decide_from_cortex_step_budgeted(c_step, policy, obs, rem_2)
-  finish_tick(world, obs, dec)
+  dec = decide_from_cortex_step_budgeted(c_step, policy, obs48, rem_2)
+  finish_tick[h, w](world, obs, dec)
 }
 
 // Real-time wall-clock budgeted closed-loop sensorimotor tick sharing a single
 // `budget_ms` deadline across DEQ attention, PC settling, and anytime planning.
-pub fn agent_step_budgeted(
+pub fn agent_step_budgeted[h: Pos = 48, w: Pos = 64](
   world: WorldState,
   cortex: Cortex,
   policy: Policy,
   budget_ms: Nat,
-) -> AgentTick <Gpu, Time> {
+) -> AgentTick[h, w] <Gpu, Time> {
   t_start = now()
-  obs = observe(world)
-  c_step = perceive_and_learn_budgeted(cortex, obs, budget_ms)
+  obs: Obs[h, w] = observe[h, w](world)
+  obs48: Obs[48, 64] = Obs(rgb: pool_to_48x64[h, w](obs.rgb), body: obs.body)
+  c_step = perceive_and_learn_budgeted_48(cortex, obs48, budget_ms)
   used = elapsed_ms(t_start)
   rem_plan: Nat = if used < budget_ms { budget_ms - used } else { 0 }
-  dec = decide_from_cortex_step_budgeted(c_step, policy, obs, rem_plan)
-  finish_tick(world, obs, dec)
+  dec = decide_from_cortex_step_budgeted(c_step, policy, obs48, rem_plan)
+  finish_tick[h, w](world, obs, dec)
 }
