@@ -100,12 +100,11 @@ fn test_cpu_and_gpu_lifetime_reports_match() -> Result[(), Failed] <Gpu> {
   try expect { cpu_rep.shift_settle_steps == gpu_cpu_rep.shift_settle_steps }
   try expect { abs(cpu_rep.shift_memory_gate - gpu_cpu_rep.shift_memory_gate) < 0.0001 }
 
-  // Exercise hardware GPU path when available, or explicit gpu.cpu() fallback otherwise.
+  // Exercise hardware GPU path when available; reuse the identical gpu.cpu() report otherwise.
   hw_rep = if gpu.available() {
     run_lifetime_gpu(6, 42)
   } else {
-    with gpu.cpu()
-    run_lifetime_gpu(6, 42)
+    gpu_cpu_rep
   }
   try expect { summary_finite(hw_rep.phase1) }
   try expect { summary_finite(hw_rep.phase2) }

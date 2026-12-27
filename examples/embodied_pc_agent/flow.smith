@@ -530,8 +530,8 @@ pub fn flow_train_and_sample(
   )
 }
 
-// Fuses optional online Flow Matching velocity training with anytime
-// adaptive-step ODE Dream sampling using `device(gpu)` kernels.
+// Fuses optional online Flow Matching velocity training (CPU NLMS reduction)
+// with anytime adaptive-step ODE Dream sampling using `device(gpu)` kernels.
 pub fn flow_train_and_sample_gpu(
   head: FlowDreamHead,
   do_train: bool,
@@ -546,7 +546,7 @@ pub fn flow_train_and_sample_gpu(
   sample_step: u64,
 ) -> FlowTickResult <Gpu, Time> {
   trained = if do_train {
-    flow_train_step_gpu(head, prev_obs, prev_action, prev_pred_obs, cur_obs)
+    flow_train_step(head, prev_obs, prev_action, prev_pred_obs, cur_obs)
   } else {
     FlowTrainStep(head: head, velocity_mse: 0.0, tau: 0.0)
   }
