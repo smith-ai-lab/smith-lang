@@ -4064,6 +4064,24 @@ impl<'a> Lowering<'a> {
                             {
                                 return res;
                             }
+                            if gpu_fn_name == Some("window_upload_texture")
+                                && let Some(res) =
+                                    self.gpu_window_upload_texture_call(out, call, &gives, env)
+                            {
+                                return res;
+                            }
+                            if gpu_fn_name == Some("window_update_texture")
+                                && let Some(res) =
+                                    self.gpu_window_update_texture_call(out, call, &gives, env)
+                            {
+                                return res;
+                            }
+                            if gpu_fn_name == Some("window_draw_texture")
+                                && let Some(res) =
+                                    self.gpu_window_draw_texture_call(out, call, &gives, env)
+                            {
+                                return res;
+                            }
                         }
                         if self.in_device > 0
                             && !self.in_gpu_kernel

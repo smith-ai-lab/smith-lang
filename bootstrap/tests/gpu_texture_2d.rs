@@ -1,0 +1,805 @@
+//! Typed 2D GPU textures (`std.gpu.Texture[h: Pos, w: Pos]`, `texture_rgb`,
+//! `update_texture_rgb`, and `draw_texture`):
+//! - compile-time ownership (`without Copy`), `Pos` dimension checks (`> 0`),
+//!   and update dimension-mismatch rejection;
+//! - deterministic software sampling in `gpu.offscreen` / `gpu.cpu()` with
+//!   clamped RGB (`alpha = 1.0`), untouched outside pixels, and in-place
+//!   updates;
+//! - native 2D GPU texture (`VkImage` / `MTLTexture`) + 2-triangle textured
+//!   quad rendering on Vulkan and Metal;
+//! - standalone `smith build` executables and window-channel IPC round-trips.
+
+use std::io::Cursor;
+
+use smith::target::metal::{
+    MetalContext, MslFrameOp, MslTextureDraw, TEXTURED_QUAD_MSL_SOURCE,
+    textured_quad_vertex_bytes,
+};
+use smith::target::spirv::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
+use smith::target::vulkan::{
+    VulkanContext, VulkanFrameOp, VulkanTextureDraw, textured_quad_spirv,
+};
+use smith::target::window::{WindowConfig, WindowEvent};
+use smith::target::window_runtime::{
+    HostDraw, HostFrameOp, OP_WIN_BEGIN_FRAME, OP_WIN_CLEAR, OP_WIN_CREATE, OP_WIN_DRAW_TEXTURE,
+    OP_WIN_END_FRAME, OP_WIN_UPDATE_TEXTURE, OP_WIN_UPLOAD_TEXTURE, WINDOW_FD, WindowBackend,
+    rgb_f32_bytes_to_rgba8, serve_stream_with_backend,
+};
+use smith::target::Target;
+use smith::{check, compile, lower, scalar};
+
+use crate::Test;
+
+pub const ONCE: &[Test] = &[
+    (
+        "gpu_texture_2d_api_and_compile_time_errors",
+        gpu_texture_2d_api_and_compile_time_errors,
+    ),
+    (
+        "gpu_texture_2d_offscreen_property_and_in_place_update",
+        gpu_texture_2d_offscreen_property_and_in_place_update,
+    ),
+    (
+        "gpu_texture_2d_shader_and_wire_protocol",
+        gpu_texture_2d_shader_and_wire_protocol,
+    ),
+];
+
+pub const MACHINE: &[Test] = &[
+    (
+        "gpu_texture_2d_vulkan_and_metal_native_quad",
+        gpu_texture_2d_vulkan_and_metal_native_quad,
+    ),
+    (
+        "gpu_texture_2d_standalone_build_and_window_ipc",
+        gpu_texture_2d_standalone_build_and_window_ipc,
+    ),
+];
+
+fn next_u64(state: &mut u64) -> u64 {
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    *state
+}
+
+fn clamp01(x: f32) -> f32 {
+    if x > 0.0 {
+        if x < 1.0 { x } else { 1.0 }
+    } else {
+        0.0
+    }
+}
+
+fn fmt_rgb_literal(pixels: &[Vec<[f32; 3]>]) -> String {
+    let mut s = String::from("[");
+    for (r, row) in pixels.iter().enumerate() {
+        if r > 0 {
+            s.push_str(", ");
+        }
+        s.push('[');
+        for (c, rgb) in row.iter().enumerate() {
+            if c > 0 {
+                s.push_str(", ");
+            }
+            s.push_str(&format!("[{:.4}, {:.4}, {:.4}]", rgb[0], rgb[1], rgb[2]));
+        }
+        s.push(']');
+    }
+    s.push(']');
+    s
+}
+
+fn gpu_texture_2d_api_and_compile_time_errors() {
+    let mut rng = crate::generate::run_seed().wrapping_add(0x51A7_2D01);
+    let h = (next_u64(&mut rng) % 4 + 1) as usize;
+    let w = (next_u64(&mut rng) % 4 + 1) as usize;
+    let (h2, w2) = if next_u64(&mut rng).is_multiple_of(2) {
+        (h + 1, w)
+    } else {
+        (h, w + 1)
+    };
+
+    // 1. Valid creation, lending to draw_texture, and in-place update type-check & lower.
+    let valid = format!(
+        r#"use std.gpu (Frame, Texture, Vec2, Vec4)
+use std.gpu
+
+fn main() <Gpu, Alloc> {{
+  p1: [{h}, {w}, 3]f32 = for _r, _c, _k {{ 0.5 }}
+  p2: [{h}, {w}, 3]f32 = for _r, _c, _k {{ 0.25 }}
+  mut tex: Texture[{h}, {w}] = gpu.texture_rgb(p1)
+  _ = gpu.offscreen(4, 4) {{ frame: mut Frame ->
+    gpu.clear(mut frame, Vec4(x: 0.0, y: 0.0, z: 0.0, w: 1.0))
+    gpu.draw_texture(mut frame, tex, Vec2(x: -1.0, y: -1.0), Vec2(x: 1.0, y: 1.0))
+  }}
+  gpu.update_texture_rgb(mut tex, p2)
+  _ = gpu.offscreen(4, 4) {{ frame: mut Frame ->
+    gpu.draw_texture(mut frame, tex, Vec2(x: -0.5, y: -0.5), Vec2(x: 0.5, y: 0.5))
+  }}
+}}
+"#
+    );
+    check(valid.as_bytes()).unwrap_or_else(|e| panic!("valid texture program failed: {e:?}"));
+    lower(valid.as_bytes()).unwrap_or_else(|e| panic!("valid texture lowering failed: {e:?}"));
+
+    // 2. Duplicating `Texture[h, w]` is refused (`without Copy`).
+    let dup = format!(
+        r#"use std.gpu (Texture)
+use std.gpu
+
+fn main() <Gpu> {{
+  p: [{h}, {w}, 3]f32 = for _r, _c, _k {{ 0.5 }}
+  tex: Texture[{h}, {w}] = gpu.texture_rgb(p)
+  _ = (tex, tex)
+}}
+"#
+    );
+    assert!(
+        check(dup.as_bytes()).is_err(),
+        "duplicating Texture[{h}, {w}] must fail at compile time"
+    );
+
+    // 3. `Texture[0, w]` and `Texture[h, 0]` are refused (`Pos` requires > 0).
+    let zero_h = format!(
+        r#"use std.gpu (Texture)
+
+fn f(t: Texture[0, {w}]) {{
+  ()
+}}
+"#
+    );
+    assert!(
+        check(zero_h.as_bytes()).is_err(),
+        "Texture[0, {w}] must fail at compile time"
+    );
+
+    let zero_w = format!(
+        r#"use std.gpu (Texture)
+
+fn f(t: Texture[{h}, 0]) {{
+  ()
+}}
+"#
+    );
+    assert!(
+        check(zero_w.as_bytes()).is_err(),
+        "Texture[{h}, 0] must fail at compile time"
+    );
+
+    // 4. Mismatched dimensions in `update_texture_rgb` are refused.
+    let mismatch = format!(
+        r#"use std.gpu (Texture)
+use std.gpu
+
+fn main() <Gpu> {{
+  p1: [{h}, {w}, 3]f32 = for _r, _c, _k {{ 0.5 }}
+  p2: [{h2}, {w2}, 3]f32 = for _r, _c, _k {{ 0.25 }}
+  mut tex: Texture[{h}, {w}] = gpu.texture_rgb(p1)
+  gpu.update_texture_rgb(mut tex, p2)
+}}
+"#
+    );
+    assert!(
+        check(mismatch.as_bytes()).is_err(),
+        "mismatched update_texture_rgb ([{h}, {w}] vs [{h2}, {w2}]) must fail at compile time"
+    );
+
+    // 5. `knowledge/library/gpu.md` documents the new API and its `built:` frontmatter lists them.
+    let doc = std::fs::read_to_string("../knowledge/library/gpu.md")
+        .expect("read knowledge/library/gpu.md");
+    let frontmatter = doc.split("---").nth(1).expect("gpu.md YAML frontmatter");
+    for sym in [
+        "Texture[h: Pos, w: Pos]",
+        "texture_rgb",
+        "update_texture_rgb",
+        "draw_texture",
+    ] {
+        assert!(
+            frontmatter.contains(sym),
+            "knowledge/library/gpu.md frontmatter must list `{sym}`"
+        );
+        assert!(
+            doc.contains(sym),
+            "knowledge/library/gpu.md body must document `{sym}`"
+        );
+    }
+}
+
+fn gpu_texture_2d_offscreen_property_and_in_place_update() {
+    let mut rng = crate::generate::run_seed().wrapping_add(0xC0DE_2D02);
+    let th = (next_u64(&mut rng) % 3 + 1) as usize;
+    let tw = (next_u64(&mut rng) % 3 + 1) as usize;
+    let fh = (next_u64(&mut rng) % 4 + 3) as usize;
+    let fw = (next_u64(&mut rng) % 4 + 3) as usize;
+
+    // Pick a clip-space rectangle [min, max] with min < max covering part of the frame
+    // so both inside and outside pixels are exercised.
+    let x_choices: [f32; 5] = [-1.0, -0.5, 0.0, 0.5, 1.0];
+    let ix0 = (next_u64(&mut rng) % 3) as usize;
+    let ix1 = ix0 + 1 + (next_u64(&mut rng) % (4 - ix0) as u64) as usize;
+    let iy0 = (next_u64(&mut rng) % 3) as usize;
+    let iy1 = iy0 + 1 + (next_u64(&mut rng) % (4 - iy0) as u64) as usize;
+    let min_x = x_choices[ix0];
+    let max_x = x_choices[ix1];
+    let min_y = x_choices[iy0];
+    let max_y = x_choices[iy1];
+
+    // Generate RGB pixels including out-of-range values (< 0.0 and > 1.0) to verify clamping.
+    let gen_pixels = |rng: &mut u64| -> Vec<Vec<[f32; 3]>> {
+        (0..th)
+            .map(|_| {
+                (0..tw)
+                    .map(|_| {
+                        let c0 = ((next_u64(rng) % 15) as f32 - 2.0) / 10.0; // -0.2 .. 1.2
+                        let c1 = ((next_u64(rng) % 15) as f32 - 2.0) / 10.0;
+                        let c2 = ((next_u64(rng) % 15) as f32 - 2.0) / 10.0;
+                        [c0, c1, c2]
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let p1 = gen_pixels(&mut rng);
+    let p2 = gen_pixels(&mut rng);
+    let clear = [0.125f32, 0.25f32, 0.375f32, 0.5f32];
+
+    let p1_lit = fmt_rgb_literal(&p1);
+    let p2_lit = fmt_rgb_literal(&p2);
+
+    let source = format!(
+        r#"use std.console (Console, print)
+use std.gpu (Frame, Texture, Vec2, Vec4)
+use std.gpu
+
+fn dump(pixels: List[Vec4]) <Console, Alloc> {{
+  loop p in pixels {{
+    print("{{p.x}},{{p.y}},{{p.z}},{{p.w}}")
+  }}
+}}
+
+fn main() <Console, Alloc> {{
+  (f1, f2) = gpu.cpu() {{
+    p1: [{th}, {tw}, 3]f32 = {p1_lit}
+    p2: [{th}, {tw}, 3]f32 = {p2_lit}
+    mut tex: Texture[{th}, {tw}] = gpu.texture_rgb(p1)
+    r1 = gpu.offscreen({fw}, {fh}) {{ frame: mut Frame ->
+      gpu.clear(mut frame, Vec4(x: {cr}, y: {cg}, z: {cb}, w: {ca}))
+      gpu.draw_texture(mut frame, tex, Vec2(x: {min_x:.4}, y: {min_y:.4}), Vec2(x: {max_x:.4}, y: {max_y:.4}))
+    }}
+    gpu.update_texture_rgb(mut tex, p2)
+    r2 = gpu.offscreen({fw}, {fh}) {{ frame: mut Frame ->
+      gpu.clear(mut frame, Vec4(x: {cr}, y: {cg}, z: {cb}, w: {ca}))
+      gpu.draw_texture(mut frame, tex, Vec2(x: {min_x:.4}, y: {min_y:.4}), Vec2(x: {max_x:.4}, y: {max_y:.4}))
+    }}
+    (r1, r2)
+  }}
+  dump(f1)
+  print("---")
+  dump(f2)
+}}
+"#,
+        cr = clear[0],
+        cg = clear[1],
+        cb = clear[2],
+        ca = clear[3],
+    );
+
+    let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("lower failed: {e:?}"));
+    let outcome = scalar::run(&program);
+    assert_eq!(outcome.status, 0, "scalar::run failed with status {}", outcome.status);
+    let text = String::from_utf8(outcome.stdout).expect("utf8 stdout");
+    let mut parts = text.split("---\n");
+    let lines1: Vec<&str> = parts.next().unwrap().lines().collect();
+    let lines2: Vec<&str> = parts.next().unwrap().lines().collect();
+    assert_eq!(lines1.len(), fh * fw);
+    assert_eq!(lines2.len(), fh * fw);
+
+    let verify = |lines: &[&str], tex: &[Vec<[f32; 3]>], label: &str| {
+        for r in 0..fh {
+            let cy = 1.0f32 - ((r as f32 + 0.5) / fh as f32) * 2.0;
+            for c in 0..fw {
+                let cx = ((c as f32 + 0.5) / fw as f32) * 2.0 - 1.0;
+                let vals: Vec<f32> = lines[r * fw + c]
+                    .split(',')
+                    .map(|v| v.parse::<f32>().expect("float"))
+                    .collect();
+                assert_eq!(vals.len(), 4);
+                let expected = if cx >= min_x && cx <= max_x && cy >= min_y && cy <= max_y {
+                    let u = (cx - min_x) / (max_x - min_x);
+                    let v = (max_y - cy) / (max_y - min_y);
+                    let tc = ((u * tw as f32).floor() as isize).clamp(0, (tw - 1) as isize) as usize;
+                    let tr = ((v * th as f32).floor() as isize).clamp(0, (th - 1) as isize) as usize;
+                    let rgb = tex[tr][tc];
+                    [clamp01(rgb[0]), clamp01(rgb[1]), clamp01(rgb[2]), 1.0]
+                } else {
+                    clear
+                };
+                for k in 0..4 {
+                    assert!(
+                        (vals[k] - expected[k]).abs() < 1e-4,
+                        "{label} pixel ({r},{c}) ch {k}: got {}, expected {}",
+                        vals[k],
+                        expected[k]
+                    );
+                }
+            }
+        }
+    };
+    verify(&lines1, &p1, "frame1");
+    verify(&lines2, &p2, "frame2_after_update");
+}
+
+type DrawnTextureRecord = (u64, u32, u32, [f32; 2], [f32; 2], Vec<u8>);
+
+struct WireTestBackend {
+    uploaded: Vec<(u64, u32, u32, Vec<u8>)>,
+    updated: Vec<(u64, u32, u32, Vec<u8>)>,
+    drawn: Vec<DrawnTextureRecord>,
+}
+
+impl WireTestBackend {
+    fn new() -> Self {
+        Self {
+            uploaded: Vec::new(),
+            updated: Vec::new(),
+            drawn: Vec::new(),
+        }
+    }
+}
+
+impl WindowBackend for WireTestBackend {
+    fn create(&mut self, _config: &WindowConfig) -> Result<u64, String> {
+        Ok(1)
+    }
+
+    fn close(&mut self, _win_id: u64) {}
+
+    fn next_event(&mut self, _win_id: u64) -> Result<WindowEvent, String> {
+        Ok(WindowEvent::Close)
+    }
+
+    fn request_redraw(&mut self, _win_id: u64) {}
+
+    fn window_size(&self, win_id: u64) -> Option<(u32, u32)> {
+        (win_id == 1).then_some((64, 64))
+    }
+
+    fn upload_texture(
+        &mut self,
+        tex_id: u64,
+        width: u32,
+        height: u32,
+        rgba8: &[u8],
+    ) -> Result<(), String> {
+        self.uploaded.push((tex_id, width, height, rgba8.to_vec()));
+        Ok(())
+    }
+
+    fn update_texture(
+        &mut self,
+        tex_id: u64,
+        width: u32,
+        height: u32,
+        rgba8: &[u8],
+    ) -> Result<(), String> {
+        self.updated.push((tex_id, width, height, rgba8.to_vec()));
+        Ok(())
+    }
+
+    fn present_frame(
+        &mut self,
+        _win_id: u64,
+        _clear_color: [f32; 4],
+        _draws: &[HostDraw<'_>],
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn present_frame_ops(
+        &mut self,
+        _win_id: u64,
+        _clear_color: [f32; 4],
+        ops: &[HostFrameOp<'_>],
+    ) -> Result<(), String> {
+        for op in ops {
+            if let HostFrameOp::Texture(td) = op {
+                self.drawn.push((
+                    td.tex_id,
+                    td.width,
+                    td.height,
+                    td.min,
+                    td.max,
+                    td.rgba8.to_vec(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ReadWriteBuf {
+    reader: Cursor<Vec<u8>>,
+    written: Vec<u8>,
+}
+
+impl std::io::Read for ReadWriteBuf {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reader.read(buf)
+    }
+}
+
+impl std::io::Write for ReadWriteBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.written.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn gpu_texture_2d_shader_and_wire_protocol() {
+    // 1. Validate SPIR-V 1.3 textured-quad shaders structurally.
+    let (vs, fs) = textured_quad_spirv();
+    assert_eq!(vs[0], SPIRV_MAGIC);
+    assert_eq!(vs[1], SPIRV_VERSION_1_3);
+    assert_eq!(fs[0], SPIRV_MAGIC);
+    assert_eq!(fs[1], SPIRV_VERSION_1_3);
+    // Fragment shader contains OpTypeImage (25), OpTypeSampledImage (27), OpImageSampleImplicitLod (87).
+    let has_op = |words: &[u32], target_op: u16| -> bool {
+        let mut i = 5usize;
+        while i < words.len() {
+            let op = (words[i] & 0xFFFF) as u16;
+            let count = (words[i] >> 16) as usize;
+            assert!(count >= 1 && i + count <= words.len());
+            if op == target_op {
+                return true;
+            }
+            i += count;
+        }
+        false
+    };
+    assert!(has_op(&fs, 25), "fragment SPIR-V must contain OpTypeImage");
+    assert!(
+        has_op(&fs, 27),
+        "fragment SPIR-V must contain OpTypeSampledImage"
+    );
+    assert!(
+        has_op(&fs, 87),
+        "fragment SPIR-V must contain OpImageSampleImplicitLod"
+    );
+
+    // 2. Validate MSL textured-quad shader and 2-triangle (6-vertex, 96-byte) quad geometry.
+    assert!(TEXTURED_QUAD_MSL_SOURCE.contains("texture2d<float>"));
+    assert!(TEXTURED_QUAD_MSL_SOURCE.contains("tex.sample"));
+    assert!(TEXTURED_QUAD_MSL_SOURCE.contains("smith_tex_quad_vs"));
+    assert!(TEXTURED_QUAD_MSL_SOURCE.contains("smith_tex_quad_fs"));
+    let quad = textured_quad_vertex_bytes([-0.5, -0.25], [0.75, 0.5]);
+    assert_eq!(quad.len(), 96);
+
+    // 3. Validate RGB f32 -> clamped RGBA8 conversion.
+    let mut rgb_bytes = Vec::new();
+    for &v in &[-0.5f32, 0.5, 1.5] {
+        rgb_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    assert_eq!(rgb_f32_bytes_to_rgba8(&rgb_bytes), vec![0, 128, 255, 255]);
+
+    // 4. Validate window-channel wire protocol for upload, update, and draw_texture in-process.
+    let mut req = Vec::new();
+    // Create window
+    req.extend_from_slice(&OP_WIN_CREATE.to_le_bytes());
+    req.extend_from_slice(&64u32.to_le_bytes());
+    req.extend_from_slice(&64u32.to_le_bytes());
+    req.extend_from_slice(&1u32.to_le_bytes());
+    req.push(b't');
+    // Upload 1x1 red texture
+    req.extend_from_slice(&OP_WIN_UPLOAD_TEXTURE.to_le_bytes());
+    req.extend_from_slice(&1u32.to_le_bytes());
+    req.extend_from_slice(&1u32.to_le_bytes());
+    req.extend_from_slice(&12u32.to_le_bytes());
+    for v in [1.0f32, 0.0, 0.0] {
+        req.extend_from_slice(&v.to_le_bytes());
+    }
+    // Update texture 1 to green
+    req.extend_from_slice(&OP_WIN_UPDATE_TEXTURE.to_le_bytes());
+    req.extend_from_slice(&1u64.to_le_bytes());
+    req.extend_from_slice(&1u32.to_le_bytes());
+    req.extend_from_slice(&1u32.to_le_bytes());
+    req.extend_from_slice(&12u32.to_le_bytes());
+    for v in [0.0f32, 1.0, 0.0] {
+        req.extend_from_slice(&v.to_le_bytes());
+    }
+    // Begin frame, clear, draw_texture, end frame
+    req.extend_from_slice(&OP_WIN_BEGIN_FRAME.to_le_bytes());
+    req.extend_from_slice(&1u64.to_le_bytes());
+    req.extend_from_slice(&OP_WIN_CLEAR.to_le_bytes());
+    for v in [0.0f32, 0.0, 0.0, 1.0] {
+        req.extend_from_slice(&v.to_le_bytes());
+    }
+    req.extend_from_slice(&OP_WIN_DRAW_TEXTURE.to_le_bytes());
+    req.extend_from_slice(&1u64.to_le_bytes());
+    for v in [-0.5f32, -0.5, 0.5, 0.5] {
+        req.extend_from_slice(&v.to_le_bytes());
+    }
+    req.extend_from_slice(&OP_WIN_END_FRAME.to_le_bytes());
+    req.extend_from_slice(&1u64.to_le_bytes());
+
+    let stream = ReadWriteBuf {
+        reader: Cursor::new(req),
+        written: Vec::new(),
+    };
+    let backend = serve_stream_with_backend(stream, WireTestBackend::new());
+    assert_eq!(backend.uploaded.len(), 1);
+    assert_eq!(backend.uploaded[0], (1, 1, 1, vec![255, 0, 0, 255]));
+    assert_eq!(backend.updated.len(), 1);
+    assert_eq!(backend.updated[0], (1, 1, 1, vec![0, 255, 0, 255]));
+    assert_eq!(backend.drawn.len(), 1);
+    assert_eq!(
+        backend.drawn[0],
+        (1, 1, 1, [-0.5, -0.5], [0.5, 0.5], vec![0, 255, 0, 255])
+    );
+}
+
+fn verify_quad_rgba8(rgba: &[u8], w: u32, h: u32, expected_inside: [u8; 4], expected_outside: [u8; 4]) {
+    let px = |r: u32, c: u32| -> [u8; 4] {
+        let i = ((r * w + c) * 4) as usize;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    };
+    // Quad is placed in top-right quadrant [0.0, 0.0] .. [1.0, 1.0].
+    // Center of top-right quadrant (row = h/4, col = 3*w/4) must be inside.
+    let inside = px(h / 4, (3 * w) / 4);
+    for k in 0..4 {
+        assert!(
+            (i16::from(inside[k]) - i16::from(expected_inside[k])).abs() <= 2,
+            "inside pixel ch {k}: got {:?}, expected {:?}",
+            inside,
+            expected_inside
+        );
+    }
+    // Center of bottom-left quadrant (row = 3*h/4, col = w/4) must be clear color.
+    let outside = px((3 * h) / 4, w / 4);
+    for k in 0..4 {
+        assert!(
+            (i16::from(outside[k]) - i16::from(expected_outside[k])).abs() <= 2,
+            "outside pixel ch {k}: got {:?}, expected {:?}",
+            outside,
+            expected_outside
+        );
+    }
+}
+
+fn gpu_texture_2d_vulkan_and_metal_native_quad() {
+    let initial_rgba: [u8; 16] = [
+        255, 0, 0, 255, 255, 0, 0, 255, // row 0: red
+        255, 0, 0, 255, 255, 0, 0, 255, // row 1: red
+    ];
+    let updated_rgba: [u8; 16] = [
+        0, 255, 0, 255, 0, 255, 0, 255, // row 0: green
+        0, 255, 0, 255, 0, 255, 0, 255, // row 1: green
+    ];
+    let clear = [0.0f32, 0.0, 1.0, 1.0];
+    let clear_u8 = [0, 0, 255, 255];
+
+    if let Some(mut vk) = VulkanContext::new() {
+        let mut tex = vk
+            .create_texture_rgba8(2, 2, &initial_rgba)
+            .expect("Vulkan create_texture_rgba8");
+        let frame1 = vk
+            .render_offscreen_ops(
+                16,
+                16,
+                clear,
+                &[VulkanFrameOp::Texture(VulkanTextureDraw {
+                    texture: &tex,
+                    min: [0.0, 0.0],
+                    max: [1.0, 1.0],
+                })],
+            )
+            .expect("Vulkan render_offscreen_ops (initial)");
+        verify_quad_rgba8(&frame1, 16, 16, [255, 0, 0, 255], clear_u8);
+
+        vk.update_texture_rgba8(&mut tex, &updated_rgba)
+            .expect("Vulkan update_texture_rgba8");
+        let frame2 = vk
+            .render_offscreen_ops(
+                16,
+                16,
+                clear,
+                &[VulkanFrameOp::Texture(VulkanTextureDraw {
+                    texture: &tex,
+                    min: [0.0, 0.0],
+                    max: [1.0, 1.0],
+                })],
+            )
+            .expect("Vulkan render_offscreen_ops (updated)");
+        verify_quad_rgba8(&frame2, 16, 16, [0, 255, 0, 255], clear_u8);
+        vk.destroy_texture(tex);
+    } else {
+        eprintln!("vulkan native 2D texture test skipped: no Vulkan device");
+    }
+
+    if let Some(mut mtl) = MetalContext::new() {
+        let mut tex = mtl
+            .create_texture_rgba8(2, 2, &initial_rgba)
+            .expect("Metal create_texture_rgba8");
+        let frame1 = mtl
+            .render_offscreen_ops(
+                16,
+                16,
+                clear,
+                &[MslFrameOp::Texture(MslTextureDraw {
+                    texture: &tex,
+                    min: [0.0, 0.0],
+                    max: [1.0, 1.0],
+                })],
+            )
+            .expect("Metal render_offscreen_ops (initial)");
+        verify_quad_rgba8(&frame1, 16, 16, [255, 0, 0, 255], clear_u8);
+
+        mtl.update_texture_rgba8(&mut tex, &updated_rgba)
+            .expect("Metal update_texture_rgba8");
+        let frame2 = mtl
+            .render_offscreen_ops(
+                16,
+                16,
+                clear,
+                &[MslFrameOp::Texture(MslTextureDraw {
+                    texture: &tex,
+                    min: [0.0, 0.0],
+                    max: [1.0, 1.0],
+                })],
+            )
+            .expect("Metal render_offscreen_ops (updated)");
+        verify_quad_rgba8(&frame2, 16, 16, [0, 255, 0, 255], clear_u8);
+    } else {
+        eprintln!("metal native 2D texture test skipped: no Metal device");
+    }
+}
+
+fn gpu_texture_2d_standalone_build_and_window_ipc() {
+    let Some(host) = Target::host() else {
+        eprintln!("skipping gpu_texture_2d_standalone_build_and_window_ipc: unknown host");
+        return;
+    };
+
+    // 1. Standalone executable using `gpu.cpu()` + `gpu.offscreen` + `texture_rgb` + `update_texture_rgb` + `draw_texture`.
+    let standalone_src = r#"use std.console (Console, print)
+use std.gpu (Frame, Texture, Vec2, Vec4)
+use std.gpu
+
+fn main() <Console, Alloc> {
+  (a, b) = gpu.cpu() {
+    p1: [2, 2, 3]f32 = [
+      [[1.5, -0.5, 0.25], [0.0, 1.0, 0.0]],
+      [[0.0, 0.0, 1.0], [0.5, 0.5, 0.5]],
+    ]
+    p2: [2, 2, 3]f32 = [
+      [[0.0, 0.5, 1.0], [1.0, 0.0, 0.0]],
+      [[0.25, 0.75, 0.0], [1.0, 1.0, 1.0]],
+    ]
+    mut tex: Texture[2, 2] = gpu.texture_rgb(p1)
+    f1 = gpu.offscreen(2, 2) { frame: mut Frame ->
+      gpu.clear(mut frame, Vec4(x: 0.0, y: 0.0, z: 0.0, w: 1.0))
+      gpu.draw_texture(mut frame, tex, Vec2(x: -1.0, y: -1.0), Vec2(x: 1.0, y: 1.0))
+    }
+    gpu.update_texture_rgb(mut tex, p2)
+    f2 = gpu.offscreen(2, 2) { frame: mut Frame ->
+      gpu.clear(mut frame, Vec4(x: 0.0, y: 0.0, z: 0.0, w: 1.0))
+      gpu.draw_texture(mut frame, tex, Vec2(x: -1.0, y: -1.0), Vec2(x: 1.0, y: 1.0))
+    }
+    (f1, f2)
+  }
+  if a.size > 0 and b.size > 0 {
+    print("{a[0].x},{a[0].y},{a[0].z},{a[0].w}")
+    print("{b[0].x},{b[0].y},{b[0].z},{b[0].w}")
+  }
+}
+"#;
+    let eval_prog = lower(standalone_src.as_bytes()).expect("lower standalone texture program");
+    let eval_outcome = scalar::run(&eval_prog);
+    assert_eq!(eval_outcome.status, 0);
+    let expected = eval_outcome.stdout;
+    let exe_bytes = compile(standalone_src.as_bytes(), host).expect("compile standalone texture");
+    let exe_path = crate::scratch::path(&host.executable_name("gpu_tex2d_standalone"));
+    crate::executable::write(&exe_path, &exe_bytes);
+    let mut cmd = std::process::Command::new(&exe_path);
+    cmd.env_remove("SMITH_WINDOW_FD");
+    let out = crate::clock::output_within(&mut cmd, true).expect("run standalone texture exe");
+    assert!(
+        out.status.success(),
+        "standalone texture exe failed: {:?}",
+        out.status
+    );
+    assert_eq!(out.stdout, expected);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "1.0,0.0,0.25,1.0\n0.0,0.5,1.0,1.0\n"
+    );
+
+    // 2. End-to-end native window IPC round-trip with both unboxed (2x2) and boxed (8x8) textures.
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt;
+
+        unsafe extern "C" {
+            fn dup2(from: i32, to: i32) -> i32;
+            fn fcntl(fd: i32, command: i32, argument: i32) -> i32;
+        }
+        const F_SETFD: i32 = 2;
+
+        let win_src = r#"use std.gpu (Frame, Texture, Vec2, Vec4)
+use std.gpu
+use std.window (Event, Win, Window)
+use std.window
+
+fn main() <Window, Gpu, Diverge> {
+  small1: [2, 2, 3]f32 = for _r, _c, k { if k == 0 { 1.0 } else { 0.0 } }
+  small2: [2, 2, 3]f32 = for _r, _c, k { if k == 1 { 1.0 } else { 0.0 } }
+  big1: [8, 8, 3]f32 = for _r, _c, k { if k == 2 { 1.0 } else { 0.0 } }
+  mut t_small: Texture[2, 2] = gpu.texture_rgb(small1)
+  t_big: Texture[8, 8] = gpu.texture_rgb(big1)
+  gpu.update_texture_rgb(mut t_small, small2)
+  window.open("TexIPC", 64, 64) { win: mut Win ->
+    window.render(mut win) { frame: mut Frame ->
+      gpu.clear(mut frame, Vec4(x: 0.0, y: 0.0, z: 0.0, w: 1.0))
+      gpu.draw_texture(mut frame, t_small, Vec2(x: -1.0, y: 0.0), Vec2(x: 0.0, y: 1.0))
+      gpu.draw_texture(mut frame, t_big, Vec2(x: 0.0, y: -1.0), Vec2(x: 1.0, y: 0.0))
+    }
+    _ = window.next_event(mut win)
+  }
+}
+"#;
+        let win_bytes = compile(win_src.as_bytes(), host).expect("compile window texture ipc");
+        let win_path = crate::scratch::path(&host.executable_name("gpu_tex2d_ipc"));
+        crate::executable::write(&win_path, &win_bytes);
+
+        let (client_sock, server_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let server_handle =
+            std::thread::spawn(move || serve_stream_with_backend(server_sock, WireTestBackend::new()));
+
+        let mut cmd = std::process::Command::new(&win_path);
+        cmd.env("SMITH_WINDOW_FD", "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let from_fd = client_sock.as_raw_fd();
+        unsafe {
+            cmd.pre_exec(move || {
+                if from_fd == WINDOW_FD {
+                    fcntl(WINDOW_FD, F_SETFD, 0);
+                } else if dup2(from_fd, WINDOW_FD) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().expect("spawn window texture ipc exe");
+        drop(client_sock);
+        let output = child.wait_with_output().expect("wait window texture ipc exe");
+        let backend = server_handle.join().expect("join mock window server");
+        assert!(
+            output.status.success(),
+            "window texture ipc exe failed: {:?}",
+            output.status
+        );
+        assert_eq!(backend.uploaded.len(), 2);
+        assert_eq!(backend.uploaded[0].1, 2);
+        assert_eq!(backend.uploaded[0].2, 2);
+        assert_eq!(&backend.uploaded[0].3[0..4], &[255, 0, 0, 255]);
+        assert_eq!(backend.uploaded[1].1, 8);
+        assert_eq!(backend.uploaded[1].2, 8);
+        assert_eq!(&backend.uploaded[1].3[0..4], &[0, 0, 255, 255]);
+        assert_eq!(backend.updated.len(), 1);
+        assert_eq!(&backend.updated[0].3[0..4], &[0, 255, 0, 255]);
+        assert_eq!(backend.drawn.len(), 2);
+        assert_eq!(backend.drawn[0].3, [-1.0, 0.0]);
+        assert_eq!(backend.drawn[0].4, [0.0, 1.0]);
+        assert_eq!(&backend.drawn[0].5[0..4], &[0, 255, 0, 255]);
+        assert_eq!(backend.drawn[1].3, [0.0, -1.0]);
+        assert_eq!(backend.drawn[1].4, [1.0, 0.0]);
+        assert_eq!(&backend.drawn[1].5[0..4], &[0, 0, 255, 255]);
+    }
+}

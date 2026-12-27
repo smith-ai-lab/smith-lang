@@ -152,7 +152,13 @@ impl<'a> Lowering<'a> {
                     let f32_ty = form::Type::Float(form::FloatBits::F32);
                     let f0 = out.constant(form::Constant::Float(0.0f32.to_bits() as u64), f32_ty);
                     let f1 = out.constant(form::Constant::Float(1.0f32.to_bits() as u64), f32_ty);
-                    let frame_vals = self.close(out, &fty, vec![w64, h64, f0, f0, f0, f1]);
+                    let zero_ptr = out.zero(form::Type::Address);
+                    let zero64 = out.int(form::Bits::B64, 0);
+                    let frame_vals = self.close(
+                        out,
+                        &fty,
+                        vec![w64, h64, f0, f0, f0, f1, zero_ptr, zero64, zero64],
+                    );
                     let frame_bound = Bound {
                         name: String::new(),
                         ty: fty,
@@ -698,6 +704,141 @@ impl<'a> Lowering<'a> {
             out,
             Runtime::WindowDraw,
             vec![pipe_vals[0], mesh_vals[0], frame, ulen],
+            Vec::new(),
+        );
+        Some((gives.clone(), Vec::new()))
+    }
+
+    fn texture_rgb_ptr_and_dims(
+        &mut self,
+        out: &mut Out<'a>,
+        val_ty: &Ty,
+        val_scalars: &[form::Value],
+    ) -> Option<(form::Value, u32, u32, u64)> {
+        let (h, w) = match val_ty {
+            Ty::Matrix(elem, dims)
+                if dims.len() == 3
+                    && dims[0] > 0
+                    && dims[1] > 0
+                    && dims[2] == 3
+                    && elem.len() == 1
+                    && matches!(elem[0], Ty::Float(Float::F32)) =>
+            {
+                (dims[0], dims[1])
+            }
+            _ => return None,
+        };
+        let total_floats = h.checked_mul(w)?.checked_mul(3)?;
+        let byte_len = total_floats.checked_mul(4)?;
+        let ptr = if self.is_boxed_array(val_ty) && val_scalars.len() == 1 {
+            val_scalars[0]
+        } else if val_scalars.len() == total_floats as usize {
+            let frame = out.emit(
+                form::Op::Frame {
+                    bytes: byte_len.max(8),
+                },
+                vec![form::Type::Address],
+            )[0];
+            for (i, &val) in val_scalars.iter().enumerate() {
+                let addr = out.moved(frame, (i as u64) * 4);
+                let ty = out.types[val.0];
+                out.emit(
+                    form::Op::Store {
+                        ty,
+                        address: addr,
+                        value: val,
+                    },
+                    Vec::new(),
+                );
+            }
+            frame
+        } else {
+            return None;
+        };
+        Some((ptr, w as u32, h as u32, byte_len))
+    }
+
+    /// Lowers `std.gpu.window_upload_texture[h: Pos, w: Pos](pixels: [h, w, 3]f32) -> u64`.
+    pub(super) fn gpu_window_upload_texture_call(
+        &mut self,
+        out: &mut Out<'a>,
+        call: &'a Call,
+        gives: &Ty,
+        env: &[Ty],
+    ) -> Option<(Ty, Vec<form::Value>)> {
+        if call.args.len() != 1 {
+            return None;
+        }
+        let (val_ty, val_scalars) = self.expr(out, &call.args[0].value, env);
+        let (ptr, w, h, byte_len) = self.texture_rgb_ptr_and_dims(out, &val_ty, &val_scalars)?;
+        let w_v = out.int(form::Bits::B32, i128::from(w));
+        let h_v = out.int(form::Bits::B32, i128::from(h));
+        let blen = out.int(form::Bits::B64, i128::from(byte_len));
+        let tex_id = self.call_runtime(
+            out,
+            Runtime::WindowUploadTexture,
+            vec![ptr, w_v, h_v, blen],
+            vec![form::Type::Int(form::Bits::B64)],
+        )[0];
+        Some((gives.clone(), vec![tex_id]))
+    }
+
+    /// Lowers `std.gpu.window_update_texture[h: Pos, w: Pos](tex_id: u64, pixels: [h, w, 3]f32)`.
+    pub(super) fn gpu_window_update_texture_call(
+        &mut self,
+        out: &mut Out<'a>,
+        call: &'a Call,
+        gives: &Ty,
+        env: &[Ty],
+    ) -> Option<(Ty, Vec<form::Value>)> {
+        if call.args.len() != 2 {
+            return None;
+        }
+        let (_, id_vals) = self.expr(out, &call.args[0].value, env);
+        if id_vals.len() != 1 {
+            return None;
+        }
+        let (val_ty, val_scalars) = self.expr(out, &call.args[1].value, env);
+        let (ptr, w, h, byte_len) = self.texture_rgb_ptr_and_dims(out, &val_ty, &val_scalars)?;
+        let w_v = out.int(form::Bits::B32, i128::from(w));
+        let h_v = out.int(form::Bits::B32, i128::from(h));
+        let blen = out.int(form::Bits::B64, i128::from(byte_len));
+        self.call_runtime(
+            out,
+            Runtime::WindowUpdateTexture,
+            vec![id_vals[0], ptr, w_v, h_v, blen],
+            Vec::new(),
+        );
+        Some((gives.clone(), Vec::new()))
+    }
+
+    /// Lowers `std.gpu.window_draw_texture(tex_id: u64, min: Vec2, max: Vec2)`.
+    pub(super) fn gpu_window_draw_texture_call(
+        &mut self,
+        out: &mut Out<'a>,
+        call: &'a Call,
+        gives: &Ty,
+        env: &[Ty],
+    ) -> Option<(Ty, Vec<form::Value>)> {
+        if call.args.len() != 3 {
+            return None;
+        }
+        let (_, id_vals) = self.expr(out, &call.args[0].value, env);
+        let (_, min_vals) = self.expr(out, &call.args[1].value, env);
+        let (_, max_vals) = self.expr(out, &call.args[2].value, env);
+        if id_vals.len() != 1 || min_vals.len() != 2 || max_vals.len() != 2 {
+            return None;
+        }
+        self.call_runtime(
+            out,
+            Runtime::WindowDrawTexture,
+            vec![
+                id_vals[0],
+                min_vals[0],
+                min_vals[1],
+                max_vals[0],
+                max_vals[1],
+            ],
             Vec::new(),
         );
         Some((gives.clone(), Vec::new()))
