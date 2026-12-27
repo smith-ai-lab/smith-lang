@@ -1,6 +1,7 @@
-use cortex (attend_patches, attend_patches_budgeted, attend_patches_deq, attend_patches_deq_gpu, decode_patch_tokens, infer_latent, init_cortex, perceive_and_learn, perceive_and_learn_budgeted, perceive_and_learn_gpu, pixel_mse, predict_observation, predict_patch_tokens, settle_within_budget)
+use cortex (ContinuumMemory, Cortex, attend_patches, attend_patches_budgeted, attend_patches_deq, attend_patches_deq_gpu, decode_patch_tokens, infer_latent, init_cortex, perceive_and_learn, perceive_and_learn_budgeted, perceive_and_learn_gpu, pixel_mse, predict_observation, predict_patch_tokens, query_continuum_memory, settle_within_budget, titans_param_delta)
 use std.float (abs, is_finite, is_nan)
 use std.gpu
+use std.nn.titans
 use std.test (Failed, expect)
 use std.time (Time, instant)
 use world (Obs, WorldState, init_world, observe, set_phase)
@@ -158,6 +159,11 @@ fn test_cpu_and_gpu_paths_match() -> Result[(), Failed] <Gpu, Alloc> {
   try expect { cpu_step.settle_steps == gpu_cpu_step.settle_steps }
   try expect { abs(cpu_step.surprise - gpu_cpu_step.surprise) < 0.0001 }
   try expect { abs(cpu_step.memory_gate - gpu_cpu_step.memory_gate) < 0.0001 }
+  try expect { is_finite(cpu_step.forget_gate_mean) and cpu_step.forget_gate_mean > 0.0 and cpu_step.forget_gate_mean < 1.0 }
+  try expect { abs(cpu_step.forget_gate_mean - gpu_cpu_step.forget_gate_mean) < 0.0001 }
+  try expect { titans_param_delta(cpu_step.cortex.memory.fast, gpu_cpu_step.cortex.memory.fast) < 0.001 }
+  try expect { titans_param_delta(cpu_step.cortex.memory.medium, gpu_cpu_step.cortex.memory.medium) < 0.001 }
+  try expect { titans_param_delta(cpu_step.cortex.memory.slow, gpu_cpu_step.cortex.memory.slow) < 0.001 }
 
   // Hardware GPU path when available, or explicit gpu.cpu() fallback otherwise.
   hw_step = if gpu.available() {
@@ -167,7 +173,9 @@ fn test_cpu_and_gpu_paths_match() -> Result[(), Failed] <Gpu, Alloc> {
     perceive_and_learn_gpu(cx0, obs)
   }
   try expect { vec20_finite(hw_step.latent) }
+  try expect { is_finite(hw_step.forget_gate_mean) and hw_step.forget_gate_mean > 0.0 and hw_step.forget_gate_mean < 1.0 }
   try expect { vec20_l1_diff(cpu_step.latent, hw_step.latent) < 0.001 }
+  try expect { abs(cpu_step.forget_gate_mean - hw_step.forget_gate_mean) < 0.001 }
   expect { abs(cpu_step.free_energy - hw_step.free_energy) < 0.001 }
 }
 
@@ -455,4 +463,180 @@ fn test_deq_attention_converges_early_deepens_on_novelty_respects_budget_and_mat
   nov_step = perceive_and_learn(cx, obs_b)
   try expect { fam_step.deq_iters >= 1 and fam_step.deq_iters < cx.max_deq_iters }
   expect { nov_step.deq_iters > fam_step.deq_iters }
+}
+
+fn gate_strictly_unit(fg: [48, 16]f32) -> bool {
+  mut ok = true
+  loop p in 0..48 {
+    loop d in 0..16 {
+      v = fg[p, d]
+      if is_nan(v) or not is_finite(v) or v <= 0.0 or v >= 1.0 {
+        ok = false
+      }
+    }
+  }
+  ok
+}
+
+fn test_continuum_memory_strict_timescale_ordering_and_combined_prediction() -> Result[(), Failed] {
+  pose_p1 = WorldState(
+    ..init_world(89),
+    x: -1.6,
+    y: 0.0,
+    heading: 0.0,
+    bx: 1.6,
+    by: 0.0,
+  )
+  pose_p3 = set_phase(pose_p1, 3)
+  (obs_p1, obs_p3) = gpu.cpu { (observe(pose_p1), observe(pose_p3)) }
+
+  mut cx = init_cortex(163)
+  // Strictly ordered adaptation rates and decay (retention = 1 - decay).
+  try expect { cx.memory.fast_lr > cx.memory.medium_lr }
+  try expect { cx.memory.medium_lr > cx.memory.slow_lr }
+  try expect { cx.memory.slow_lr > 0.0 }
+  try expect { cx.memory.fast_decay > cx.memory.medium_decay }
+  try expect { cx.memory.medium_decay > cx.memory.slow_decay }
+  try expect { cx.memory.slow_decay > 0.0 }
+
+  // Combined prediction equals the normalized weighted sum of the three tiers.
+  q: [20]f32 = for i { 0.05 * float(i) - 0.45 }
+  combined = query_continuum_memory(cx.memory, q)
+  pf = titans.query(cx.memory.fast, q)
+  pm = titans.query(cx.memory.medium, q)
+  ps = titans.query(cx.memory.slow, q)
+  w = cx.memory.tier_weights
+  w_sum = w[0] + w[1] + w[2]
+  expected: [20]f32 = for k {
+    (w[0] * pf[k] + w[1] * pm[k] + w[2] * ps[k]) / w_sum
+  }
+  try expect { vec20_finite(combined) }
+  try expect { vec20_l1_diff(combined, expected) < 0.0001 }
+
+  // Adapt to Phase 1, then hit a Phase 3 ecology-flip spike.
+  loop _ in 0..30 {
+    step = perceive_and_learn(cx, obs_p1)
+    cx = step.cortex
+  }
+  before_shift = cx.memory
+  shift_step = perceive_and_learn(cx, obs_p3)
+  after_shift = shift_step.cortex.memory
+
+  fast_delta = titans_param_delta(before_shift.fast, after_shift.fast)
+  med_delta = titans_param_delta(before_shift.medium, after_shift.medium)
+  slow_delta = titans_param_delta(before_shift.slow, after_shift.slow)
+
+  try expect { is_finite(fast_delta) and is_finite(med_delta) and is_finite(slow_delta) }
+  try expect { shift_step.memory_gate > 0.5 }
+  try expect { fast_delta > med_delta }
+  try expect { med_delta > slow_delta }
+  expect { slow_delta > 0.0 }
+}
+
+fn test_continuum_memory_phase1_phase3_return_beats_fast_only_ablation() -> Result[(), Failed] {
+  pose_p1 = WorldState(
+    ..init_world(97),
+    x: -1.6,
+    y: -0.1,
+    heading: 0.05,
+    bx: 1.6,
+    by: 0.1,
+  )
+  pose_p3 = set_phase(pose_p1, 3)
+  (obs_p1, obs_p3) = gpu.cpu { (observe(pose_p1), observe(pose_p3)) }
+
+  mut cx_cms = init_cortex(173)
+  mut cx_fast = Cortex(
+    ..cx_cms,
+    memory: ContinuumMemory(
+      ..cx_cms.memory,
+      tier_weights: [1.0, 0.0, 0.0],
+      tier_lr: 0.0,
+    ),
+  )
+
+  // Phase 1: unbroken online learning (zero weight resets).
+  loop _ in 0..12 {
+    cx_cms = perceive_and_learn(cx_cms, obs_p1).cortex
+    cx_fast = perceive_and_learn(cx_fast, obs_p1).cortex
+  }
+
+  // Phase 3 onset: verify fast tier update strictly exceeds slow tier update.
+  before_p3 = cx_cms.memory
+  p3_onset = perceive_and_learn(cx_cms, obs_p3)
+  cx_cms = p3_onset.cortex
+  cx_fast = perceive_and_learn(cx_fast, obs_p3).cortex
+  onset_fast_delta = titans_param_delta(before_p3.fast, cx_cms.memory.fast)
+  onset_slow_delta = titans_param_delta(before_p3.slow, cx_cms.memory.slow)
+  try expect { onset_fast_delta > onset_slow_delta }
+
+  // Remaining Phase 3 steps (no weight resets).
+  loop _ in 0..7 {
+    cx_cms = perceive_and_learn(cx_cms, obs_p3).cortex
+    cx_fast = perceive_and_learn(cx_fast, obs_p3).cortex
+  }
+
+  // Return to Phase 1: measure free energy over recovery window.
+  mut cms_return_fe: f32 = 0.0
+  mut fast_return_fe: f32 = 0.0
+  loop _ in 0..4 {
+    s_cms = perceive_and_learn(cx_cms, obs_p1)
+    s_fast = perceive_and_learn(cx_fast, obs_p1)
+    cms_return_fe = cms_return_fe + s_cms.free_energy
+    fast_return_fe = fast_return_fe + s_fast.free_energy
+    cx_cms = s_cms.cortex
+    cx_fast = s_fast.cortex
+  }
+
+  try expect { is_finite(cms_return_fe) and is_finite(fast_return_fe) }
+  expect { cms_return_fe < fast_return_fe }
+}
+
+fn test_attention_forget_gate_bounded_learns_online_and_preserves_deq_convergence() -> Result[(), Failed] <Gpu> {
+  pose = WorldState(
+    ..init_world(101),
+    x: -1.5,
+    y: 0.1,
+    heading: 0.08,
+    bx: 1.5,
+    by: -0.1,
+  )
+  obs = gpu.cpu { observe(pose) }
+
+  cx0 = init_cortex(191)
+  deq0 = attend_patches_deq(cx0, obs, 0.0)
+  try expect { gate_strictly_unit(deq0.forget_gate) }
+  try expect { deq0.deq_iters >= 1 and deq0.deq_iters < cx0.max_deq_iters }
+  try expect { is_finite(deq0.deq_residual) and deq0.deq_residual < cx0.deq_tol }
+
+  // CPU and device(gpu) forget gates match identically.
+  deq_gpu = gpu.cpu { attend_patches_deq_gpu(cx0, obs, 0.0) }
+  fg0 = deq0.forget_gate
+  fgg = deq_gpu.forget_gate
+  fg_diff = sum(for p, d { abs(fg0[p, d] - fgg[p, d]) })
+  try expect { fg_diff < 0.0001 }
+
+  // Local online updates (zero std.autodiff) modify both w_fg and b_fg.
+  mut cx = cx0
+  loop _ in 0..12 {
+    step = perceive_and_learn(cx, obs)
+    try expect { is_finite(step.forget_gate_mean) and step.forget_gate_mean > 0.0 and step.forget_gate_mean < 1.0 }
+    cx = step.cortex
+  }
+
+  w_fg0 = cx0.pc.w_fg
+  w_fg1 = cx.pc.w_fg
+  b_fg0 = cx0.pc.b_fg
+  b_fg1 = cx.pc.b_fg
+  w_fg_delta = sum(for r, c { abs(w_fg1[r, c] - w_fg0[r, c]) })
+  b_fg_delta = sum(for d { abs(b_fg1[d] - b_fg0[d]) })
+
+  try expect { is_finite(w_fg_delta) and w_fg_delta > 0.0 }
+  try expect { is_finite(b_fg_delta) and b_fg_delta > 0.0 }
+
+  // After online learning, forget gate remains strictly in (0, 1) and DEQ still converges cleanly.
+  deq1 = attend_patches_deq(cx, obs, 0.0)
+  try expect { gate_strictly_unit(deq1.forget_gate) }
+  try expect { deq1.deq_iters >= 1 and deq1.deq_iters < cx.max_deq_iters }
+  expect { is_finite(deq1.deq_residual) and deq1.deq_residual < cx.deq_tol }
 }

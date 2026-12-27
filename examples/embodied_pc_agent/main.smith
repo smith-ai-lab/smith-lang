@@ -1,4 +1,4 @@
-use cortex (Cortex, init_cortex)
+use cortex (ContinuumMemory, Cortex, init_cortex, titans_param_delta)
 use policy (AgentTick, Policy, agent_step, agent_step_gpu, init_policy)
 use std.console (Console, print)
 use std.gpu
@@ -41,6 +41,18 @@ pub struct LifetimeReport {
   pub shift_energy_spike: f32
   pub shift_settle_steps: Nat
   pub shift_memory_gate: f32
+  pub shift_fast_delta: f32
+  pub shift_slow_delta: f32
+}
+
+// Unbroken Phase 1 -> Phase 3 -> return-to-Phase-1 continual-learning report
+// used to evaluate long-term retention vs fast-only single-tier ablation.
+pub struct ReturnLifetimeReport {
+  pub phase1: PhaseSummary
+  pub phase3: PhaseSummary
+  pub return_phase1: PhaseSummary
+  pub shift_fast_delta: f32
+  pub shift_slow_delta: f32
 }
 
 struct PhaseOutcome {
@@ -51,6 +63,8 @@ struct PhaseOutcome {
   onset_energy: f32
   onset_settle_steps: Nat
   onset_memory_gate: f32
+  onset_fast_delta: f32
+  onset_slow_delta: f32
 }
 
 fn step_once(
@@ -103,6 +117,8 @@ fn run_phase(
   mut onset_energy: f32 = 0.0
   mut onset_settle: Nat = 0
   mut onset_gate: f32 = 0.0
+  mut onset_fast_delta: f32 = 0.0
+  mut onset_slow_delta: f32 = 0.0
 
   loop i in 0..n {
     had_prev = cur_pol.has_prev
@@ -119,6 +135,8 @@ fn run_phase(
       if tick.memory_gate > onset_gate {
         onset_gate = tick.memory_gate
       }
+      onset_fast_delta = onset_fast_delta + titans_param_delta(cur_cx.memory.fast, tick.cortex.memory.fast)
+      onset_slow_delta = onset_slow_delta + titans_param_delta(cur_cx.memory.slow, tick.cortex.memory.slow)
     }
     if i >= late_start {
       late_energy_sum = late_energy_sum + tick.free_energy
@@ -219,6 +237,8 @@ fn run_phase(
     onset_energy: onset_energy,
     onset_settle_steps: onset_settle,
     onset_memory_gate: onset_gate,
+    onset_fast_delta: onset_fast_delta,
+    onset_slow_delta: onset_slow_delta,
   )
 }
 
@@ -247,6 +267,8 @@ fn run_lifetime(
     shift_energy_spike: p3.onset_energy,
     shift_settle_steps: p3.onset_settle_steps,
     shift_memory_gate: p3.onset_memory_gate,
+    shift_fast_delta: p3.onset_fast_delta,
+    shift_slow_delta: p3.onset_slow_delta,
   )
 }
 
@@ -259,6 +281,44 @@ pub fn run_lifetime_cpu(steps_per_phase: Nat, seed: u64) -> LifetimeReport {
 // Runs the complete 3-phase unbroken lifetime through the GPU device path.
 pub fn run_lifetime_gpu(steps_per_phase: Nat, seed: u64) -> LifetimeReport <Gpu> {
   run_lifetime(steps_per_phase, seed, true)
+}
+
+// Runs an unbroken Phase 1 -> Phase 3 -> return-to-Phase-1 continual lifetime
+// on CPU (zero weight resets). When `fast_only` is true, ablates ContinuumMemory
+// to a fast-only single-tier memory for apples-to-apples retention comparison.
+pub fn run_return_lifetime_cpu(
+  steps_per_phase: Nat,
+  seed: u64,
+  fast_only: bool,
+) -> ReturnLifetimeReport {
+  with gpu.cpu()
+  w0 = init_world(seed)
+  base_cx = init_cortex(wrapping_add(seed, 101))
+  cx0 = if fast_only {
+    Cortex(
+      ..base_cx,
+      memory: ContinuumMemory(
+        ..base_cx.memory,
+        tier_weights: [1.0, 0.0, 0.0],
+        tier_lr: 0.0,
+      ),
+    )
+  } else {
+    base_cx
+  }
+  pol0 = init_policy(wrapping_add(seed, 202))
+
+  p1 = run_phase(w0, cx0, pol0, 1, steps_per_phase, seed, false)
+  p3 = run_phase(p1.world, p1.cortex, p1.policy, 3, steps_per_phase, seed, false)
+  ret_p1 = run_phase(p3.world, p3.cortex, p3.policy, 1, steps_per_phase, seed, false)
+
+  ReturnLifetimeReport(
+    phase1: p1.summary,
+    phase3: p3.summary,
+    return_phase1: ret_p1.summary,
+    shift_fast_delta: p3.onset_fast_delta,
+    shift_slow_delta: p3.onset_slow_delta,
+  )
 }
 
 fn print_phase(label: str, s: PhaseSummary) <Console, Alloc> {
