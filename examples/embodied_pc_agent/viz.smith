@@ -5,12 +5,11 @@ use flow (
   flow_train_and_sample,
   flow_train_and_sample_gpu,
   flow_train_step,
-  flow_train_step_gpu,
   init_flow_head,
   sample_flow_dream,
   sample_flow_dream_gpu,
 )
-use policy (AgentTick, Policy, agent_step_framed, agent_step_gpu, init_policy)
+use policy (AgentTick, Policy, agent_step_framed, init_policy)
 use std.alloc (arena)
 use std.bits (bit_and, shift_right)
 use std.console (Console, print)
@@ -1122,7 +1121,10 @@ fn viz_fragment_shader(inter: VizInter, _u: VizUniforms) -> Vec4 {
   gpu.vec4_xyz(inter.color, 1.0)
 }
 
-fn run_agent_tick(
+// Executes one sensorimotor tick under the shared wall-clock AI frame budget.
+// When `use_gpu_device` is true, 64x48 observation rendering runs on `device(gpu)`
+// while budgeted DEQ+PC settling and the scalar Active Inference planner run on CPU.
+pub fn run_agent_tick(
   w: WorldState,
   cx: Cortex,
   pol: Policy,
@@ -1131,25 +1133,22 @@ fn run_agent_tick(
   ai_budget_ms: Nat,
 ) -> AgentTick <Gpu, Time> {
   if use_gpu_device {
-    agent_step_gpu(w, cx, pol)
+    agent_step_framed(w, cx, pol, ai_start, ai_budget_ms, 5, 3)
   } else {
+    with gpu.cpu()
     agent_step_framed(w, cx, pol, ai_start, ai_budget_ms, 5, 3)
   }
 }
 
+// Runs the lightweight [2, 3, 16] NLMS Flow Matching weight update on CPU.
 fn train_flow_only(
   head: FlowDreamHead,
   prev_obs: Obs,
   prev_action: Action,
   prev_pred_obs: Obs,
   next_obs: Obs,
-  use_gpu_device: bool,
-) -> FlowDreamHead <Gpu> {
-  if use_gpu_device {
-    flow_train_step_gpu(head, prev_obs, prev_action, prev_pred_obs, next_obs).head
-  } else {
-    flow_train_step(head, prev_obs, prev_action, prev_pred_obs, next_obs).head
-  }
+) -> FlowDreamHead {
+  flow_train_step(head, prev_obs, prev_action, prev_pred_obs, next_obs).head
 }
 
 fn step_flow_fused(
@@ -1530,7 +1529,7 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
               flow_pred_fresh = true
             } else {
               if has_prev_obs {
-                cur_flow = train_flow_only(cur_flow, prev_obs, prev_action, prev_mean_pred, tick.obs, use_gpu)
+                cur_flow = train_flow_only(cur_flow, prev_obs, prev_action, prev_mean_pred, tick.obs)
               }
               flow_pred_fresh = false
             }

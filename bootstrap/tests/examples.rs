@@ -495,6 +495,7 @@ fn example_embodied_pc_agent() {
                 "passed viz_test.smith test_paused_f_toggle_after_mean_tick_refreshes_flow_dream",
                 "passed viz_test.smith test_fm_ode_steps_badge_bounded_and_distinct_from_mean",
                 "passed viz_test.smith test_adaptive_compute_hud_and_shared_frame_budget_accounting",
+                "passed viz_test.smith test_run_agent_tick_enforces_shared_budget_when_gpu_enabled",
             ][..],
         ),
     ] {

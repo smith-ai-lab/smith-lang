@@ -1,3 +1,5 @@
+use cortex (init_cortex)
+use policy (init_policy)
 use std.console (capture)
 use std.float (abs, is_finite, is_nan)
 use std.gpu as gpu (vec3)
@@ -25,6 +27,7 @@ use viz (
   push_sparkline,
   push_text,
   remaining_budget_ms,
+  run_agent_tick,
   run_window,
 )
 use world (Obs, WorldState, init_world, set_phase, uniform_obs)
@@ -713,5 +716,43 @@ fn test_adaptive_compute_hud_and_shared_frame_budget_accounting() -> Result[(), 
   try expect { spike_hud_verts > calm_hud_verts }
   expect { scene_l1_diff(c_calm, c_spike) > 0.5 }
 }
+
+fn test_run_agent_tick_enforces_shared_budget_when_gpu_enabled() -> Result[(), Failed] {
+  w0 = WorldState(
+    ..init_world(53),
+    x: -1.5,
+    y: 0.1,
+    heading: 0.0,
+    bx: 1.6,
+    by: 0.0,
+  )
+  cx0 = init_cortex(101)
+  pol0 = init_policy(131)
+
+  // Scripted wall clock advancing +3 ms per query against a tight 1 ms shared
+  // frame budget: `run_agent_tick(..., use_gpu_device: true)` must strictly
+  // enforce `agent_step_framed` instead of bypassing the budget.
+  mut now_ms: 0..4611686018427387904 = 0
+  tick = gpu.cpu {
+    Time(
+      now: {
+        cur = now_ms
+        if cur < 4611686018427387901 {
+          now_ms = cur + 3
+        }
+        instant(cur)
+      },
+      sleep: fn(_d) {},
+      body: { run_agent_tick(w0, cx0, pol0, true, instant(0), 1) },
+    )
+  }
+
+  try expect { tick.budget_hit }
+  try expect { tick.deq_iters == 1 }
+  try expect { tick.settle_steps >= 1 and tick.settle_steps <= 2 }
+  try expect { tick.plan_depth == 1 }
+  expect { is_finite(tick.free_energy) and tick.free_energy >= 0.0 }
+}
+
 
 
