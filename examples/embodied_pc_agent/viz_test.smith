@@ -784,8 +784,8 @@ fn test_compute_heatmap_color_ramp_overlay_badge_and_h_key_live_and_paused() -> 
   heat_vp = build_compute_heatmap_viewport_64x48(left_pos, obs, p_deq, p_ode, true)
   try expect { viewport_array_valid(heat_vp) }
 
-  // Patch 0 pixel (0, 0) -> cell 0 -> vertex 0 must be cool (blue > red).
-  // Patch 19 pixel (16, 24) -> cell (16 * 64 + 24) = 1048 -> vertex 1048 * 6 must be warm (red > blue).
+  // Patch 0 pixel at row 0, col 0 is cell 0 (vertex 0) and must be cool (blue > red).
+  // Patch 19 pixel at row 16, col 24 is cell 1048 (vertex 1048 * 6) and must be warm (red > blue).
   v_bg = heat_vp[0]
   v_fg = heat_vp[1048 * 6]
   try expect { v_bg.color.z > v_bg.color.x }
