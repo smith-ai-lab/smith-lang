@@ -14,7 +14,7 @@ use std.gpu
 use std.int (wrapping_add)
 use std.test (Failed, expect)
 use std.time (Time, instant)
-use world (Action, init_world, set_phase)
+use world (Action, init_world, set_phase, uniform_obs)
 
 fn rgb64x48_bounded(rgb: [48, 64, 3]f32) -> bool {
   mut ok = true
@@ -33,6 +33,21 @@ fn rgb64x48_bounded(rgb: [48, 64, 3]f32) -> bool {
 
 fn rgb64x48_l1_diff(a: [48, 64, 3]f32, b: [48, 64, 3]f32) -> f32 {
   sum(for r, c, ch { abs(a[r, c, ch] - b[r, c, ch]) })
+}
+
+fn rgb64x48_max_adjacent_diff(rgb: [48, 64, 3]f32) -> f32 {
+  mut max_d: f32 = 0.0
+  loop r in 0..48 {
+    loop c in 0..63 {
+      loop ch in 0..3 {
+        d = abs(rgb[r, c + 1, ch] - rgb[r, c, ch])
+        if d > max_d {
+          max_d = d
+        }
+      }
+    }
+  }
+  max_d
 }
 
 fn rgb64x48_mse_and_match(obs: [48, 64, 3]f32, pred: [48, 64, 3]f32) -> (f32, f32) {
@@ -145,6 +160,7 @@ fn test_spatial_flow_velocity_mse_decreases_and_beats_mean_dream() -> Result[(),
   try expect { head.step == total_steps }
   try expect { late_vel < early_vel }
   try expect { late_fm_mse < late_mean_mse * 0.65 }
+  try expect { late_fm_match >= 98.0 }
   expect { late_fm_match > late_mean_match + 2.0 }
 }
 
@@ -174,30 +190,42 @@ fn test_spatial_flow_adaptive_ode_early_exit_high_surprise_and_budget() -> Resul
     prev_pred = tick.predicted_next_obs
   }
 
-  // 1. Calm frame (low surprise, zero action, matching prior): exits early at <= 2 steps.
-  calm = Time(
+  // 1. Calm frame (low surprise, zero action, matching prior): exits early at
+  //    <= 2 steps with zero static prior speckle across different sample steps
+  //    and zero spatial grain on a uniform dark wall.
+  dark_wall = uniform_obs(0.08)
+  (calm, calm_alt, calm_wall) = Time(
     now: { instant(0) },
     sleep: fn(_d) {},
     body: {
-      sample_flow_dream(head, prev_obs, Action(turn: 0.0, thrust: 0.0), prev_obs, 0.05, 50, 7)
+      c0 = sample_flow_dream(head, prev_obs, Action(turn: 0.0, thrust: 0.0), prev_obs, 0.05, 50, 7)
+      c1 = sample_flow_dream(head, prev_obs, Action(turn: 0.0, thrust: 0.0), prev_obs, 0.05, 50, 999)
+      cw = sample_flow_dream(head, dark_wall, Action(turn: 0.0, thrust: 0.0), dark_wall, 0.10, 50, 7)
+      (c0, c1, cw)
     },
   )
   try expect { rgb64x48_bounded(calm.rgb) }
   try expect { calm.ode_steps >= 1 and calm.ode_steps <= 2 }
   try expect { not calm.budget_hit }
+  try expect { rgb64x48_l1_diff(calm.rgb, calm_alt.rgb) == 0.0 }
+  try expect { rgb64x48_max_adjacent_diff(calm_wall.rgb) == 0.0 }
 
-  // 2. High-surprise active frame: refines with >= 4 ODE steps (more than calm).
-  busy = Time(
+  // 2. High-surprise active frame: refines with >= 4 ODE steps (more than calm)
+  //    and engages the surprise-scaled stochastic prior.
+  (busy, busy_alt) = Time(
     now: { instant(0) },
     sleep: fn(_d) {},
     body: {
-      sample_flow_dream(head, prev_obs, Action(turn: 1.0, thrust: 0.8), prev_pred, 1.10, 50, 7)
+      b0 = sample_flow_dream(head, prev_obs, Action(turn: 1.0, thrust: 0.8), prev_pred, 1.10, 50, 7)
+      b1 = sample_flow_dream(head, prev_obs, Action(turn: 1.0, thrust: 0.8), prev_pred, 1.10, 50, 999)
+      (b0, b1)
     },
   )
   try expect { rgb64x48_bounded(busy.rgb) }
   try expect { busy.ode_steps >= 4 }
   try expect { busy.ode_steps > calm.ode_steps }
   try expect { not busy.budget_hit }
+  try expect { rgb64x48_l1_diff(busy.rgb, busy_alt.rgb) > 0.0 }
 
   // 3. Deterministic scripted Time budget: clock advances 0 -> 1 -> 3 ms against
   //    budget_ms = 2, stopping cleanly at step 2 with `budget_hit == true`.
