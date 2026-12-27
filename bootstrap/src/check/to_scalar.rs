@@ -119,24 +119,12 @@ fn finalize_gpu_function(body: &mut form::Function, functions: &[form::Function]
         }
         *body = inlined_body;
     }
-    // Drop dead `Constant::Data` (e.g. CPU exp lookup table) and dead `Constant::Null`
-    // (placeholder scalars for unreferenced boxed-array fields of captured structs)
-    // so SPIR-V and MSL never see unused unsupported address constants.
-    let mut used: HashSet<form::Value> = HashSet::new();
-    for blk in &body.blocks {
-        for inst in &blk.instructions {
-            used.extend(inst.op.operands());
-        }
-        used.extend(blk.end.operands());
-    }
-    for blk in &mut body.blocks {
-        blk.instructions.retain(|inst| {
-            !(matches!(
-                inst.op,
-                form::Op::Constant(form::Constant::Data(_) | form::Constant::Null)
-            ) && inst.results.iter().all(|r| !used.contains(r)))
-        });
-    }
+    // Eliminate single-predecessor / single-value block parameters (such as
+    // `Type::Address` parameters introduced by `inline_all_except_cold` when
+    // inlining helpers that take boxed arrays), drop dead instructions and
+    // unused `Constant::Data`/`Constant::Null` placeholders, and join
+    // single-predecessor `Jump` blocks before SPIR-V and MSL codegen.
+    crate::scalar::simplify_gpu_function(body);
     let fused = crate::scalar::fuse(&form::Program {
         data: Vec::new(),
         functions: vec![body.clone()],
@@ -1237,11 +1225,17 @@ impl<'a> Out<'a> {
         all
     }
 
-    /// The values the name at `at` stands for.
+    /// The values the name at `at` stands for. A boxed array captured by a
+    /// GPU kernel stores its `Type::Address` buffer base in `values` alongside
+    /// `home` (used for direct element indexing), so non-empty `values` take
+    /// precedence over loading every element from `home`.
     fn read(&mut self, at: usize) -> Vec<form::Value> {
+        if !self.names()[at].values.is_empty() {
+            return self.names()[at].values.clone();
+        }
         match self.names()[at].home.clone() {
             Some(home) => self.load_array(&home),
-            None => self.names()[at].values.clone(),
+            None => Vec::new(),
         }
     }
 

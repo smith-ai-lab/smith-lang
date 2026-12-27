@@ -71,7 +71,7 @@ pub use ln_fast::table as ln_table;
 pub use narrow::{NarrowInfo, narrow_info};
 pub use recur::recur;
 pub use remat::rematerialized;
-pub use remove::{WALKS, remove, remove_counting};
+pub use remove::{WALKS, remove, remove_counting, simplify_gpu_function};
 pub use rotate::rotate;
 pub use ryu::tables as ryu_tables;
 pub use suspend::{

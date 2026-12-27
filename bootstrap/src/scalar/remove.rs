@@ -40,6 +40,22 @@ pub fn remove(program: Program) -> Program {
     remove_counting(program).0
 }
 
+/// Simplifies a standalone GPU function after helper inlining: removes
+/// unreachable blocks, substitutes block parameters that receive a single
+/// value on every incoming edge (including `Type::Address` parameters of
+/// single-predecessor `Jump` blocks introduced by `inline_all_except_cold`),
+/// drops unused parameters and dead instructions while preserving all entry
+/// block parameters, joins single-predecessor `Jump` blocks, and compacts
+/// value numbering.
+pub fn simplify_gpu_function(f: &mut Function) {
+    drop_unreached(f);
+    let copy = graph::copies(f);
+    graph::rename(f, &|v| copy[v.0]);
+    drop_unused(f, true);
+    join(f);
+    renumber(f);
+}
+
 /// Runs dead-code removal, lookup-table lowering, if-conversion, and loop
 /// rotation on a single function, returning the transformed function and how
 /// many initial walks `removed` made.
