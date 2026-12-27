@@ -468,10 +468,11 @@ fn example_embodied_pc_agent() {
         (
             &["test", "flow_test.smith"][..],
             &[
-                "passed flow_test.smith test_flow_matching_velocity_mse_decreases_online_on_arena_rollout",
-                "passed flow_test.smith test_flow_four_step_ode_dream_produces_bounded_valid_rgb",
-                "passed flow_test.smith test_flow_train_and_sample_cpu_gpu_parity",
-                "passed flow_test.smith test_fused_flow_train_and_sample_matches_separate_steps_cpu_and_gpu",
+                "passed flow_test.smith test_spatial_flow_velocity_mse_decreases_and_beats_mean_dream",
+                "passed flow_test.smith test_spatial_flow_adaptive_ode_early_exit_high_surprise_and_budget",
+                "passed flow_test.smith test_spatial_flow_action_sensitivity_and_bounded_rgb",
+                "passed flow_test.smith test_spatial_flow_train_and_sample_cpu_gpu_parity",
+                "passed flow_test.smith test_fused_spatial_flow_train_and_sample_matches_separate_steps",
             ][..],
         ),
         (
@@ -486,6 +487,8 @@ fn example_embodied_pc_agent() {
                 "passed viz_test.smith test_pace_frame_60fps_sleeps_remainder_or_skips_when_over_budget",
                 "passed viz_test.smith test_preallocated_viewports_and_hud_match_full_scene_with_zero_push",
                 "passed viz_test.smith test_run_window_handles_portable_keys_toggles_and_60fps_pacing",
+                "passed viz_test.smith test_paused_f_toggle_after_mean_tick_refreshes_flow_dream",
+                "passed viz_test.smith test_fm_ode_steps_badge_bounded_and_distinct_from_mean",
             ][..],
         ),
     ] {

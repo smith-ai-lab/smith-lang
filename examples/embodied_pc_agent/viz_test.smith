@@ -98,6 +98,7 @@ fn default_telem() -> VizTelemetry {
     show_minimap: true,
     show_surprise: false,
     use_flow_dream: true,
+    flow_ode_steps: 2,
   )
 }
 
@@ -582,3 +583,51 @@ fn test_paused_f_toggle_after_mean_tick_refreshes_flow_dream() -> Result[(), Fai
   try expect { captured.stdout.size == 1 }
   expect { closed }
 }
+
+fn test_fm_ode_steps_badge_bounded_and_distinct_from_mean() -> Result[(), Failed] <Alloc> {
+  w = init_world(42)
+  obs = make_gradient_obs(false)
+  prev_pred = uniform_obs(0.35)
+
+  t_fm2 = VizTelemetry(..default_telem(), use_flow_dream: true, flow_ode_steps: 2)
+  t_fm12 = VizTelemetry(..default_telem(), use_flow_dream: true, flow_ode_steps: 12)
+  t_mean = VizTelemetry(..default_telem(), use_flow_dream: false, flow_ode_steps: 2)
+
+  c_fm2 = build_chrome_and_hud_vertices(w, obs, prev_pred, true, t_fm2)
+  c_fm12 = build_chrome_and_hud_vertices(w, obs, prev_pred, true, t_fm12)
+  c_mean = build_chrome_and_hud_vertices(w, obs, prev_pred, true, t_mean)
+
+  try expect { vertices_valid(c_fm2) }
+  try expect { vertices_valid(c_fm12) }
+  try expect { vertices_valid(c_mean) }
+
+  // Verify badge vertices stay strictly inside [0.805, 0.958] (zero overlap with FPS ending <= 0.70)
+  // and that 2-digit `FM 12` emits more vertices than 1-digit `FM 2`.
+  mut fm2_badge: Nat = 0
+  mut fm12_badge: Nat = 0
+  mut gap_verts: Nat = 0
+  loop i in 0..c_fm2.size {
+    v = c_fm2[i]
+    if v.pos.y >= 0.855 and v.pos.y <= 0.933 {
+      if v.pos.x >= 0.804 and v.pos.x <= 0.959 {
+        fm2_badge = wrapping_add(fm2_badge, 1)
+      }
+      if v.pos.x > 0.705 and v.pos.x < 0.800 {
+        gap_verts = wrapping_add(gap_verts, 1)
+      }
+    }
+  }
+  loop i in 0..c_fm12.size {
+    v = c_fm12[i]
+    if v.pos.y >= 0.855 and v.pos.y <= 0.933 and v.pos.x >= 0.804 and v.pos.x <= 0.959 {
+      fm12_badge = wrapping_add(fm12_badge, 1)
+    }
+  }
+
+  try expect { fm2_badge > 20 }
+  try expect { fm12_badge > fm2_badge }
+  try expect { gap_verts == 0 }
+  try expect { scene_l1_diff(c_fm2, c_fm12) > 0.5 }
+  expect { scene_l1_diff(c_fm2, c_mean) > 0.5 }
+}
+
