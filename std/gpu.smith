@@ -1,5 +1,4 @@
 use std.bits (bit_and, bit_or, shift_left, shift_right)
-use std.list (push)
 
 // Two-component 32-bit float vector.
 pub struct Vec2 {
@@ -372,7 +371,7 @@ pub struct Frame {
   width: Nat
   height: Nat
   clear_color: Vec4
-  pixels: List[Vec4]
+  pixels: Slice[Vec4]
 }
 
 without Copy for Frame
@@ -382,8 +381,8 @@ fn touch_gpu() <Gpu> {
   ()
 }
 
-// Uploads a fixed-size array or list of vertices as a GPU mesh.
-pub fn mesh[V](vertices: List[V]) -> Mesh[V] <Gpu> {
+// Uploads a fixed-size array of vertices as a GPU mesh.
+pub fn mesh[n: Nat, V](vertices: [n]V) -> Mesh[V] <Gpu> {
   touch_gpu()
   Mesh(id: 0, marker: .none)
 }
@@ -398,8 +397,8 @@ pub fn pipeline[V, U, I](
   Pipeline(id: 0, vertex_marker: .none, uniform_marker: .none)
 }
 
-fn window_clear(color: Vec4) {
-  ()
+fn window_clear[T](color: Vec4, pixels: Slice[Vec4], init: T) -> Slice[Vec4] {
+  pixels
 }
 
 fn window_draw[U](pipeline_id: u64, mesh_id: u64, uniforms: U) {
@@ -414,7 +413,7 @@ fn window_update_texture[h: Pos, w: Pos](tex_id: u64, pixels: [h, w, 3]f32) {
   ()
 }
 
-fn window_draw_texture(tex_id: u64, min: Vec2, max: Vec2) {
+fn window_draw_texture[T](tex_id: u64, min: Vec2, max: Vec2, extra: T) {
   ()
 }
 
@@ -472,11 +471,7 @@ fn texel_index(coord: f32, limit: Pos) -> 0..limit {
 pub fn clear(frame: mut Frame, color: Vec4) <Gpu> {
   touch_gpu()
   frame.clear_color = color
-  n = frame.pixels.size
-  loop i in 0..n {
-    frame.pixels[i] = color
-  }
-  window_clear(color)
+  _ = window_clear(color, frame.pixels, ())
 }
 
 // Draws `mesh` into `frame` using `pipeline` and `uniforms`.
@@ -493,7 +488,7 @@ pub fn draw_texture[h: Pos, w: Pos](
   max: Vec2,
 ) <Gpu> {
   touch_gpu()
-  window_draw_texture(tex.id, min, max)
+  window_draw_texture(tex.id, min, max, ())
   fw = frame.width
   fh = frame.height
   total = frame.pixels.size
@@ -525,7 +520,12 @@ pub fn draw_texture[h: Pos, w: Pos](
             cr = clamp01(tex.pixels[tr, tc, 0])
             cg = clamp01(tex.pixels[tr, tc, 1])
             cb = clamp01(tex.pixels[tr, tc, 2])
-            frame.pixels[idx] = Vec4(x: cr, y: cg, z: cb, w: 1.0)
+            window_draw_texture(
+              0,
+              min,
+              max,
+              (frame.pixels, idx, Vec4(x: cr, y: cg, z: cb, w: 1.0)),
+            )
           }
         }
         idx = idx + 1
@@ -534,20 +534,15 @@ pub fn draw_texture[h: Pos, w: Pos](
   }
 }
 
-// Renders into an offscreen frame and returns the rendered pixels in row-major order.
-pub fn offscreen(
-  w: Nat,
-  h: Nat,
+// Renders into an offscreen frame of fixed dimensions and returns the pixels in row-major order.
+pub fn offscreen[h: Pos, w: Pos](
   body: fn(mut Frame) <Gpu>,
-) -> List[Vec4] <Gpu, Alloc> {
+) -> [h, w]Vec4 <Gpu> {
   touch_gpu()
   default_color = Vec4(x: 0.0, y: 0.0, z: 0.0, w: 1.0)
-  mut pixels: List[Vec4] = []
-  loop _r in 0..h {
-    loop _c in 0..w {
-      push(mut pixels, default_color)
-    }
-  }
+  marker: Option[[h, w]Vec4] = .none
+  empty: Slice[Vec4] = []
+  pixels = window_clear(default_color, empty, marker)
   mut frame = Frame(
     width: w,
     height: h,
@@ -555,5 +550,13 @@ pub fn offscreen(
     pixels: pixels,
   )
   body(mut frame)
-  frame.pixels
+  for r, c {
+    idx_wide = r * w + c
+    if idx_wide < frame.pixels.size {
+      idx: Nat = idx_wide
+      frame.pixels[idx]
+    } else {
+      frame.clear_color
+    }
+  }
 }

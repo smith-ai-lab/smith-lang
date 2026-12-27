@@ -2,11 +2,11 @@
 type: specification
 title: GPU
 description: std.gpu, with persistent device buffers, vector types, typed vertex and fragment shaders, graphics pipelines, and offscreen rendering.
-status: partial
+status: built
 built:
   - "`Vec2`, `Vec3`, and `Vec4` float vector structs, positional constructors (`vec2`, `vec3`, `vec4`, `vec4_xy`, `vec4_xyz`), componentwise and scalar `Add`/`Sub`/`Mul`/`Div` impls, `Convert` impls into `Vec4`, and read-only 2- to 4-component `{x, y, z, w}` / `{r, g, b, a}` swizzling (lowering to SPIR-V `OpVectorShuffle` and native MSL swizzles)"
   - "`Buffer[T]` (`without Copy`), `upload`, `read`, `run`, and `download` for persistent fixed-size GPU compute buffers, plus `HalfBuffer[T]` (`without Copy`), `f32_to_f16`, `f16_to_f32`, `upload_f16`, `run_f16`, and `download_f16` for IEEE 754 binary16 (`f16`) storage with `f32` accumulation"
-  - "`Mesh[V]`, `Pipeline[V, U]`, `Frame` (all `without Copy`), `mesh` (currently accepting `List[V]`), `pipeline`, `clear`, `draw`, and `offscreen` (currently returning `List[Vec4] <Gpu, Alloc>`) with compile-time vertex/uniform/interpolant interface checking and GPU device-rule checking on shader functions"
+  - "`Mesh[V]`, `Pipeline[V, U]`, `Frame` (all `without Copy`), `mesh[n: Nat, V](vertices: [n]V) -> Mesh[V] <Gpu>`, `pipeline`, `clear`, `draw`, and `offscreen[h: Pos, w: Pos](body: fn(mut Frame) <Gpu>) -> [h, w]Vec4 <Gpu>` with compile-time vertex/uniform/interpolant interface checking and GPU device-rule checking on shader functions"
   - "SPIR-V 1.3 compute (elementwise, reduction, matmul/contraction, and 16x16 `Workgroup` shared-memory tiled GEMM with `OpControlBarrier` and `Float16`/`SPV_KHR_16bit_storage` support) and vertex/fragment shader emission (`smith::emit_gpu_kernels`, `smith::emit_gpu_graphics_pipelines` / `bootstrap/src/target/spirv.rs`), Vulkan compute and headless offscreen rendering (`VulkanContext` in `bootstrap/src/target/vulkan.rs`), and standalone `smith build` native in-process Vulkan compute dispatch on Linux (`libvulkan.so.1`) and Windows (`vulkan-1.dll`) with persistent `Buffer[T]` residency (`bootstrap/src/scalar/gpu.rs`)"
   - "MSL compute (elementwise, `threadgroup` reduction, matmul/contraction, and 16x16 tiled `simdgroup_float8x8` / `simdgroup_matrix` GEMM with `threadgroup` shared tiles and `half` storage with `float` accumulation) and vertex/fragment shader emission (`smith::emit_gpu_msl_kernels`, `smith::emit_gpu_msl_graphics_pipelines` / `bootstrap/src/target/msl.rs`), Metal compute and offscreen runtime (`MetalContext`, `MetalBuffer` in `bootstrap/src/target/metal.rs`), and standalone `smith build` native in-process Metal compute dispatch on macOS (`Metal.framework` and `libobjc.A.dylib`) with `MTLResourceStorageModeShared` unified memory and persistent `Buffer[T]` residency"
   - "`gpu.cpu()` explicit CPU handler discharging `<Gpu>` (in `smith build`, `smith run`, and `smith test`), `gpu.available() -> bool` hardware capability query, and loud runtime failure (non-zero exit + stderr message) when an unhandled `<Gpu>` binary runs without a GPU device"
@@ -153,7 +153,7 @@ use std.gpu
 
 fn render_thumbnail() -> [64, 64]Vec4 <Gpu> {
   (tri, pipe) = make_scene()
-  gpu.offscreen(64, 64) { frame: mut gpu.Frame ->
+  gpu.offscreen[64, 64] { frame: mut gpu.Frame ->
     gpu.clear(mut frame, Vec4(x: 0.0, y: 0.0, z: 0.0, w: 1.0))
     gpu.draw(mut frame, pipe, tri, Uniforms(scale: 1.0))
   }
@@ -174,13 +174,13 @@ On Metal and Vulkan, textures reside in native 2D GPU textures (`MTLTexture` / `
 use std.gpu (Texture, Vec2, Vec4)
 use std.gpu
 
-fn render_tex() -> List[Vec4] <Gpu, Alloc> {
+fn render_tex() -> [4, 4]Vec4 <Gpu> {
   pixels: [2, 2, 3]f32 = [
     [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
     [[0.0, 0.0, 1.0], [1.0, 1.0, 0.0]],
   ]
   mut tex: Texture[2, 2] = gpu.texture_rgb(pixels)
-  gpu.offscreen(4, 4) { frame: mut gpu.Frame ->
+  gpu.offscreen[4, 4] { frame: mut gpu.Frame ->
     gpu.clear(mut frame, Vec4(x: 0.0, y: 0.0, z: 0.0, w: 1.0))
     gpu.draw_texture(mut frame, tex, Vec2(x: -1.0, y: -1.0), Vec2(x: 1.0, y: 1.0))
   }
@@ -223,4 +223,4 @@ fn render_tex() -> List[Vec4] <Gpu, Alloc> {
 | `clear` | `fn clear(frame: mut Frame, color: Vec4) <Gpu>` | Clears a frame to `color` |
 | `draw` | `fn draw[V, U](frame: mut Frame, pipeline: Pipeline[V, U], mesh: Mesh[V], uniforms: U) <Gpu>` | Draws `mesh` into `frame` using `pipeline` and `uniforms` |
 | `draw_texture` | `fn draw_texture[h: Pos, w: Pos](frame: mut Frame, tex: Texture[h, w], min: Vec2, max: Vec2) <Gpu>` | Draws `tex` into clip-space rectangle `[min, max]` of `frame` |
-| `offscreen` | `fn offscreen(w: Nat, h: Nat, body: fn(mut Frame) <Gpu>) -> [h, w]Vec4 <Gpu>` | Renders into an offscreen frame and returns the pixels |
+| `offscreen` | `fn offscreen[h: Pos, w: Pos](body: fn(mut Frame) <Gpu>) -> [h, w]Vec4 <Gpu>` | Renders into an offscreen frame and returns the pixels |

@@ -141,23 +141,23 @@ fn test_gpu_and_cpu_offscreen_paths() -> Result[(), Failed] <Gpu, Alloc> {
   )
 
   // Always exercise explicit cpu handler.
-  (cpu_obs, cpu_px_count) = gpu.cpu {
+  (cpu_obs, cpu_px) = gpu.cpu {
     px = render_offscreen_frame(w)
-    (render_observation(w), px.size)
+    (render_observation(w), px)
   }
-  try expect { cpu_px_count == 3072 }
+  try expect { cpu_px[0, 0].w == 1.0 and cpu_px[47, 63].w == 1.0 }
   try expect { obs_bounded(cpu_obs) }
 
   // Exercise hardware GPU path when available, or gpu.cpu() fallback otherwise.
-  (hw_obs, hw_px_count) = if gpu.available() {
+  (hw_obs, hw_px) = if gpu.available() {
     px = render_offscreen_frame(w)
-    (render_observation(w), px.size)
+    (render_observation(w), px)
   } else {
     with gpu.cpu()
     px = render_offscreen_frame(w)
-    (render_observation(w), px.size)
+    (render_observation(w), px)
   }
-  try expect { hw_px_count == 3072 }
+  try expect { hw_px[0, 0].w == 1.0 and hw_px[47, 63].w == 1.0 }
   try expect { obs_bounded(hw_obs) }
 
   // Visual and body channels must match cleanly on CPU vs GPU.
@@ -411,13 +411,13 @@ fn test_food_touch_radius_safe_corner_respawn_and_near_plane_culling() -> Result
   (px_a, px_b) = gpu.cpu {
     (render_offscreen_frame(w_behind_a), render_offscreen_frame(w_behind_b))
   }
-  try expect { px_a.size == 3072 }
-  try expect { px_b.size == 3072 }
   mut frame_diff: f32 = 0.0
-  loop i in 0..3072 {
-    a = px_a[i]
-    b = px_b[i]
-    frame_diff = frame_diff + abs(a.x - b.x) + abs(a.y - b.y) + abs(a.z - b.z)
+  loop row in 0..48 {
+    loop col in 0..64 {
+      a = px_a[row, col]
+      b = px_b[row, col]
+      frame_diff = frame_diff + abs(a.x - b.x) + abs(a.y - b.y) + abs(a.z - b.z)
+    }
   }
   expect { frame_diff == 0.0 }
 }

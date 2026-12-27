@@ -10,7 +10,7 @@ use smith::target::metal::{MetalContext, MslOffscreenDraw};
 use smith::target::msl;
 use smith::target::spirv::{self, ExecutionModel, SPIRV_MAGIC, SPIRV_VERSION_1_3};
 use smith::target::vulkan::{OffscreenDraw, VulkanContext};
-use smith::{check, emit_gpu_graphics_pipelines, emit_gpu_msl_graphics_pipelines, lower};
+use smith::{check, emit_gpu_graphics_pipelines, emit_gpu_msl_graphics_pipelines, lower, scalar};
 
 use crate::Test;
 
@@ -18,6 +18,10 @@ pub const ONCE: &[Test] = &[
     (
         "std_gpu_graphics_api_and_non_copy_handles",
         std_gpu_graphics_api_and_non_copy_handles,
+    ),
+    (
+        "fixed_size_mesh_and_offscreen_zero_alloc_property",
+        fixed_size_mesh_and_offscreen_zero_alloc_property,
     ),
     (
         "compile_time_shader_interface_and_device_rules_checked",
@@ -83,15 +87,15 @@ fn make_scene() -> (Mesh[Vertex], Pipeline[Vertex, Uniforms]) <Gpu> {
   (tri, pipe)
 }
 
-fn render_thumbnail() -> List[Vec4] <Gpu, Alloc> {
+fn render_thumbnail() -> [64, 64]Vec4 <Gpu> {
   (tri, pipe) = make_scene()
-  gpu.offscreen(64, 64) { frame: mut gpu.Frame ->
+  gpu.offscreen[64, 64] { frame: mut gpu.Frame ->
     gpu.clear(mut frame, Vec4(x: 0.1, y: 0.2, z: 0.3, w: 1.0))
     gpu.draw(mut frame, pipe, tri, Uniforms(scale: 1.0))
   }
 }
 
-fn main() <Gpu, Alloc> {
+fn main() <Gpu> {
   _ = render_thumbnail()
 }
 "#;
@@ -126,7 +130,7 @@ fn my_fs(inter: Inter, _u: Uniforms) -> Vec4 {
   inter.color
 }
 
-fn main() <Gpu, Alloc> {
+fn main() <Gpu> {
   verts: [3]Vertex = [
     Vertex(pos: Vec2(x: 0.0, y: 0.5), color: Vec4(x: 1.0, y: 0.0, z: 0.0, w: 1.0)),
     Vertex(pos: Vec2(x: -0.5, y: -0.5), color: Vec4(x: 0.0, y: 1.0, z: 0.0, w: 1.0)),
@@ -134,7 +138,7 @@ fn main() <Gpu, Alloc> {
   ]
   tri = gpu.mesh(verts)
   pipe = gpu.pipeline(vertex: my_vs, fragment: my_fs)
-  _px = gpu.offscreen(8, 8) { frame: mut gpu.Frame ->
+  _px = gpu.offscreen[8, 8] { frame: mut gpu.Frame ->
     gpu.clear(mut frame, Vec4(x: 0.0, y: 0.0, z: 0.0, w: 1.0))
     gpu.draw(mut frame, pipe, tri, Uniforms(scale: 1.0))
   }
@@ -224,7 +228,7 @@ struct VertexB { pos: Vec2, extra: f32 }
 struct Uniforms { scale: f32 }
 struct Inter { c: Vec4 }
 
-fn main() <Gpu, Alloc> {
+fn main() <Gpu> {
   vb: [1]VertexB = [VertexB(pos: Vec2(x: 0.0, y: 0.0), extra: 1.0)]
   mesh_b = gpu.mesh(vb)
   pipe_a = gpu.pipeline(
@@ -233,7 +237,7 @@ fn main() <Gpu, Alloc> {
     },
     fragment: fn(i: Inter, _u: Uniforms) -> Vec4 { i.c },
   )
-  _px = gpu.offscreen(4, 4) { frame: mut gpu.Frame ->
+  _px = gpu.offscreen[4, 4] { frame: mut gpu.Frame ->
     gpu.draw(mut frame, pipe_a, mesh_b, Uniforms(scale: 1.0))
   }
 }
@@ -252,7 +256,7 @@ struct UniformA { scale: f32 }
 struct UniformB { offset: f32 }
 struct Inter { c: Vec4 }
 
-fn main() <Gpu, Alloc> {
+fn main() <Gpu> {
   vs: [1]Vertex = [Vertex(pos: Vec2(x: 0.0, y: 0.0))]
   m = gpu.mesh(vs)
   pipe = gpu.pipeline(
@@ -261,7 +265,7 @@ fn main() <Gpu, Alloc> {
     },
     fragment: fn(i: Inter, _u: UniformA) -> Vec4 { i.c },
   )
-  _px = gpu.offscreen(4, 4) { frame: mut gpu.Frame ->
+  _px = gpu.offscreen[4, 4] { frame: mut gpu.Frame ->
     gpu.draw(mut frame, pipe, m, UniformB(offset: 1.0))
   }
 }
@@ -626,4 +630,204 @@ fn metal_offscreen_rgb_triangle_pixel_verified() {
         .unwrap_or_else(|e| panic!("Metal offscreen render (scale=0.5) failed: {e}"));
 
     verify_rgb_triangle_pixels(&rgba, &rgba_half, 64, 64, "Metal");
+}
+
+fn fixed_size_mesh_and_offscreen_zero_alloc_property() {
+    let mut state = crate::generate::run_seed().wrapping_add(0x1828_BEEF);
+    let mut next = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state
+    };
+
+    let n = (next() % 5 + 1) as usize;
+    let h = (next() % 5 + 1) as usize;
+    let w = (next() % 5 + 1) as usize;
+    let cr = ((next() % 9) as f32) * 0.125;
+    let cg = ((next() % 9) as f32) * 0.125;
+    let cb = ((next() % 9) as f32) * 0.125;
+    let tr = ((next() % 9) as f32) * 0.125;
+    let tg = ((next() % 9) as f32) * 0.125;
+    let tb = ((next() % 9) as f32) * 0.125;
+
+    // 1. Fixed-size `[n]Vertex` + `gpu.offscreen[h, w]` with `clear`, `draw`,
+    //    and `draw_texture` works with zero `<Alloc>` on both `<Gpu>` and `gpu.cpu()`
+    //    and returns exact `[h, w]Vec4` pixels.
+    let mut verts_lit = String::from("[");
+    for i in 0..n {
+        if i > 0 {
+            verts_lit.push_str(", ");
+        }
+        let x = ((i as f32) - 1.0) * 0.25;
+        verts_lit.push_str(&format!(
+            "Vertex(pos: Vec2(x: {x:.2}, y: 0.25), color: Vec4(x: 1.0, y: 0.0, z: 0.0, w: 1.0))"
+        ));
+    }
+    verts_lit.push(']');
+
+    let gpu_only_src = format!(
+        r#"use std.gpu (Frame, Texture, Vec2, Vec4)
+use std.gpu
+
+struct Vertex {{
+  pos: Vec2
+  color: Vec4
+}}
+struct Uniforms {{ scale: f32 }}
+struct Inter {{ color: Vec4 }}
+
+fn render() -> [{h}, {w}]Vec4 <Gpu> {{
+  verts: [{n}]Vertex = {verts_lit}
+  empty_verts: [0]Vertex = []
+  m = gpu.mesh(verts)
+  _empty = gpu.mesh(empty_verts)
+  pipe = gpu.pipeline(
+    vertex: fn(v: Vertex, u: Uniforms) -> (Vec4, Inter) {{
+      (Vec4(x: v.pos.x * u.scale, y: v.pos.y * u.scale, z: 0.0, w: 1.0), Inter(color: v.color))
+    }},
+    fragment: fn(inter: Inter, _u: Uniforms) -> Vec4 {{
+      inter.color
+    }},
+  )
+  tex_rgb: [1, 1, 3]f32 = [[[{tr:.4}, {tg:.4}, {tb:.4}]]]
+  tex: Texture[1, 1] = gpu.texture_rgb(tex_rgb)
+  gpu.offscreen[{h}, {w}] {{ frame: mut Frame ->
+    gpu.clear(mut frame, Vec4(x: {cr:.4}, y: {cg:.4}, z: {cb:.4}, w: 1.0))
+    gpu.draw(mut frame, pipe, m, Uniforms(scale: 1.0))
+    gpu.draw_texture(mut frame, tex, Vec2(x: 0.0, y: 0.0), Vec2(x: 1.0, y: 1.0))
+  }}
+}}
+
+fn main() <Gpu> {{
+  _ = render()
+}}
+"#
+    );
+    check(gpu_only_src.as_bytes()).unwrap_or_else(|e| panic!("zero-alloc gpu check failed: {e:?}"));
+    let spirv_pipes = emit_gpu_graphics_pipelines(gpu_only_src.as_bytes())
+        .unwrap_or_else(|e| panic!("SPIR-V pipeline emission failed: {e:?}"));
+    assert_eq!(spirv_pipes.len(), 1);
+    let msl_pipes = emit_gpu_msl_graphics_pipelines(gpu_only_src.as_bytes())
+        .unwrap_or_else(|e| panic!("MSL pipeline emission failed: {e:?}"));
+    assert_eq!(msl_pipes.len(), 1);
+
+    // Run `render()` under `gpu.cpu()` and verify every `[h, w]Vec4` pixel.
+    let cpu_src = format!(
+        r#"use std.console (Console, print)
+use std.gpu (Frame, Texture, Vec2, Vec4)
+use std.gpu
+
+struct Vertex {{
+  pos: Vec2
+  color: Vec4
+}}
+struct Uniforms {{ scale: f32 }}
+struct Inter {{ color: Vec4 }}
+
+fn render() -> [{h}, {w}]Vec4 <Gpu> {{
+  verts: [{n}]Vertex = {verts_lit}
+  m = gpu.mesh(verts)
+  pipe = gpu.pipeline(
+    vertex: fn(v: Vertex, u: Uniforms) -> (Vec4, Inter) {{
+      (Vec4(x: v.pos.x * u.scale, y: v.pos.y * u.scale, z: 0.0, w: 1.0), Inter(color: v.color))
+    }},
+    fragment: fn(inter: Inter, _u: Uniforms) -> Vec4 {{
+      inter.color
+    }},
+  )
+  tex_rgb: [1, 1, 3]f32 = [[[{tr:.4}, {tg:.4}, {tb:.4}]]]
+  tex: Texture[1, 1] = gpu.texture_rgb(tex_rgb)
+  gpu.offscreen[{h}, {w}] {{ frame: mut Frame ->
+    gpu.clear(mut frame, Vec4(x: {cr:.4}, y: {cg:.4}, z: {cb:.4}, w: 1.0))
+    gpu.draw(mut frame, pipe, m, Uniforms(scale: 1.0))
+    gpu.draw_texture(mut frame, tex, Vec2(x: 0.0, y: 0.0), Vec2(x: 1.0, y: 1.0))
+  }}
+}}
+
+fn main() <Console, Alloc> {{
+  px: [{h}, {w}]Vec4 = gpu.cpu() {{ render() }}
+  loop r in 0..{h} {{
+    loop c in 0..{w} {{
+      p = px[r, c]
+      print("{{p.x}},{{p.y}},{{p.z}},{{p.w}}")
+    }}
+  }}
+}}
+"#
+    );
+    let prog = lower(cpu_src.as_bytes()).unwrap_or_else(|e| panic!("lower failed: {e:?}"));
+    let out = scalar::run(&prog);
+    assert_eq!(out.status, 0);
+    let stdout = String::from_utf8(out.stdout).expect("utf8");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), h * w);
+    for r in 0..h {
+        let cy = 1.0f32 - ((r as f32 + 0.5) / h as f32) * 2.0;
+        for c in 0..w {
+            let cx = ((c as f32 + 0.5) / w as f32) * 2.0 - 1.0;
+            let vals: Vec<f32> = lines[r * w + c]
+                .split(',')
+                .map(|v| v.parse::<f32>().expect("float"))
+                .collect();
+            let expected = if (0.0..=1.0).contains(&cx) && (0.0..=1.0).contains(&cy) {
+                [tr, tg, tb, 1.0]
+            } else {
+                [cr, cg, cb, 1.0]
+            };
+            for k in 0..4 {
+                assert!(
+                    (vals[k] - expected[k]).abs() < 1e-4,
+                    "pixel ({r},{c}) ch {k}: got {}, expected {}",
+                    vals[k],
+                    expected[k]
+                );
+            }
+        }
+    }
+
+    // 2. Passing a dynamic `List[V]` to `gpu.mesh` is refused at compile time.
+    let list_mesh = r#"use std.gpu (Vec2)
+use std.gpu
+
+struct Vertex { pos: Vec2 }
+
+fn main() <Gpu, Alloc> {
+  verts: List[Vertex] = [Vertex(pos: Vec2(x: 0.0, y: 0.0))]
+  _ = gpu.mesh(verts)
+}
+"#;
+    assert!(
+        check(list_mesh.as_bytes()).is_err(),
+        "passing List[V] to gpu.mesh must be refused"
+    );
+
+    // 3. Zero offscreen dimensions are refused at compile time (`Pos` requires > 0).
+    let zero_h = format!(
+        r#"use std.gpu (Frame)
+use std.gpu
+
+fn main() <Gpu> {{
+  _ = gpu.offscreen[0, {w}] {{ _frame: mut Frame -> () }}
+}}
+"#
+    );
+    assert!(
+        check(zero_h.as_bytes()).is_err(),
+        "gpu.offscreen[0, {w}] must be refused"
+    );
+
+    let zero_w = format!(
+        r#"use std.gpu (Frame)
+use std.gpu
+
+fn main() <Gpu> {{
+  _ = gpu.offscreen[{h}, 0] {{ _frame: mut Frame -> () }}
+}}
+"#
+    );
+    assert!(
+        check(zero_w.as_bytes()).is_err(),
+        "gpu.offscreen[{h}, 0] must be refused"
+    );
 }

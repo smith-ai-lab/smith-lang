@@ -105,16 +105,16 @@ fn gpu_texture_2d_api_and_compile_time_errors() {
         r#"use std.gpu (Frame, Texture, Vec2, Vec4)
 use std.gpu
 
-fn main() <Gpu, Alloc> {{
+fn main() <Gpu> {{
   p1: [{h}, {w}, 3]f32 = for _r, _c, _k {{ 0.5 }}
   p2: [{h}, {w}, 3]f32 = for _r, _c, _k {{ 0.25 }}
   mut tex: Texture[{h}, {w}] = gpu.texture_rgb(p1)
-  _ = gpu.offscreen(4, 4) {{ frame: mut Frame ->
+  _ = gpu.offscreen[4, 4] {{ frame: mut Frame ->
     gpu.clear(mut frame, Vec4(x: 0.0, y: 0.0, z: 0.0, w: 1.0))
     gpu.draw_texture(mut frame, tex, Vec2(x: -1.0, y: -1.0), Vec2(x: 1.0, y: 1.0))
   }}
   gpu.update_texture_rgb(mut tex, p2)
-  _ = gpu.offscreen(4, 4) {{ frame: mut Frame ->
+  _ = gpu.offscreen[4, 4] {{ frame: mut Frame ->
     gpu.draw_texture(mut frame, tex, Vec2(x: -0.5, y: -0.5), Vec2(x: 0.5, y: 0.5))
   }}
 }}
@@ -252,28 +252,33 @@ fn gpu_texture_2d_offscreen_property_and_in_place_update() {
 use std.gpu (Frame, Texture, Vec2, Vec4)
 use std.gpu
 
-fn dump(pixels: List[Vec4]) <Console, Alloc> {{
-  loop p in pixels {{
-    print("{{p.x}},{{p.y}},{{p.z}},{{p.w}}")
+fn dump(pixels: [{fh}, {fw}]Vec4) <Console, Alloc> {{
+  loop r in 0..{fh} {{
+    loop c in 0..{fw} {{
+      p = pixels[r, c]
+      print("{{p.x}},{{p.y}},{{p.z}},{{p.w}}")
+    }}
   }}
 }}
 
-fn main() <Console, Alloc> {{
-  (f1, f2) = gpu.cpu() {{
-    p1: [{th}, {tw}, 3]f32 = {p1_lit}
-    p2: [{th}, {tw}, 3]f32 = {p2_lit}
-    mut tex: Texture[{th}, {tw}] = gpu.texture_rgb(p1)
-    r1 = gpu.offscreen({fw}, {fh}) {{ frame: mut Frame ->
-      gpu.clear(mut frame, Vec4(x: {cr}, y: {cg}, z: {cb}, w: {ca}))
-      gpu.draw_texture(mut frame, tex, Vec2(x: {min_x:.4}, y: {min_y:.4}), Vec2(x: {max_x:.4}, y: {max_y:.4}))
-    }}
-    gpu.update_texture_rgb(mut tex, p2)
-    r2 = gpu.offscreen({fw}, {fh}) {{ frame: mut Frame ->
-      gpu.clear(mut frame, Vec4(x: {cr}, y: {cg}, z: {cb}, w: {ca}))
-      gpu.draw_texture(mut frame, tex, Vec2(x: {min_x:.4}, y: {min_y:.4}), Vec2(x: {max_x:.4}, y: {max_y:.4}))
-    }}
-    (r1, r2)
+fn render() -> ([{fh}, {fw}]Vec4, [{fh}, {fw}]Vec4) <Gpu> {{
+  p1: [{th}, {tw}, 3]f32 = {p1_lit}
+  p2: [{th}, {tw}, 3]f32 = {p2_lit}
+  mut tex: Texture[{th}, {tw}] = gpu.texture_rgb(p1)
+  r1 = gpu.offscreen[{fh}, {fw}] {{ frame: mut Frame ->
+    gpu.clear(mut frame, Vec4(x: {cr}, y: {cg}, z: {cb}, w: {ca}))
+    gpu.draw_texture(mut frame, tex, Vec2(x: {min_x:.4}, y: {min_y:.4}), Vec2(x: {max_x:.4}, y: {max_y:.4}))
   }}
+  gpu.update_texture_rgb(mut tex, p2)
+  r2 = gpu.offscreen[{fh}, {fw}] {{ frame: mut Frame ->
+    gpu.clear(mut frame, Vec4(x: {cr}, y: {cg}, z: {cb}, w: {ca}))
+    gpu.draw_texture(mut frame, tex, Vec2(x: {min_x:.4}, y: {min_y:.4}), Vec2(x: {max_x:.4}, y: {max_y:.4}))
+  }}
+  (r1, r2)
+}}
+
+fn main() <Console, Alloc> {{
+  (f1, f2) = gpu.cpu() {{ render() }}
   dump(f1)
   print("---")
   dump(f2)
@@ -680,21 +685,19 @@ fn main() <Console, Alloc> {
       [[0.25, 0.75, 0.0], [1.0, 1.0, 1.0]],
     ]
     mut tex: Texture[2, 2] = gpu.texture_rgb(p1)
-    f1 = gpu.offscreen(2, 2) { frame: mut Frame ->
+    f1 = gpu.offscreen[2, 2] { frame: mut Frame ->
       gpu.clear(mut frame, Vec4(x: 0.0, y: 0.0, z: 0.0, w: 1.0))
       gpu.draw_texture(mut frame, tex, Vec2(x: -1.0, y: -1.0), Vec2(x: 1.0, y: 1.0))
     }
     gpu.update_texture_rgb(mut tex, p2)
-    f2 = gpu.offscreen(2, 2) { frame: mut Frame ->
+    f2 = gpu.offscreen[2, 2] { frame: mut Frame ->
       gpu.clear(mut frame, Vec4(x: 0.0, y: 0.0, z: 0.0, w: 1.0))
       gpu.draw_texture(mut frame, tex, Vec2(x: -1.0, y: -1.0), Vec2(x: 1.0, y: 1.0))
     }
     (f1, f2)
   }
-  if a.size > 0 and b.size > 0 {
-    print("{a[0].x},{a[0].y},{a[0].z},{a[0].w}")
-    print("{b[0].x},{b[0].y},{b[0].z},{b[0].w}")
-  }
+  print("{a[0, 0].x},{a[0, 0].y},{a[0, 0].z},{a[0, 0].w}")
+  print("{b[0, 0].x},{b[0, 0].y},{b[0, 0].z},{b[0, 0].w}")
 }
 "#;
     let eval_prog = lower(standalone_src.as_bytes()).expect("lower standalone texture program");
