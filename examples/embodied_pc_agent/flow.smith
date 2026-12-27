@@ -51,8 +51,8 @@ pub struct FlowTrainStep {
 }
 
 // Output of an anytime adaptive-step Flow Matching Dream ODE sample.
-pub struct FlowSample {
-  pub rgb: [48, 64, 3]f32
+pub struct FlowSample[h: Pos, w: Pos] {
+  pub rgb: [h, w, 3]f32
   pub ode_steps: Nat
   pub patch_ode_steps: [48]Nat
   pub budget_hit: bool
@@ -60,9 +60,9 @@ pub struct FlowSample {
 }
 
 // Output of a fused online Flow Matching train + adaptive ODE Dream sample tick.
-pub struct FlowTickResult {
+pub struct FlowTickResult[h: Pos, w: Pos] {
   pub head: FlowDreamHead
-  pub rgb: [48, 64, 3]f32
+  pub rgb: [h, w, 3]f32
   pub velocity_mse: f32
   pub ode_steps: Nat
   pub patch_ode_steps: [48]Nat
@@ -70,10 +70,10 @@ pub struct FlowTickResult {
   pub curvature: f32
 }
 
-struct OdeStepOut {
-  v: [48, 64, 3]f32
-  x_next: [48, 64, 3]f32
-  x_best: [48, 64, 3]f32
+struct OdeStepOut[h: Pos, w: Pos] {
+  v: [h, w, 3]f32
+  x_next: [h, w, 3]f32
+  x_best: [h, w, 3]f32
   curv: f32
   patch_curv: [48]f32
 }
@@ -81,6 +81,77 @@ struct OdeStepOut {
 struct FlowParams {
   fx: [4]f32
   fy: [4]f32
+}
+
+fn clamp_idx(v: Nat, limit: Pos) -> 0..limit {
+  if v < limit {
+    v
+  } else {
+    limit - 1
+  }
+}
+
+fn dec_idx(i: Nat, limit: Pos) -> 0..limit {
+  if i > 0 and i - 1 < limit {
+    i - 1
+  } else {
+    0
+  }
+}
+
+fn dec2_idx(i: Nat, limit: Pos) -> 0..limit {
+  if i >= 2 and i - 2 < limit {
+    i - 2
+  } else {
+    0
+  }
+}
+
+fn add_clamp_idx(i: Nat, step: Nat, limit: Pos) -> 0..limit {
+  if i < limit and step < limit {
+    if i < limit - step { i + step } else { limit - 1 }
+  } else {
+    limit - 1
+  }
+}
+
+fn in_idx(i: Nat, mid: Nat, limit: Pos) -> 0..limit {
+  if i < limit and i < mid and i + 1 < mid and i + 1 < limit {
+    i + 1
+  } else if i > mid and i - 1 < limit {
+    i - 1
+  } else {
+    clamp_idx(i, limit)
+  }
+}
+
+fn out_idx(i: Nat, mid: Nat, limit: Pos) -> 0..limit {
+  if i < mid {
+    dec_idx(i, limit)
+  } else {
+    add_clamp_idx(i, 1, limit)
+  }
+}
+
+fn map_index_64(i: 0..64, limit: Pos, den: Pos) -> 0..limit {
+  fi: f32 = float(i)
+  fl: f32 = float(limit)
+  fd: f32 = float(den)
+  idx_f: f32 = floor((fi * fl) / fd)
+  idx_u: u32 = int.clamp(idx_f)
+  clamp_idx(idx_u, limit)
+}
+
+fn patch_index(r: Nat, c: Nat, h: Pos, w: Pos) -> 0..48 {
+  if h <= 1048576 and w <= 1048576 and r < h and c < w {
+    pr_raw = (r * 6) / h
+    pc_raw = (c * 8) / w
+    pr: 0..6 = if pr_raw < 6 { pr_raw } else { 5 }
+    pc: 0..8 = if pc_raw < 8 { pc_raw } else { 7 }
+    pr * 8 + pc
+  } else {
+    0
+  }
 }
 
 // Deterministically initializes a `FlowDreamHead` with zero-initialized online
@@ -103,7 +174,7 @@ pub fn init_flow_head(seed: u64) -> FlowDreamHead {
   )
 }
 
-// Evaluates horizontal optical-flow displacement `dx` (in 64x48 pixels) at
+// Evaluates horizontal optical-flow displacement `dx` (in canonical 64x48 pixels) at
 // normalized screen coordinates `(u, v)` in `[-1, 1] x [-1, 1]`.
 pub fn optical_flow_dx(flow_x: [4]f32, u: f32, turn: f32, thrust: f32) -> f32 {
   u2_c = u * u - 0.33333334
@@ -114,7 +185,7 @@ pub fn optical_flow_dx(flow_x: [4]f32, u: f32, turn: f32, thrust: f32) -> f32 {
   )
 }
 
-// Evaluates vertical optical-flow displacement `dy` (in 64x48 pixels) at
+// Evaluates vertical optical-flow displacement `dy` (in canonical 64x48 pixels) at
 // normalized screen coordinates `(u, v)` in `[-1, 1] x [-1, 1]`.
 pub fn optical_flow_dy(flow_y: [4]f32, u: f32, v: f32, turn: f32, thrust: f32) -> f32 {
   clamp(
@@ -125,7 +196,7 @@ pub fn optical_flow_dy(flow_y: [4]f32, u: f32, v: f32, turn: f32, thrust: f32) -
 }
 
 // Evaluates the learned action-conditioned 2D optical-flow displacement
-// `(dx, dy)` in full-resolution 64x48 pixels at `(u, v)`.
+// `(dx, dy)` in canonical 64x48 pixels at `(u, v)`.
 pub fn optical_flow_at(
   flow_x: [4]f32,
   flow_y: [4]f32,
@@ -138,46 +209,65 @@ pub fn optical_flow_at(
   (optical_flow_dx(flow_x, u, turn, thrust), optical_flow_dy(flow_y, u, v, turn, thrust))
 }
 
-// Bilinearly advects `x_t` by the learned action-conditioned 2D optical-flow
-// field `(dx, dy)` into `x_warp`, sampling `x_t` at `(r - dy, c - dx)` with
-// clamped borders. Pure fixed-size tensor op shared by CPU and `device(gpu)`.
-pub fn advect_frame_64x48(
+// Bilinearly advects `x_t` (`[h, w, 3]f32`) by the learned action-conditioned 2D
+// optical-flow field `(dx, dy)` into `x_warp`, sampling `x_t` at `(r - dy, c - dx)`
+// with clamped borders. Pure fixed-size tensor op shared by CPU and `device(gpu)`.
+pub fn advect_frame[h: Pos, w: Pos](
   flow_x: [4]f32,
   flow_y: [4]f32,
-  x_t: [48, 64, 3]f32,
+  x_t: [h, w, 3]f32,
   action: Action,
-) -> [48, 64, 3]f32 {
+) -> [h, w, 3]f32 {
   turn = clamp(action.turn, -1.0, 1.0)
   thrust = clamp(action.thrust, -1.0, 1.0)
+  w_f: f32 = float(w)
+  h_f: f32 = float(h)
+  half_w = w_f * 0.5
+  half_h = h_f * 0.5
+  scale_x = w_f / 64.0
+  scale_y = h_f / 48.0
+  max_r: f32 = float(h - 1)
+  max_c: f32 = float(w - 1)
   for r, c, ch {
-    u: f32 = (float(c) - 31.5) / 32.0
-    v: f32 = (float(r) - 23.5) / 24.0
-    dx = optical_flow_dx(flow_x, u, turn, thrust)
-    dy = optical_flow_dy(flow_y, u, v, turn, thrust)
-    src_r = clamp(float(r) - dy, 0.0, 47.0)
-    src_c = clamp(float(c) - dx, 0.0, 63.0)
+    u: f32 = (float(c) + 0.5 - half_w) / half_w
+    v: f32 = (float(r) + 0.5 - half_h) / half_h
+    dx = optical_flow_dx(flow_x, u, turn, thrust) * scale_x
+    dy = optical_flow_dy(flow_y, u, v, turn, thrust) * scale_y
+    src_r = clamp(float(r) - dy, 0.0, max_r)
+    src_c = clamp(float(c) - dx, 0.0, max_c)
     r0_f = floor(src_r)
     c0_f = floor(src_c)
     fr = src_r - r0_f
     fc = src_c - c0_f
-    r0: 0..48 = int.clamp(r0_f)
-    c0: 0..64 = int.clamp(c0_f)
-    r1: 0..48 = if r0 < 47 { r0 + 1 } else { 47 }
-    c1: 0..64 = if c0 < 63 { c0 + 1 } else { 63 }
+    r0_u: u32 = int.clamp(r0_f)
+    c0_u: u32 = int.clamp(c0_f)
+    r0 = clamp_idx(r0_u, h)
+    c0 = clamp_idx(c0_u, w)
+    r1 = clamp_idx(r0 + 1, h)
+    c1 = clamp_idx(c0 + 1, w)
     top = (1.0 - fc) * x_t[r0, c0, ch] + fc * x_t[r0, c1, ch]
     bot = (1.0 - fc) * x_t[r1, c0, ch] + fc * x_t[r1, c1, ch]
     clamp((1.0 - fr) * top + fr * bot, 0.0, 1.0)
   }
 }
 
-fn downsample_12x16(img: [48, 64, 3]f32) -> [12, 16, 3]f32 {
+pub fn advect_frame_64x48(
+  flow_x: [4]f32,
+  flow_y: [4]f32,
+  x_t: [48, 64, 3]f32,
+  action: Action,
+) -> [48, 64, 3]f32 {
+  advect_frame(flow_x, flow_y, x_t, action)
+}
+
+fn downsample_12x16[h: Pos, w: Pos](img: [h, w, 3]f32) -> [12, 16, 3]f32 {
   for r, c, ch {
-    r0 = r * 4
-    c0 = c * 4
     mut acc: f32 = 0.0
     loop dr in 0..4 {
+      sr = map_index_64(r * 4 + dr, h, 48)
       loop dc in 0..4 {
-        acc = acc + img[r0 + dr, c0 + dc, ch]
+        sc = map_index_64(c * 4 + dc, w, 64)
+        acc = acc + img[sr, sc, ch]
       }
     }
     acc * 0.0625
@@ -376,36 +466,46 @@ fn flow_lk_step_12x16(
   apply_flow_stats(fx, fy, stats, 4.0, 0.20, lr_act, lr_bias, 1.0, false)
 }
 
-fn flow_lk_step_48x64(
+fn flow_lk_step_strided[h: Pos, w: Pos](
   fx: [4]f32,
   fy: [4]f32,
-  warped: [48, 64, 3]f32,
-  dst: [48, 64, 3]f32,
+  warped: [h, w, 3]f32,
+  dst: [h, w, 3]f32,
   turn: f32,
   thrust: f32,
   lr_act: f32,
   lr_bias: f32,
 ) -> FlowParams {
+  step_r: Nat = if h >= 48 { h / 48 } else { 1 }
+  step_c: Nat = if w >= 64 { w / 64 } else { 1 }
+  gx_scale: f32 = (float(w) / 64.0) / float(step_c)
+  gy_scale: f32 = (float(h) / 48.0) / float(step_r)
   stats: [2, 2, 4]f32 = for kind, axis, k {
     mut acc: f32 = 0.0
     loop r2 in 1..23 {
-      r = r2 * 2
-      v: f32 = (float(r) - 23.5) / 24.0
+      r_s = r2 * 2
+      v: f32 = (float(r_s) - 23.5) / 24.0
+      r = map_index_64(r_s, h, 48)
+      r_prev = clamp_idx(if r >= step_r { r - step_r } else { 0 }, h)
+      r_next = add_clamp_idx(r, step_r, h)
       loop c2 in 1..31 {
-        c = c2 * 2
-        u: f32 = (float(c) - 31.5) / 32.0
+        c_s = c2 * 2
+        u: f32 = (float(c_s) - 31.5) / 32.0
+        c = map_index_64(c_s, w, 64)
+        c_prev = clamp_idx(if c >= step_c { c - step_c } else { 0 }, w)
+        c_next = add_clamp_idx(c, step_c, w)
         dx = optical_flow_dx(fx, u, turn, thrust)
         dy = optical_flow_dy(fy, u, v, turn, thrust)
-        sr = float(r) - dy
-        sc = float(c) - dx
+        sr = float(r_s) - dy
+        sc = float(c_s) - dx
         if sr >= 0.0 and sr <= 47.0 and sc >= 0.0 and sc <= 63.0 {
           b = flow_basis(axis, k, u, v, turn, thrust)
           loop ch in 0..3 {
             err = warped[r, c, ch] - dst[r, c, ch]
             g = if axis == 0 {
-              0.25 * ((warped[r, c + 1, ch] - warped[r, c - 1, ch]) + (dst[r, c + 1, ch] - dst[r, c - 1, ch]))
+              0.25 * gx_scale * ((warped[r, c_next, ch] - warped[r, c_prev, ch]) + (dst[r, c_next, ch] - dst[r, c_prev, ch]))
             } else {
-              0.25 * ((warped[r + 1, c, ch] - warped[r - 1, c, ch]) + (dst[r + 1, c, ch] - dst[r - 1, c, ch]))
+              0.25 * gy_scale * ((warped[r_next, c, ch] - warped[r_prev, c, ch]) + (dst[r_next, c, ch] - dst[r_prev, c, ch]))
             }
             j = g * b
             if kind == 0 {
@@ -423,32 +523,34 @@ fn flow_lk_step_48x64(
 }
 
 // Evaluates the weight-shared 1-2px spatial residual velocity field directly
-// over all `48 x 64 x 3` RGB pixels (`[48, 64, 3]f32`) around `x_base` (`x_warp`).
-pub fn velocity_forward(
+// over all `[h, w, 3]` RGB pixels around `x_base` (`x_warp`).
+pub fn velocity_forward[h: Pos, w: Pos](
   head: FlowDreamHead,
-  x_tau: [48, 64, 3]f32,
+  x_tau: [h, w, 3]f32,
   tau: f32,
-  x_t: [48, 64, 3]f32,
-  c_rgb: [48, 64, 3]f32,
+  x_t: [h, w, 3]f32,
+  c_rgb: [h, w, 3]f32,
   action: Action,
-) -> [48, 64, 3]f32 {
+) -> [h, w, 3]f32 {
   turn = clamp(action.turn, -1.0, 1.0)
   thrust = clamp(action.thrust, -1.0, 1.0)
   aturn = abs(turn)
   athrust = abs(thrust)
   t_c = tau - 0.5
+  h_mid = h / 2
+  w_mid = w / 2
 
   for r, c, ch {
-    r_up: 0..48 = if r > 0 { r - 1 } else { 0 }
-    r_dn: 0..48 = if r < 47 { r + 1 } else { 47 }
-    c_lt1: 0..64 = if c > 0 { c - 1 } else { 0 }
-    c_rt1: 0..64 = if c < 63 { c + 1 } else { 63 }
-    c_lt2: 0..64 = if c >= 2 { c - 2 } else { 0 }
-    c_rt2: 0..64 = if c < 62 { c + 2 } else { 63 }
-    r_in: 0..48 = if r < 23 { r + 1 } else if r > 24 { r - 1 } else { r }
-    c_in: 0..64 = if c < 31 { c + 1 } else if c > 32 { c - 1 } else { c }
-    r_out: 0..48 = if r < 24 { r_up } else { r_dn }
-    c_out: 0..64 = if c < 32 { c_lt1 } else { c_rt1 }
+    r_up = dec_idx(r, h)
+    r_dn = clamp_idx(r + 1, h)
+    c_lt1 = dec_idx(c, w)
+    c_rt1 = clamp_idx(c + 1, w)
+    c_lt2 = dec2_idx(c, w)
+    c_rt2 = clamp_idx(c + 2, w)
+    r_in = in_idx(r, h_mid, h)
+    c_in = in_idx(c, w_mid, w)
+    r_out = out_idx(r, h_mid, h)
+    c_out = out_idx(c, w_mid, w)
 
     xc = x_t[r, c, ch]
     xt = x_tau[r, c, ch]
@@ -477,39 +579,40 @@ pub fn velocity_forward(
 }
 
 // Deterministically samples interpolation time `tau in [0, 1]` and small
-// zero-mean residual perturbation `eps` in `[-0.06, 0.06]` (`[48, 64, 3]f32`).
-pub fn sample_flow_noise(seed: u64, step: u64) -> (f32, [48, 64, 3]f32) {
+// zero-mean residual perturbation `eps` in `[-0.06, 0.06]` (`[h, w, 3]f32`).
+pub fn sample_flow_noise[h: Pos = 48, w: Pos = 64](seed: u64, step: u64) -> (f32, [h, w, 3]f32) {
   s = wrapping_add(wrapping_mul(step, 2654435761), wrapping_add(seed, 17))
   (k_tau, k_noise) = split(seeded(s))
   (k_u0, k_u1) = split(take k_noise)
   u_tau: [1]f32 = uniform(take k_tau)
-  u0: [48, 64, 3]f32 = uniform(take k_u0)
-  u1: [48, 64, 3]f32 = uniform(take k_u1)
-  eps: [48, 64, 3]f32 = for r, c, ch { (u0[r, c, ch] + u1[r, c, ch] - 1.0) * 0.06 }
+  u0: [h, w, 3]f32 = uniform(take k_u0)
+  u1: [h, w, 3]f32 = uniform(take k_u1)
+  eps: [h, w, 3]f32 = for r, c, ch { (u0[r, c, ch] + u1[r, c, ch] - 1.0) * 0.06 }
   (u_tau[0], eps)
 }
 
 // Deterministically samples unit-range zero-mean triangular prior noise in
-// `[-1.0, 1.0]` (`[48, 64, 3]f32`), scaled by surprise at inference time.
-pub fn sample_prior_noise(seed: u64, sample_step: u64) -> [48, 64, 3]f32 {
+// `[-1.0, 1.0]` (`[h, w, 3]f32`), scaled by surprise at inference time.
+pub fn sample_prior_noise[h: Pos = 48, w: Pos = 64](seed: u64, sample_step: u64) -> [h, w, 3]f32 {
   s = wrapping_add(wrapping_mul(sample_step, 2246822519), wrapping_add(seed, 97))
   (k_u0, k_u1) = split(seeded(s))
-  u0: [48, 64, 3]f32 = uniform(take k_u0)
-  u1: [48, 64, 3]f32 = uniform(take k_u1)
+  u0: [h, w, 3]f32 = uniform(take k_u0)
+  u1: [h, w, 3]f32 = uniform(take k_u1)
   for r, c, ch { u0[r, c, ch] + u1[r, c, ch] - 1.0 }
 }
 
 // Pure fixed-size local online optical-flow + velocity-matching NLMS delta
 // update shared by CPU and `device(gpu)` paths (zero global backprop, zero
-// `std.autodiff`, zero weight resets).
-fn flow_train_step_with_noise(
+// `std.autodiff`, zero weight resets). Uses a fixed 64x48 strided sample budget
+// for Lucas-Kanade and NLMS `feat_stats` so online learning stays O(1) fast at 640x480.
+fn flow_train_step_with_noise[h: Pos, w: Pos](
   head: FlowDreamHead,
-  prev_obs: Obs,
+  prev_obs: Obs[h, w],
   prev_action: Action,
-  pred_next_obs: Obs,
-  next_obs: Obs,
+  pred_next_obs: Obs[h, w],
+  next_obs: Obs[h, w],
   tau: f32,
-  eps: [48, 64, 3]f32,
+  eps: [h, w, 3]f32,
 ) -> FlowTrainStep {
   x_t = prev_obs.rgb
   c_rgb = pred_next_obs.rgb
@@ -520,43 +623,47 @@ fn flow_train_step_with_noise(
   aturn = abs(turn)
   athrust = abs(thrust)
   t_c = tau - 0.5
+  h_mid = h / 2
+  w_mid = w / 2
 
-  // Coarse-to-fine local online 2D optical-flow update (6x8 -> 12x16 -> 48x64).
-  s12 = downsample_12x16(x_t)
-  d12 = downsample_12x16(x_1)
+  // Coarse-to-fine local online 2D optical-flow update (6x8 -> 12x16 -> strided h x w).
+  s12 = downsample_12x16[h, w](x_t)
+  d12 = downsample_12x16[h, w](x_1)
   s6 = downsample_6x8(s12)
   d6 = downsample_6x8(d12)
   p0 = flow_lk_step_6x8(head.flow_x, head.flow_y, s6, d6, turn, thrust, 0.45, 0.0)
   p1 = flow_lk_step_6x8(p0.fx, p0.fy, s6, d6, turn, thrust, 0.45, 0.0)
   p2 = flow_lk_step_12x16(p1.fx, p1.fy, s12, d12, turn, thrust, 0.40, 0.0)
-  x_warp = advect_frame_64x48(p2.fx, p2.fy, x_t, prev_action)
-  p3 = flow_lk_step_48x64(p2.fx, p2.fy, x_warp, x_1, turn, thrust, 0.35, 0.01)
+  x_warp = advect_frame[h, w](p2.fx, p2.fy, x_t, prev_action)
+  p3 = flow_lk_step_strided[h, w](p2.fx, p2.fy, x_warp, x_1, turn, thrust, 0.35, 0.01)
 
   // Residual Flow Matching bridge from advected `x_warp` toward `next_obs`.
-  x_0: [48, 64, 3]f32 = for r, c, ch { clamp(x_warp[r, c, ch] + eps[r, c, ch], 0.0, 1.0) }
-  x_tau: [48, 64, 3]f32 = for r, c, ch { (1.0 - tau) * x_0[r, c, ch] + tau * x_1[r, c, ch] }
-  u: [48, 64, 3]f32 = for r, c, ch { x_1[r, c, ch] - x_0[r, c, ch] }
-  v = velocity_forward(head, x_tau, tau, x_warp, c_rgb, prev_action)
-  err: [48, 64, 3]f32 = for r, c, ch { u[r, c, ch] - v[r, c, ch] }
+  x_0: [h, w, 3]f32 = for r, c, ch { clamp(x_warp[r, c, ch] + eps[r, c, ch], 0.0, 1.0) }
+  x_tau: [h, w, 3]f32 = for r, c, ch { (1.0 - tau) * x_0[r, c, ch] + tau * x_1[r, c, ch] }
+  u: [h, w, 3]f32 = for r, c, ch { x_1[r, c, ch] - x_0[r, c, ch] }
+  v = velocity_forward[h, w](head, x_tau, tau, x_warp, c_rgb, prev_action)
+  err: [h, w, 3]f32 = for r, c, ch { u[r, c, ch] - v[r, c, ch] }
   mse = mean(for r, c, ch { err[r, c, ch] * err[r, c, ch] })
 
-  // Per-channel NLMS feature energy (`kind == 0`) and local correlation
-  // gradient (`kind == 1`) over all `48 x 64 = 3072` pixel positions per RGB channel.
+  // Strided per-channel NLMS feature energy (`kind == 0`) and local correlation
+  // gradient (`kind == 1`) over a fixed 48x64 (3072-pixel) sample budget per RGB channel.
   feat_stats: [2, 3, 16]f32 = for kind, ch, k {
     mut acc: f32 = 0.0
-    loop r in 0..48 {
-      r_up: 0..48 = if r > 0 { r - 1 } else { 0 }
-      r_dn: 0..48 = if r < 47 { r + 1 } else { 47 }
-      r_in: 0..48 = if r < 23 { r + 1 } else if r > 24 { r - 1 } else { r }
-      r_out: 0..48 = if r < 24 { r_up } else { r_dn }
+    loop r_s in 0..48 {
+      r = map_index_64(r_s, h, 48)
+      r_up = dec_idx(r, h)
+      r_dn = clamp_idx(r + 1, h)
+      r_in = in_idx(r, h_mid, h)
+      r_out = out_idx(r, h_mid, h)
 
-      loop c in 0..64 {
-        c_lt1: 0..64 = if c > 0 { c - 1 } else { 0 }
-        c_rt1: 0..64 = if c < 63 { c + 1 } else { 63 }
-        c_lt2: 0..64 = if c >= 2 { c - 2 } else { 0 }
-        c_rt2: 0..64 = if c < 62 { c + 2 } else { 63 }
-        c_in: 0..64 = if c < 31 { c + 1 } else if c > 32 { c - 1 } else { c }
-        c_out: 0..64 = if c < 32 { c_lt1 } else { c_rt1 }
+      loop c_s in 0..64 {
+        c = map_index_64(c_s, w, 64)
+        c_lt1 = dec_idx(c, w)
+        c_rt1 = clamp_idx(c + 1, w)
+        c_lt2 = dec2_idx(c, w)
+        c_rt2 = clamp_idx(c + 2, w)
+        c_in = in_idx(c, w_mid, w)
+        c_out = out_idx(c, w_mid, w)
 
         xc = x_warp[r, c, ch]
         fk = if k == 0 {
@@ -626,46 +733,36 @@ fn flow_train_step_with_noise(
 }
 
 // Performs one local online optical-flow + pixel-stencil Flow Matching training step on CPU.
-pub fn flow_train_step(
+pub fn flow_train_step[h: Pos, w: Pos](
   head: FlowDreamHead,
-  prev_obs: Obs,
+  prev_obs: Obs[h, w],
   prev_action: Action,
-  pred_next_obs: Obs,
-  next_obs: Obs,
+  pred_next_obs: Obs[h, w],
+  next_obs: Obs[h, w],
 ) -> FlowTrainStep {
-  (tau, eps) = sample_flow_noise(head.seed, head.step)
-  flow_train_step_with_noise(head, prev_obs, prev_action, pred_next_obs, next_obs, tau, eps)
+  (tau, eps): (f32, [h, w, 3]f32) = sample_flow_noise[h, w](head.seed, head.step)
+  flow_train_step_with_noise[h, w](head, prev_obs, prev_action, pred_next_obs, next_obs, tau, eps)
 }
 
 // GPU-capable wrapper running the local optical-flow + velocity-matching update inside `device(gpu)`.
-pub fn flow_train_step_gpu(
+pub fn flow_train_step_gpu[h: Pos, w: Pos](
   head: FlowDreamHead,
-  prev_obs: Obs,
+  prev_obs: Obs[h, w],
   prev_action: Action,
-  pred_next_obs: Obs,
-  next_obs: Obs,
+  pred_next_obs: Obs[h, w],
+  next_obs: Obs[h, w],
 ) -> FlowTrainStep <Gpu> {
-  (tau, eps) = sample_flow_noise(head.seed, head.step)
+  (tau, eps): (f32, [h, w, 3]f32) = sample_flow_noise[h, w](head.seed, head.step)
   with device(gpu)
-  flow_train_step_with_noise(head, prev_obs, prev_action, pred_next_obs, next_obs, tau, eps)
-}
-
-fn advect_frame_64x48_gpu(
-  flow_x: [4]f32,
-  flow_y: [4]f32,
-  x_t: [48, 64, 3]f32,
-  action: Action,
-) -> [48, 64, 3]f32 <Gpu> {
-  with device(gpu)
-  advect_frame_64x48(flow_x, flow_y, x_t, action)
+  flow_train_step_with_noise[h, w](head, prev_obs, prev_action, pred_next_obs, next_obs, tau, eps)
 }
 
 // Computes RGB-symmetric per-patch motion + disocclusion activity over the 6x8
-// (8x8-pixel) patch grid. Uniform static background patches score ~0 while
-// moving or disoccluded foreground patches score high.
-fn compute_ode_patch_activity(
-  x_warp: [48, 64, 3]f32,
-  c_rgb: [48, 64, 3]f32,
+// spatial patch grid using a fixed 8x8 strided sample grid per patch. Uniform
+// static background patches score ~0 while moving/disoccluded foreground patches score high.
+fn compute_ode_patch_activity[h: Pos, w: Pos](
+  x_warp: [h, w, 3]f32,
+  c_rgb: [h, w, 3]f32,
   action: Action,
 ) -> [48]f32 {
   motion = abs(clamp(action.turn, -1.0, 1.0)) + abs(clamp(action.thrust, -1.0, 1.0))
@@ -677,9 +774,9 @@ fn compute_ode_patch_activity(
     mut m2: f32 = 0.0
     mut pred_sq: f32 = 0.0
     loop dr in 0..8 {
+      r = map_index_64(r0 + dr, h, 48)
       loop dc in 0..8 {
-        r = r0 + dr
-        c = c0 + dc
+        c = map_index_64(c0 + dc, w, 64)
         w0 = x_warp[r, c, 0]
         w1 = x_warp[r, c, 1]
         w2 = x_warp[r, c, 2]
@@ -697,9 +794,9 @@ fn compute_ode_patch_activity(
     m2 = m2 / 64.0
     mut grad_sq: f32 = 0.0
     loop dr in 0..8 {
+      r = map_index_64(r0 + dr, h, 48)
       loop dc in 0..8 {
-        r = r0 + dr
-        c = c0 + dc
+        c = map_index_64(c0 + dc, w, 64)
         g0 = x_warp[r, c, 0] - m0
         g1 = x_warp[r, c, 1] - m1
         g2 = x_warp[r, c, 2] - m2
@@ -712,48 +809,55 @@ fn compute_ode_patch_activity(
   }
 }
 
-fn velocity_forward_masked(
+// Pure single patch-masked ODE velocity evaluation + Heun-corrected step +
+// anytime full-horizon `tau = 1.0` estimate + per-patch curvature over the 6x8
+// patch grid, shared identically by CPU and `device(gpu)`.
+fn ode_velocity_step[h: Pos, w: Pos](
   head: FlowDreamHead,
-  x_tau: [48, 64, 3]f32,
+  x: [h, w, 3]f32,
+  prev_x_best: [h, w, 3]f32,
   tau: f32,
-  x_t: [48, 64, 3]f32,
-  c_rgb: [48, 64, 3]f32,
+  dt: f32,
+  x_base: [h, w, 3]f32,
+  c_rgb: [h, w, 3]f32,
   action: Action,
+  has_prev: bool,
+  v_prev: [h, w, 3]f32,
   active_mask: [48]f32,
-  v_prev: [48, 64, 3]f32,
-) -> [48, 64, 3]f32 {
+) -> OdeStepOut[h, w] {
   turn = clamp(action.turn, -1.0, 1.0)
   thrust = clamp(action.thrust, -1.0, 1.0)
   aturn = abs(turn)
   athrust = abs(thrust)
   t_c = tau - 0.5
-
-  for r, c, ch {
-    p = (r / 8) * 8 + (c / 8)
+  h_mid = h / 2
+  w_mid = w / 2
+  v: [h, w, 3]f32 = for r, c, ch {
+    p = patch_index(r, c, h, w)
     if active_mask[p] <= 0.5 {
       v_prev[r, c, ch]
     } else {
-      r_up: 0..48 = if r > 0 { r - 1 } else { 0 }
-      r_dn: 0..48 = if r < 47 { r + 1 } else { 47 }
-      c_lt1: 0..64 = if c > 0 { c - 1 } else { 0 }
-      c_rt1: 0..64 = if c < 63 { c + 1 } else { 63 }
-      c_lt2: 0..64 = if c >= 2 { c - 2 } else { 0 }
-      c_rt2: 0..64 = if c < 62 { c + 2 } else { 63 }
-      r_in: 0..48 = if r < 23 { r + 1 } else if r > 24 { r - 1 } else { r }
-      c_in: 0..64 = if c < 31 { c + 1 } else if c > 32 { c - 1 } else { c }
-      r_out: 0..48 = if r < 24 { r_up } else { r_dn }
-      c_out: 0..64 = if c < 32 { c_lt1 } else { c_rt1 }
+      r_up = dec_idx(r, h)
+      r_dn = clamp_idx(r + 1, h)
+      c_lt1 = dec_idx(c, w)
+      c_rt1 = clamp_idx(c + 1, w)
+      c_lt2 = dec2_idx(c, w)
+      c_rt2 = clamp_idx(c + 2, w)
+      r_in = in_idx(r, h_mid, h)
+      c_in = in_idx(c, w_mid, w)
+      r_out = out_idx(r, h_mid, h)
+      c_out = out_idx(c, w_mid, w)
 
-      xc = x_t[r, c, ch]
-      xt = x_tau[r, c, ch]
-      xl1 = x_t[r, c_lt1, ch]
-      xr1 = x_t[r, c_rt1, ch]
-      xu = x_t[r_up, c, ch]
-      xd = x_t[r_dn, c, ch]
-      xl2 = x_t[r, c_lt2, ch]
-      xr2 = x_t[r, c_rt2, ch]
-      xin = x_t[r_in, c_in, ch]
-      xout = x_t[r_out, c_out, ch]
+      xc = x_base[r, c, ch]
+      xt = x[r, c, ch]
+      xl1 = x_base[r, c_lt1, ch]
+      xr1 = x_base[r, c_rt1, ch]
+      xu = x_base[r_up, c, ch]
+      xd = x_base[r_dn, c, ch]
+      xl2 = x_base[r, c_lt2, ch]
+      xr2 = x_base[r, c_rt2, ch]
+      xin = x_base[r_in, c_in, ch]
+      xout = x_base[r_out, c_out, ch]
       cp = c_rgb[r, c, ch]
 
       dx_t = xc - xt
@@ -769,28 +873,9 @@ fn velocity_forward_masked(
       clamp(v0 + v1 + v2 + v3, -2.0, 2.0)
     }
   }
-}
-
-// Pure single patch-masked ODE velocity evaluation + Heun-corrected step +
-// anytime full-horizon `tau = 1.0` estimate + per-patch curvature over the 6x8
-// patch grid, shared identically by CPU and `device(gpu)`.
-fn ode_velocity_step(
-  head: FlowDreamHead,
-  x: [48, 64, 3]f32,
-  prev_x_best: [48, 64, 3]f32,
-  tau: f32,
-  dt: f32,
-  x_base: [48, 64, 3]f32,
-  c_rgb: [48, 64, 3]f32,
-  action: Action,
-  has_prev: bool,
-  v_prev: [48, 64, 3]f32,
-  active_mask: [48]f32,
-) -> OdeStepOut {
-  v = velocity_forward_masked(head, x, tau, x_base, c_rgb, action, active_mask, v_prev)
   rem = clamp(1.0 - tau, 0.0, 1.0)
-  x_next: [48, 64, 3]f32 = for r, c, ch {
-    p = (r / 8) * 8 + (c / 8)
+  x_next: [h, w, 3]f32 = for r, c, ch {
+    p = patch_index(r, c, h, w)
     if active_mask[p] <= 0.5 {
       x[r, c, ch]
     } else if has_prev {
@@ -799,8 +884,8 @@ fn ode_velocity_step(
       clamp(x[r, c, ch] + dt * v[r, c, ch], 0.0, 1.0)
     }
   }
-  x_best: [48, 64, 3]f32 = for r, c, ch {
-    p = (r / 8) * 8 + (c / 8)
+  x_best: [h, w, 3]f32 = for r, c, ch {
+    p = patch_index(r, c, h, w)
     if active_mask[p] <= 0.5 {
       prev_x_best[r, c, ch]
     } else if has_prev {
@@ -819,9 +904,9 @@ fn ode_velocity_step(
       c0 = (p % 8) * 8
       mut sq: f32 = 0.0
       loop dr in 0..8 {
+        r = map_index_64(r0 + dr, h, 48)
         loop dc in 0..8 {
-          r = r0 + dr
-          c = c0 + dc
+          c = map_index_64(c0 + dc, w, 64)
           d0 = v[r, c, 0] - v_prev[r, c, 0]
           d1 = v[r, c, 1] - v_prev[r, c, 1]
           d2 = v[r, c, 2] - v_prev[r, c, 2]
@@ -835,49 +920,32 @@ fn ode_velocity_step(
   OdeStepOut(v: v, x_next: x_next, x_best: x_best, curv: curv, patch_curv: patch_curv)
 }
 
-fn ode_velocity_step_gpu(
+fn run_adaptive_ode[h: Pos, w: Pos](
   head: FlowDreamHead,
-  x: [48, 64, 3]f32,
-  prev_x_best: [48, 64, 3]f32,
-  tau: f32,
-  dt: f32,
-  x_base: [48, 64, 3]f32,
-  c_rgb: [48, 64, 3]f32,
+  cur_obs: Obs[h, w],
   action: Action,
-  has_prev: bool,
-  v_prev: [48, 64, 3]f32,
-  active_mask: [48]f32,
-) -> OdeStepOut <Gpu> {
-  with device(gpu)
-  ode_velocity_step(head, x, prev_x_best, tau, dt, x_base, c_rgb, action, has_prev, v_prev, active_mask)
-}
-
-fn run_adaptive_ode(
-  head: FlowDreamHead,
-  cur_obs: Obs,
-  action: Action,
-  pred_next_obs: Obs,
+  pred_next_obs: Obs[h, w],
   surprise: f32,
   budget_ms: Nat,
-  eps: [48, 64, 3]f32,
+  eps: [h, w, 3]f32,
   use_gpu_device: bool,
-) -> FlowSample <Gpu, Time> {
+) -> FlowSample[h, w] <Gpu, Time> {
   start = now()
   x_t = cur_obs.rgb
   c_rgb = pred_next_obs.rgb
   x_warp = if use_gpu_device {
-    advect_frame_64x48_gpu(head.flow_x, head.flow_y, x_t, action)
+    device(gpu) { advect_frame[h, w](head.flow_x, head.flow_y, x_t, action) }
   } else {
-    advect_frame_64x48(head.flow_x, head.flow_y, x_t, action)
+    advect_frame[h, w](head.flow_x, head.flow_y, x_t, action)
   }
   noise_scale = clamp((surprise - 0.35) * 0.04, 0.0, 0.03)
-  mut x: [48, 64, 3]f32 = if noise_scale > 0.0 {
+  mut x: [h, w, 3]f32 = if noise_scale > 0.0 {
     for r, c, ch { clamp(x_warp[r, c, ch] + noise_scale * eps[r, c, ch], 0.0, 1.0) }
   } else {
     x_warp
   }
-  mut x_best: [48, 64, 3]f32 = x
-  mut v_prev: [48, 64, 3]f32 = zeros()
+  mut x_best: [h, w, 3]f32 = x
+  mut v_prev: [h, w, 3]f32 = zeros()
 
   max_steps: Nat = if head.max_ode_steps < 1 {
     1
@@ -887,8 +955,8 @@ fn run_adaptive_ode(
     head.max_ode_steps
   }
 
-  // Per-patch motion/disocclusion activity over the 6x8 (8x8-pixel) patch grid.
-  patch_activity = compute_ode_patch_activity(x_warp, c_rgb, action)
+  // Per-patch motion/disocclusion activity over the 6x8 spatial patch grid.
+  patch_activity = compute_ode_patch_activity[h, w](x_warp, c_rgb, action)
   mut max_act: f32 = 0.0
   loop p in 0..48 {
     if patch_activity[p] > max_act {
@@ -953,9 +1021,11 @@ fn run_adaptive_ode(
     step_dt = if dt > rem { rem } else { dt }
     has_prev = k > 0
     step_out = if use_gpu_device {
-      ode_velocity_step_gpu(head, x, x_best, tau, step_dt, x_warp, c_rgb, action, has_prev, v_prev, active_mask)
+      device(gpu) {
+        ode_velocity_step[h, w](head, x, x_best, tau, step_dt, x_warp, c_rgb, action, has_prev, v_prev, active_mask)
+      }
     } else {
-      ode_velocity_step(head, x, x_best, tau, step_dt, x_warp, c_rgb, action, has_prev, v_prev, active_mask)
+      ode_velocity_step[h, w](head, x, x_best, tau, step_dt, x_warp, c_rgb, action, has_prev, v_prev, active_mask)
     }
 
     steps_taken = wrapping_add(steps_taken, 1)
@@ -1000,7 +1070,7 @@ fn run_adaptive_ode(
       fine_dt = rem / float(rem_steps)
       cur_mask = active_mask
       x = for r, c, ch {
-        p = (r / 8) * 8 + (c / 8)
+        p = patch_index(r, c, h, w)
         if cur_mask[p] <= 0.5 {
           x[r, c, ch]
         } else {
@@ -1026,66 +1096,83 @@ fn run_adaptive_ode(
   )
 }
 
-// Samples a pixel-stencil Flow Matching Dream RGB frame (`[48, 64, 3]f32`
-// in `[0, 1]`) on CPU using the patch-wise adaptive-step ODE solver.
-pub fn sample_flow_dream(
+pub fn sample_flow_dream_device[h: Pos, w: Pos](
   head: FlowDreamHead,
-  cur_obs: Obs,
+  cur_obs: Obs[h, w],
   action: Action,
-  pred_next_obs: Obs,
+  pred_next_obs: Obs[h, w],
   surprise: f32,
   budget_ms: Nat,
   sample_step: u64,
-) -> FlowSample <Time> {
-  eps: [48, 64, 3]f32 = if surprise > 0.35 {
-    sample_prior_noise(head.seed, sample_step)
+  use_gpu_device: bool,
+) -> FlowSample[h, w] <Gpu, Time> {
+  eps: [h, w, 3]f32 = if surprise > 0.35 {
+    s = wrapping_add(wrapping_mul(sample_step, 2246822519), wrapping_add(head.seed, 97))
+    (k_u0, k_u1) = split(seeded(s))
+    u0: [h, w, 3]f32 = uniform(take k_u0)
+    u1: [h, w, 3]f32 = uniform(take k_u1)
+    for r, c, ch { u0[r, c, ch] + u1[r, c, ch] - 1.0 }
   } else {
     zeros()
   }
-  with gpu.cpu()
-  run_adaptive_ode(head, cur_obs, action, pred_next_obs, surprise, budget_ms, eps, false)
+  if use_gpu_device {
+    run_adaptive_ode[h, w](head, cur_obs, action, pred_next_obs, surprise, budget_ms, eps, true)
+  } else {
+    with gpu.cpu()
+    run_adaptive_ode[h, w](head, cur_obs, action, pred_next_obs, surprise, budget_ms, eps, false)
+  }
 }
 
-// Samples a pixel-stencil Flow Matching Dream RGB frame (`[48, 64, 3]f32`
-// in `[0, 1]`) with `device(gpu)` inner ODE velocity kernels.
-pub fn sample_flow_dream_gpu(
+// Samples a pixel-stencil Flow Matching Dream RGB frame (`[h, w, 3]f32`
+// in `[0, 1]`) on CPU using the patch-wise adaptive-step ODE solver.
+pub fn sample_flow_dream[h: Pos, w: Pos](
   head: FlowDreamHead,
-  cur_obs: Obs,
+  cur_obs: Obs[h, w],
   action: Action,
-  pred_next_obs: Obs,
+  pred_next_obs: Obs[h, w],
   surprise: f32,
   budget_ms: Nat,
   sample_step: u64,
-) -> FlowSample <Gpu, Time> {
-  eps: [48, 64, 3]f32 = if surprise > 0.35 {
-    sample_prior_noise(head.seed, sample_step)
-  } else {
-    zeros()
-  }
-  run_adaptive_ode(head, cur_obs, action, pred_next_obs, surprise, budget_ms, eps, true)
+) -> FlowSample[h, w] <Time> {
+  with gpu.cpu()
+  sample_flow_dream_device[h, w](head, cur_obs, action, pred_next_obs, surprise, budget_ms, sample_step, false)
+}
+
+// Samples a pixel-stencil Flow Matching Dream RGB frame (`[h, w, 3]f32`
+// in `[0, 1]`) with `device(gpu)` inner ODE velocity kernels.
+pub fn sample_flow_dream_gpu[h: Pos, w: Pos](
+  head: FlowDreamHead,
+  cur_obs: Obs[h, w],
+  action: Action,
+  pred_next_obs: Obs[h, w],
+  surprise: f32,
+  budget_ms: Nat,
+  sample_step: u64,
+) -> FlowSample[h, w] <Gpu, Time> {
+  sample_flow_dream_device[h, w](head, cur_obs, action, pred_next_obs, surprise, budget_ms, sample_step, true)
 }
 
 // Fuses optional online Flow Matching velocity training with anytime
 // patch-wise adaptive-step ODE Dream sampling on CPU.
-pub fn flow_train_and_sample(
+pub fn flow_train_and_sample[h: Pos, w: Pos](
   head: FlowDreamHead,
   do_train: bool,
-  prev_obs: Obs,
+  prev_obs: Obs[h, w],
   prev_action: Action,
-  prev_pred_obs: Obs,
-  cur_obs: Obs,
+  prev_pred_obs: Obs[h, w],
+  cur_obs: Obs[h, w],
   cur_action: Action,
-  cur_pred_obs: Obs,
+  cur_pred_obs: Obs[h, w],
   surprise: f32,
   budget_ms: Nat,
   sample_step: u64,
-) -> FlowTickResult <Time> {
+) -> FlowTickResult[h, w] <Time> {
   trained = if do_train {
-    flow_train_step(head, prev_obs, prev_action, prev_pred_obs, cur_obs)
+    flow_train_step[h, w](head, prev_obs, prev_action, prev_pred_obs, cur_obs)
   } else {
     FlowTrainStep(head: head, velocity_mse: 0.0, tau: 0.0)
   }
-  sampled = sample_flow_dream(
+  sampled = sample_flow_dream[h, w](
     trained.head,
     cur_obs,
     cur_action,
@@ -1105,27 +1192,27 @@ pub fn flow_train_and_sample(
   )
 }
 
-// Fuses optional online Flow Matching velocity training (CPU NLMS reduction)
+// Fuses optional online Flow Matching velocity training (strided CPU NLMS reduction)
 // with anytime patch-wise adaptive-step ODE Dream sampling using `device(gpu)` kernels.
-pub fn flow_train_and_sample_gpu(
+pub fn flow_train_and_sample_gpu[h: Pos, w: Pos](
   head: FlowDreamHead,
   do_train: bool,
-  prev_obs: Obs,
+  prev_obs: Obs[h, w],
   prev_action: Action,
-  prev_pred_obs: Obs,
-  cur_obs: Obs,
+  prev_pred_obs: Obs[h, w],
+  cur_obs: Obs[h, w],
   cur_action: Action,
-  cur_pred_obs: Obs,
+  cur_pred_obs: Obs[h, w],
   surprise: f32,
   budget_ms: Nat,
   sample_step: u64,
-) -> FlowTickResult <Gpu, Time> {
+) -> FlowTickResult[h, w] <Gpu, Time> {
   trained = if do_train {
-    flow_train_step(head, prev_obs, prev_action, prev_pred_obs, cur_obs)
+    flow_train_step[h, w](head, prev_obs, prev_action, prev_pred_obs, cur_obs)
   } else {
     FlowTrainStep(head: head, velocity_mse: 0.0, tau: 0.0)
   }
-  sampled = sample_flow_dream_gpu(
+  sampled = sample_flow_dream_gpu[h, w](
     trained.head,
     cur_obs,
     cur_action,

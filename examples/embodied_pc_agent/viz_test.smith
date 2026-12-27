@@ -2,7 +2,7 @@ use cortex (init_cortex)
 use policy (init_policy)
 use std.console (capture)
 use std.float (abs, is_finite, is_nan)
-use std.gpu as gpu (vec3)
+use std.gpu as gpu (Vec4, vec3, vec4)
 use std.int (wrapping_add)
 use std.test (Failed, expect)
 use std.time (Time, instant, milliseconds)
@@ -11,29 +11,36 @@ use viz (
   VizTelemetry,
   VizVertex,
   build_chrome_and_hud_vertices,
-  build_compute_heatmap_viewport_64x48,
   build_minimap_vertices,
-  build_rgb_viewport_64x48,
-  build_scene_vertices,
-  build_surprise_viewport_64x48,
+  compose_compute_heatmap_rgb,
+  compose_surprise_rgb,
   compute_heat_color,
   compute_stage_budget,
   dream_match_pct,
   dream_mse,
   heat_color,
-  init_viewport_positions_64x48,
   pace_frame_60fps,
   patch_compute_level,
   profile_frame_stages,
+  profile_frame_stages_res,
   push_fixed_f32,
   push_nat,
   push_sparkline,
   push_text,
   remaining_budget_ms,
+  render_viewports_offscreen,
   run_agent_tick,
   run_window,
 )
-use world (Obs, WorldState, init_world, set_phase, uniform_obs)
+use world (WorldState, init_world, make_obs, res_160x120, set_phase, uniform_obs)
+
+fn pixel_at(px: List[Vec4], idx: Nat) -> Vec4 {
+  if idx < px.size {
+    px[idx]
+  } else {
+    vec4(0.0, 0.0, 0.0, 0.0)
+  }
+}
 
 fn vertices_valid(verts: List[VizVertex]) -> bool {
   if verts.size == 0 or verts.size % 3 != 0 {
@@ -80,13 +87,11 @@ fn scene_l1_diff(a: List[VizVertex], b: List[VizVertex]) -> f32 {
   total
 }
 
-fn make_gradient_obs(invert: bool) -> Obs {
-  rgb: [48, 64, 3]f32 = for r, c, ch {
+fn make_gradient_rgb_48(invert: bool) -> [48, 64, 3]f32 {
+  for r, c, ch {
     v: f32 = float((r + c + ch) % 16) / 15.0
     if invert { 1.0 - v } else { v }
   }
-  body: [8]f32 = for _ { 0.5 }
-  Obs(rgb: rgb, body: body)
 }
 
 fn default_telem() -> VizTelemetry {
@@ -125,43 +130,29 @@ fn test_scene_vertices_bounded_and_non_empty() -> Result[(), Failed] <Alloc> {
   w2 = set_phase(w1, 2)
   w3 = WorldState(..set_phase(w2, 3), energy: 0.15, shock: 0.85, alive_steps: 240, deaths: 2)
 
-  obs = make_gradient_obs(false)
-  pred = make_gradient_obs(true)
+  body: [8]f32 = for _ { 0.5 }
+  obs = make_obs(make_gradient_rgb_48(false), body)
   prev_pred = uniform_obs(0.25)
 
   t1 = default_telem()
   t2 = VizTelemetry(..t1, free_energy: 1.9, settle_ms: 6, memory_gate: 0.85, forage_rate_100: 24.0, use_flow_dream: false)
   t3 = VizTelemetry(..t2, paused: true, show_minimap: false, show_surprise: true)
 
-  v1 = build_scene_vertices(w1, obs, pred, prev_pred, false, t1)
-  v2 = build_scene_vertices(w2, obs, pred, prev_pred, true, t2)
-  v3 = build_scene_vertices(w3, obs, pred, prev_pred, true, t3)
-  v1_no_map = build_scene_vertices(w1, obs, pred, prev_pred, false, VizTelemetry(..t1, show_minimap: false))
+  v1 = build_chrome_and_hud_vertices(w1, obs, prev_pred, false, t1)
+  v2 = build_chrome_and_hud_vertices(w2, obs, prev_pred, true, t2)
+  v3 = build_chrome_and_hud_vertices(w3, obs, prev_pred, true, t3)
+  minimap = build_minimap_vertices(w1)
 
   try expect { vertices_valid(v1) }
   try expect { vertices_valid(v2) }
   try expect { vertices_valid(v3) }
-  try expect { vertices_valid(v1_no_map) }
+  try expect { vertices_valid(minimap) }
 
-  // Verify BOTH left (TRUE 64x48) and right (DREAM 64x48) viewports emit the
-  // exact same 3072 * 6 = 18432 borderless pixel vertices inside symmetric bounds.
-  mut left_px_verts: Nat = 0
-  mut right_px_verts: Nat = 0
-  loop i in 0..v1_no_map.size {
-    v = v1_no_map[i]
-    if v.pos.y >= -0.639 and v.pos.y <= 0.837 {
-      if v.pos.x >= -0.963 and v.pos.x <= -0.027 {
-        left_px_verts = wrapping_add(left_px_verts, 1)
-      }
-      if v.pos.x >= 0.027 and v.pos.x <= 0.963 {
-        right_px_verts = wrapping_add(right_px_verts, 1)
-      }
-    }
-  }
-  try expect { left_px_verts == 3072 * 6 }
-  try expect { right_px_verts == 3072 * 6 }
-  // Toggling corner PiP minimap on adds vertices cleanly.
-  expect { v1.size > v1_no_map.size }
+  // Chrome + HUD vertices stay lightweight (viewports render via gpu.Texture, not per-pixel quads).
+  try expect { v1.size > 200 and v1.size < 10000 }
+  try expect { v2.size > 200 and v2.size < 10000 }
+  try expect { v3.size > 200 and v3.size < 10000 }
+  expect { minimap.size > 0 and minimap.size < 200 }
 }
 
 fn test_distinct_inputs_produce_distinct_scene_geometry_and_colors() -> Result[(), Failed] <Alloc> {
@@ -170,8 +161,6 @@ fn test_distinct_inputs_produce_distinct_scene_geometry_and_colors() -> Result[(
 
   obs_a = uniform_obs(0.1)
   obs_b = uniform_obs(0.9)
-  pred_a = uniform_obs(0.2)
-  pred_b = uniform_obs(0.8)
   prev_a = uniform_obs(0.1)
 
   t_dream = default_telem()
@@ -180,16 +169,14 @@ fn test_distinct_inputs_produce_distinct_scene_geometry_and_colors() -> Result[(
   t_telem = VizTelemetry(..t_dream, free_energy: 2.4, settle_ms: 8, memory_gate: 0.9, forage_rate_100: 22.0)
   t_paused = VizTelemetry(..t_dream, paused: true)
 
-  base = build_scene_vertices(w1, obs_a, pred_a, prev_a, true, t_dream)
-  diff_mean = build_scene_vertices(w1, obs_a, pred_a, prev_a, true, t_mean)
-  diff_pred = build_scene_vertices(w1, obs_a, pred_b, prev_a, true, t_dream)
-  diff_surp = build_scene_vertices(w1, obs_b, pred_a, prev_a, true, t_surp)
-  diff_telem = build_scene_vertices(w1, obs_a, pred_a, prev_a, true, t_telem)
-  diff_paused = build_scene_vertices(w1, obs_a, pred_a, prev_a, true, t_paused)
-  diff_phase = build_scene_vertices(w3, obs_a, pred_a, prev_a, true, t_dream)
+  base = build_chrome_and_hud_vertices(w1, obs_a, prev_a, true, t_dream)
+  diff_mean = build_chrome_and_hud_vertices(w1, obs_a, prev_a, true, t_mean)
+  diff_surp = build_chrome_and_hud_vertices(w1, obs_b, prev_a, true, t_surp)
+  diff_telem = build_chrome_and_hud_vertices(w1, obs_a, prev_a, true, t_telem)
+  diff_paused = build_chrome_and_hud_vertices(w1, obs_a, prev_a, true, t_paused)
+  diff_phase = build_chrome_and_hud_vertices(w3, obs_a, prev_a, true, t_dream)
 
   try expect { scene_l1_diff(base, diff_mean) > 0.5 }
-  try expect { scene_l1_diff(base, diff_pred) > 1.0 }
   try expect { scene_l1_diff(base, diff_surp) > 1.0 }
   try expect { scene_l1_diff(base, diff_telem) > 0.5 }
   try expect { scene_l1_diff(base, diff_paused) > 0.5 }
@@ -207,42 +194,32 @@ fn test_surprise_heatmap_black_at_zero_and_warm_on_error() -> Result[(), Failed]
   try expect { c_mid.x > 0.7 and c_mid.y > 0.15 }
   try expect { c_hi.x > 0.95 and c_hi.y > 0.90 }
 
-  w = init_world(9)
   obs_zero = uniform_obs(0.4)
   obs_err = uniform_obs(0.9)
   pred = uniform_obs(0.4)
+
+  surp_zero = compose_surprise_rgb(obs_zero.rgb, pred.rgb, true)
+  surp_err = compose_surprise_rgb(obs_err.rgb, pred.rgb, true)
+
+  try expect { surp_zero[0, 0, 0] == 0.0 and surp_zero[0, 0, 1] == 0.0 and surp_zero[0, 0, 2] == 0.0 }
+  try expect { surp_zero[24, 32, 0] == 0.0 and surp_zero[24, 32, 1] == 0.0 and surp_zero[24, 32, 2] == 0.0 }
+  try expect { surp_err[0, 0, 0] > 0.8 and surp_err[0, 0, 1] > 0.5 }
+  try expect { surp_err[24, 32, 0] > 0.8 and surp_err[24, 32, 1] > 0.5 }
+
+  // Verify offscreen gpu.Texture surprise viewport renders black on zero error and warm on high error.
   t_surp = VizTelemetry(..default_telem(), show_surprise: true)
-
-  v_zero = build_scene_vertices(w, obs_zero, pred, pred, true, t_surp)
-  v_err = build_scene_vertices(w, obs_err, pred, pred, true, t_surp)
-
-  // Inspect vertices inside the borderless 64x48 right-viewport surprise region.
-  mut zero_grid_count: Nat = 0
-  mut zero_max_rgb: f32 = 0.0
-  loop i in 0..v_zero.size {
-    v = v_zero[i]
-    if v.pos.x >= 0.027 and v.pos.x <= 0.963 and v.pos.y >= -0.639 and v.pos.y <= 0.837 {
-      zero_grid_count = wrapping_add(zero_grid_count, 1)
-      s = v.color.x + v.color.y + v.color.z
-      if s > zero_max_rgb {
-        zero_max_rgb = s
-      }
-    }
+  px_zero: List[Vec4] = gpu.cpu {
+    render_viewports_offscreen(32, 16, obs_zero, pred, pred, true, t_surp)
   }
-
-  mut err_warm_count: Nat = 0
-  loop i in 0..v_err.size {
-    v = v_err[i]
-    if v.pos.x >= 0.027 and v.pos.x <= 0.963 and v.pos.y >= -0.639 and v.pos.y <= 0.837 {
-      if v.color.x > 0.8 and v.color.y > 0.5 {
-        err_warm_count = wrapping_add(err_warm_count, 1)
-      }
-    }
+  px_err: List[Vec4] = gpu.cpu {
+    render_viewports_offscreen(32, 16, obs_err, pred, pred, true, t_surp)
   }
-
-  try expect { zero_grid_count == 3072 * 6 }
-  try expect { zero_max_rgb == 0.0 }
-  expect { err_warm_count == 3072 * 6 }
+  // Right viewport center pixel at (row = 7, col = 24) in 32x16 offscreen target.
+  p_zero = pixel_at(px_zero, 7 * 32 + 24)
+  p_err = pixel_at(px_err, 7 * 32 + 24)
+  try expect { px_zero.size == 32 * 16 and px_err.size == 32 * 16 }
+  try expect { p_zero.x < 0.01 and p_zero.y < 0.01 and p_zero.z < 0.01 }
+  expect { p_err.x > 0.8 and p_err.y > 0.5 }
 }
 
 fn test_pixel_bitmap_text_and_numbers_emit_bounded_vertices() -> Result[(), Failed] <Alloc> {
@@ -270,12 +247,13 @@ fn test_pixel_bitmap_text_and_numbers_emit_bounded_vertices() -> Result[(), Fail
 }
 
 fn test_dream_match_pct_and_mse_for_identical_and_differing_frames() -> Result[(), Failed] {
-  obs = make_gradient_obs(false)
+  body: [8]f32 = for _ { 0.5 }
+  obs = make_obs(make_gradient_rgb_48(false), body)
   shifted_rgb: [48, 64, 3]f32 = for r, c, ch {
     v = obs.rgb[r, c, ch]
     if v >= 0.25 { v - 0.25 } else { v + 0.25 }
   }
-  shifted = Obs(rgb: shifted_rgb, body: obs.body)
+  shifted = make_obs(shifted_rgb, obs.body)
   zeros = uniform_obs(0.0)
   ones = uniform_obs(1.0)
 
@@ -336,10 +314,11 @@ fn test_decimal_percent_fps_and_sparkline_geometry_bounded() -> Result[(), Faile
   try expect { sp_partial.size == sp_empty.size + 16 * 6 }
   try expect { sp_full.size == sp_empty.size + 64 * 6 }
 
-  // Verify full scene reflects FPS and populated sparkline rings cleanly within [-1, 1].
+  // Verify HUD chrome reflects FPS and populated sparkline rings cleanly within [-1, 1].
   w = init_world(11)
-  obs = make_gradient_obs(false)
-  pred = make_gradient_obs(true)
+  body: [8]f32 = for _ { 0.5 }
+  obs = make_obs(make_gradient_rgb_48(false), body)
+  pred = make_obs(make_gradient_rgb_48(true), body)
   t_base = VizTelemetry(
     ..default_telem(),
     free_energy: 0.014,
@@ -350,8 +329,8 @@ fn test_decimal_percent_fps_and_sparkline_geometry_bounded() -> Result[(), Faile
     ring_len: 64,
   )
   t_fps30 = VizTelemetry(..t_base, fps: 30.0)
-  v_60 = build_scene_vertices(w, obs, pred, pred, true, t_base)
-  v_30 = build_scene_vertices(w, obs, pred, pred, true, t_fps30)
+  v_60 = build_chrome_and_hud_vertices(w, obs, pred, true, t_base)
+  v_30 = build_chrome_and_hud_vertices(w, obs, pred, true, t_fps30)
 
   try expect { vertices_valid(v_60) }
   try expect { vertices_valid(v_30) }
@@ -407,74 +386,70 @@ fn test_pace_frame_60fps_sleeps_remainder_or_skips_when_over_budget() -> Result[
   expect { sleep_calls_slow == 0 }
 }
 
-fn viewport_array_valid(verts: [18432]VizVertex) -> bool {
-  mut ok = true
-  loop i in 0..18432 {
-    v = verts[i]
-    if is_nan(v.pos.x) or not is_finite(v.pos.x) or v.pos.x < -1.0 or v.pos.x > 1.0 {
-      ok = false
-    }
-    if is_nan(v.pos.y) or not is_finite(v.pos.y) or v.pos.y < -1.0 or v.pos.y > 1.0 {
-      ok = false
-    }
-    if is_nan(v.color.x) or not is_finite(v.color.x) or v.color.x < 0.0 or v.color.x > 1.0 {
-      ok = false
-    }
-    if is_nan(v.color.y) or not is_finite(v.color.y) or v.color.y < 0.0 or v.color.y > 1.0 {
-      ok = false
-    }
-    if is_nan(v.color.z) or not is_finite(v.color.z) or v.color.z < 0.0 or v.color.z > 1.0 {
-      ok = false
-    }
-  }
-  ok
-}
-
-fn test_preallocated_viewports_and_hud_match_full_scene_with_zero_push() -> Result[(), Failed] <Alloc> {
+fn test_gpu_texture_viewports_and_profile_stages_across_resolutions() -> Result[(), Failed] <Alloc> {
   w = init_world(42)
-  obs = make_gradient_obs(false)
-  pred = make_gradient_obs(true)
-  prev_pred = uniform_obs(0.4)
   telem = default_telem()
 
-  left_pos = init_viewport_positions_64x48(-0.962, -0.638, -0.028, 0.836)
-  right_pos = init_viewport_positions_64x48(0.028, -0.638, 0.962, 0.836)
+  // 1. 64x48 TRUE (red-tinted) and DREAM (blue-tinted) textures render into left/right viewports
+  //    while pixels outside viewport bounds preserve the clear color.
+  left_rgb_48: [48, 64, 3]f32 = for _r, _c, ch { if ch == 0 { 0.85 } else { 0.15 } }
+  right_rgb_48: [48, 64, 3]f32 = for _r, _c, ch { if ch == 2 { 0.90 } else { 0.10 } }
+  body: [8]f32 = for _ { 0.5 }
+  obs48 = make_obs(left_rgb_48, body)
+  pred48 = make_obs(right_rgb_48, body)
+  px48: List[Vec4] = gpu.cpu {
+    render_viewports_offscreen(32, 16, obs48, pred48, pred48, true, telem)
+  }
+  try expect { px48.size == 32 * 16 }
+  // Left viewport center (row 7, col 8): red > blue.
+  left_px48 = pixel_at(px48, 7 * 32 + 8)
+  try expect { left_px48.x > 0.80 and left_px48.z < 0.20 }
+  // Right viewport center (row 7, col 24): blue > red.
+  right_px48 = pixel_at(px48, 7 * 32 + 24)
+  try expect { right_px48.z > 0.85 and right_px48.x < 0.15 }
+  // Bottom HUD region (row 15, col 8): untouched clear color (0.04, 0.05, 0.08).
+  clear_px48 = pixel_at(px48, 15 * 32 + 8)
+  try expect { abs(clear_px48.x - 0.04) < 0.02 and abs(clear_px48.z - 0.08) < 0.02 }
 
-  left_verts = build_rgb_viewport_64x48(left_pos, obs)
-  right_verts = build_rgb_viewport_64x48(right_pos, pred)
-  try expect { viewport_array_valid(left_verts) }
-  try expect { viewport_array_valid(right_verts) }
+  // 2. 160x120 TRUE and DREAM textures render cleanly into the exact same clip-space viewports,
+  //    and HUD chrome updates header labels without overflowing [-1, 1].
+  left_rgb_120: [120, 160, 3]f32 = for _r, _c, ch { if ch == 1 { 0.80 } else { 0.12 } }
+  right_rgb_120: [120, 160, 3]f32 = for _r, _c, ch { if ch == 0 { 0.92 } else { 0.18 } }
+  obs120 = make_obs(left_rgb_120, body)
+  pred120 = make_obs(right_rgb_120, body)
+  px120: List[Vec4] = gpu.cpu {
+    render_viewports_offscreen(32, 16, obs120, pred120, pred120, true, telem)
+  }
+  try expect { px120.size == 32 * 16 }
+  left_px120 = pixel_at(px120, 7 * 32 + 8)
+  right_px120 = pixel_at(px120, 7 * 32 + 24)
+  try expect { left_px120.y > 0.75 and left_px120.x < 0.20 }
+  try expect { right_px120.x > 0.85 and right_px120.z < 0.25 }
 
-  // Verify exact color parity on sample pixels and black-at-zero surprise mode.
-  try expect { abs(left_verts[0].color.x - obs.rgb[0, 0, 0]) < 0.0001 }
-  try expect { abs(left_verts[18431].color.z - obs.rgb[47, 63, 2]) < 0.0001 }
-  try expect { abs(right_verts[0].color.x - pred.rgb[0, 0, 0]) < 0.0001 }
+  chrome48 = build_chrome_and_hud_vertices(w, obs48, pred48, true, telem)
+  chrome120 = build_chrome_and_hud_vertices(w, obs120, pred120, true, telem)
+  try expect { vertices_valid(chrome48) }
+  try expect { vertices_valid(chrome120) }
+  try expect { chrome120.size < 10000 }
+  try expect { scene_l1_diff(chrome48, chrome120) > 0.5 }
 
-  surp_zero = build_surprise_viewport_64x48(right_pos, prev_pred, prev_pred, true)
-  try expect { viewport_array_valid(surp_zero) }
-  try expect { surp_zero[0].color.x == 0.0 and surp_zero[0].color.y == 0.0 and surp_zero[0].color.z == 0.0 }
-
-  surp_err = build_surprise_viewport_64x48(right_pos, uniform_obs(0.9), prev_pred, true)
-  try expect { surp_err[0].color.x > 0.8 and surp_err[0].color.y > 0.5 }
-
-  // Verify split HUD chrome + minimap stay lightweight (far smaller than 36,864 viewport verts).
-  chrome = build_chrome_and_hud_vertices(w, obs, prev_pred, true, telem)
-  minimap = build_minimap_vertices(w)
-  try expect { vertices_valid(chrome) }
-  try expect { vertices_valid(minimap) }
-  try expect { chrome.size < 10000 }
-  try expect { minimap.size > 0 and minimap.size < 200 }
-
-  // Verify headless profile helper runs cleanly under mock Time + gpu.cpu().
-  rep = gpu.cpu {
+  // 3. Headless profile helper runs cleanly at both 64x48 and 160x120 under mock Time + gpu.cpu().
+  rep48 = gpu.cpu {
     Time(
       now: { instant(100) },
       sleep: fn(_d) {},
-      body: { profile_frame_stages(3, 42, false) },
+      body: { profile_frame_stages(1, 42, false) },
     )
   }
-  try expect { rep.frames == 3 }
-  expect { is_finite(rep.avg_frame_ms) and rep.avg_frame_ms >= 0.0 }
+  rep120 = gpu.cpu {
+    Time(
+      now: { instant(100) },
+      sleep: fn(_d) {},
+      body: { profile_frame_stages_res(res_160x120(), 1, 42, false) },
+    )
+  }
+  try expect { rep48.frames == 1 and is_finite(rep48.avg_frame_ms) and rep48.avg_frame_ms >= 0.0 }
+  expect { rep120.frames == 1 and is_finite(rep120.avg_frame_ms) and rep120.avg_frame_ms >= 0.0 }
 }
 
 fn test_run_window_handles_portable_keys_toggles_and_60fps_pacing() -> Result[(), Failed] <Alloc, Diverge> {
@@ -604,7 +579,8 @@ fn test_paused_f_toggle_after_mean_tick_refreshes_flow_dream() -> Result[(), Fai
 
 fn test_fm_ode_steps_badge_bounded_and_distinct_from_mean() -> Result[(), Failed] <Alloc> {
   w = init_world(42)
-  obs = make_gradient_obs(false)
+  body: [8]f32 = for _ { 0.5 }
+  obs = make_obs(make_gradient_rgb_48(false), body)
   prev_pred = uniform_obs(0.35)
 
   t_fm2 = VizTelemetry(..default_telem(), use_flow_dream: true, flow_ode_steps: 2)
@@ -669,7 +645,8 @@ fn test_adaptive_compute_hud_and_shared_frame_budget_accounting() -> Result[(), 
   // Verify DEQ / PC / PLN / ODE live HUD renders strictly inside [-1, 1] in
   // the left viewport header with zero overlap with `TRUE 64X48` (`x <= -0.802`).
   w = init_world(42)
-  obs = make_gradient_obs(false)
+  body: [8]f32 = for _ { 0.5 }
+  obs = make_obs(make_gradient_rgb_48(false), body)
   prev_pred = uniform_obs(0.3)
 
   t_calm = VizTelemetry(
@@ -780,16 +757,12 @@ fn test_compute_heatmap_color_ramp_overlay_badge_and_h_key_live_and_paused() -> 
   p_ode[19] = 12
 
   obs = uniform_obs(0.4)
-  left_pos = init_viewport_positions_64x48(-0.962, -0.638, -0.028, 0.836)
-  heat_vp = build_compute_heatmap_viewport_64x48(left_pos, obs, p_deq, p_ode, true)
-  try expect { viewport_array_valid(heat_vp) }
+  heat_rgb = compose_compute_heatmap_rgb(obs.rgb, p_deq, p_ode, true)
 
-  // Patch 0 pixel at row 0, col 0 is cell 0 (vertex 0) and must be cool (blue > red).
-  // Patch 19 pixel at row 16, col 24 is cell 1048 (vertex 1048 * 6) and must be warm (red > blue).
-  v_bg = heat_vp[0]
-  v_fg = heat_vp[1048 * 6]
-  try expect { v_bg.color.z > v_bg.color.x }
-  try expect { v_fg.color.x > v_fg.color.z }
+  // Patch 0 pixel at (0, 0) must be cool (blue > red).
+  // Patch 19 pixel at (16, 24) must be warm (red > blue).
+  try expect { heat_rgb[0, 0, 2] > heat_rgb[0, 0, 0] }
+  try expect { heat_rgb[16, 24, 0] > heat_rgb[16, 24, 2] }
 
   w = init_world(42)
   t_off = VizTelemetry(
@@ -800,11 +773,19 @@ fn test_compute_heatmap_color_ramp_overlay_badge_and_h_key_live_and_paused() -> 
   )
   t_on = VizTelemetry(..t_off, show_compute_heatmap: true)
 
-  s_off = build_scene_vertices(w, obs, obs, obs, true, t_off)
-  s_on = build_scene_vertices(w, obs, obs, obs, true, t_on)
-  try expect { vertices_valid(s_off) }
-  try expect { vertices_valid(s_on) }
-  try expect { scene_l1_diff(s_off, s_on) > 1.0 }
+  // Verify gpu.Texture offscreen render reflects the compute heatmap toggle on the left viewport.
+  px_off: List[Vec4] = gpu.cpu {
+    render_viewports_offscreen(32, 16, obs, obs, obs, true, t_off)
+  }
+  px_on: List[Vec4] = gpu.cpu {
+    render_viewports_offscreen(32, 16, obs, obs, obs, true, t_on)
+  }
+  // Top-left pixel inside left viewport (row 2, col 2 -> patch 0) becomes cool (blue > red).
+  try expect { px_off.size == 32 * 16 and px_on.size == 32 * 16 }
+  p_off = pixel_at(px_off, 2 * 32 + 2)
+  p_on = pixel_at(px_on, 2 * 32 + 2)
+  try expect { abs(p_off.x - p_off.z) < 0.02 }
+  try expect { p_on.z > p_on.x + 0.05 }
 
   // Verify HEAT HUD badge renders inside [-0.107, -0.029] x [0.854, 0.934] only when enabled.
   c_off = build_chrome_and_hud_vertices(w, obs, obs, true, t_off)

@@ -1,36 +1,15 @@
-use cortex (ContinuumMemory, Cortex, attend_patches, attend_patches_budgeted, attend_patches_deq, attend_patches_deq_gpu, decode_patch_tokens, infer_latent, init_cortex, perceive_and_learn, perceive_and_learn_budgeted, perceive_and_learn_gpu, pixel_mse, predict_observation, predict_patch_tokens, query_continuum_memory, settle_within_budget, titans_param_delta)
+use cortex (ContinuumMemory, Cortex, attend_patches, attend_patches_budgeted, attend_patches_deq, attend_patches_deq_gpu, decode_patch_tokens, infer_latent, init_cortex, perceive_and_learn, perceive_and_learn_budgeted, perceive_and_learn_gpu, pixel_mse, pool_to_48x64, predict_observation, predict_patch_tokens, query_continuum_memory, settle_within_budget, titans_param_delta)
 use std.float (abs, is_finite, is_nan)
 use std.gpu
 use std.nn.titans
 use std.test (Failed, expect)
 use std.time (Time, instant)
-use world (Obs, WorldState, init_world, observe, set_phase)
+use world (WorldState, init_world, make_obs, obs_bounded, observe, observe_160x120, set_phase)
 
 fn vec20_finite(v: [20]f32) -> bool {
   mut ok = true
   loop i in 0..20 {
     if is_nan(v[i]) or not is_finite(v[i]) {
-      ok = false
-    }
-  }
-  ok
-}
-
-fn obs_bounded(obs: Obs) -> bool {
-  mut ok = true
-  loop r in 0..48 {
-    loop c in 0..64 {
-      loop ch in 0..3 {
-        v = obs.rgb[r, c, ch]
-        if is_nan(v) or not is_finite(v) or v < 0.0 or v > 1.0 {
-          ok = false
-        }
-      }
-    }
-  }
-  loop i in 0..8 {
-    v = obs.body[i]
-    if is_nan(v) or not is_finite(v) or v < 0.0 or v > 1.0 {
       ok = false
     }
   }
@@ -327,7 +306,7 @@ fn test_spatial_attention_distant_patch_sensitivity() -> Result[(), Failed] {
       far_rgb[row, col, 2] = 1.0 - far_rgb[row, col, 2]
     }
   }
-  obs_far = Obs(rgb: far_rgb, body: obs_base.body)
+  obs_far = make_obs(far_rgb, obs_base.body)
 
   cx = init_cortex(107)
   tok_base = attend_patches(cx, obs_base)
@@ -653,7 +632,7 @@ fn test_mor_deq_patch_early_exit_kv_context_budget_and_gpu_parity() -> Result[()
     }
   }
   body: [8]f32 = for _ { 0.5 }
-  obs_local = Obs(rgb: rgb_a, body: body)
+  obs_local = make_obs(rgb_a, body)
 
   cx = init_cortex(211)
   res = attend_patches_deq(cx, obs_local, 0.35)
@@ -713,7 +692,7 @@ fn test_mor_deq_patch_early_exit_kv_context_budget_and_gpu_parity() -> Result[()
       rgb_b[r, c, 2] = 0.155
     }
   }
-  obs_bg_shift = Obs(rgb: rgb_b, body: body)
+  obs_bg_shift = make_obs(rgb_b, body)
   res_shift = attend_patches_deq(cx, obs_bg_shift, 0.35)
   mut fg_tok_diff: f32 = 0.0
   loop d in 0..16 {
@@ -742,4 +721,29 @@ fn test_mor_deq_patch_early_exit_kv_context_budget_and_gpu_parity() -> Result[()
   try expect { bud_hit.budget_hit }
   try expect { bud_hit.deq_iters == 1 }
   expect { bud_hit.patch_deq_iters[19] == 1 }
+}
+
+fn test_pool_to_48x64_and_perceive_at_160x120() -> Result[(), Failed] {
+  w = init_world(42)
+  (obs48, obs120) = gpu.cpu { (observe(w), observe_160x120(w)) }
+  pooled48 = pool_to_48x64(obs48.rgb)
+  pooled120 = pool_to_48x64(obs120.rgb)
+
+  // At 64x48, pool_to_48x64 is an exact identity.
+  mut id_diff: f32 = 0.0
+  loop r in 0..48 {
+    loop c in 0..64 {
+      loop ch in 0..3 {
+        id_diff = id_diff + abs(pooled48[r, c, ch] - obs48.rgb[r, c, ch])
+      }
+    }
+  }
+  try expect { id_diff == 0.0 }
+  try expect { obs_bounded(make_obs(pooled120, obs120.body)) }
+
+  cx = init_cortex(101)
+  step = perceive_and_learn(cx, obs120)
+  try expect { vec20_finite(step.latent) }
+  try expect { is_finite(step.free_energy) and step.free_energy >= 0.0 }
+  expect { step.deq_iters >= 1 and step.settle_steps >= 1 }
 }

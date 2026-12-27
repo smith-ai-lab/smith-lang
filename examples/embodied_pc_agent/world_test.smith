@@ -1,28 +1,7 @@
 use std.float (abs, is_finite, is_nan, sqrt)
 use std.gpu
 use std.test (Failed, expect)
-use world (Action, Obs, WorldState, food_touch_radius, goal_distance, init_world, observation_l1_diff, observe, predator_distance, reached_goal, render_observation, render_offscreen_frame, reset_beacon, set_phase, step_world, whisker_proximity, zero_action)
-
-fn obs_bounded(obs: Obs) -> bool {
-  mut ok = true
-  loop r in 0..48 {
-    loop c in 0..64 {
-      loop ch in 0..3 {
-        v = obs.rgb[r, c, ch]
-        if is_nan(v) or not is_finite(v) or v < 0.0 or v > 1.0 {
-          ok = false
-        }
-      }
-    }
-  }
-  loop i in 0..8 {
-    v = obs.body[i]
-    if is_nan(v) or not is_finite(v) or v < 0.0 or v > 1.0 {
-      ok = false
-    }
-  }
-  ok
-}
+use world (Action, WorldState, food_touch_radius, goal_distance, init_world, obs_bounded, observation_l1_diff, observe, observe_160x120, predator_distance, reached_goal, render_observation, render_offscreen_frame, reset_beacon, set_phase, step_world, visual_l1_diff, whisker_proximity, zero_action)
 
 fn state_in_bounds(w: WorldState) -> bool {
   limit = w.arena_half - 0.34
@@ -50,17 +29,12 @@ fn test_deterministic_physics_and_observations() -> Result[(), Failed] {
   try expect { w1.step_count == 25 }
   try expect { state_in_bounds(w1) }
 
-  (o1, o2) = gpu.cpu {
-    (observe(w1), observe(w2))
+  (o1, o2, o120) = gpu.cpu {
+    (observe(w1), observe(w2), observe_160x120(w1))
   }
   try expect { obs_bounded(o1) }
+  try expect { obs_bounded(o120) }
   expect { observation_l1_diff(o1, o2) == 0.0 }
-}
-
-fn visual_l1_diff(a: Obs, b: Obs) -> f32 {
-  ra = a.rgb
-  rb = b.rgb
-  sum(for r, c, ch { abs(ra[r, c, ch] - rb[r, c, ch]) })
 }
 
 fn test_distinct_poses_produce_distinct_observations() -> Result[(), Failed] {

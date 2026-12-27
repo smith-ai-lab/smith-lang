@@ -1,4 +1,4 @@
-use std.float (abs, clamp, cos, floor, sin, sqrt)
+use std.float (abs, clamp, cos, floor, is_finite, is_nan, sin, sqrt)
 use std.gpu as gpu (Mesh, Pipeline, Vec3, Vec4, vec3, vec4)
 use std.int (wrapping_add, wrapping_mul)
 use std.random (seeded, uniform)
@@ -51,13 +51,19 @@ pub struct Action {
   pub thrust: f32
 }
 
-// Unified 64x48 RGB first-person retina + 8 body/vital/efference channels in [0, 1].
+// Compile-time resolution witness carrying positive height `h` and width `w`.
+pub struct Res[h: Pos, w: Pos] {
+  pub tag: u8
+}
+
+// Unified `[h, w, 3]` RGB first-person retina + 8 body/vital/efference channels in [0, 1].
+// Defaults to `64x48` (`h = 48, w = 64`) when type arguments are omitted.
 // Body layout:
 //   body[0..3] 3 wall/obstacle proximity whiskers (left, center, right)
 //   body[3..6] 3 internal homeostatic vitals (energy, health, shock)
 //   body[6..8] 2 motor efference copy channels (prev_turn, prev_thrust)
-pub struct Obs {
-  pub rgb: [48, 64, 3]f32
+pub struct Obs[h: Pos, w: Pos] {
+  pub rgb: [h, w, 3]f32
   pub body: [8]f32
 }
 
@@ -872,16 +878,18 @@ fn pack_entity(ents: mut [3, 10]f32, idx: 0..3, e: ProjEntity) {
   ents[idx, 9] = e.b
 }
 
-// Projects the full 64x48 RGB first-person 3D scene (ceiling, shaded perimeter
-// walls, perspective checkerboard floor, central pillar, food orb, and chasing
-// predator with exact depth/occlusion). Pure scalar-numeric tensor op that runs
-// identically on CPU and inside `device(gpu)` using only 4 kernel captures.
-pub fn project_frame_64x48(state: WorldState) -> [48, 64, 3]f32 {
+// Projects the full `[h, w, 3]` RGB first-person 3D scene (ceiling, shaded
+// perimeter walls, perspective checkerboard floor, central pillar, food orb,
+// and chasing predator with exact depth/occlusion). Pure scalar-numeric tensor
+// op that runs identically on CPU and inside `device(gpu)`.
+pub fn project_frame[h: Pos = 48, w: Pos = 64](state: WorldState) -> [h, w, 3]f32 {
   c = cos(state.heading)
   s = sin(state.heading)
   ah = if state.arena_half > 0.5 { state.arena_half } else { 4.0 }
   cam_x = state.x
   cam_y = state.y
+  w_f: f32 = float(w)
+  h_f: f32 = float(h)
 
   // Precompute and back-to-front sort the 3 entities once per frame (largest fwd first).
   mut e0 = make_proj_entity(
@@ -917,11 +925,11 @@ pub fn project_frame_64x48(state: WorldState) -> [48, 64, 3]f32 {
   pack_entity(mut ents, 1, e1)
   pack_entity(mut ents, 2, e2)
 
-  // Precompute per-column arena wall raycast once per column (64 rays total).
+  // Precompute per-column arena wall raycast once per column (`w` rays total).
   // Packed columns: [wall_fwd, wall_v_bot, wall_v_top, wall_r, wall_g, wall_b, ray_x, ray_y].
-  mut cols: [64, 8]f32 = zeros()
-  loop col in 0..64 {
-    u: f32 = ((float(col) + 0.5) / 64.0) * 2.0 - 1.0
+  mut cols: [w, 8]f32 = zeros()
+  loop col in 0..w {
+    u: f32 = ((float(col) + 0.5) / w_f) * 2.0 - 1.0
     u_f = u / 1.15
     ray_x = c + u_f * s
     ray_y = s - u_f * c
@@ -957,8 +965,8 @@ pub fn project_frame_64x48(state: WorldState) -> [48, 64, 3]f32 {
   }
 
   for row, col, ch {
-    u: f32 = ((float(col) + 0.5) / 64.0) * 2.0 - 1.0
-    v: f32 = 1.0 - ((float(row) + 0.5) / 48.0) * 2.0
+    u: f32 = ((float(col) + 0.5) / w_f) * 2.0 - 1.0
+    v: f32 = 1.0 - ((float(row) + 0.5) / h_f) * 2.0
     wall_fwd = cols[col, 0]
     wall_v_bot = cols[col, 1]
     wall_v_top = cols[col, 2]
@@ -1026,6 +1034,10 @@ pub fn project_frame_64x48(state: WorldState) -> [48, 64, 3]f32 {
   }
 }
 
+pub fn project_frame_64x48(state: WorldState) -> [48, 64, 3]f32 {
+  project_frame(state)
+}
+
 // Casts a proximity whisker ray at `state.heading + angle_offset` against
 // arena walls and (when active) the central 3D pillar. Returns proximity in [0, 1]
 // where 1.0 means right next to a wall or pillar.
@@ -1075,17 +1087,17 @@ pub fn whisker_proximity(state: WorldState, angle_offset: f32) -> f32 {
   clamp(1.0 - clearance / 2.5, 0.0, 1.0)
 }
 
-pub fn uniform_obs(v: f32) -> Obs {
+pub fn uniform_obs[h: Pos = 48, w: Pos = 64](v: f32) -> Obs[h, w] {
   val = clamp(v, 0.0, 1.0)
-  rgb: [48, 64, 3]f32 = for _r, _c, _ch { val }
+  rgb: [h, w, 3]f32 = for _r, _c, _ch { val }
   body: [8]f32 = for _i { val }
   Obs(rgb: rgb, body: body)
 }
 
-// Pure fixed-size 64x48 RGB + 8 body observation shared by CPU and fused
+// Pure fixed-size `[h, w, 3]` RGB + 8 body observation shared by CPU and fused
 // `device(gpu)` sensorimotor ticks without an extra host-device round-trip.
-pub fn observe_pure(state: WorldState) -> Obs {
-  rgb = project_frame_64x48(state)
+pub fn observe_pure[h: Pos = 48, w: Pos = 64](state: WorldState) -> Obs[h, w] {
+  rgb: [h, w, 3]f32 = project_frame[h, w](state)
   body: [8]f32 = [
     whisker_proximity(state, 0.55),
     whisker_proximity(state, 0.0),
@@ -1099,20 +1111,20 @@ pub fn observe_pure(state: WorldState) -> Obs {
   Obs(rgb: rgb, body: body)
 }
 
-// Renders the unified 64x48 RGB first-person camera + 8 body/vital/efference channels
-// inside `device(gpu)` (with exact CPU fallback parity).
-pub fn render_observation(state: WorldState) -> Obs <Gpu> {
+// Renders the unified `[h, w, 3]` RGB first-person camera + 8 body/vital/efference
+// channels inside `device(gpu)` (with exact CPU fallback parity).
+pub fn render_observation[h: Pos = 48, w: Pos = 64](state: WorldState) -> Obs[h, w] <Gpu> {
   device(gpu) {
-    observe_pure(state)
+    observe_pure[h, w](state)
   }
 }
 
 // Alias for downstream cortex/policy modules.
-pub fn observe(state: WorldState) -> Obs <Gpu> {
-  render_observation(state)
+pub fn observe[h: Pos = 48, w: Pos = 64](state: WorldState) -> Obs[h, w] <Gpu> {
+  render_observation[h, w](state)
 }
 
-pub fn observation_l1_diff(a: Obs, b: Obs) -> f32 {
+pub fn observation_l1_diff[h: Pos, w: Pos](a: Obs[h, w], b: Obs[h, w]) -> f32 {
   ra = a.rgb
   rb = b.rgb
   ba = a.body
@@ -1120,4 +1132,53 @@ pub fn observation_l1_diff(a: Obs, b: Obs) -> f32 {
   vis = sum(for r, c, ch { abs(ra[r, c, ch] - rb[r, c, ch]) })
   bod = sum(for i { abs(ba[i] - bb[i]) })
   vis + bod
+}
+
+pub fn make_obs[h: Pos, w: Pos](rgb: [h, w, 3]f32, body: [8]f32) -> Obs[h, w] {
+  Obs(rgb: rgb, body: body)
+}
+
+pub fn res_64x48() -> Res[48, 64] {
+  Res(tag: 0)
+}
+
+pub fn res_160x120() -> Res[120, 160] {
+  Res(tag: 0)
+}
+
+pub fn observe_160x120(state: WorldState) -> Obs[120, 160] <Gpu> {
+  observe[120, 160](state)
+}
+
+pub fn uniform_obs_160x120(v: f32) -> Obs[120, 160] {
+  uniform_obs[120, 160](v)
+}
+
+fn unit_finite(v: f32) -> bool {
+  not is_nan(v) and is_finite(v) and v >= 0.0 and v <= 1.0
+}
+
+pub fn obs_bounded[h: Pos, w: Pos](obs: Obs[h, w]) -> bool {
+  mut ok = true
+  loop r in 0..h {
+    loop c in 0..w {
+      loop ch in 0..3 {
+        if not unit_finite(obs.rgb[r, c, ch]) {
+          ok = false
+        }
+      }
+    }
+  }
+  loop i in 0..8 {
+    if not unit_finite(obs.body[i]) {
+      ok = false
+    }
+  }
+  ok
+}
+
+pub fn visual_l1_diff[h: Pos, w: Pos](a: Obs[h, w], b: Obs[h, w]) -> f32 {
+  ra = a.rgb
+  rb = b.rgb
+  sum(for r, c, ch { abs(ra[r, c, ch] - rb[r, c, ch]) })
 }

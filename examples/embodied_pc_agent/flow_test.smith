@@ -17,7 +17,7 @@ use std.gpu
 use std.int (wrapping_add)
 use std.test (Failed, expect)
 use std.time (Time, instant)
-use world (Action, Obs, init_world, observe_pure, set_phase, step_world, uniform_obs)
+use world (Action, init_world, make_obs, observe_160x120, observe_pure, set_phase, step_world, uniform_obs)
 
 fn rgb64x48_bounded(rgb: [48, 64, 3]f32) -> bool {
   mut ok = true
@@ -567,7 +567,7 @@ fn test_patch_wise_ode_early_exit_background_vs_foreground_budget_and_gpu_parity
       pred_rgb[r, c, 2] = 0.85
     }
   }
-  pred_local = Obs(rgb: pred_rgb, body: obs_bg.body)
+  pred_local = make_obs(pred_rgb, obs_bg.body)
   act = Action(turn: 0.4, thrust: 0.2)
 
   head0 = init_flow_head(607)
@@ -686,4 +686,34 @@ fn test_patch_wise_ode_early_exit_background_vs_foreground_budget_and_gpu_parity
   try expect { capped.budget_hit }
   try expect { capped.ode_steps == 2 }
   expect { capped.patch_ode_steps[19] == 2 }
+}
+
+fn test_flow_advect_train_and_sample_at_160x120() -> Result[(), Failed] {
+  w0 = init_world(42)
+  act = Action(turn: 0.35, thrust: 0.45)
+  w1 = step_world(w0, act)
+  (obs0, obs1) = gpu.cpu { (observe_160x120(w0), observe_160x120(w1)) }
+
+  head0 = init_flow_head(303)
+  tr = flow_train_step(head0, obs0, act, obs0, obs1)
+  try expect { is_finite(tr.velocity_mse) and tr.velocity_mse >= 0.0 }
+
+  samp = Time(
+    now: { instant(0) },
+    sleep: fn(_d) {},
+    body: { sample_flow_dream(tr.head, obs0, act, obs1, 0.20, 10, 1) },
+  )
+  mut bounded = true
+  loop r in 0..120 {
+    loop c in 0..160 {
+      loop ch in 0..3 {
+        v = samp.rgb[r, c, ch]
+        if is_nan(v) or not is_finite(v) or v < 0.0 or v > 1.0 {
+          bounded = false
+        }
+      }
+    }
+  }
+  try expect { bounded }
+  expect { samp.ode_steps >= 1 and is_finite(samp.curvature) }
 }

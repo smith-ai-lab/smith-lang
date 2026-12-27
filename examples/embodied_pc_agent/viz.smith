@@ -2,24 +2,21 @@ use cortex (Cortex, init_cortex)
 use flow (
   FlowDreamHead,
   FlowTickResult,
-  flow_train_and_sample,
-  flow_train_and_sample_gpu,
   flow_train_step,
   init_flow_head,
-  sample_flow_dream,
-  sample_flow_dream_gpu,
+  sample_flow_dream_device,
 )
 use policy (AgentTick, Policy, agent_step_framed, init_policy)
 use std.alloc (arena)
 use std.bits (bit_and, shift_right)
 use std.console (Console, print)
 use std.float (abs, clamp, cos, floor, is_finite, is_nan, sin, sqrt)
-use std.gpu as gpu (Mesh, Pipeline, Vec2, Vec3, Vec4, vec2, vec3, vec4)
+use std.gpu as gpu (Mesh, Pipeline, Texture, Vec2, Vec3, Vec4, vec2, vec3, vec4)
 use std.int (wrapping_add, wrapping_mul)
 use std.list (push, with_capacity)
 use std.time (Instant, Time, elapsed_ms, ms, now, sleep)
 use std.window
-use world (Action, Obs, WorldState, init_world, reset_beacon, set_phase, uniform_obs, zero_action)
+use world (Action, Obs, Res, WorldState, init_world, reset_beacon, set_phase, uniform_obs, zero_action)
 
 // 2D NDC vertex carrying position and linear RGB color for the live visualizer.
 pub struct VizVertex {
@@ -463,16 +460,16 @@ pub fn push_fixed_f32(
   cx
 }
 
-// Computes `(match_pct, mse)` over the 64x48 RGB channels in a single
+// Computes `(match_pct, mse)` over the `[h, w, 3]` RGB channels in a single
 // zero-allocation scalar pass when `has_prev` is true.
-pub fn dream_metrics(obs: Obs, prev_pred_obs: Obs, has_prev: bool) -> (f32, f32) {
+pub fn dream_metrics[h: Pos, w: Pos](obs: Obs[h, w], prev_pred_obs: Obs[h, w], has_prev: bool) -> (f32, f32) {
   if not has_prev {
     return (0.0, 0.0)
   }
   mut abs_sum: f32 = 0.0
   mut sq_sum: f32 = 0.0
-  loop r in 0..48 {
-    loop c in 0..64 {
+  loop r in 0..h {
+    loop c in 0..w {
       d0 = obs.rgb[r, c, 0] - prev_pred_obs.rgb[r, c, 0]
       d1 = obs.rgb[r, c, 1] - prev_pred_obs.rgb[r, c, 1]
       d2 = obs.rgb[r, c, 2] - prev_pred_obs.rgb[r, c, 2]
@@ -480,121 +477,117 @@ pub fn dream_metrics(obs: Obs, prev_pred_obs: Obs, has_prev: bool) -> (f32, f32)
       sq_sum = sq_sum + d0 * d0 + d1 * d1 + d2 * d2
     }
   }
-  inv_n: f32 = 1.0 / 9216.0
+  inv_n: f32 = 1.0 / (float(h) * float(w) * 3.0)
   mae = abs_sum * inv_n
   mse = sq_sum * inv_n
   (clamp((1.0 - mae) * 100.0, 0.0, 100.0), mse)
 }
 
-// Computes mean squared pixel error over the 64x48 RGB observation channels
+// Computes mean squared pixel error over the `[h, w, 3]` RGB observation channels
 // (`obs.rgb`) between `obs` and `prev_pred_obs` when `has_prev` is true.
-pub fn dream_mse(obs: Obs, prev_pred_obs: Obs, has_prev: bool) -> f32 {
+pub fn dream_mse[h: Pos, w: Pos](obs: Obs[h, w], prev_pred_obs: Obs[h, w], has_prev: bool) -> f32 {
   (_match_pct, mse) = dream_metrics(obs, prev_pred_obs, has_prev)
   mse
 }
 
 // Computes pixel-level match percentage `clamp((1 - MAE) * 100, 0, 100)` over
-// the 64x48 RGB channels (`obs.rgb`) between `obs` and `prev_pred_obs`.
-pub fn dream_match_pct(obs: Obs, prev_pred_obs: Obs, has_prev: bool) -> f32 {
+// the `[h, w, 3]` RGB channels (`obs.rgb`) between `obs` and `prev_pred_obs`.
+pub fn dream_match_pct[h: Pos, w: Pos](obs: Obs[h, w], prev_pred_obs: Obs[h, w], has_prev: bool) -> f32 {
   (match_pct, _mse) = dream_metrics(obs, prev_pred_obs, has_prev)
   match_pct
 }
 
-// Renders a 64x48 RGB frame borderless (zero gridlines / zero gaps) inside `[x0, x1] x [y0, y1]`.
-fn push_rgb_image_64x48(
-  verts: mut List[VizVertex],
-  x0: f32,
-  y0: f32,
-  x1: f32,
-  y1: f32,
-  obs: Obs,
-) <Alloc> {
-  cw = (x1 - x0) / 64.0
-  ch = (y1 - y0) / 48.0
-  loop row in 0..48 {
-    py1 = y1 - float(row) * ch
-    py0 = y1 - float(row + 1) * ch
-    loop col in 0..64 {
-      px0 = x0 + float(col) * cw
-      px1 = x0 + float(col + 1) * cw
-      c = vec3(
-        clamp(obs.rgb[row, col, 0], 0.0, 1.0),
-        clamp(obs.rgb[row, col, 1], 0.0, 1.0),
-        clamp(obs.rgb[row, col, 2], 0.0, 1.0),
-      )
-      push_rect(mut verts, px0, py0, px1, py1, c)
-    }
+fn viz_patch_index(r: Nat, c: Nat, h: Pos, w: Pos) -> 0..48 {
+  if h <= 1048576 and w <= 1048576 and r < h and c < w {
+    pr_raw = (r * 6) / h
+    pc_raw = (c * 8) / w
+    pr: 0..6 = if pr_raw < 6 { pr_raw } else { 5 }
+    pc: 0..8 = if pc_raw < 8 { pc_raw } else { 7 }
+    pr * 8 + pc
+  } else {
+    0
   }
 }
 
-// Renders a 64x48 RGB frame blended with a per-patch (6x8 grid) cool-to-warm
-// adaptive compute depth heatmap overlay borderless inside `[x0, x1] x [y0, y1]`.
-fn push_compute_heatmap_image_64x48(
-  verts: mut List[VizVertex],
-  x0: f32,
-  y0: f32,
-  x1: f32,
-  y1: f32,
-  obs: Obs,
+// Blends an `[h, w, 3]` RGB frame with the per-patch (6x8 grid) cool-to-warm
+// adaptive compute depth heatmap overlay for `gpu.Texture[h, w]` upload.
+pub fn compose_compute_heatmap_rgb[h: Pos, w: Pos](
+  rgb: [h, w, 3]f32,
   patch_deq_iters: [48]Nat,
   patch_ode_steps: [48]Nat,
   use_flow_dream: bool,
-) <Alloc> {
+) -> [h, w, 3]f32 {
   patch_colors: [48]Vec3 = for p {
     level = patch_compute_level(patch_deq_iters[p], patch_ode_steps[p], use_flow_dream)
     compute_heat_color(level)
   }
-  cw = (x1 - x0) / 64.0
-  ch = (y1 - y0) / 48.0
-  loop row in 0..48 {
-    py1 = y1 - float(row) * ch
-    py0 = y1 - float(row + 1) * ch
-    pr = row / 8
-    loop col in 0..64 {
-      px0 = x0 + float(col) * cw
-      px1 = x0 + float(col + 1) * cw
-      p: 0..48 = pr * 8 + (col / 8)
-      hc = patch_colors[p]
-      c = vec3(
-        clamp(0.45 * obs.rgb[row, col, 0] + 0.55 * hc.x, 0.0, 1.0),
-        clamp(0.45 * obs.rgb[row, col, 1] + 0.55 * hc.y, 0.0, 1.0),
-        clamp(0.45 * obs.rgb[row, col, 2] + 0.55 * hc.z, 0.0, 1.0),
-      )
-      push_rect(mut verts, px0, py0, px1, py1, c)
+  for r, c, ch {
+    p = viz_patch_index(r, c, h, w)
+    hc = patch_colors[p]
+    hc_ch = if ch == 0 {
+      hc.x
+    } else if ch == 1 {
+      hc.y
+    } else {
+      hc.z
+    }
+    clamp(0.45 * rgb[r, c, ch] + 0.55 * hc_ch, 0.0, 1.0)
+  }
+}
+
+// Builds an `[h, w, 3]` Black=0 surprise heatmap RGB image for `gpu.Texture[h, w]` upload.
+pub fn compose_surprise_rgb[h: Pos, w: Pos](
+  obs_rgb: [h, w, 3]f32,
+  prev_pred_rgb: [h, w, 3]f32,
+  has_prev: bool,
+) -> [h, w, 3]f32 {
+  if not has_prev {
+    return zeros()
+  }
+  for r, c, ch {
+    dr = abs(obs_rgb[r, c, 0] - prev_pred_rgb[r, c, 0])
+    dg = abs(obs_rgb[r, c, 1] - prev_pred_rgb[r, c, 1])
+    db = abs(obs_rgb[r, c, 2] - prev_pred_rgb[r, c, 2])
+    hc = heat_color(((dr + dg + db) / 3.0) * 2.5)
+    if ch == 0 {
+      hc.x
+    } else if ch == 1 {
+      hc.y
+    } else {
+      hc.z
     }
   }
 }
 
-// Renders a 64x48 Black=0 surprise heatmap borderless (zero gridlines / zero gaps)
-// inside `[x0, x1] x [y0, y1]`.
-fn push_surprise_image_64x48(
-  verts: mut List[VizVertex],
-  x0: f32,
-  y0: f32,
-  x1: f32,
-  y1: f32,
-  obs: Obs,
-  prev_pred_obs: Obs,
+// Selects the `[h, w, 3]` RGB pixels for the left (`TRUE`) viewport texture.
+pub fn select_left_viewport_rgb[h: Pos, w: Pos](
+  obs: Obs[h, w],
+  telem: VizTelemetry,
+) -> [h, w, 3]f32 {
+  if telem.show_compute_heatmap {
+    compose_compute_heatmap_rgb[h, w](
+      obs.rgb,
+      telem.patch_deq_iters,
+      telem.patch_ode_steps,
+      telem.use_flow_dream,
+    )
+  } else {
+    obs.rgb
+  }
+}
+
+// Selects the `[h, w, 3]` RGB pixels for the right (`DREAM` / `SURPRISE`) viewport texture.
+pub fn select_right_viewport_rgb[h: Pos, w: Pos](
+  obs: Obs[h, w],
+  pred_obs: Obs[h, w],
+  prev_pred_obs: Obs[h, w],
   has_prev: bool,
-) <Alloc> {
-  cw = (x1 - x0) / 64.0
-  ch = (y1 - y0) / 48.0
-  loop row in 0..48 {
-    py1 = y1 - float(row) * ch
-    py0 = y1 - float(row + 1) * ch
-    loop col in 0..64 {
-      px0 = x0 + float(col) * cw
-      px1 = x0 + float(col + 1) * cw
-      err = if has_prev {
-        dr = abs(obs.rgb[row, col, 0] - prev_pred_obs.rgb[row, col, 0])
-        dg = abs(obs.rgb[row, col, 1] - prev_pred_obs.rgb[row, col, 1])
-        db = abs(obs.rgb[row, col, 2] - prev_pred_obs.rgb[row, col, 2])
-        (dr + dg + db) / 3.0
-      } else {
-        0.0
-      }
-      push_rect(mut verts, px0, py0, px1, py1, heat_color(err * 2.5))
-    }
+  telem: VizTelemetry,
+) -> [h, w, 3]f32 {
+  if telem.show_surprise {
+    compose_surprise_rgb[h, w](obs.rgb, prev_pred_obs.rgb, has_prev)
+  } else {
+    pred_obs.rgb
   }
 }
 
@@ -911,108 +904,6 @@ fn push_bottom_hud(
   push_nat(mut verts, 0.840, row2_y, pw, ph, world.deaths, vec3(0.98, 0.46, 0.46))
 }
 
-// Precomputes the 48x64x6 = 18432 borderless NDC quad vertex positions for a
-// 64x48 viewport inside `[x0, x1] x [y0, y1]` once at startup.
-pub fn init_viewport_positions_64x48(
-  x0: f32,
-  y0: f32,
-  x1: f32,
-  y1: f32,
-) -> [18432]Vec2 {
-  cw = (x1 - x0) / 64.0
-  ch = (y1 - y0) / 48.0
-  for idx {
-    cell = idx / 6
-    corner = idx % 6
-    row = cell / 64
-    col = cell % 64
-    px0 = x0 + float(col) * cw
-    px1 = x0 + float(col + 1) * cw
-    py1 = y1 - float(row) * ch
-    py0 = y1 - float(row + 1) * ch
-    p = if corner == 0 or corner == 3 {
-      vec2(px0, py0)
-    } else if corner == 1 {
-      vec2(px1, py0)
-    } else if corner == 2 or corner == 4 {
-      vec2(px1, py1)
-    } else {
-      vec2(px0, py1)
-    }
-    clamp_pos(p)
-  }
-}
-
-// Builds the 18,432 borderless 64x48 RGB viewport vertices in a single
-// fixed-size array comprehension using precomputed positions (zero `list.push`).
-pub fn build_rgb_viewport_64x48(
-  positions: [18432]Vec2,
-  obs: Obs,
-) -> [18432]VizVertex {
-  colors: [48, 64]Vec3 = for r, c {
-    vec3(
-      clamp(obs.rgb[r, c, 0], 0.0, 1.0),
-      clamp(obs.rgb[r, c, 1], 0.0, 1.0),
-      clamp(obs.rgb[r, c, 2], 0.0, 1.0),
-    )
-  }
-  for idx {
-    cell = idx / 6
-    VizVertex(pos: positions[idx], color: colors[cell / 64, cell % 64])
-  }
-}
-
-// Builds the 18,432 borderless 64x48 RGB + per-patch (6x8 grid) cool-to-warm
-// Compute Heatmap overlay viewport vertices in a single fixed-size comprehension.
-pub fn build_compute_heatmap_viewport_64x48(
-  positions: [18432]Vec2,
-  obs: Obs,
-  patch_deq_iters: [48]Nat,
-  patch_ode_steps: [48]Nat,
-  use_flow_dream: bool,
-) -> [18432]VizVertex {
-  patch_colors: [48]Vec3 = for p {
-    level = patch_compute_level(patch_deq_iters[p], patch_ode_steps[p], use_flow_dream)
-    compute_heat_color(level)
-  }
-  colors: [48, 64]Vec3 = for r, c {
-    hc = patch_colors[(r / 8) * 8 + (c / 8)]
-    vec3(
-      clamp(0.45 * obs.rgb[r, c, 0] + 0.55 * hc.x, 0.0, 1.0),
-      clamp(0.45 * obs.rgb[r, c, 1] + 0.55 * hc.y, 0.0, 1.0),
-      clamp(0.45 * obs.rgb[r, c, 2] + 0.55 * hc.z, 0.0, 1.0),
-    )
-  }
-  for idx {
-    cell = idx / 6
-    VizVertex(pos: positions[idx], color: colors[cell / 64, cell % 64])
-  }
-}
-
-// Builds the 18,432 borderless 64x48 Black=0 surprise heatmap viewport vertices
-// in a single fixed-size array comprehension using precomputed positions (zero `list.push`).
-pub fn build_surprise_viewport_64x48(
-  positions: [18432]Vec2,
-  obs: Obs,
-  prev_pred_obs: Obs,
-  has_prev: bool,
-) -> [18432]VizVertex {
-  colors: [48, 64]Vec3 = for r, c {
-    if has_prev {
-      dr = abs(obs.rgb[r, c, 0] - prev_pred_obs.rgb[r, c, 0])
-      dg = abs(obs.rgb[r, c, 1] - prev_pred_obs.rgb[r, c, 1])
-      db = abs(obs.rgb[r, c, 2] - prev_pred_obs.rgb[r, c, 2])
-      heat_color(((dr + dg + db) / 3.0) * 2.5)
-    } else {
-      vec3(0.0, 0.0, 0.0)
-    }
-  }
-  for idx {
-    cell = idx / 6
-    VizVertex(pos: positions[idx], color: colors[cell / 64, cell % 64])
-  }
-}
-
 // Computes the remaining milliseconds for a pipeline stage under a shared
 // total wall-clock frame budget, clamped to `[min_ms, cap_ms]`.
 pub fn compute_stage_budget(
@@ -1039,7 +930,7 @@ pub fn remaining_budget_ms(
 
 // Emits live per-stage adaptive compute depths (`DEQ`, `PC`, `PLN`, `ODE`)
 // and optional `HEAT` badge cleanly inside the right side of the left viewport
-// header (`x in [-0.680, -0.030]`), strictly non-overlapping with `"TRUE 64X48"`.
+// header (`x in [-0.680, -0.030]`), strictly non-overlapping with `"TRUE WxH"`.
 fn push_compute_hud(
   verts: mut List[VizVertex],
   telem: VizTelemetry,
@@ -1074,13 +965,12 @@ fn push_compute_hud(
   }
 }
 
-// Builds the lightweight panel chrome, headers, readouts, and bottom HUD
-// vertices (excluding the two 64x48 viewports and corner PiP minimap).
-pub fn build_chrome_and_hud_vertices(
+fn build_chrome_and_hud_vertices_core(
+  w: Pos,
+  h: Pos,
   world: WorldState,
-  obs: Obs,
-  prev_pred_obs: Obs,
-  has_prev: bool,
+  match_pct: f32,
+  cur_dream_err: f32,
   telem: VizTelemetry,
 ) -> List[VizVertex] <Alloc> {
   mut verts: List[VizVertex] = with_capacity(4096)
@@ -1091,7 +981,8 @@ pub fn build_chrome_and_hud_vertices(
   // Left viewport frame and title header with live adaptive compute depths.
   push_box(mut verts, -0.98, -0.66, -0.01, 0.96, 0.006, 0.014, panel_border, panel_bg)
   push_rect(mut verts, -0.968, 0.848, -0.022, 0.940, vec3(0.09, 0.12, 0.18))
-  push_text(mut verts, -0.954, 0.866, 0.0038, 0.0110, "TRUE 64X48", vec3(0.76, 0.92, 1.00))
+  true_pw: f32 = if w >= 100 { 0.0034 } else { 0.0038 }
+  push_text(mut verts, -0.954, 0.866, true_pw, 0.0110, "TRUE {w}X{h}", vec3(0.76, 0.92, 1.00))
   push_compute_hud(mut verts, telem)
 
   // Right viewport frame and header readouts: MATCH %, DREAM ERR (MSE), and live FPS.
@@ -1100,7 +991,6 @@ pub fn build_chrome_and_hud_vertices(
 
   hpw: f32 = 0.0034
   hph: f32 = 0.0105
-  (match_pct, cur_dream_err) = dream_metrics(obs, prev_pred_obs, has_prev)
   match_c = if match_pct >= 80.0 {
     vec3(0.36, 0.96, 0.64)
   } else if match_pct >= 55.0 {
@@ -1121,7 +1011,8 @@ pub fn build_chrome_and_hud_vertices(
   if telem.show_surprise {
     push_text(mut verts, 0.032, 0.866, 0.0036, 0.0110, "SURPRISE", vec3(1.00, 0.68, 0.24))
   } else {
-    push_text(mut verts, 0.032, 0.866, 0.0034, 0.0110, "DREAM 64X48", vec3(0.46, 0.92, 0.98))
+    dream_pw: f32 = if w >= 100 { 0.0030 } else { 0.0034 }
+    push_text(mut verts, 0.032, 0.866, dream_pw, 0.0110, "DREAM {w}X{h}", vec3(0.46, 0.92, 0.98))
     if telem.use_flow_dream {
       push_rect(mut verts, 0.805, 0.855, 0.958, 0.933, vec3(0.14, 0.66, 0.62))
       push_text(mut verts, 0.825, 0.866, 0.0040, 0.0110, "FM", vec3(0.96, 1.00, 0.98))
@@ -1134,6 +1025,19 @@ pub fn build_chrome_and_hud_vertices(
 
   push_bottom_hud(mut verts, world, telem)
   verts
+}
+
+// Builds the lightweight panel chrome, headers, readouts, and bottom HUD
+// vertices (excluding the two `gpu.Texture[h, w]` viewports and corner PiP minimap).
+pub fn build_chrome_and_hud_vertices[h: Pos, w: Pos](
+  world: WorldState,
+  obs: Obs[h, w],
+  prev_pred_obs: Obs[h, w],
+  has_prev: bool,
+  telem: VizTelemetry,
+) -> List[VizVertex] <Alloc> {
+  (match_pct, cur_dream_err) = dream_metrics[h, w](obs, prev_pred_obs, has_prev)
+  build_chrome_and_hud_vertices_core(w, h, world, match_pct, cur_dream_err, telem)
 }
 
 // Builds the optional corner PiP minimap overlay vertices drawn above the left viewport.
@@ -1143,95 +1047,49 @@ pub fn build_minimap_vertices(world: WorldState) -> List[VizVertex] <Alloc> {
   verts
 }
 
-// Builds bounded 2D NDC triangle vertices for the 1280x560 side-by-side visualizer:
-//   Left Viewport  (x in [-0.98, -0.01], y in [-0.66, 0.96]): Borderless 64x48 TRUE retina (`obs`) + live DEQ/PC/PLN/ODE HUD + toggleable corner PiP minimap.
-//   Right Viewport (x in [+0.01, +0.98], y in [-0.66, 0.96]): Borderless 64x48 DREAM (`pred_obs`) or Black=0 Surprise Heatmap (`S` key), plus MATCH %, ERR, and FPS.
-//   Bottom HUD     (x in [-0.98, +0.98], y in [-0.98, -0.69]): Vital/telemetry bars, live scrolling ERR/FRG sparklines, and 3x5 pixel bitmap text.
-pub fn build_scene_vertices(
-  world: WorldState,
-  obs: Obs,
-  pred_obs: Obs,
-  prev_pred_obs: Obs,
+// Draws the left (`TRUE`) and right (`DREAM` / `SURPRISE`) GPU textures into
+// their symmetric clip-space viewport rectangles via `gpu.draw_texture`.
+pub fn draw_viewports[h: Pos, w: Pos](
+  frame: mut gpu.Frame,
+  left_tex: Texture[h, w],
+  right_tex: Texture[h, w],
+) <Gpu> {
+  gpu.draw_texture[h, w](mut frame, left_tex, vec2(-0.962, -0.638), vec2(-0.028, 0.836))
+  gpu.draw_texture[h, w](mut frame, right_tex, vec2(0.028, -0.638), vec2(0.962, 0.836))
+}
+
+// Renders the left and right `gpu.Texture[h, w]` viewports into a deterministic
+// `gpu.offscreen` target of size `(out_w, out_h)` via `gpu.texture_rgb`,
+// `gpu.update_texture_rgb`, and `gpu.draw_texture`.
+pub fn render_viewports_offscreen[h: Pos, w: Pos](
+  out_w: Nat,
+  out_h: Nat,
+  obs: Obs[h, w],
+  pred_obs: Obs[h, w],
+  prev_pred_obs: Obs[h, w],
   has_prev: bool,
   telem: VizTelemetry,
-) -> List[VizVertex] <Alloc> {
-  mut verts: List[VizVertex] = with_capacity(42000)
-
-  panel_border = vec3(0.24, 0.30, 0.40)
-  panel_bg = vec3(0.06, 0.08, 0.12)
-
-  // Left Viewport: Borderless 64x48 TRUE Retina (exact pixels the agent sees).
-  push_box(mut verts, -0.98, -0.66, -0.01, 0.96, 0.006, 0.014, panel_border, panel_bg)
-  push_rect(mut verts, -0.968, 0.848, -0.022, 0.940, vec3(0.09, 0.12, 0.18))
-  push_text(mut verts, -0.954, 0.866, 0.0038, 0.0110, "TRUE 64X48", vec3(0.76, 0.92, 1.00))
-  push_compute_hud(mut verts, telem)
-  if telem.show_compute_heatmap {
-    push_compute_heatmap_image_64x48(
-      mut verts,
-      -0.962,
-      -0.638,
-      -0.028,
-      0.836,
-      obs,
-      telem.patch_deq_iters,
-      telem.patch_ode_steps,
-      telem.use_flow_dream,
-    )
+) -> List[Vec4] <Gpu, Alloc> {
+  zero_rgb: [h, w, 3]f32 = zeros()
+  mut left_tex: Texture[h, w] = gpu.texture_rgb[h, w](zero_rgb)
+  mut right_tex: Texture[h, w] = gpu.texture_rgb[h, w](zero_rgb)
+  left_rgb = if telem.show_compute_heatmap {
+    compose_compute_heatmap_rgb[h, w](obs.rgb, telem.patch_deq_iters, telem.patch_ode_steps, telem.use_flow_dream)
   } else {
-    push_rgb_image_64x48(mut verts, -0.962, -0.638, -0.028, 0.836, obs)
+    obs.rgb
   }
-
-  // Optional corner PiP minimap (`M` key toggle).
-  if telem.show_minimap {
-    push_minimap(mut verts, -0.958, -0.628, -0.738, -0.128, world)
-  }
-
-  // Right Viewport: Borderless 64x48 DREAM or Black=0 Surprise Heatmap (exact same dimensions as TRUE).
-  push_box(mut verts, 0.01, -0.66, 0.98, 0.96, 0.006, 0.014, panel_border, panel_bg)
-  push_rect(mut verts, 0.022, 0.848, 0.968, 0.940, vec3(0.09, 0.12, 0.18))
-
-  // Header readouts: MATCH %, DREAM ERR (MSE), and live FPS.
-  hpw: f32 = 0.0034
-  hph: f32 = 0.0105
-  match_pct = dream_match_pct(obs, prev_pred_obs, has_prev)
-  cur_dream_err = dream_mse(obs, prev_pred_obs, has_prev)
-  match_c = if match_pct >= 80.0 {
-    vec3(0.36, 0.96, 0.64)
-  } else if match_pct >= 55.0 {
-    vec3(0.96, 0.82, 0.24)
+  right_rgb = if telem.show_surprise {
+    compose_surprise_rgb[h, w](obs.rgb, prev_pred_obs.rgb, has_prev)
   } else {
-    vec3(0.98, 0.44, 0.34)
+    pred_obs.rgb
   }
-  push_text(mut verts, 0.215, 0.868, hpw, hph, "MATCH", vec3(0.76, 0.84, 0.94))
-  match_end = push_fixed_f32(mut verts, 0.296, 0.868, hpw, hph, match_pct, 0, match_c)
-  push_text(mut verts, match_end, 0.868, hpw, hph, "%", match_c)
-
-  push_text(mut verts, 0.388, 0.868, hpw, hph, "ERR", vec3(0.76, 0.84, 0.94))
-  _err_end = push_fixed_f32(mut verts, 0.444, 0.868, hpw, hph, cur_dream_err, 3, vec3(0.98, 0.62, 0.34))
-
-  push_text(mut verts, 0.592, 0.868, hpw, hph, "FPS", vec3(0.76, 0.84, 0.94))
-  push_nat(mut verts, 0.648, 0.868, hpw, hph, f32_to_nat_rounded(telem.fps), vec3(0.56, 0.96, 0.72))
-
-  if telem.show_surprise {
-    push_text(mut verts, 0.032, 0.866, 0.0036, 0.0110, "SURPRISE", vec3(1.00, 0.68, 0.24))
-    push_surprise_image_64x48(mut verts, 0.028, -0.638, 0.962, 0.836, obs, prev_pred_obs, has_prev)
-  } else {
-    push_text(mut verts, 0.032, 0.866, 0.0034, 0.0110, "DREAM 64X48", vec3(0.46, 0.92, 0.98))
-    if telem.use_flow_dream {
-      push_rect(mut verts, 0.805, 0.855, 0.958, 0.933, vec3(0.14, 0.66, 0.62))
-      push_text(mut verts, 0.825, 0.866, 0.0040, 0.0110, "FM", vec3(0.96, 1.00, 0.98))
-      push_nat(mut verts, 0.873, 0.866, 0.0040, 0.0110, telem.flow_ode_steps, vec3(0.96, 1.00, 0.98))
-    } else {
-      push_rect(mut verts, 0.805, 0.855, 0.958, 0.933, vec3(0.32, 0.36, 0.46))
-      push_text(mut verts, 0.848, 0.866, 0.0040, 0.0110, "MEAN", vec3(0.92, 0.94, 0.98))
-    }
-    push_rgb_image_64x48(mut verts, 0.028, -0.638, 0.962, 0.836, pred_obs)
+  gpu.update_texture_rgb[h, w](mut left_tex, left_rgb)
+  gpu.update_texture_rgb[h, w](mut right_tex, right_rgb)
+  gpu.offscreen(out_w, out_h) { frame: mut gpu.Frame ->
+    gpu.clear(mut frame, vec4(0.04, 0.05, 0.08, 1.0))
+    gpu.draw_texture[h, w](mut frame, left_tex, vec2(-0.962, -0.638), vec2(-0.028, 0.836))
+    gpu.draw_texture[h, w](mut frame, right_tex, vec2(0.028, -0.638), vec2(0.962, 0.836))
   }
-
-  // Slim Bottom HUD Strip with 3x5 pixel bitmap labels, decimal readouts & sparklines.
-  push_bottom_hud(mut verts, world, telem)
-
-  verts
 }
 
 // Paces a frame conservatively for 60 FPS (16.67 ms VSync period): only sleeps
@@ -1253,89 +1111,74 @@ fn viz_fragment_shader(inter: VizInter, _u: VizUniforms) -> Vec4 {
 }
 
 // Executes one sensorimotor tick under the shared wall-clock AI frame budget.
-// When `use_gpu_device` is true, 64x48 observation rendering runs on `device(gpu)`
+// When `use_gpu_device` is true, `[h, w, 3]` observation rendering runs on `device(gpu)`
 // while budgeted DEQ+PC settling and the scalar Active Inference planner run on CPU.
-pub fn run_agent_tick(
-  w: WorldState,
+pub fn run_agent_tick[h: Pos = 48, w: Pos = 64](
+  world: WorldState,
   cx: Cortex,
   pol: Policy,
   use_gpu_device: bool,
   ai_start: Instant,
   ai_budget_ms: Nat,
-) -> AgentTick <Gpu, Time> {
+) -> AgentTick[h, w] <Gpu, Time> {
   if use_gpu_device {
-    agent_step_framed(w, cx, pol, ai_start, ai_budget_ms, 5, 3)
+    agent_step_framed[h, w](world, cx, pol, ai_start, ai_budget_ms, 5, 3)
   } else {
     with gpu.cpu()
-    agent_step_framed(w, cx, pol, ai_start, ai_budget_ms, 5, 3)
+    agent_step_framed[h, w](world, cx, pol, ai_start, ai_budget_ms, 5, 3)
   }
 }
 
-// Runs the lightweight [2, 3, 16] NLMS Flow Matching weight update on CPU.
-fn train_flow_only(
-  head: FlowDreamHead,
-  prev_obs: Obs,
-  prev_action: Action,
-  prev_pred_obs: Obs,
-  next_obs: Obs,
-) -> FlowDreamHead {
-  flow_train_step(head, prev_obs, prev_action, prev_pred_obs, next_obs).head
-}
-
-fn step_flow_fused(
+fn step_flow_fused[h: Pos, w: Pos](
   head: FlowDreamHead,
   do_train: bool,
-  prev_obs: Obs,
+  prev_obs: Obs[h, w],
   prev_action: Action,
-  prev_pred_obs: Obs,
-  cur_obs: Obs,
+  prev_pred_obs: Obs[h, w],
+  cur_obs: Obs[h, w],
   cur_action: Action,
-  cur_pred_obs: Obs,
+  cur_pred_obs: Obs[h, w],
   surprise: f32,
   ode_budget_ms: Nat,
   sample_step: u64,
   use_gpu_device: bool,
-) -> FlowTickResult <Gpu, Time> {
-  if use_gpu_device {
-    flow_train_and_sample_gpu(
-      head,
-      do_train,
-      prev_obs,
-      prev_action,
-      prev_pred_obs,
-      cur_obs,
-      cur_action,
-      cur_pred_obs,
-      surprise,
-      ode_budget_ms,
-      sample_step,
-    )
+) -> FlowTickResult[h, w] <Gpu, Time> {
+  next_head = if do_train {
+    flow_train_step[h, w](head, prev_obs, prev_action, prev_pred_obs, cur_obs).head
   } else {
-    flow_train_and_sample(
-      head,
-      do_train,
-      prev_obs,
-      prev_action,
-      prev_pred_obs,
-      cur_obs,
-      cur_action,
-      cur_pred_obs,
-      surprise,
-      ode_budget_ms,
-      sample_step,
-    )
+    head
   }
+  sampled = sample_flow_dream_device[h, w](
+    next_head,
+    cur_obs,
+    cur_action,
+    cur_pred_obs,
+    surprise,
+    ode_budget_ms,
+    sample_step,
+    use_gpu_device,
+  )
+  FlowTickResult(
+    head: next_head,
+    rgb: sampled.rgb,
+    velocity_mse: 0.0,
+    ode_steps: sampled.ode_steps,
+    patch_ode_steps: sampled.patch_ode_steps,
+    budget_hit: sampled.budget_hit,
+    curvature: sampled.curvature,
+  )
 }
 
 fn build_chrome_mesh(
+  w: Pos,
+  h: Pos,
   world: WorldState,
-  obs: Obs,
-  prev_pred_obs: Obs,
-  has_prev: bool,
+  match_pct: f32,
+  cur_dream_err: f32,
   telem: VizTelemetry,
 ) -> Mesh[VizVertex] <Gpu> {
   with arena()
-  verts = build_chrome_and_hud_vertices(world, obs, prev_pred_obs, has_prev, telem)
+  verts = build_chrome_and_hud_vertices_core(w, h, world, match_pct, cur_dream_err, telem)
   gpu.mesh(verts)
 }
 
@@ -1345,82 +1188,32 @@ fn build_minimap_mesh(world: WorldState) -> Mesh[VizVertex] <Gpu> {
   gpu.mesh(verts)
 }
 
-fn build_rgb_viewport_mesh(
-  positions: [18432]Vec2,
-  obs: Obs,
-) -> Mesh[VizVertex] <Gpu> {
-  with arena()
-  verts = build_rgb_viewport_64x48(positions, obs)
-  gpu.mesh(verts)
-}
-
-fn build_compute_heatmap_viewport_mesh(
-  positions: [18432]Vec2,
-  obs: Obs,
-  patch_deq_iters: [48]Nat,
-  patch_ode_steps: [48]Nat,
-  use_flow_dream: bool,
-) -> Mesh[VizVertex] <Gpu> {
-  with arena()
-  verts = build_compute_heatmap_viewport_64x48(positions, obs, patch_deq_iters, patch_ode_steps, use_flow_dream)
-  gpu.mesh(verts)
-}
-
-fn build_surprise_viewport_mesh(
-  positions: [18432]Vec2,
-  obs: Obs,
-  prev_pred_obs: Obs,
-  has_prev: bool,
-) -> Mesh[VizVertex] <Gpu> {
-  with arena()
-  verts = build_surprise_viewport_64x48(positions, obs, prev_pred_obs, has_prev)
-  gpu.mesh(verts)
-}
-
-fn render_scene_frame(
+fn render_scene_frame[h: Pos, w: Pos](
   win: mut window.Win,
   pipe: Pipeline[VizVertex, VizUniforms],
-  left_pos: [18432]Vec2,
-  right_pos: [18432]Vec2,
+  left_tex: Texture[h, w],
+  right_tex: Texture[h, w],
   world: WorldState,
-  obs: Obs,
-  pred_obs: Obs,
-  prev_pred_obs: Obs,
-  has_prev: bool,
+  match_pct: f32,
+  cur_dream_err: f32,
   telem: VizTelemetry,
 ) <window.Window, Gpu> {
-  left_mesh = if telem.show_compute_heatmap {
-    build_compute_heatmap_viewport_mesh(
-      left_pos,
-      obs,
-      telem.patch_deq_iters,
-      telem.patch_ode_steps,
-      telem.use_flow_dream,
-    )
-  } else {
-    build_rgb_viewport_mesh(left_pos, obs)
-  }
-  right_mesh = if telem.show_surprise {
-    build_surprise_viewport_mesh(right_pos, obs, prev_pred_obs, has_prev)
-  } else {
-    build_rgb_viewport_mesh(right_pos, pred_obs)
-  }
-  chrome_mesh = build_chrome_mesh(world, obs, prev_pred_obs, has_prev, telem)
+  chrome_mesh = build_chrome_mesh(w, h, world, match_pct, cur_dream_err, telem)
   if telem.show_minimap {
     minimap_mesh = build_minimap_mesh(world)
     window.render(mut win) { frame: mut gpu.Frame ->
       gpu.clear(mut frame, vec4(0.04, 0.05, 0.08, 1.0))
       gpu.draw(mut frame, pipe, chrome_mesh, VizUniforms(dummy: 0.0))
-      gpu.draw(mut frame, pipe, left_mesh, VizUniforms(dummy: 0.0))
-      gpu.draw(mut frame, pipe, right_mesh, VizUniforms(dummy: 0.0))
+      gpu.draw_texture[h, w](mut frame, left_tex, vec2(-0.962, -0.638), vec2(-0.028, 0.836))
+      gpu.draw_texture[h, w](mut frame, right_tex, vec2(0.028, -0.638), vec2(0.962, 0.836))
       gpu.draw(mut frame, pipe, minimap_mesh, VizUniforms(dummy: 0.0))
     }
   } else {
     window.render(mut win) { frame: mut gpu.Frame ->
       gpu.clear(mut frame, vec4(0.04, 0.05, 0.08, 1.0))
       gpu.draw(mut frame, pipe, chrome_mesh, VizUniforms(dummy: 0.0))
-      gpu.draw(mut frame, pipe, left_mesh, VizUniforms(dummy: 0.0))
-      gpu.draw(mut frame, pipe, right_mesh, VizUniforms(dummy: 0.0))
+      gpu.draw_texture[h, w](mut frame, left_tex, vec2(-0.962, -0.638), vec2(-0.028, 0.836))
+      gpu.draw_texture[h, w](mut frame, right_tex, vec2(0.028, -0.638), vec2(0.962, 0.836))
     }
   }
 }
@@ -1435,9 +1228,11 @@ pub struct ProfileReport {
   pub avg_frame_ms: f32
 }
 
-// Profiles `frames` iterations of the exact live-window per-frame pipeline
-// (shared 10 ms AI budget across DEQ, PC, Planner, and Flow ODE + zero-push HUD).
-pub fn profile_frame_stages(
+// Profiles `frames` iterations of the exact live-window per-frame pipeline at
+// resolution `[h, w]` (shared 10 ms AI budget across DEQ, PC, Planner, and
+// Flow ODE + persistent `gpu.Texture[h, w]` updates + lightweight HUD).
+pub fn profile_frame_stages_res[h: Pos, w: Pos](
+  _res: Res[h, w],
   frames: Nat,
   seed: u64,
   use_gpu_device: bool,
@@ -1446,16 +1241,16 @@ pub fn profile_frame_stages(
   ai_budget_ms: Nat = 10
   mut cur_w = init_world(seed)
   mut cur_cx = init_cortex(wrapping_add(seed, 101))
-  mut cur_pol = init_policy(wrapping_add(seed, 202))
+  mut cur_pol: Policy = init_policy(wrapping_add(seed, 202))
   mut cur_flow = init_flow_head(wrapping_add(seed, 303))
-  mut prev_obs = uniform_obs(0.0)
+  mut prev_obs: Obs[h, w] = uniform_obs[h, w](0.0)
   mut prev_action = zero_action()
-  mut prev_mean_pred = uniform_obs(0.5)
+  mut prev_mean_pred: Obs[h, w] = uniform_obs[h, w](0.5)
   mut has_prev_obs = false
-  mut prev_flow_pred = uniform_obs(0.5)
+  mut prev_flow_pred: Obs[h, w] = uniform_obs[h, w](0.5)
   mut has_prev_flow = false
-  left_pos = init_viewport_positions_64x48(-0.962, -0.638, -0.028, 0.836)
-  right_pos = init_viewport_positions_64x48(0.028, -0.638, 0.962, 0.836)
+  mut left_tex: Texture[h, w] = gpu.texture_rgb[h, w](prev_obs.rgb)
+  mut right_tex: Texture[h, w] = gpu.texture_rgb[h, w](prev_flow_pred.rgb)
   zero_ring: [64]f32 = for _ { 0.0 }
 
   mut tick_ms: Nat = 0
@@ -1465,12 +1260,12 @@ pub fn profile_frame_stages(
 
   loop i in 0..n {
     ai_start = now()
-    tick = run_agent_tick(cur_w, cur_cx, cur_pol, use_gpu_device, ai_start, ai_budget_ms)
+    tick = run_agent_tick[h, w](cur_w, cur_cx, cur_pol, use_gpu_device, ai_start, ai_budget_ms)
     tick_ms = wrapping_add(tick_ms, elapsed_ms(ai_start))
 
     t1 = now()
     rem_3 = remaining_budget_ms(ai_start, ai_budget_ms, ai_budget_ms, 1)
-    flow_out = step_flow_fused(
+    flow_out = step_flow_fused[h, w](
       cur_flow,
       has_prev_obs,
       prev_obs,
@@ -1485,7 +1280,7 @@ pub fn profile_frame_stages(
       use_gpu_device,
     )
     cur_flow = flow_out.head
-    flow_pred = Obs(rgb: flow_out.rgb, body: tick.predicted_next_obs.body)
+    flow_pred: Obs[h, w] = Obs(rgb: flow_out.rgb, body: tick.predicted_next_obs.body)
     flow_ms = wrapping_add(flow_ms, elapsed_ms(t1))
     ai_elapsed = elapsed_ms(ai_start)
 
@@ -1516,9 +1311,10 @@ pub fn profile_frame_stages(
     )
 
     t2 = now()
-    _lv = build_rgb_viewport_64x48(left_pos, tick.obs)
-    _rv = build_rgb_viewport_64x48(right_pos, flow_pred)
-    _chrome = build_chrome_and_hud_vertices(tick.world, tick.obs, prev_flow_pred, has_prev_flow, telem)
+    gpu.update_texture_rgb[h, w](mut left_tex, tick.obs.rgb)
+    gpu.update_texture_rgb[h, w](mut right_tex, flow_pred.rgb)
+    (m_pct, d_err) = dream_metrics[h, w](tick.obs, prev_flow_pred, has_prev_flow)
+    _chrome = build_chrome_and_hud_vertices_core(w, h, tick.world, m_pct, d_err, telem)
     _minimap = build_minimap_vertices(tick.world)
     render_ms = wrapping_add(render_ms, elapsed_ms(t2))
 
@@ -1544,12 +1340,25 @@ pub fn profile_frame_stages(
   )
 }
 
-// Opens a 1280x560 live native window rendering borderless 64x48 TRUE retina
-// alongside borderless 64x48 DREAM (adaptive spatial-residual Flow Matching /
-// Mean) or Black=0 Surprise Heatmap and a 60 FPS paced HUD sharing a single
-// 10 ms wall-clock AI deadline across DEQ, PC, Planner, and Flow ODE.
-pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
-  print("embodied_pc_agent --window | [1/2/3] Phase  [F] Flow/Mean  [H] Heat  [M] Minimap  [S] Surprise  [Space] Pause  [Esc] Quit")
+// Default 64x48 wrapper for `profile_frame_stages_res`.
+pub fn profile_frame_stages(
+  frames: Nat,
+  seed: u64,
+  use_gpu_device: bool,
+) -> ProfileReport <Gpu, Time, Alloc> {
+  res: Res[48, 64] = Res(tag: 0)
+  profile_frame_stages_res[48, 64](res, frames, seed, use_gpu_device)
+}
+
+// Opens a 1280x560 live native window rendering `[h, w]` TRUE retina alongside
+// `[h, w]` DREAM (adaptive spatial-residual Flow Matching / Mean) or Black=0
+// Surprise Heatmap via persistent `gpu.Texture[h, w]` quads and a 60 FPS paced
+// HUD sharing a single 10 ms wall-clock AI deadline across DEQ, PC, Planner, and Flow ODE.
+pub fn run_window_res[h: Pos, w: Pos](
+  _res: Res[h, w],
+  seed: u64,
+) <window.Window, Gpu, Console, Time, Alloc, Diverge> {
+  print("embodied_pc_agent --window --res {w}x{h} | [1/2/3] Phase  [F] Flow/Mean  [H] Heat  [M] Minimap  [S] Surprise  [Space] Pause  [Esc] Quit")
   pipe = gpu.pipeline(
     vertex: viz_vertex_shader,
     fragment: viz_fragment_shader,
@@ -1559,18 +1368,18 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
   ai_budget_ms: Nat = 10
   mut cur_w = init_world(seed)
   mut cur_cx = init_cortex(wrapping_add(seed, 101))
-  mut cur_pol = init_policy(wrapping_add(seed, 202))
+  mut cur_pol: Policy = init_policy(wrapping_add(seed, 202))
   mut cur_flow = init_flow_head(wrapping_add(seed, 303))
-  mut prev_obs = uniform_obs(0.0)
+  mut prev_obs: Obs[h, w] = uniform_obs[h, w](0.0)
   mut prev_action = zero_action()
   mut has_prev_obs = false
-  mut cur_obs = uniform_obs(0.0)
-  mut cur_mean_pred = uniform_obs(0.5)
-  mut cur_flow_pred = uniform_obs(0.5)
+  mut cur_obs: Obs[h, w] = uniform_obs[h, w](0.0)
+  mut cur_mean_pred: Obs[h, w] = uniform_obs[h, w](0.5)
+  mut cur_flow_pred: Obs[h, w] = uniform_obs[h, w](0.5)
   mut flow_pred_fresh = false
-  mut prev_mean_pred = uniform_obs(0.5)
+  mut prev_mean_pred: Obs[h, w] = uniform_obs[h, w](0.5)
   mut has_prev_mean = false
-  mut prev_flow_pred = uniform_obs(0.5)
+  mut prev_flow_pred: Obs[h, w] = uniform_obs[h, w](0.5)
   mut has_prev_flow = false
   mut cur_surprise: f32 = 0.0
   mut cur_deq_iters: Nat = 1
@@ -1580,8 +1389,8 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
   mut cur_patch_deq_iters: [48]Nat = for _ { 1 }
   mut cur_patch_ode_steps: [48]Nat = for _ { 2 }
   mut cur_ai_ms: Nat = 0
-  left_pos = init_viewport_positions_64x48(-0.962, -0.638, -0.028, 0.836)
-  right_pos = init_viewport_positions_64x48(0.028, -0.638, 0.962, 0.836)
+  mut left_tex: Texture[h, w] = gpu.texture_rgb[h, w](cur_obs.rgb)
+  mut right_tex: Texture[h, w] = gpu.texture_rgb[h, w](cur_flow_pred.rgb)
   mut cur_fe: f32 = 0.0
   mut cur_settle_ms: Nat = 0
   mut cur_gate: f32 = 0.0
@@ -1601,7 +1410,7 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
   mut use_flow_dream = true
   mut step_idx: u64 = 0
 
-  window.open("Smith Embodied PC Agent — True 64x48 | Dream 64x48", 1280, 560) { win: mut window.Win ->
+  window.open("Smith Embodied PC Agent — True {w}x{h} | Dream {w}x{h}", 1280, 560) { win: mut window.Win ->
     loop {
       ev = window.next_event(mut win)
       match ev {
@@ -1660,12 +1469,12 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
 
           if not paused {
             ai_start = now()
-            prev_mean_pred = cur_pol.prev_predicted_obs
+            prev_mean_pred = cur_mean_pred
             had_prev_mean = cur_pol.has_prev
             prev_flow_pred = cur_flow_pred
             had_prev_flow = flow_pred_fresh
             prev_foraged = cur_w.foraged_count
-            tick = run_agent_tick(cur_w, cur_cx, cur_pol, use_gpu, ai_start, ai_budget_ms)
+            tick = run_agent_tick[h, w](cur_w, cur_cx, cur_pol, use_gpu, ai_start, ai_budget_ms)
 
             cur_obs = tick.obs
             cur_mean_pred = tick.predicted_next_obs
@@ -1677,7 +1486,7 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
 
             if use_flow_dream {
               rem_3 = remaining_budget_ms(ai_start, ai_budget_ms, ai_budget_ms, 1)
-              flow_out = step_flow_fused(
+              flow_out = step_flow_fused[h, w](
                 cur_flow,
                 has_prev_obs,
                 prev_obs,
@@ -1698,7 +1507,7 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
               flow_pred_fresh = true
             } else {
               if has_prev_obs {
-                cur_flow = train_flow_only(cur_flow, prev_obs, prev_action, prev_mean_pred, tick.obs)
+                cur_flow = flow_train_step[h, w](cur_flow, prev_obs, prev_action, prev_mean_pred, tick.obs).head
               }
               flow_pred_fresh = false
             }
@@ -1720,7 +1529,8 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
 
             tick_prev_pred = if use_flow_dream { prev_flow_pred } else { prev_mean_pred }
             tick_has_prev = if use_flow_dream { has_prev_flow } else { has_prev_mean }
-            err_ring[ring_head] = dream_mse(cur_obs, tick_prev_pred, tick_has_prev)
+            (_tick_match, tick_err) = dream_metrics[h, w](cur_obs, tick_prev_pred, tick_has_prev)
+            err_ring[ring_head] = tick_err
             forage_ring[ring_head] = cur_forage_rate
             ring_head = (ring_head + 1) % 64
             if ring_len < 64 {
@@ -1739,11 +1549,7 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
           }
           if use_flow_dream and not flow_pred_fresh and has_prev_obs {
             sample_budget = remaining_budget_ms(frame_start, ai_budget_ms, 4, 1)
-            sample = if use_gpu {
-              sample_flow_dream_gpu(cur_flow, cur_obs, prev_action, cur_mean_pred, cur_surprise, sample_budget, step_idx)
-            } else {
-              sample_flow_dream(cur_flow, cur_obs, prev_action, cur_mean_pred, cur_surprise, sample_budget, step_idx)
-            }
+            sample = sample_flow_dream_device[h, w](cur_flow, cur_obs, prev_action, cur_mean_pred, cur_surprise, sample_budget, step_idx, use_gpu)
             cur_flow_pred = Obs(rgb: sample.rgb, body: cur_mean_pred.body)
             cur_ode_steps = sample.ode_steps
             cur_patch_ode_steps = sample.patch_ode_steps
@@ -1777,16 +1583,27 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
             patch_deq_iters: cur_patch_deq_iters,
             patch_ode_steps: cur_patch_ode_steps,
           )
-          render_scene_frame(
+          left_rgb = if telem.show_compute_heatmap {
+            compose_compute_heatmap_rgb[h, w](cur_obs.rgb, telem.patch_deq_iters, telem.patch_ode_steps, telem.use_flow_dream)
+          } else {
+            cur_obs.rgb
+          }
+          right_rgb = if telem.show_surprise {
+            compose_surprise_rgb[h, w](cur_obs.rgb, active_prev_pred.rgb, active_has_prev)
+          } else {
+            display_pred.rgb
+          }
+          gpu.update_texture_rgb[h, w](mut left_tex, left_rgb)
+          gpu.update_texture_rgb[h, w](mut right_tex, right_rgb)
+          (match_pct, cur_dream_err) = dream_metrics[h, w](cur_obs, active_prev_pred, active_has_prev)
+          render_scene_frame[h, w](
             mut win,
             pipe,
-            left_pos,
-            right_pos,
+            left_tex,
+            right_tex,
             cur_w,
-            cur_obs,
-            display_pred,
-            active_prev_pred,
-            active_has_prev,
+            match_pct,
+            cur_dream_err,
             telem,
           )
           pace_frame_60fps(frame_start)
@@ -1798,4 +1615,10 @@ pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Diverge> {
       }
     }
   }
+}
+
+// Default 64x48 wrapper for `run_window_res`.
+pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Alloc, Diverge> {
+  res: Res[48, 64] = Res(tag: 0)
+  run_window_res[48, 64](res, seed)
 }

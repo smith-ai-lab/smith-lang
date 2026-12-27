@@ -5,33 +5,12 @@ use std.gpu
 use std.random (seeded, uniform)
 use std.test (Failed, expect)
 use std.time (Time, instant)
-use world (Action, Obs, WorldState, init_world, observe, set_phase, step_world)
+use world (Action, WorldState, init_world, make_obs, obs_bounded, observe, set_phase, step_world)
 
 fn vec20_finite(v: [20]f32) -> bool {
   mut ok = true
   loop i in 0..20 {
     if is_nan(v[i]) or not is_finite(v[i]) {
-      ok = false
-    }
-  }
-  ok
-}
-
-fn obs_bounded(obs: Obs) -> bool {
-  mut ok = true
-  loop r in 0..48 {
-    loop c in 0..64 {
-      loop ch in 0..3 {
-        v = obs.rgb[r, c, ch]
-        if is_nan(v) or not is_finite(v) or v < 0.0 or v > 1.0 {
-          ok = false
-        }
-      }
-    }
-  }
-  loop i in 0..8 {
-    v = obs.body[i]
-    if is_nan(v) or not is_finite(v) or v < 0.0 or v > 1.0 {
       ok = false
     }
   }
@@ -256,11 +235,11 @@ fn test_decaying_shock_does_not_trigger_phantom_pain_event() -> Result[(), Faile
     }
   }
   mut prev_body: [8]f32 = [0.0, 0.0, 0.0, 0.80, 1.0, 1.0, 0.5, 0.5]
-  prev_obs = Obs(rgb: prev_rgb, body: prev_body)
+  prev_obs = make_obs(prev_rgb, prev_body)
 
   zero_rgb: [48, 64, 3]f32 = for _r, _c, _ch { 0.0 }
   mut cur_body: [8]f32 = [0.0, 0.0, 0.0, 0.791, 1.0, 0.72, 0.5, 0.5]
-  cur_obs = Obs(rgb: zero_rgb, body: cur_body)
+  cur_obs = make_obs(zero_rgb, cur_body)
 
   _ = update_homeostasis(mut pol, act, prev_obs, cur_obs, 0.0)
 
@@ -277,7 +256,7 @@ fn test_decaying_shock_does_not_trigger_phantom_pain_event() -> Result[(), Faile
   prev_body[5] = 0.72
   cur_body[3] = 0.782
   cur_body[5] = 0.5184
-  _ = update_homeostasis(mut pol, act, Obs(rgb: prev_rgb, body: prev_body), Obs(rgb: zero_rgb, body: cur_body), 0.0)
+  _ = update_homeostasis(mut pol, act, make_obs(prev_rgb, prev_body), make_obs(zero_rgb, cur_body), 0.0)
 
   try expect { abs(pol.homeostasis.color_visits[0] - 4.0) < 0.0001 }
   try expect { abs(pol.homeostasis.color_visits[1] - 4.0) < 0.0001 }
@@ -287,7 +266,7 @@ fn test_decaying_shock_does_not_trigger_phantom_pain_event() -> Result[(), Faile
   // by 0.55 and pushes center-green visual energy weight negative.
   prev_body[5] = 0.0
   cur_body[5] = 0.85
-  _ = update_homeostasis(mut pol, act, Obs(rgb: prev_rgb, body: prev_body), Obs(rgb: zero_rgb, body: cur_body), 0.0)
+  _ = update_homeostasis(mut pol, act, make_obs(prev_rgb, prev_body), make_obs(zero_rgb, cur_body), 0.0)
 
   try expect { pol.homeostasis.color_visits[0] < 2.5 }
   expect { pol.homeostasis.w[0, 4] < -0.01 }
@@ -458,7 +437,7 @@ fn test_sensory_and_homeostatic_policy_is_rgb_symmetric() -> Result[(), Failed] 
       obs_a.rgb[r, c, 0]
     }
   }
-  obs_b = Obs(rgb: rgb_b, body: obs_a.body)
+  obs_b = make_obs(rgb_b, obs_a.body)
 
   sa = extract_sensory(obs_a)
   sb = extract_sensory(obs_b)
@@ -556,8 +535,8 @@ fn test_anytime_planner_exits_early_when_calm_deepens_on_threat_and_respects_bud
   }
   calm_body: [8]f32 = [0.0, 0.0, 0.0, 0.65, 1.0, 0.0, 0.5, 0.5]
   threat_body: [8]f32 = [0.1, 0.55, 0.1, 0.30, 0.75, 0.45, 0.5, 0.5]
-  obs_calm = Obs(rgb: green_rgb, body: calm_body)
-  obs_threat = Obs(rgb: green_rgb, body: threat_body)
+  obs_calm = make_obs(green_rgb, calm_body)
+  obs_threat = make_obs(green_rgb, threat_body)
   zero_z: [20]f32 = for _ { 0.0 }
 
   // Calm, decisive state exits early at Depth 1 (<= 2).
@@ -605,7 +584,7 @@ fn test_anytime_planner_exits_early_when_calm_deepens_on_threat_and_respects_bud
       obs_a.rgb[r, c, 0]
     }
   }
-  obs_b = Obs(rgb: rgb_b, body: obs_a.body)
+  obs_b = make_obs(rgb_b, obs_a.body)
   ca = select_action_with_fe(fresh, zero_z, obs_a, 0.20)
   cb = select_action_with_fe(fresh, zero_z, obs_b, 0.20)
   try expect { ca.idx == cb.idx }
