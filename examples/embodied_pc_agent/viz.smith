@@ -1059,17 +1059,15 @@ pub fn draw_viewports[h: Pos, w: Pos](
 }
 
 // Renders the left and right `gpu.Texture[h, w]` viewports into a deterministic
-// `gpu.offscreen` target of size `(out_w, out_h)` via `gpu.texture_rgb`,
+// `gpu.offscreen` target of size `[out_h, out_w]` via `gpu.texture_rgb`,
 // `gpu.update_texture_rgb`, and `gpu.draw_texture`.
-pub fn render_viewports_offscreen[h: Pos, w: Pos](
-  out_w: Nat,
-  out_h: Nat,
+pub fn render_viewports_offscreen[out_h: Pos, out_w: Pos, h: Pos, w: Pos](
   obs: Obs[h, w],
   pred_obs: Obs[h, w],
   prev_pred_obs: Obs[h, w],
   has_prev: bool,
   telem: VizTelemetry,
-) -> List[Vec4] <Gpu, Alloc> {
+) -> [out_h, out_w]Vec4 <Gpu> {
   zero_rgb: [h, w, 3]f32 = zeros()
   mut left_tex: Texture[h, w] = gpu.texture_rgb[h, w](zero_rgb)
   mut right_tex: Texture[h, w] = gpu.texture_rgb[h, w](zero_rgb)
@@ -1085,7 +1083,7 @@ pub fn render_viewports_offscreen[h: Pos, w: Pos](
   }
   gpu.update_texture_rgb[h, w](mut left_tex, left_rgb)
   gpu.update_texture_rgb[h, w](mut right_tex, right_rgb)
-  gpu.offscreen(out_w, out_h) { frame: mut gpu.Frame ->
+  gpu.offscreen[out_h, out_w] { frame: mut gpu.Frame ->
     gpu.clear(mut frame, vec4(0.04, 0.05, 0.08, 1.0))
     gpu.draw_texture[h, w](mut frame, left_tex, vec2(-0.962, -0.638), vec2(-0.028, 0.836))
     gpu.draw_texture[h, w](mut frame, right_tex, vec2(0.028, -0.638), vec2(0.962, 0.836))
@@ -1169,6 +1167,13 @@ fn step_flow_fused[h: Pos, w: Pos](
   )
 }
 
+fn pack_viz_vertices[n: Nat](verts: List[VizVertex]) -> [n]VizVertex {
+  pad = VizVertex(pos: vec2(0.0, 0.0), color: vec3(0.0, 0.0, 0.0))
+  for i {
+    if i < verts.size { verts[i] } else { pad }
+  }
+}
+
 fn build_chrome_mesh(
   w: Pos,
   h: Pos,
@@ -1179,13 +1184,15 @@ fn build_chrome_mesh(
 ) -> Mesh[VizVertex] <Gpu> {
   with arena()
   verts = build_chrome_and_hud_vertices_core(w, h, world, match_pct, cur_dream_err, telem)
-  gpu.mesh(verts)
+  packed: [10240]VizVertex = pack_viz_vertices(verts)
+  gpu.mesh(packed)
 }
 
 fn build_minimap_mesh(world: WorldState) -> Mesh[VizVertex] <Gpu> {
   with arena()
   verts = build_minimap_vertices(world)
-  gpu.mesh(verts)
+  packed: [256]VizVertex = pack_viz_vertices(verts)
+  gpu.mesh(packed)
 }
 
 fn render_scene_frame[h: Pos, w: Pos](

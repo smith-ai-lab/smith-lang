@@ -154,11 +154,8 @@ impl<'a> Lowering<'a> {
                     let f1 = out.constant(form::Constant::Float(1.0f32.to_bits() as u64), f32_ty);
                     let zero_ptr = out.zero(form::Type::Address);
                     let zero64 = out.int(form::Bits::B64, 0);
-                    let frame_vals = self.close(
-                        out,
-                        &fty,
-                        vec![w64, h64, f0, f0, f0, f1, zero_ptr, zero64, zero64],
-                    );
+                    let frame_vals =
+                        self.close(out, &fty, vec![w64, h64, f0, f0, f0, f1, zero_ptr, zero64]);
                     let frame_bound = Bound {
                         name: String::new(),
                         ty: fty,
@@ -500,7 +497,7 @@ impl<'a> Lowering<'a> {
         if call.args.len() != 1 || instance.args.is_empty() {
             return None;
         }
-        let v_ty = instance.args[0].clone();
+        let v_ty = instance.args.last()?.clone();
         let mut v_fields: Vec<ShaderField> = Vec::new();
         let mut v_stride = 0u32;
         if !self.flatten_shader_type(&v_ty, "", false, &mut v_fields, &mut v_stride)
@@ -550,30 +547,6 @@ impl<'a> Lowering<'a> {
                     out,
                     Runtime::WindowUploadMesh,
                     vec![frame, blen, vc],
-                    vec![form::Type::Int(form::Bits::B64)],
-                )[0]
-            }
-            Ty::List(_) if val_scalars.len() == 3 => {
-                let ptr = val_scalars[0];
-                let len = val_scalars[1];
-                let stride64 = out.int(form::Bits::B64, i128::from(v_stride));
-                let blen = out.emit(
-                    form::Op::Binary {
-                        op: form::Binary::Mul,
-                        a: len,
-                        b: stride64,
-                        secret: false,
-                    },
-                    vec![form::Type::Int(form::Bits::B64)],
-                )[0];
-                let vc = out.emit(
-                    form::Op::Narrow(len),
-                    vec![form::Type::Int(form::Bits::B32)],
-                )[0];
-                self.call_runtime(
-                    out,
-                    Runtime::WindowUploadMesh,
-                    vec![ptr, blen, vc],
                     vec![form::Type::Int(form::Bits::B64)],
                 )[0]
             }
@@ -633,7 +606,12 @@ impl<'a> Lowering<'a> {
         Some((gives.clone(), closed))
     }
 
-    /// Lowers `std.gpu.window_clear(color: Vec4)`.
+    /// Lowers `std.gpu.window_clear(color, pixels, init)`:
+    /// - When `init` is `Option[[h, w]Vec4]` (from `gpu.offscreen[h, w]`),
+    ///   allocates a stack `Op::Frame` of `h * w * 16` bytes, initializes every
+    ///   texel to `color`, and returns it as `Slice[Vec4]` (zero `<Alloc>`).
+    /// - When `init` is `()` (from `gpu.clear`), invokes `Runtime::WindowClear`,
+    ///   fills `pixels` in place if non-empty, and returns `pixels`.
     pub(super) fn gpu_window_clear_call(
         &mut self,
         out: &mut Out<'a>,
@@ -641,15 +619,116 @@ impl<'a> Lowering<'a> {
         gives: &Ty,
         env: &[Ty],
     ) -> Option<(Ty, Vec<form::Value>)> {
-        if call.args.len() != 1 {
+        if call.args.len() != 3 {
             return None;
         }
-        let (_, vals) = self.expr(out, &call.args[0].value, env);
-        if vals.len() != 4 {
+        let (_, color_vals) = self.expr(out, &call.args[0].value, env);
+        if color_vals.len() != 4 {
             return None;
         }
-        self.call_runtime(out, Runtime::WindowClear, vals, Vec::new());
-        Some((gives.clone(), Vec::new()))
+        let init_ty = self.typed.type_of(&call.args[2].value, env);
+        if let Ty::Enum(_, args) = &init_ty
+            && let Some(Ty::Matrix(_, dims)) = args.first()
+            && dims.len() == 2
+        {
+            let total = dims[0].checked_mul(dims[1])?;
+            let bytes = total.checked_mul(16)?;
+            let buf = out.emit(
+                form::Op::Frame {
+                    bytes: bytes.max(8),
+                },
+                vec![form::Type::Address],
+            )[0];
+            let count = out.int(form::Bits::B64, i128::from(total));
+            Self::emit_fill_vec4_buffer(out, buf, count, &color_vals);
+            return Some((gives.clone(), vec![buf, count]));
+        }
+
+        let (_, slice_vals) = self.expr(out, &call.args[1].value, env);
+        if slice_vals.len() != 2 {
+            return None;
+        }
+        self.call_runtime(out, Runtime::WindowClear, color_vals.clone(), Vec::new());
+        Self::emit_fill_vec4_buffer(out, slice_vals[0], slice_vals[1], &color_vals);
+        Some((gives.clone(), slice_vals))
+    }
+
+    fn emit_fill_vec4_buffer(
+        out: &mut Out<'a>,
+        ptr: form::Value,
+        len: form::Value,
+        color: &[form::Value],
+    ) {
+        let loop_blk = out.new_block();
+        let body_blk = out.new_block();
+        let done_blk = out.new_block();
+        let i_param = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[loop_blk].params = vec![i_param];
+
+        let zero64 = out.int(form::Bits::B64, 0);
+        jump_to(out, loop_blk, vec![zero64]);
+
+        out.current = loop_blk;
+        let in_bounds = out.emit(
+            form::Op::Compare {
+                op: form::Compare::LessU,
+                a: i_param,
+                b: len,
+                secret: false,
+            },
+            vec![form::Type::Int(form::Bits::B8)],
+        )[0];
+        out.switch_to(in_bounds, vec![done_blk, body_blk]);
+
+        out.current = body_blk;
+        let sixteen = out.int(form::Bits::B64, 16);
+        let byte_off = out.emit(
+            form::Op::Binary {
+                op: form::Binary::Mul,
+                a: i_param,
+                b: sixteen,
+                secret: false,
+            },
+            vec![form::Type::Int(form::Bits::B64)],
+        )[0];
+        let elem_addr = out.emit(
+            form::Op::Binary {
+                op: form::Binary::Add,
+                a: ptr,
+                b: byte_off,
+                secret: false,
+            },
+            vec![form::Type::Address],
+        )[0];
+        let f32_ty = form::Type::Float(form::FloatBits::F32);
+        for (c, &val) in color.iter().enumerate().take(4) {
+            let addr = if c == 0 {
+                elem_addr
+            } else {
+                out.moved(elem_addr, (c as u64) * 4)
+            };
+            out.emit(
+                form::Op::Store {
+                    ty: f32_ty,
+                    address: addr,
+                    value: val,
+                },
+                Vec::new(),
+            );
+        }
+        let one64 = out.int(form::Bits::B64, 1);
+        let next_i = out.emit(
+            form::Op::Binary {
+                op: form::Binary::Add,
+                a: i_param,
+                b: one64,
+                secret: false,
+            },
+            vec![form::Type::Int(form::Bits::B64)],
+        )[0];
+        jump_to(out, loop_blk, vec![next_i]);
+
+        out.current = done_blk;
     }
 
     /// Lowers `std.gpu.window_draw(pipeline_id, mesh_id, uniforms)`.
@@ -812,7 +891,11 @@ impl<'a> Lowering<'a> {
         Some((gives.clone(), Vec::new()))
     }
 
-    /// Lowers `std.gpu.window_draw_texture(tex_id: u64, min: Vec2, max: Vec2)`.
+    /// Lowers `std.gpu.window_draw_texture(tex_id, min, max, extra)`:
+    /// - When `extra` is `()`, calls `Runtime::WindowDrawTexture`.
+    /// - When `extra` is `(pixels: Slice[Vec4], idx: Nat, color: Vec4)`,
+    ///   writes `color` into `pixels[idx]` in place (bounds-checked) for
+    ///   zero-alloc software `gpu.offscreen` rendering.
     pub(super) fn gpu_window_draw_texture_call(
         &mut self,
         out: &mut Out<'a>,
@@ -820,9 +903,83 @@ impl<'a> Lowering<'a> {
         gives: &Ty,
         env: &[Ty],
     ) -> Option<(Ty, Vec<form::Value>)> {
-        if call.args.len() != 3 {
+        if call.args.len() != 4 {
             return None;
         }
+        let extra_ty = self.typed.type_of(&call.args[3].value, env);
+        if extra_ty != Ty::Nothing {
+            let (_, extra_vals) = self.expr(out, &call.args[3].value, env);
+            if extra_vals.len() != 7 {
+                return None;
+            }
+            let ptr = extra_vals[0];
+            let len = extra_vals[1];
+            let idx_raw = extra_vals[2];
+            let idx = match out.types[idx_raw.0] {
+                form::Type::Int(form::Bits::B64) => idx_raw,
+                form::Type::Int(_) => out.emit(
+                    form::Op::Widen {
+                        signed: false,
+                        value: idx_raw,
+                    },
+                    vec![form::Type::Int(form::Bits::B64)],
+                )[0],
+                _ => return None,
+            };
+            let in_bounds = out.emit(
+                form::Op::Compare {
+                    op: form::Compare::LessU,
+                    a: idx,
+                    b: len,
+                    secret: false,
+                },
+                vec![form::Type::Int(form::Bits::B8)],
+            )[0];
+            let store_blk = out.new_block();
+            let done_blk = out.new_block();
+            out.switch_to(in_bounds, vec![done_blk, store_blk]);
+
+            out.current = store_blk;
+            let sixteen = out.int(form::Bits::B64, 16);
+            let byte_off = out.emit(
+                form::Op::Binary {
+                    op: form::Binary::Mul,
+                    a: idx,
+                    b: sixteen,
+                    secret: false,
+                },
+                vec![form::Type::Int(form::Bits::B64)],
+            )[0];
+            let elem_addr = out.emit(
+                form::Op::Binary {
+                    op: form::Binary::Add,
+                    a: ptr,
+                    b: byte_off,
+                    secret: false,
+                },
+                vec![form::Type::Address],
+            )[0];
+            let f32_ty = form::Type::Float(form::FloatBits::F32);
+            for (c, &val) in extra_vals[3..7].iter().enumerate() {
+                let addr = if c == 0 {
+                    elem_addr
+                } else {
+                    out.moved(elem_addr, (c as u64) * 4)
+                };
+                out.emit(
+                    form::Op::Store {
+                        ty: f32_ty,
+                        address: addr,
+                        value: val,
+                    },
+                    Vec::new(),
+                );
+            }
+            jump_to(out, done_blk, Vec::new());
+            out.current = done_blk;
+            return Some((gives.clone(), Vec::new()));
+        }
+
         let (_, id_vals) = self.expr(out, &call.args[0].value, env);
         let (_, min_vals) = self.expr(out, &call.args[1].value, env);
         let (_, max_vals) = self.expr(out, &call.args[2].value, env);

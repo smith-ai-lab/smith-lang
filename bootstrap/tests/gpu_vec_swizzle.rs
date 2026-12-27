@@ -268,7 +268,7 @@ struct Inter {
   c: Vec4
 }
 
-fn main() <Gpu, Alloc> {
+fn main() <Gpu> {
   verts: [1]Vertex = [
     Vertex(p2: vec2(1.0, 2.0), p3: vec3(3.0, 4.0, 5.0), p4: vec4(6.0, 7.0, 8.0, 9.0)),
   ]
@@ -291,7 +291,7 @@ fn main() <Gpu, Alloc> {
       Convert.convert((s4_3 + inter.b, s4_2.x + s4_4.w))
     },
   )
-  _px = gpu.offscreen(4, 4) { frame: mut gpu.Frame ->
+  _px = gpu.offscreen[4, 4] { frame: mut gpu.Frame ->
     gpu.clear(mut frame, vec4(0.0, 0.0, 0.0, 1.0))
     gpu.draw(mut frame, pipe, m, Uniforms(scale: 1.0))
   }
@@ -365,7 +365,7 @@ struct Inter {
   uv: Vec2
 }
 
-fn main() <Gpu, Alloc> {
+fn main() <Gpu> {
   verts: [3]Vertex = [
     Vertex(pos: vec2(0.0, 0.5), color: vec3(1.0, 0.0, 0.0)),
     Vertex(pos: vec2(-0.5, -0.5), color: vec3(0.0, 1.0, 0.0)),
@@ -386,7 +386,7 @@ fn main() <Gpu, Alloc> {
       color
     },
   )
-  _px = gpu.offscreen(16, 16) { frame: mut gpu.Frame ->
+  _px = gpu.offscreen[16, 16] { frame: mut gpu.Frame ->
     gpu.clear(mut frame, vec4(0.05, 0.05, 0.08, 1.0))
     gpu.draw(mut frame, pipe, tri, Uniforms(scale: 1.0, tint: vec3(1.0, 1.0, 1.0)))
   }
@@ -443,7 +443,7 @@ struct Inter {
   color: Vec3
 }
 
-fn main() <Gpu, Alloc> {
+fn main() <Gpu> {
   verts: [3]Vertex = [
     Vertex(pos: vec2(0.0, 0.5)),
     Vertex(pos: vec2(-0.5, -0.5)),
@@ -460,7 +460,7 @@ fn main() <Gpu, Alloc> {
       Convert.convert((inter.color, u.scale))
     },
   )
-  _px = gpu.offscreen(8, 8) { frame: mut gpu.Frame ->
+  _px = gpu.offscreen[8, 8] { frame: mut gpu.Frame ->
     gpu.clear(mut frame, vec4(0.0, 0.0, 0.0, 1.0))
     gpu.draw(mut frame, pipe, tri, Uniforms(tint: vec3(0.25, 0.5, 0.75), scale: 1.0))
   }
@@ -516,7 +516,7 @@ struct Inter {
   color: Vec3
 }
 
-fn main() <Gpu, Alloc> {
+fn main() <Gpu> {
   verts: [3]Vertex = [
     Vertex(pos: vec2(0.0, 0.5), color: vec3(1.0, 0.0, 0.0)),
     Vertex(pos: vec2(-0.5, -0.5), color: vec3(0.0, 1.0, 0.0)),
@@ -532,7 +532,7 @@ fn main() <Gpu, Alloc> {
       gpu.vec4_xyz(inter.color, 1.0)
     },
   )
-  _px = gpu.offscreen(8, 8) { frame: mut gpu.Frame ->
+  _px = gpu.offscreen[8, 8] { frame: mut gpu.Frame ->
     gpu.clear(mut frame, vec4(0.0, 0.0, 0.0, 1.0))
     gpu.draw(mut frame, pipe, tri, Uniforms(scale: 1.0))
   }

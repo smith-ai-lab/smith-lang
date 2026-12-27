@@ -161,9 +161,7 @@ pub fn emit_gpu_msl_kernels(
 pub fn emit_gpu_graphics_pipelines(
     source: &[u8],
 ) -> Result<Vec<target::spirv::CompiledGraphicsPipeline>, Vec<diag::Error>> {
-    let tokens = lexer::lex(source).map_err(in_order)?;
-    let file = parser::parse(&tokens).map_err(in_order)?;
-    let checked = check::check_gpu_kernels(file, &check::Library::standard()).map_err(in_order)?;
+    let checked = check_gpu_kernels_from_source(source)?;
     let mut compiled = Vec::with_capacity(checked.gpu_graphics_pipelines.len());
     for spec in &checked.gpu_graphics_pipelines {
         let pipe = target::spirv::emit_graphics_pipeline(spec).map_err(|msg| {
@@ -182,9 +180,7 @@ pub fn emit_gpu_graphics_pipelines(
 pub fn emit_gpu_msl_graphics_pipelines(
     source: &[u8],
 ) -> Result<Vec<target::msl::CompiledMslGraphicsPipeline>, Vec<diag::Error>> {
-    let tokens = lexer::lex(source).map_err(in_order)?;
-    let file = parser::parse(&tokens).map_err(in_order)?;
-    let checked = check::check_gpu_kernels(file, &check::Library::standard()).map_err(in_order)?;
+    let checked = check_gpu_kernels_from_source(source)?;
     let mut compiled = Vec::with_capacity(checked.gpu_graphics_pipelines.len());
     for spec in &checked.gpu_graphics_pipelines {
         let pipe = target::msl::emit_graphics_pipeline(spec).map_err(|msg| {

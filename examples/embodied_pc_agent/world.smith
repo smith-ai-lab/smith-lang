@@ -702,7 +702,7 @@ fn draw_entity_by_kind(
 
 // Renders a 64x48 first-person 3D frame through std.gpu.offscreen with walls,
 // floor, ceiling clear, and back-to-front depth-sorted entities.
-pub fn render_offscreen_frame(state: WorldState) -> List[Vec4] <Gpu, Alloc> {
+pub fn render_offscreen_frame(state: WorldState) -> [48, 64]Vec4 <Gpu> {
   ground = make_ground_mesh()
   walls = make_walls_mesh()
   food_mesh = make_pillar_mesh()
@@ -774,7 +774,7 @@ pub fn render_offscreen_frame(state: WorldState) -> List[Vec4] <Gpu, Alloc> {
     k1 = tk
   }
 
-  gpu.offscreen(64, 48) { frame: mut gpu.Frame ->
+  gpu.offscreen[48, 64] { frame: mut gpu.Frame ->
     gpu.clear(mut frame, vec4(0.08, 0.11, 0.16, 1.0))
     gpu.draw(mut frame, pipe, ground, static_u)
     gpu.draw(mut frame, pipe, walls, static_u)

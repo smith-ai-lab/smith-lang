@@ -34,14 +34,6 @@ use viz (
 )
 use world (WorldState, init_world, make_obs, res_160x120, set_phase, uniform_obs)
 
-fn pixel_at(px: List[Vec4], idx: Nat) -> Vec4 {
-  if idx < px.size {
-    px[idx]
-  } else {
-    vec4(0.0, 0.0, 0.0, 0.0)
-  }
-}
-
 fn vertices_valid(verts: List[VizVertex]) -> bool {
   if verts.size == 0 or verts.size % 3 != 0 {
     return false
@@ -208,16 +200,15 @@ fn test_surprise_heatmap_black_at_zero_and_warm_on_error() -> Result[(), Failed]
 
   // Verify offscreen gpu.Texture surprise viewport renders black on zero error and warm on high error.
   t_surp = VizTelemetry(..default_telem(), show_surprise: true)
-  px_zero: List[Vec4] = gpu.cpu {
-    render_viewports_offscreen(32, 16, obs_zero, pred, pred, true, t_surp)
+  px_zero: [16, 32]Vec4 = gpu.cpu {
+    render_viewports_offscreen[16, 32, 48, 64](obs_zero, pred, pred, true, t_surp)
   }
-  px_err: List[Vec4] = gpu.cpu {
-    render_viewports_offscreen(32, 16, obs_err, pred, pred, true, t_surp)
+  px_err: [16, 32]Vec4 = gpu.cpu {
+    render_viewports_offscreen[16, 32, 48, 64](obs_err, pred, pred, true, t_surp)
   }
   // Right viewport center pixel at (row = 7, col = 24) in 32x16 offscreen target.
-  p_zero = pixel_at(px_zero, 7 * 32 + 24)
-  p_err = pixel_at(px_err, 7 * 32 + 24)
-  try expect { px_zero.size == 32 * 16 and px_err.size == 32 * 16 }
+  p_zero = px_zero[7, 24]
+  p_err = px_err[7, 24]
   try expect { p_zero.x < 0.01 and p_zero.y < 0.01 and p_zero.z < 0.01 }
   expect { p_err.x > 0.8 and p_err.y > 0.5 }
 }
@@ -397,18 +388,17 @@ fn test_preallocated_viewports_and_hud_match_full_scene_with_zero_push() -> Resu
   body: [8]f32 = for _ { 0.5 }
   obs48 = make_obs(left_rgb_48, body)
   pred48 = make_obs(right_rgb_48, body)
-  px48: List[Vec4] = gpu.cpu {
-    render_viewports_offscreen(32, 16, obs48, pred48, pred48, true, telem)
+  px48: [16, 32]Vec4 = gpu.cpu {
+    render_viewports_offscreen[16, 32, 48, 64](obs48, pred48, pred48, true, telem)
   }
-  try expect { px48.size == 32 * 16 }
   // Left viewport center (row 7, col 8): red > blue.
-  left_px48 = pixel_at(px48, 7 * 32 + 8)
+  left_px48 = px48[7, 8]
   try expect { left_px48.x > 0.80 and left_px48.z < 0.20 }
   // Right viewport center (row 7, col 24): blue > red.
-  right_px48 = pixel_at(px48, 7 * 32 + 24)
+  right_px48 = px48[7, 24]
   try expect { right_px48.z > 0.85 and right_px48.x < 0.15 }
   // Bottom HUD region (row 15, col 8): untouched clear color (0.04, 0.05, 0.08).
-  clear_px48 = pixel_at(px48, 15 * 32 + 8)
+  clear_px48 = px48[15, 8]
   try expect { abs(clear_px48.x - 0.04) < 0.02 and abs(clear_px48.z - 0.08) < 0.02 }
 
   // 2. 160x120 TRUE and DREAM textures render cleanly into the exact same clip-space viewports,
@@ -417,12 +407,11 @@ fn test_preallocated_viewports_and_hud_match_full_scene_with_zero_push() -> Resu
   right_rgb_120: [120, 160, 3]f32 = for _r, _c, ch { if ch == 0 { 0.92 } else { 0.18 } }
   obs120 = make_obs(left_rgb_120, body)
   pred120 = make_obs(right_rgb_120, body)
-  px120: List[Vec4] = gpu.cpu {
-    render_viewports_offscreen(32, 16, obs120, pred120, pred120, true, telem)
+  px120: [16, 32]Vec4 = gpu.cpu {
+    render_viewports_offscreen[16, 32, 120, 160](obs120, pred120, pred120, true, telem)
   }
-  try expect { px120.size == 32 * 16 }
-  left_px120 = pixel_at(px120, 7 * 32 + 8)
-  right_px120 = pixel_at(px120, 7 * 32 + 24)
+  left_px120 = px120[7, 8]
+  right_px120 = px120[7, 24]
   try expect { left_px120.y > 0.75 and left_px120.x < 0.20 }
   try expect { right_px120.x > 0.85 and right_px120.z < 0.25 }
 
@@ -774,16 +763,15 @@ fn test_compute_heatmap_color_ramp_overlay_badge_and_h_key_live_and_paused() -> 
   t_on = VizTelemetry(..t_off, show_compute_heatmap: true)
 
   // Verify gpu.Texture offscreen render reflects the compute heatmap toggle on the left viewport.
-  px_off: List[Vec4] = gpu.cpu {
-    render_viewports_offscreen(32, 16, obs, obs, obs, true, t_off)
+  px_off: [16, 32]Vec4 = gpu.cpu {
+    render_viewports_offscreen[16, 32, 48, 64](obs, obs, obs, true, t_off)
   }
-  px_on: List[Vec4] = gpu.cpu {
-    render_viewports_offscreen(32, 16, obs, obs, obs, true, t_on)
+  px_on: [16, 32]Vec4 = gpu.cpu {
+    render_viewports_offscreen[16, 32, 48, 64](obs, obs, obs, true, t_on)
   }
   // Top-left pixel inside left viewport (row 2, col 2 -> patch 0) becomes cool (blue > red).
-  try expect { px_off.size == 32 * 16 and px_on.size == 32 * 16 }
-  p_off = pixel_at(px_off, 2 * 32 + 2)
-  p_on = pixel_at(px_on, 2 * 32 + 2)
+  p_off = px_off[2, 2]
+  p_on = px_on[2, 2]
   try expect { abs(p_off.x - p_off.z) < 0.02 }
   try expect { p_on.z > p_on.x + 0.05 }
 

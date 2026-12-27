@@ -334,8 +334,8 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
         ),
         ("gpu", "Frame") => (
             "Frame, offscreen",
-            "fn main() <Gpu, Alloc> {
-  _ = offscreen(1, 1) { frame: mut Frame ->
+            "fn main() <Gpu> {
+  _ = offscreen[1, 1] { frame: mut Frame ->
     f(frame)
   }
 }
