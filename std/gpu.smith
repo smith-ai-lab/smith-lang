@@ -359,11 +359,20 @@ pub struct Pipeline[V, U] {
 
 without Copy for Pipeline
 
+// Persistent 2D RGB texture on the GPU with compile-time positive dimensions.
+pub struct Texture[h: Pos, w: Pos] {
+  id: u64
+  pixels: [h, w, 3]f32
+}
+
+without Copy for Texture
+
 // Scoped render target for a single frame.
 pub struct Frame {
   width: Nat
   height: Nat
   clear_color: Vec4
+  pixels: List[Vec4]
 }
 
 without Copy for Frame
@@ -397,10 +406,77 @@ fn window_draw[U](pipeline_id: u64, mesh_id: u64, uniforms: U) {
   ()
 }
 
+fn window_upload_texture[h: Pos, w: Pos](pixels: [h, w, 3]f32) -> u64 {
+  0
+}
+
+fn window_update_texture[h: Pos, w: Pos](tex_id: u64, pixels: [h, w, 3]f32) {
+  ()
+}
+
+fn window_draw_texture(tex_id: u64, min: Vec2, max: Vec2) {
+  ()
+}
+
+// Uploads an `[h, w, 3]f32` RGB image as a persistent 2D GPU texture.
+pub fn texture_rgb[h: Pos, w: Pos](pixels: [h, w, 3]f32) -> Texture[h, w] <Gpu> {
+  touch_gpu()
+  id = window_upload_texture(pixels)
+  Texture(id: id, pixels: pixels)
+}
+
+// Replaces the contents of a 2D GPU texture in place.
+pub fn update_texture_rgb[h: Pos, w: Pos](tex: mut Texture[h, w], pixels: [h, w, 3]f32) <Gpu> {
+  touch_gpu()
+  tex.pixels = pixels
+  window_update_texture(tex.id, pixels)
+}
+
+fn clamp01(x: f32) -> f32 {
+  if x > 0.0 {
+    if x < 1.0 { x } else { 1.0 }
+  } else {
+    0.0
+  }
+}
+
+fn texel_index(coord: f32, limit: Pos) -> 0..limit {
+  if not (coord > 0.0) {
+    return 0
+  }
+  bits: u32 = __f32_to_bits(coord)
+  exp: u32 = bit_and(shift_right(bits, 23), 0xFF)
+  if exp < 127 {
+    return 0
+  }
+  if exp >= 158 {
+    return limit - 1
+  }
+  mant: u32 = bit_or(bit_and(bits, 0x7FFFFF), 0x800000)
+  e: u32 = exp - 127
+  val: u32 = if e <= 23 {
+    s: Byte = (23 - e) % 32
+    shift_right(mant, s)
+  } else {
+    s: Byte = (e - 23) % 32
+    shift_left(mant, s)
+  }
+  val_nat: Nat = val
+  if val_nat < limit {
+    val_nat
+  } else {
+    limit - 1
+  }
+}
+
 // Clears a frame to `color`.
 pub fn clear(frame: mut Frame, color: Vec4) <Gpu> {
   touch_gpu()
   frame.clear_color = color
+  n = frame.pixels.size
+  loop i in 0..n {
+    frame.pixels[i] = color
+  }
   window_clear(color)
 }
 
@@ -410,6 +486,55 @@ pub fn draw[V, U](frame: mut Frame, pipeline: Pipeline[V, U], mesh: Mesh[V], uni
   window_draw(pipeline.id, mesh.id, uniforms)
 }
 
+// Draws `tex` into the clip-space rectangle `[min, max]` of `frame`.
+pub fn draw_texture[h: Pos, w: Pos](
+  frame: mut Frame,
+  tex: Texture[h, w],
+  min: Vec2,
+  max: Vec2,
+) <Gpu> {
+  touch_gpu()
+  window_draw_texture(tex.id, min, max)
+  fw = frame.width
+  fh = frame.height
+  total = frame.pixels.size
+  if fw == 0 or fh == 0 or total == 0 {
+    return
+  }
+  if not (min.x < max.x) or not (min.y < max.y) {
+    return
+  }
+  fw_f: f32 = float(fw)
+  fh_f: f32 = float(fh)
+  tw_f: f32 = float(w)
+  th_f: f32 = float(h)
+  dx: f32 = max.x - min.x
+  dy: f32 = max.y - min.y
+  mut idx: Nat = 0
+  loop r in 0..fh {
+    cy: f32 = 1.0 - ((float(r) + 0.5) / fh_f) * 2.0
+    in_y = cy >= min.y and cy <= max.y
+    v: f32 = (max.y - cy) / dy
+    tr = if in_y { texel_index(v * th_f, h) } else { 0 }
+    loop c in 0..fw {
+      if idx < total {
+        if in_y {
+          cx: f32 = ((float(c) + 0.5) / fw_f) * 2.0 - 1.0
+          if cx >= min.x and cx <= max.x {
+            u: f32 = (cx - min.x) / dx
+            tc = texel_index(u * tw_f, w)
+            cr = clamp01(tex.pixels[tr, tc, 0])
+            cg = clamp01(tex.pixels[tr, tc, 1])
+            cb = clamp01(tex.pixels[tr, tc, 2])
+            frame.pixels[idx] = Vec4(x: cr, y: cg, z: cb, w: 1.0)
+          }
+        }
+        idx = idx + 1
+      }
+    }
+  }
+}
+
 // Renders into an offscreen frame and returns the rendered pixels in row-major order.
 pub fn offscreen(
   w: Nat,
@@ -417,18 +542,19 @@ pub fn offscreen(
   body: fn(mut Frame) <Gpu>,
 ) -> List[Vec4] <Gpu, Alloc> {
   touch_gpu()
-  mut frame = Frame(
-    width: w,
-    height: h,
-    clear_color: Vec4(x: 0.0, y: 0.0, z: 0.0, w: 1.0),
-  )
-  body(mut frame)
-  color = frame.clear_color
+  default_color = Vec4(x: 0.0, y: 0.0, z: 0.0, w: 1.0)
   mut pixels: List[Vec4] = []
   loop _r in 0..h {
     loop _c in 0..w {
-      push(mut pixels, color)
+      push(mut pixels, default_color)
     }
   }
-  pixels
+  mut frame = Frame(
+    width: w,
+    height: h,
+    clear_color: default_color,
+    pixels: pixels,
+  )
+  body(mut frame)
+  frame.pixels
 }

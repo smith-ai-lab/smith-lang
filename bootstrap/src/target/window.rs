@@ -185,6 +185,16 @@ pub struct MetalFrameDraw<'a> {
     pub uniform_bytes: &'a [u8],
 }
 
+/// A recorded 2D textured-quad draw call for a single window frame.
+pub struct TextureFrameDraw<'a> {
+    pub tex_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba8: &'a [u8],
+    pub min: [f32; 2],
+    pub max: [f32; 2],
+}
+
 /// Scoped render target for a single frame inside `window.render`.
 pub struct WindowFrame<'a> {
     pub width: u32,
@@ -192,6 +202,10 @@ pub struct WindowFrame<'a> {
     pub clear_color: [f32; 4],
     pub vulkan_draws: Vec<VulkanFrameDraw<'a>>,
     pub metal_draws: Vec<MetalFrameDraw<'a>>,
+    pub texture_draws: Vec<TextureFrameDraw<'a>>,
+    /// Ordered list of `(is_texture, index_in_vec)` preserving draw order
+    /// between mesh draws and 2D textured-quad draws.
+    pub draw_order: Vec<(bool, usize)>,
 }
 
 impl<'a> WindowFrame<'a> {
@@ -202,6 +216,8 @@ impl<'a> WindowFrame<'a> {
             clear_color: [0.0, 0.0, 0.0, 1.0],
             vulkan_draws: Vec::new(),
             metal_draws: Vec::new(),
+            texture_draws: Vec::new(),
+            draw_order: Vec::new(),
         }
     }
 
@@ -216,12 +232,14 @@ impl<'a> WindowFrame<'a> {
         vertex_count: u32,
         uniform_bytes: &'a [u8],
     ) {
+        let idx = self.vulkan_draws.len();
         self.vulkan_draws.push(VulkanFrameDraw {
             pipeline,
             vertex_bytes,
             vertex_count,
             uniform_bytes,
         });
+        self.draw_order.push((false, idx));
     }
 
     pub fn draw_metal(
@@ -231,12 +249,35 @@ impl<'a> WindowFrame<'a> {
         vertex_count: u32,
         uniform_bytes: &'a [u8],
     ) {
+        let idx = self.metal_draws.len();
         self.metal_draws.push(MetalFrameDraw {
             pipeline,
             vertex_bytes,
             vertex_count,
             uniform_bytes,
         });
+        self.draw_order.push((false, idx));
+    }
+
+    pub fn draw_texture(
+        &mut self,
+        tex_id: u64,
+        width: u32,
+        height: u32,
+        rgba8: &'a [u8],
+        min: [f32; 2],
+        max: [f32; 2],
+    ) {
+        let idx = self.texture_draws.len();
+        self.texture_draws.push(TextureFrameDraw {
+            tex_id,
+            width,
+            height,
+            rgba8,
+            min,
+            max,
+        });
+        self.draw_order.push((true, idx));
     }
 }
 
@@ -2048,13 +2089,18 @@ pub mod wayland {
 
 #[cfg(target_os = "linux")]
 mod platform {
+    use std::collections::HashMap;
+
     use super::wayland::WaylandConnection;
     use super::{WindowConfig, WindowEvent, WindowFrame};
-    use crate::target::vulkan::{OffscreenDraw, VulkanContext};
+    use crate::target::vulkan::{
+        OffscreenDraw, VulkanContext, VulkanFrameOp, VulkanTexture, VulkanTextureDraw,
+    };
 
     pub struct NativeWindow {
         wayland: WaylandConnection,
         vulkan: VulkanContext,
+        textures: HashMap<u64, VulkanTexture>,
     }
 
     impl NativeWindow {
@@ -2064,7 +2110,11 @@ mod platform {
             let vulkan = VulkanContext::new().ok_or_else(|| {
                 "Vulkan graphics device is not available for Linux window presentation".to_string()
             })?;
-            Ok(Self { wayland, vulkan })
+            Ok(Self {
+                wayland,
+                vulkan,
+                textures: HashMap::new(),
+            })
         }
 
         pub fn width(&self) -> u32 {
@@ -2083,6 +2133,27 @@ mod platform {
             self.wayland.request_redraw();
         }
 
+        pub fn sync_texture_rgba8(
+            &mut self,
+            tex_id: u64,
+            width: u32,
+            height: u32,
+            rgba8: &[u8],
+        ) -> Result<(), String> {
+            if let Some(existing) = self.textures.get_mut(&tex_id)
+                && existing.width() == width
+                && existing.height() == height
+            {
+                return self.vulkan.update_texture_rgba8(existing, rgba8);
+            }
+            if let Some(old) = self.textures.remove(&tex_id) {
+                self.vulkan.destroy_texture(old);
+            }
+            let tex = self.vulkan.create_texture_rgba8(width, height, rgba8)?;
+            self.textures.insert(tex_id, tex);
+            Ok(())
+        }
+
         pub fn render<F>(&mut self, body: F) -> Result<(), String>
         where
             F: FnOnce(&mut WindowFrame<'_>),
@@ -2093,27 +2164,70 @@ mod platform {
         }
 
         pub fn present_frame(&mut self, frame: &WindowFrame<'_>) -> Result<(), String> {
-            let draws: Vec<OffscreenDraw<'_>> = frame
-                .vulkan_draws
-                .iter()
-                .map(|d| OffscreenDraw {
-                    pipeline: d.pipeline,
-                    vertex_bytes: d.vertex_bytes,
-                    vertex_count: d.vertex_count,
-                    uniform_bytes: d.uniform_bytes,
-                })
-                .collect();
+            for td in &frame.texture_draws {
+                if !self.textures.contains_key(&td.tex_id) {
+                    let tex = self
+                        .vulkan
+                        .create_texture_rgba8(td.width, td.height, td.rgba8)?;
+                    self.textures.insert(td.tex_id, tex);
+                }
+            }
+            let mut ops: Vec<VulkanFrameOp<'_>> =
+                Vec::with_capacity(frame.vulkan_draws.len() + frame.texture_draws.len());
+            if frame.draw_order.is_empty() {
+                for d in &frame.vulkan_draws {
+                    ops.push(VulkanFrameOp::Mesh(OffscreenDraw {
+                        pipeline: d.pipeline,
+                        vertex_bytes: d.vertex_bytes,
+                        vertex_count: d.vertex_count,
+                        uniform_bytes: d.uniform_bytes,
+                    }));
+                }
+                for td in &frame.texture_draws {
+                    if let Some(tex) = self.textures.get(&td.tex_id) {
+                        ops.push(VulkanFrameOp::Texture(VulkanTextureDraw {
+                            texture: tex,
+                            min: td.min,
+                            max: td.max,
+                        }));
+                    }
+                }
+            } else {
+                for &(is_tex, idx) in &frame.draw_order {
+                    if is_tex {
+                        if let Some(td) = frame.texture_draws.get(idx)
+                            && let Some(tex) = self.textures.get(&td.tex_id)
+                        {
+                            ops.push(VulkanFrameOp::Texture(VulkanTextureDraw {
+                                texture: tex,
+                                min: td.min,
+                                max: td.max,
+                            }));
+                        }
+                    } else if let Some(d) = frame.vulkan_draws.get(idx) {
+                        ops.push(VulkanFrameOp::Mesh(OffscreenDraw {
+                            pipeline: d.pipeline,
+                            vertex_bytes: d.vertex_bytes,
+                            vertex_count: d.vertex_count,
+                            uniform_bytes: d.uniform_bytes,
+                        }));
+                    }
+                }
+            }
             let width = frame.width.max(1);
             let height = frame.height.max(1);
             let rgba = self
                 .vulkan
-                .render_offscreen(width, height, frame.clear_color, &draws)?;
+                .render_offscreen_ops(width, height, frame.clear_color, &ops)?;
             self.wayland.present_rgba(width, height, &rgba)
         }
     }
 
     impl Drop for NativeWindow {
         fn drop(&mut self) {
+            for (_, tex) in self.textures.drain() {
+                self.vulkan.destroy_texture(tex);
+            }
             self.wayland.destroy();
         }
     }
@@ -2121,14 +2235,17 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
     use std::ffi::{c_char, c_int, c_void};
     use std::ptr;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     use super::{PointerButton, WindowConfig, WindowEvent, WindowFrame, WindowKey};
-    use crate::target::vulkan::{OffscreenDraw, VulkanContext, VulkanSwapchain};
+    use crate::target::vulkan::{
+        OffscreenDraw, VulkanContext, VulkanFrameOp, VulkanSwapchain, VulkanTexture,
+        VulkanTextureDraw,
+    };
 
     type HModule = *mut c_void;
     type HInstance = *mut c_void;
@@ -2444,6 +2561,7 @@ mod platform {
         state: Box<WindowState>,
         vulkan: VulkanContext,
         swapchain: Option<VulkanSwapchain>,
+        textures: HashMap<u64, VulkanTexture>,
     }
 
     impl NativeWindow {
@@ -2558,6 +2676,7 @@ mod platform {
                 state,
                 vulkan,
                 swapchain: Some(swapchain),
+                textures: HashMap::new(),
             })
         }
 
@@ -2620,26 +2739,90 @@ mod platform {
             self.present_frame(&frame)
         }
 
+        pub fn sync_texture_rgba8(
+            &mut self,
+            tex_id: u64,
+            width: u32,
+            height: u32,
+            rgba8: &[u8],
+        ) -> Result<(), String> {
+            if let Some(existing) = self.textures.get_mut(&tex_id)
+                && existing.width() == width
+                && existing.height() == height
+            {
+                return self.vulkan.update_texture_rgba8(existing, rgba8);
+            }
+            if let Some(old) = self.textures.remove(&tex_id) {
+                self.vulkan.destroy_texture(old);
+            }
+            let tex = self.vulkan.create_texture_rgba8(width, height, rgba8)?;
+            self.textures.insert(tex_id, tex);
+            Ok(())
+        }
+
         pub fn present_frame(&mut self, frame: &WindowFrame<'_>) -> Result<(), String> {
+            for td in &frame.texture_draws {
+                if !self.textures.contains_key(&td.tex_id) {
+                    let tex = self
+                        .vulkan
+                        .create_texture_rgba8(td.width, td.height, td.rgba8)?;
+                    self.textures.insert(td.tex_id, tex);
+                }
+            }
             let Some(sc) = self.swapchain.as_ref() else {
                 return Err("Win32 Vulkan swapchain is not initialized".to_string());
             };
-            let draws: Vec<OffscreenDraw<'_>> = frame
-                .vulkan_draws
-                .iter()
-                .map(|d| OffscreenDraw {
-                    pipeline: d.pipeline,
-                    vertex_bytes: d.vertex_bytes,
-                    vertex_count: d.vertex_count,
-                    uniform_bytes: d.uniform_bytes,
-                })
-                .collect();
-            self.vulkan.present_frame(sc, frame.clear_color, &draws)
+            let mut ops: Vec<VulkanFrameOp<'_>> =
+                Vec::with_capacity(frame.vulkan_draws.len() + frame.texture_draws.len());
+            if frame.draw_order.is_empty() {
+                for d in &frame.vulkan_draws {
+                    ops.push(VulkanFrameOp::Mesh(OffscreenDraw {
+                        pipeline: d.pipeline,
+                        vertex_bytes: d.vertex_bytes,
+                        vertex_count: d.vertex_count,
+                        uniform_bytes: d.uniform_bytes,
+                    }));
+                }
+                for td in &frame.texture_draws {
+                    if let Some(tex) = self.textures.get(&td.tex_id) {
+                        ops.push(VulkanFrameOp::Texture(VulkanTextureDraw {
+                            texture: tex,
+                            min: td.min,
+                            max: td.max,
+                        }));
+                    }
+                }
+            } else {
+                for &(is_tex, idx) in &frame.draw_order {
+                    if is_tex {
+                        if let Some(td) = frame.texture_draws.get(idx)
+                            && let Some(tex) = self.textures.get(&td.tex_id)
+                        {
+                            ops.push(VulkanFrameOp::Texture(VulkanTextureDraw {
+                                texture: tex,
+                                min: td.min,
+                                max: td.max,
+                            }));
+                        }
+                    } else if let Some(d) = frame.vulkan_draws.get(idx) {
+                        ops.push(VulkanFrameOp::Mesh(OffscreenDraw {
+                            pipeline: d.pipeline,
+                            vertex_bytes: d.vertex_bytes,
+                            vertex_count: d.vertex_count,
+                            uniform_bytes: d.uniform_bytes,
+                        }));
+                    }
+                }
+            }
+            self.vulkan.present_frame_ops(sc, frame.clear_color, &ops)
         }
     }
 
     impl Drop for NativeWindow {
         fn drop(&mut self) {
+            for (_, tex) in self.textures.drain() {
+                self.vulkan.destroy_texture(tex);
+            }
             // Release Vulkan swapchain before destroying the Win32 HWND.
             if let Some(sc) = self.swapchain.take() {
                 self.vulkan.destroy_swapchain(sc);
@@ -2658,7 +2841,7 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::ptr;
 
@@ -2666,7 +2849,9 @@ mod platform {
         EventPump, PointerButton, WindowConfig, WindowEvent, WindowFrame, WindowKey,
         pump_next_event,
     };
-    use crate::target::metal::{MetalContext, MslOffscreenDraw};
+    use crate::target::metal::{
+        MetalContext, MetalTexture, MslFrameOp, MslOffscreenDraw, MslTextureDraw,
+    };
 
     type Id = *mut c_void;
     type Sel = *mut c_void;
@@ -2998,6 +3183,7 @@ mod platform {
         window: Id,
         metal_layer: Id,
         metal: Option<MetalContext>,
+        textures: HashMap<u64, MetalTexture>,
         width: u32,
         height: u32,
         events: VecDeque<WindowEvent>,
@@ -3109,6 +3295,7 @@ mod platform {
                 window,
                 metal_layer,
                 metal,
+                textures: HashMap::new(),
                 width: config.width,
                 height: config.height,
                 events: VecDeque::new(),
@@ -3319,22 +3506,82 @@ mod platform {
             self.present_frame(&frame)
         }
 
+        pub fn sync_texture_rgba8(
+            &mut self,
+            tex_id: u64,
+            width: u32,
+            height: u32,
+            rgba8: &[u8],
+        ) -> Result<(), String> {
+            let Some(ref mut mtl) = self.metal else {
+                return Ok(());
+            };
+            if let Some(existing) = self.textures.get_mut(&tex_id)
+                && existing.width() == width
+                && existing.height() == height
+            {
+                return mtl.update_texture_rgba8(existing, rgba8);
+            }
+            self.textures.remove(&tex_id);
+            let tex = mtl.create_texture_rgba8(width, height, rgba8)?;
+            self.textures.insert(tex_id, tex);
+            Ok(())
+        }
+
         pub fn present_frame(&mut self, frame: &WindowFrame<'_>) -> Result<(), String> {
             if let Some(ref mut mtl) = self.metal
                 && !self.metal_layer.is_null()
             {
-                let draws: Vec<MslOffscreenDraw<'_>> = frame
-                    .metal_draws
-                    .iter()
-                    .map(|d| MslOffscreenDraw {
-                        pipeline: d.pipeline,
-                        vertex_bytes: d.vertex_bytes,
-                        vertex_count: d.vertex_count,
-                        uniform_bytes: d.uniform_bytes,
-                    })
-                    .collect();
+                for td in &frame.texture_draws {
+                    if !self.textures.contains_key(&td.tex_id) {
+                        let tex = mtl.create_texture_rgba8(td.width, td.height, td.rgba8)?;
+                        self.textures.insert(td.tex_id, tex);
+                    }
+                }
+                let mut ops: Vec<MslFrameOp<'_>> =
+                    Vec::with_capacity(frame.metal_draws.len() + frame.texture_draws.len());
+                if frame.draw_order.is_empty() {
+                    for d in &frame.metal_draws {
+                        ops.push(MslFrameOp::Mesh(MslOffscreenDraw {
+                            pipeline: d.pipeline,
+                            vertex_bytes: d.vertex_bytes,
+                            vertex_count: d.vertex_count,
+                            uniform_bytes: d.uniform_bytes,
+                        }));
+                    }
+                    for td in &frame.texture_draws {
+                        if let Some(tex) = self.textures.get(&td.tex_id) {
+                            ops.push(MslFrameOp::Texture(MslTextureDraw {
+                                texture: tex,
+                                min: td.min,
+                                max: td.max,
+                            }));
+                        }
+                    }
+                } else {
+                    for &(is_tex, idx) in &frame.draw_order {
+                        if is_tex {
+                            if let Some(td) = frame.texture_draws.get(idx)
+                                && let Some(tex) = self.textures.get(&td.tex_id)
+                            {
+                                ops.push(MslFrameOp::Texture(MslTextureDraw {
+                                    texture: tex,
+                                    min: td.min,
+                                    max: td.max,
+                                }));
+                            }
+                        } else if let Some(d) = frame.metal_draws.get(idx) {
+                            ops.push(MslFrameOp::Mesh(MslOffscreenDraw {
+                                pipeline: d.pipeline,
+                                vertex_bytes: d.vertex_bytes,
+                                vertex_count: d.vertex_count,
+                                uniform_bytes: d.uniform_bytes,
+                            }));
+                        }
+                    }
+                }
                 unsafe {
-                    mtl.present_layer_drawable(self.metal_layer, frame.clear_color, &draws)?;
+                    mtl.present_layer_drawable_ops(self.metal_layer, frame.clear_color, &ops)?;
                 }
             }
             Ok(())
@@ -3370,6 +3617,7 @@ mod platform {
     impl Drop for NativeWindow {
         fn drop(&mut self) {
             let _pool = AutoreleasePool::new(&self.libs);
+            self.textures.clear();
             self.metal = None;
             if !self.metal_layer.is_null() {
                 unsafe {
@@ -3415,6 +3663,16 @@ mod platform {
         }
 
         pub fn request_redraw(&mut self) {}
+
+        pub fn sync_texture_rgba8(
+            &mut self,
+            _tex_id: u64,
+            _width: u32,
+            _height: u32,
+            _rgba8: &[u8],
+        ) -> Result<(), String> {
+            Ok(())
+        }
 
         pub fn render<F>(&mut self, body: F) -> Result<(), String>
         where

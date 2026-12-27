@@ -236,6 +236,12 @@ pub enum Runtime {
     WindowRegisterPipeline,
     /// Records a draw call into the active window frame.
     WindowDraw,
+    /// Uploads RGB `f32` pixels as a 2D GPU texture on the window runtime.
+    WindowUploadTexture,
+    /// Updates an existing 2D GPU texture in place on the window runtime.
+    WindowUpdateTexture,
+    /// Records a 2D textured-quad draw call into the active window frame.
+    WindowDrawTexture,
     /// Partitions `[0, total)` across OS worker threads calling `worker_addr(start, end, ctx)`.
     ParallelFor,
     /// Cache-tiled `f32` GEMM row-slice kernel `(start, end, ctx) -> ()`.
@@ -320,6 +326,9 @@ impl Runtime {
             Runtime::WindowUploadMesh => "<window_upload_mesh>",
             Runtime::WindowRegisterPipeline => "<window_register_pipeline>",
             Runtime::WindowDraw => "<window_draw>",
+            Runtime::WindowUploadTexture => "<window_upload_texture>",
+            Runtime::WindowUpdateTexture => "<window_update_texture>",
+            Runtime::WindowDrawTexture => "<window_draw_texture>",
             Runtime::ParallelFor => "<parallel_for>",
             Runtime::GemmF32Rows => "<gemm_f32_rows>",
             Runtime::GemmF64Rows => "<gemm_f64_rows>",
@@ -513,6 +522,21 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
             place(Runtime::WindowReadAll),
         ),
         Runtime::WindowDraw => super::window::draw(
+            place(Runtime::WindowEnabled),
+            place(Runtime::WindowWriteAll),
+            place(Runtime::WindowReadAll),
+        ),
+        Runtime::WindowUploadTexture => super::window::upload_texture(
+            place(Runtime::WindowEnabled),
+            place(Runtime::WindowWriteAll),
+            place(Runtime::WindowReadAll),
+        ),
+        Runtime::WindowUpdateTexture => super::window::update_texture(
+            place(Runtime::WindowEnabled),
+            place(Runtime::WindowWriteAll),
+            place(Runtime::WindowReadAll),
+        ),
+        Runtime::WindowDrawTexture => super::window::draw_texture(
             place(Runtime::WindowEnabled),
             place(Runtime::WindowWriteAll),
             place(Runtime::WindowReadAll),

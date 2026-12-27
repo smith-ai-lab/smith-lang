@@ -38,6 +38,9 @@ pub const OP_WIN_UPLOAD_MESH: u32 = 7;
 pub const OP_WIN_REGISTER_PIPELINE: u32 = 8;
 pub const OP_WIN_DRAW: u32 = 9;
 pub const OP_WIN_CLEAR: u32 = 10;
+pub const OP_WIN_UPLOAD_TEXTURE: u32 = 11;
+pub const OP_WIN_UPDATE_TEXTURE: u32 = 12;
+pub const OP_WIN_DRAW_TEXTURE: u32 = 13;
 
 /// Shader payload kind embedded inside a compiled native executable for
 /// `OP_WIN_REGISTER_PIPELINE`.
@@ -50,6 +53,7 @@ pub const MAX_VERTEX_FIELDS: usize = 256;
 pub const MAX_SHADER_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ENTRY_BYTES: usize = 1024;
 pub const MAX_MESH_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_UNIFORM_BYTES: usize = 64 * 1024;
 
 fn shader_type_to_u32(ty: ShaderType) -> u32 {
@@ -240,12 +244,54 @@ pub enum StoredPipeline {
     Msl(CompiledMslGraphicsPipeline),
 }
 
-/// A single recorded draw call passed to [`WindowBackend::present_frame`].
+/// A single recorded mesh draw call passed to [`WindowBackend::present_frame`].
 pub struct HostDraw<'a> {
     pub pipeline: &'a StoredPipeline,
     pub vertex_bytes: &'a [u8],
     pub vertex_count: u32,
     pub uniform_bytes: &'a [u8],
+}
+
+/// A single recorded 2D textured-quad draw call passed to
+/// [`WindowBackend::present_frame_ops`].
+pub struct HostTextureDraw<'a> {
+    pub tex_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba8: &'a [u8],
+    pub min: [f32; 2],
+    pub max: [f32; 2],
+}
+
+/// Ordered frame draw operation (mesh or 2D textured quad).
+pub enum HostFrameOp<'a> {
+    Mesh(HostDraw<'a>),
+    Texture(HostTextureDraw<'a>),
+}
+
+/// Converts packed little-endian `f32` RGB pixels (`width * height * 12` bytes)
+/// to clamped RGBA8 bytes (`width * height * 4` bytes, `alpha = 255`).
+pub fn rgb_f32_bytes_to_rgba8(rgb_bytes: &[u8]) -> Vec<u8> {
+    let n_pixels = rgb_bytes.len() / 12;
+    let mut out = Vec::with_capacity(n_pixels * 4);
+    let to_u8 = |x: f32| -> u8 {
+        let c = if x > 0.0 {
+            if x < 1.0 { x } else { 1.0 }
+        } else {
+            0.0
+        };
+        (c * 255.0 + 0.5) as u8
+    };
+    for p in rgb_bytes.chunks_exact(12) {
+        let r = f32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+        let g = f32::from_le_bytes([p[4], p[5], p[6], p[7]]);
+        let b = f32::from_le_bytes([p[8], p[9], p[10], p[11]]);
+        out.push(to_u8(r));
+        out.push(to_u8(g));
+        out.push(to_u8(b));
+        out.push(255);
+    }
+    out
 }
 
 /// Host windowing & presentation backend served by [`serve_stream_with_backend`].
@@ -261,6 +307,47 @@ pub trait WindowBackend {
         clear_color: [f32; 4],
         draws: &[HostDraw<'_>],
     ) -> Result<(), String>;
+
+    fn upload_texture(
+        &mut self,
+        _tex_id: u64,
+        _width: u32,
+        _height: u32,
+        _rgba8: &[u8],
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn update_texture(
+        &mut self,
+        _tex_id: u64,
+        _width: u32,
+        _height: u32,
+        _rgba8: &[u8],
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn present_frame_ops(
+        &mut self,
+        win_id: u64,
+        clear_color: [f32; 4],
+        ops: &[HostFrameOp<'_>],
+    ) -> Result<(), String> {
+        let draws: Vec<HostDraw<'_>> = ops
+            .iter()
+            .filter_map(|op| match op {
+                HostFrameOp::Mesh(d) => Some(HostDraw {
+                    pipeline: d.pipeline,
+                    vertex_bytes: d.vertex_bytes,
+                    vertex_count: d.vertex_count,
+                    uniform_bytes: d.uniform_bytes,
+                }),
+                HostFrameOp::Texture(_) => None,
+            })
+            .collect();
+        self.present_frame(win_id, clear_color, &draws)
+    }
 }
 
 /// Production [`WindowBackend`] backed by [`NativeWindow`] (Cocoa + Metal on
@@ -316,24 +403,75 @@ impl WindowBackend for NativeWindowBackend {
         Some((win.width(), win.height()))
     }
 
+    fn upload_texture(
+        &mut self,
+        tex_id: u64,
+        width: u32,
+        height: u32,
+        rgba8: &[u8],
+    ) -> Result<(), String> {
+        for win in self.windows.values_mut() {
+            win.sync_texture_rgba8(tex_id, width, height, rgba8)?;
+        }
+        Ok(())
+    }
+
+    fn update_texture(
+        &mut self,
+        tex_id: u64,
+        width: u32,
+        height: u32,
+        rgba8: &[u8],
+    ) -> Result<(), String> {
+        for win in self.windows.values_mut() {
+            win.sync_texture_rgba8(tex_id, width, height, rgba8)?;
+        }
+        Ok(())
+    }
+
     fn present_frame(
         &mut self,
         win_id: u64,
         clear_color: [f32; 4],
         draws: &[HostDraw<'_>],
     ) -> Result<(), String> {
+        let ops: Vec<HostFrameOp<'_>> = draws
+            .iter()
+            .map(|d| {
+                HostFrameOp::Mesh(HostDraw {
+                    pipeline: d.pipeline,
+                    vertex_bytes: d.vertex_bytes,
+                    vertex_count: d.vertex_count,
+                    uniform_bytes: d.uniform_bytes,
+                })
+            })
+            .collect();
+        self.present_frame_ops(win_id, clear_color, &ops)
+    }
+
+    fn present_frame_ops(
+        &mut self,
+        win_id: u64,
+        clear_color: [f32; 4],
+        ops: &[HostFrameOp<'_>],
+    ) -> Result<(), String> {
         let Some(win) = self.windows.get_mut(&win_id) else {
             return Err(format!("unknown window handle {win_id}"));
         };
         let mut frame = WindowFrame::new(win.width(), win.height());
         frame.clear(clear_color);
-        for d in draws {
-            match d.pipeline {
-                StoredPipeline::Spirv(p) => {
-                    frame.draw_vulkan(p, d.vertex_bytes, d.vertex_count, d.uniform_bytes);
-                }
-                StoredPipeline::Msl(p) => {
-                    frame.draw_metal(p, d.vertex_bytes, d.vertex_count, d.uniform_bytes);
+        for op in ops {
+            match op {
+                HostFrameOp::Mesh(d) => match d.pipeline {
+                    StoredPipeline::Spirv(p) => {
+                        frame.draw_vulkan(p, d.vertex_bytes, d.vertex_count, d.uniform_bytes);
+                    }
+                    StoredPipeline::Msl(p) => {
+                        frame.draw_metal(p, d.vertex_bytes, d.vertex_count, d.uniform_bytes);
+                    }
+                },
+                HostFrameOp::Texture(td) => {
+                    frame.draw_texture(td.tex_id, td.width, td.height, td.rgba8, td.min, td.max);
                 }
             }
         }
@@ -346,10 +484,23 @@ struct StoredMesh {
     vertex_count: u32,
 }
 
-struct PendingDraw {
-    pipeline_id: u64,
-    mesh_id: u64,
-    uniform_bytes: Vec<u8>,
+struct StoredTexture {
+    width: u32,
+    height: u32,
+    rgba8: Vec<u8>,
+}
+
+enum PendingDraw {
+    Mesh {
+        pipeline_id: u64,
+        mesh_id: u64,
+        uniform_bytes: Vec<u8>,
+    },
+    Texture {
+        tex_id: u64,
+        min: [f32; 2],
+        max: [f32; 2],
+    },
 }
 
 fn read_u32<R: Read>(r: &mut R) -> io::Result<u32> {
@@ -534,8 +685,10 @@ pub fn serve_stream_with_backend<S: Read + Write, B: WindowBackend>(
 ) -> B {
     let mut meshes: HashMap<u64, StoredMesh> = HashMap::new();
     let mut pipelines: HashMap<u64, StoredPipeline> = HashMap::new();
+    let mut textures: HashMap<u64, StoredTexture> = HashMap::new();
     let mut next_mesh_id: u64 = 1;
     let mut next_pipeline_id: u64 = 1;
+    let mut next_texture_id: u64 = 1;
 
     let mut active_frame_win: Option<u64> = None;
     let mut frame_clear_color: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -609,20 +762,40 @@ pub fn serve_stream_with_backend<S: Read + Write, B: WindowBackend>(
                 let win_id = read_u64(&mut stream)?;
                 let ok = if active_frame_win == Some(win_id) {
                     active_frame_win = None;
-                    let mut draws: Vec<HostDraw<'_>> = Vec::with_capacity(frame_draws.len());
+                    let mut ops: Vec<HostFrameOp<'_>> = Vec::with_capacity(frame_draws.len());
                     for d in &frame_draws {
-                        if let (Some(pipeline), Some(mesh)) =
-                            (pipelines.get(&d.pipeline_id), meshes.get(&d.mesh_id))
-                        {
-                            draws.push(HostDraw {
-                                pipeline,
-                                vertex_bytes: &mesh.vertex_bytes,
-                                vertex_count: mesh.vertex_count,
-                                uniform_bytes: &d.uniform_bytes,
-                            });
+                        match d {
+                            PendingDraw::Mesh {
+                                pipeline_id,
+                                mesh_id,
+                                uniform_bytes,
+                            } => {
+                                if let (Some(pipeline), Some(mesh)) =
+                                    (pipelines.get(pipeline_id), meshes.get(mesh_id))
+                                {
+                                    ops.push(HostFrameOp::Mesh(HostDraw {
+                                        pipeline,
+                                        vertex_bytes: &mesh.vertex_bytes,
+                                        vertex_count: mesh.vertex_count,
+                                        uniform_bytes,
+                                    }));
+                                }
+                            }
+                            PendingDraw::Texture { tex_id, min, max } => {
+                                if let Some(tex) = textures.get(tex_id) {
+                                    ops.push(HostFrameOp::Texture(HostTextureDraw {
+                                        tex_id: *tex_id,
+                                        width: tex.width,
+                                        height: tex.height,
+                                        rgba8: &tex.rgba8,
+                                        min: *min,
+                                        max: *max,
+                                    }));
+                                }
+                            }
                         }
                     }
-                    let res = backend.present_frame(win_id, frame_clear_color, &draws);
+                    let res = backend.present_frame_ops(win_id, frame_clear_color, &ops);
                     frame_draws.clear();
                     res.is_ok()
                 } else {
@@ -681,10 +854,88 @@ pub fn serve_stream_with_backend<S: Read + Write, B: WindowBackend>(
                 let uniform_len = read_u32(&mut stream)? as usize;
                 let uniform_bytes = read_bytes_capped(&mut stream, uniform_len, MAX_UNIFORM_BYTES)?;
                 if active_frame_win.is_some() {
-                    frame_draws.push(PendingDraw {
+                    frame_draws.push(PendingDraw::Mesh {
                         pipeline_id,
                         mesh_id,
                         uniform_bytes,
+                    });
+                }
+                write_u32(&mut stream, 1)?;
+                stream.flush()
+            })(),
+            OP_WIN_UPLOAD_TEXTURE => (|| {
+                let width = read_u32(&mut stream)?;
+                let height = read_u32(&mut stream)?;
+                let byte_len = read_u32(&mut stream)? as usize;
+                let rgb_bytes = read_bytes_capped(&mut stream, byte_len, MAX_TEXTURE_BYTES)?;
+                let expected = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|n| n.checked_mul(12));
+                if width > 0 && height > 0 && expected == Some(rgb_bytes.len()) {
+                    let rgba8 = rgb_f32_bytes_to_rgba8(&rgb_bytes);
+                    let id = next_texture_id;
+                    next_texture_id += 1;
+                    let ok = backend.upload_texture(id, width, height, &rgba8).is_ok();
+                    if ok {
+                        textures.insert(
+                            id,
+                            StoredTexture {
+                                width,
+                                height,
+                                rgba8,
+                            },
+                        );
+                        write_u32(&mut stream, 1)?;
+                        write_u64(&mut stream, id)?;
+                    } else {
+                        write_u32(&mut stream, 0)?;
+                        write_u64(&mut stream, 0)?;
+                    }
+                } else {
+                    write_u32(&mut stream, 0)?;
+                    write_u64(&mut stream, 0)?;
+                }
+                stream.flush()
+            })(),
+            OP_WIN_UPDATE_TEXTURE => (|| {
+                let tex_id = read_u64(&mut stream)?;
+                let width = read_u32(&mut stream)?;
+                let height = read_u32(&mut stream)?;
+                let byte_len = read_u32(&mut stream)? as usize;
+                let rgb_bytes = read_bytes_capped(&mut stream, byte_len, MAX_TEXTURE_BYTES)?;
+                let expected = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|n| n.checked_mul(12));
+                let ok = if let Some(stored) = textures.get_mut(&tex_id)
+                    && stored.width == width
+                    && stored.height == height
+                    && expected == Some(rgb_bytes.len())
+                {
+                    let rgba8 = rgb_f32_bytes_to_rgba8(&rgb_bytes);
+                    let updated = backend
+                        .update_texture(tex_id, width, height, &rgba8)
+                        .is_ok();
+                    if updated {
+                        stored.rgba8 = rgba8;
+                    }
+                    updated
+                } else {
+                    false
+                };
+                write_u32(&mut stream, u32::from(ok))?;
+                stream.flush()
+            })(),
+            OP_WIN_DRAW_TEXTURE => (|| {
+                let tex_id = read_u64(&mut stream)?;
+                let min_x = f32::from_bits(read_u32(&mut stream)?);
+                let min_y = f32::from_bits(read_u32(&mut stream)?);
+                let max_x = f32::from_bits(read_u32(&mut stream)?);
+                let max_y = f32::from_bits(read_u32(&mut stream)?);
+                if active_frame_win.is_some() {
+                    frame_draws.push(PendingDraw::Texture {
+                        tex_id,
+                        min: [min_x, min_y],
+                        max: [max_x, max_y],
                     });
                 }
                 write_u32(&mut stream, 1)?;

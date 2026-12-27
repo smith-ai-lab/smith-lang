@@ -12,8 +12,9 @@
 
 use super::{Binary, Bits, Builder, Compare, FloatBits, Function, Op, Raw, System, Type, Value};
 use crate::target::window_runtime::{
-    OP_WIN_BEGIN_FRAME, OP_WIN_CLEAR, OP_WIN_CLOSE, OP_WIN_CREATE, OP_WIN_DRAW, OP_WIN_END_FRAME,
-    OP_WIN_NEXT_EVENT, OP_WIN_REQUEST_REDRAW, OP_WIN_UPLOAD_MESH, WINDOW_FD,
+    OP_WIN_BEGIN_FRAME, OP_WIN_CLEAR, OP_WIN_CLOSE, OP_WIN_CREATE, OP_WIN_DRAW,
+    OP_WIN_DRAW_TEXTURE, OP_WIN_END_FRAME, OP_WIN_NEXT_EVENT, OP_WIN_REQUEST_REDRAW,
+    OP_WIN_UPDATE_TEXTURE, OP_WIN_UPLOAD_MESH, OP_WIN_UPLOAD_TEXTURE, WINDOW_FD,
 };
 
 const ADDR: Type = Type::Address;
@@ -778,6 +779,164 @@ pub(super) fn draw(enabled_fn: usize, write_fn: usize, read_fn: usize) -> Functi
     let ulen64 = b.widen(false, uniform_len, Bits::B64);
     let ok2 = b.call(write_fn, vec![uniform_ptr, ulen64], &[U8])[0];
     branch(&mut b, ok2, read_blk, vec![], done_blk, vec![]);
+
+    b.at(read_blk);
+    let four = b.int(Bits::B64, 4);
+    let _ = b.call(read_fn, vec![hdr, four], &[U8])[0];
+    b.jump(done_blk, vec![]);
+
+    b.at(done_blk);
+    b.ret(vec![]);
+
+    b.finish(&[])
+}
+
+/// `OP_WIN_UPLOAD_TEXTURE(ptr, width, height, byte_len) -> tex_id: u64` (`0` on fallback/error).
+pub(super) fn upload_texture(enabled_fn: usize, write_fn: usize, read_fn: usize) -> Function {
+    let mut b = Builder::new();
+    let [ptr, width, height, byte_len] = b.params(&[ADDR, U32, U32, U64])[..] else {
+        unreachable!()
+    };
+    let (send_hdr_blk, _) = b.block(&[]);
+    let (send_data_blk, _) = b.block(&[]);
+    let (read_resp_blk, _) = b.block(&[]);
+    let (check_blk, _) = b.block(&[]);
+    let (ok_blk, _) = b.block(&[]);
+    let (fail_blk, _) = b.block(&[]);
+
+    let en = b.call(enabled_fn, vec![], &[U8])[0];
+    branch(&mut b, en, send_hdr_blk, vec![], fail_blk, vec![]);
+
+    b.at(send_hdr_blk);
+    let hdr = frame(&mut b, 16);
+    let op = b.int(Bits::B32, u64::from(OP_WIN_UPLOAD_TEXTURE));
+    let blen32 = b.narrow(byte_len, Bits::B32);
+    b.store(hdr, op);
+    let h4 = at_off(&mut b, hdr, 4);
+    b.store(h4, width);
+    let h8 = at_off(&mut b, hdr, 8);
+    b.store(h8, height);
+    let h12 = at_off(&mut b, hdr, 12);
+    b.store(h12, blen32);
+    let sixteen = b.int(Bits::B64, 16);
+    let ok1 = b.call(write_fn, vec![hdr, sixteen], &[U8])[0];
+    branch(&mut b, ok1, send_data_blk, vec![], fail_blk, vec![]);
+
+    b.at(send_data_blk);
+    let ok2 = b.call(write_fn, vec![ptr, byte_len], &[U8])[0];
+    branch(&mut b, ok2, read_resp_blk, vec![], fail_blk, vec![]);
+
+    b.at(read_resp_blk);
+    let twelve = b.int(Bits::B64, 12);
+    let ok3 = b.call(read_fn, vec![hdr, twelve], &[U8])[0];
+    branch(&mut b, ok3, check_blk, vec![], fail_blk, vec![]);
+
+    b.at(check_blk);
+    let status = b.load(U32, hdr);
+    let one32 = b.int(Bits::B32, 1);
+    let is_ok = b.compare(Compare::Equal, status, one32);
+    branch(&mut b, is_ok, ok_blk, vec![], fail_blk, vec![]);
+
+    b.at(ok_blk);
+    let id_addr = at_off(&mut b, hdr, 4);
+    let tex_id = b.load(U64, id_addr);
+    b.ret(vec![tex_id]);
+
+    b.at(fail_blk);
+    let zero64 = b.int(Bits::B64, 0);
+    b.ret(vec![zero64]);
+
+    b.finish(&[U64])
+}
+
+/// `OP_WIN_UPDATE_TEXTURE(tex_id, ptr, width, height, byte_len) -> ()`.
+pub(super) fn update_texture(enabled_fn: usize, write_fn: usize, read_fn: usize) -> Function {
+    let mut b = Builder::new();
+    let [tex_id, ptr, width, height, byte_len] = b.params(&[U64, ADDR, U32, U32, U64])[..] else {
+        unreachable!()
+    };
+    let (check_en_blk, _) = b.block(&[]);
+    let (send_hdr_blk, _) = b.block(&[]);
+    let (send_data_blk, _) = b.block(&[]);
+    let (read_blk, _) = b.block(&[]);
+    let (done_blk, _) = b.block(&[]);
+
+    let zero64 = b.int(Bits::B64, 0);
+    let no_tex = b.compare(Compare::Equal, tex_id, zero64);
+    branch(&mut b, no_tex, done_blk, vec![], check_en_blk, vec![]);
+
+    b.at(check_en_blk);
+    let en = b.call(enabled_fn, vec![], &[U8])[0];
+    branch(&mut b, en, send_hdr_blk, vec![], done_blk, vec![]);
+
+    b.at(send_hdr_blk);
+    let hdr = frame(&mut b, 24);
+    let op = b.int(Bits::B32, u64::from(OP_WIN_UPDATE_TEXTURE));
+    let blen32 = b.narrow(byte_len, Bits::B32);
+    b.store(hdr, op);
+    let h4 = at_off(&mut b, hdr, 4);
+    b.store(h4, tex_id);
+    let h12 = at_off(&mut b, hdr, 12);
+    b.store(h12, width);
+    let h16 = at_off(&mut b, hdr, 16);
+    b.store(h16, height);
+    let h20 = at_off(&mut b, hdr, 20);
+    b.store(h20, blen32);
+    let twenty_four = b.int(Bits::B64, 24);
+    let ok1 = b.call(write_fn, vec![hdr, twenty_four], &[U8])[0];
+    branch(&mut b, ok1, send_data_blk, vec![], done_blk, vec![]);
+
+    b.at(send_data_blk);
+    let ok2 = b.call(write_fn, vec![ptr, byte_len], &[U8])[0];
+    branch(&mut b, ok2, read_blk, vec![], done_blk, vec![]);
+
+    b.at(read_blk);
+    let four = b.int(Bits::B64, 4);
+    let _ = b.call(read_fn, vec![hdr, four], &[U8])[0];
+    b.jump(done_blk, vec![]);
+
+    b.at(done_blk);
+    b.ret(vec![]);
+
+    b.finish(&[])
+}
+
+/// `OP_WIN_DRAW_TEXTURE(tex_id, min_x, min_y, max_x, max_y) -> ()`.
+pub(super) fn draw_texture(enabled_fn: usize, write_fn: usize, read_fn: usize) -> Function {
+    let mut b = Builder::new();
+    let [tex_id, min_x, min_y, max_x, max_y] = b.params(&[U64, F32, F32, F32, F32])[..] else {
+        unreachable!()
+    };
+    let (check_en_blk, _) = b.block(&[]);
+    let (send_blk, _) = b.block(&[]);
+    let (read_blk, _) = b.block(&[]);
+    let (done_blk, _) = b.block(&[]);
+
+    let zero64 = b.int(Bits::B64, 0);
+    let no_tex = b.compare(Compare::Equal, tex_id, zero64);
+    branch(&mut b, no_tex, done_blk, vec![], check_en_blk, vec![]);
+
+    b.at(check_en_blk);
+    let en = b.call(enabled_fn, vec![], &[U8])[0];
+    branch(&mut b, en, send_blk, vec![], done_blk, vec![]);
+
+    b.at(send_blk);
+    let hdr = frame(&mut b, 32);
+    let op = b.int(Bits::B32, u64::from(OP_WIN_DRAW_TEXTURE));
+    b.store(hdr, op);
+    let h4 = at_off(&mut b, hdr, 4);
+    b.store(h4, tex_id);
+    let h12 = at_off(&mut b, hdr, 12);
+    b.store(h12, min_x);
+    let h16 = at_off(&mut b, hdr, 16);
+    b.store(h16, min_y);
+    let h20 = at_off(&mut b, hdr, 20);
+    b.store(h20, max_x);
+    let h24 = at_off(&mut b, hdr, 24);
+    b.store(h24, max_y);
+    let twenty_eight = b.int(Bits::B64, 28);
+    let ok1 = b.call(write_fn, vec![hdr, twenty_eight], &[U8])[0];
+    branch(&mut b, ok1, read_blk, vec![], done_blk, vec![]);
 
     b.at(read_blk);
     let four = b.int(Bits::B64, 4);
