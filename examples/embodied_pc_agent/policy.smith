@@ -2,7 +2,7 @@ use cortex (Cortex, CortexStep, perceive_and_learn, perceive_and_learn_budgeted,
 use std.float (abs, clamp)
 use std.int (wrapping_add)
 use std.random (seeded, split, uniform)
-use std.time (Time)
+use std.time (Instant, Time, elapsed_ms, now)
 use world (Action, Obs, WorldState, goal_distance, observe, observe_pure, reached_goal, step_world, uniform_obs, zero_action)
 
 // Zero-backpropagation Pure Homeostatic Active Inference policy.
@@ -60,11 +60,13 @@ pub struct HomeostaticModel {
   pub color_visits: [3]f32
 }
 
-// Selected first action and Expected Free Energy from branching rollout planning.
+// Selected first action, Expected Free Energy, and horizon depth from anytime
+// iterative-deepening Active Inference planning.
 pub struct ActionChoice {
   pub action: Action
   pub idx: Nat
   pub efe: f32
+  pub plan_depth: Nat
 }
 
 // Active Inference policy state combining the local cortex latent transition
@@ -104,9 +106,12 @@ pub struct AgentTick {
   pub pred_next_tokens: [48, 16]f32
   pub pixel_pred_error: f32
   pub free_energy: f32
+  pub deq_iters: Nat
+  pub deq_residual: f32
   pub settle_steps: Nat
   pub settle_ms: Nat
   pub budget_hit: bool
+  pub plan_depth: Nat
   pub surprise: f32
   pub memory_gate: f32
   pub transition_error: f32
@@ -924,6 +929,54 @@ fn homeostatic_step_cost(
   2.0 * e_err * e_err + 5.0 * h_err * h_err + 4.0 * s_err * s_err + 3.2 * w_err * w_err
 }
 
+fn expected_free_energy_1step_sensory(
+  policy: Policy,
+  s0: [15]f32,
+  e0: f32,
+  h0: f32,
+  t0: f32,
+  a1: Action,
+) -> f32 {
+  s1 = predict_next_sensory(policy, s0, a1)
+  p1 = predict_homeostasis_sensory(policy, s1, a1)
+  e1 = clamp(e0 + p1.delta_energy, 0.0, 1.80)
+  h1 = clamp(h0 + p1.delta_health, 0.0, 1.0)
+  c1 = homeostatic_step_cost(e1, h1, p1.next_shock, p1.next_wall_prox)
+  hunger_drive = 1.5 + 3.0 * clamp(1.0 - e0, 0.0, 1.0)
+  ep1 = epistemic_curiosity_sensory(policy, s0, t0, hunger_drive, a1, s1)
+  c1 - policy.beta * ep1
+}
+
+fn expected_free_energy_2step_sensory(
+  policy: Policy,
+  s0: [15]f32,
+  e0: f32,
+  h0: f32,
+  t0: f32,
+  a1: Action,
+  a2: Action,
+) -> f32 {
+  s1 = predict_next_sensory(policy, s0, a1)
+  p1 = predict_homeostasis_sensory(policy, s1, a1)
+  e1 = clamp(e0 + p1.delta_energy, 0.0, 1.80)
+  h1 = clamp(h0 + p1.delta_health, 0.0, 1.0)
+  c1 = homeostatic_step_cost(e1, h1, p1.next_shock, p1.next_wall_prox)
+
+  s2 = predict_next_sensory(policy, s1, a2)
+  p2 = predict_homeostasis_sensory(policy, s2, a2)
+  e2 = clamp(e1 + p2.delta_energy, 0.0, 1.80)
+  h2 = clamp(h1 + p2.delta_health, 0.0, 1.0)
+  c2 = homeostatic_step_cost(e2, h2, p2.next_shock, p2.next_wall_prox)
+
+  pragmatic = 0.50 * c1 + 0.50 * c2
+  hunger_drive = 1.5 + 3.0 * clamp(1.0 - e0, 0.0, 1.0)
+  ep1 = epistemic_curiosity_sensory(policy, s0, t0, hunger_drive, a1, s1)
+  t1 = clamp((a1.turn + 1.0) * 0.5, 0.0, 1.0)
+  ep2 = epistemic_curiosity_sensory(policy, s1, t1, hunger_drive, a2, s2)
+  epistemic = 0.65 * ep1 + 0.35 * ep2
+  pragmatic - policy.beta * epistemic
+}
+
 fn expected_free_energy_plan_sensory(
   policy: Policy,
   s0: [15]f32,
@@ -961,6 +1014,61 @@ fn expected_free_energy_plan_sensory(
   pragmatic - policy.beta * epistemic
 }
 
+fn expected_free_energy_5step_sensory(
+  policy: Policy,
+  s0: [15]f32,
+  e0: f32,
+  h0: f32,
+  t0: f32,
+  a1: Action,
+  a2: Action,
+  a3: Action,
+  a4: Action,
+  a5: Action,
+) -> f32 {
+  s1 = predict_next_sensory(policy, s0, a1)
+  p1 = predict_homeostasis_sensory(policy, s1, a1)
+  e1 = clamp(e0 + p1.delta_energy, 0.0, 1.80)
+  h1 = clamp(h0 + p1.delta_health, 0.0, 1.0)
+  c1 = homeostatic_step_cost(e1, h1, p1.next_shock, p1.next_wall_prox)
+
+  s2 = predict_next_sensory(policy, s1, a2)
+  p2 = predict_homeostasis_sensory(policy, s2, a2)
+  e2 = clamp(e1 + p2.delta_energy, 0.0, 1.80)
+  h2 = clamp(h1 + p2.delta_health, 0.0, 1.0)
+  c2 = homeostatic_step_cost(e2, h2, p2.next_shock, p2.next_wall_prox)
+
+  s3 = predict_next_sensory(policy, s2, a3)
+  p3 = predict_homeostasis_sensory(policy, s3, a3)
+  e3 = clamp(e2 + p3.delta_energy, 0.0, 1.80)
+  h3 = clamp(h2 + p3.delta_health, 0.0, 1.0)
+  c3 = homeostatic_step_cost(e3, h3, p3.next_shock, p3.next_wall_prox)
+
+  s4 = predict_next_sensory(policy, s3, a4)
+  p4 = predict_homeostasis_sensory(policy, s4, a4)
+  dh4_loss = clamp(0.0 - p4.delta_health, 0.0, 1.0)
+  s4_err = clamp(p4.next_shock, 0.0, 1.0)
+  w4_err = clamp(p4.next_wall_prox - 0.65, 0.0, 1.0)
+  e4_gain = clamp(p4.delta_energy, 0.0, 0.8)
+  haz4 = 5.0 * dh4_loss * dh4_loss + 4.0 * s4_err * s4_err + 3.2 * w4_err * w4_err - 2.0 * e4_gain
+
+  s5 = predict_next_sensory(policy, s4, a5)
+  p5 = predict_homeostasis_sensory(policy, s5, a5)
+  dh5_loss = clamp(0.0 - p5.delta_health, 0.0, 1.0)
+  s5_err = clamp(p5.next_shock, 0.0, 1.0)
+  w5_err = clamp(p5.next_wall_prox - 0.65, 0.0, 1.0)
+  e5_gain = clamp(p5.delta_energy, 0.0, 0.8)
+  haz5 = 5.0 * dh5_loss * dh5_loss + 4.0 * s5_err * s5_err + 3.2 * w5_err * w5_err - 2.0 * e5_gain
+
+  pragmatic = 0.35 * c1 + 0.35 * c2 + 0.30 * c3 + 0.04 * haz4 + 0.02 * haz5
+  hunger_drive = 1.5 + 3.0 * clamp(1.0 - e0, 0.0, 1.0)
+  ep1 = epistemic_curiosity_sensory(policy, s0, t0, hunger_drive, a1, s1)
+  t1 = clamp((a1.turn + 1.0) * 0.5, 0.0, 1.0)
+  ep2 = epistemic_curiosity_sensory(policy, s1, t1, hunger_drive, a2, s2)
+  epistemic = 0.65 * ep1 + 0.35 * ep2
+  pragmatic - policy.beta * epistemic
+}
+
 // Evaluates Expected Free Energy over a 3-step branching action plan `(a1, a2, a3)`
 // starting from `(latent, obs)`:
 //   EFE(plan) = discounted homeostatic pragmatic cost - beta * epistemic curiosity.
@@ -979,49 +1087,136 @@ pub fn expected_free_energy_plan(
   expected_free_energy_plan_sensory(policy, s0, e0, h0, t0, a1, a2, a3)
 }
 
-// Evaluates 27 branching 3-step plans (9 initial motor primitives x 3 follow-up
-// maneuvers: sustained, turn-then-thrust, and route-around-obstacle) and returns
-// the receding-horizon `ActionChoice` with minimum Expected Free Energy.
-pub fn select_action(
+struct DepthPass {
+  best_idx: 0..9
+  best_action: Action
+  best_efe: f32
+  second_best_efe: f32
+  top0: 0..9
+  top1: 0..9
+  top2: 0..9
+}
+
+fn plan_depth_1(
   policy: Policy,
-  _latent: [20]f32,
-  obs: Obs,
-) -> ActionChoice {
-  actions = candidate_actions()
+  actions: [9]Action,
+  s0: [15]f32,
+  e0: f32,
+  h0: f32,
+  t0: f32,
+) -> DepthPass {
+  mut best_idx: 0..9 = 0
+  mut second_idx: 0..9 = 1
+  mut third_idx: 0..9 = 2
+  mut best_efe: f32 = 1000000.0
+  mut second_efe: f32 = 1000000.0
+  mut third_efe: f32 = 1000000.0
+
+  loop i in 0..9 {
+    efe = expected_free_energy_1step_sensory(policy, s0, e0, h0, t0, actions[i])
+    if efe < best_efe {
+      third_efe = second_efe
+      third_idx = second_idx
+      second_efe = best_efe
+      second_idx = best_idx
+      best_efe = efe
+      best_idx = i
+    } else if efe < second_efe {
+      third_efe = second_efe
+      third_idx = second_idx
+      second_efe = efe
+      second_idx = i
+    } else if efe < third_efe {
+      third_efe = efe
+      third_idx = i
+    }
+  }
+
+  DepthPass(
+    best_idx: best_idx,
+    best_action: actions[best_idx],
+    best_efe: best_efe,
+    second_best_efe: second_efe,
+    top0: best_idx,
+    top1: second_idx,
+    top2: third_idx,
+  )
+}
+
+fn plan_depth_2(
+  policy: Policy,
+  actions: [9]Action,
+  s0: [15]f32,
+  e0: f32,
+  h0: f32,
+  t0: f32,
+) -> DepthPass {
+  straight = actions[0]
+  mut best_idx: 0..9 = 0
+  mut second_idx: 0..9 = 1
+  mut third_idx: 0..9 = 2
+  mut best_efe: f32 = 1000000.0
+  mut second_efe: f32 = 1000000.0
+  mut third_efe: f32 = 1000000.0
+
+  loop i in 0..9 {
+    a1 = actions[i]
+    efe0 = expected_free_energy_2step_sensory(policy, s0, e0, h0, t0, a1, a1)
+    efe1 = expected_free_energy_2step_sensory(policy, s0, e0, h0, t0, a1, straight)
+    best_i = if efe0 < efe1 { efe0 } else { efe1 }
+    if best_i < best_efe {
+      third_efe = second_efe
+      third_idx = second_idx
+      second_efe = best_efe
+      second_idx = best_idx
+      best_efe = best_i
+      best_idx = i
+    } else if best_i < second_efe {
+      third_efe = second_efe
+      third_idx = second_idx
+      second_efe = best_i
+      second_idx = i
+    } else if best_i < third_efe {
+      third_efe = best_i
+      third_idx = i
+    }
+  }
+
+  DepthPass(
+    best_idx: best_idx,
+    best_action: actions[best_idx],
+    best_efe: best_efe,
+    second_best_efe: second_efe,
+    top0: best_idx,
+    top1: second_idx,
+    top2: third_idx,
+  )
+}
+
+fn plan_depth_3(
+  policy: Policy,
+  actions: [9]Action,
+  s0: [15]f32,
+  e0: f32,
+  h0: f32,
+  t0: f32,
+) -> DepthPass {
   straight = actions[0]
   gentle_left = actions[1]
   gentle_right = actions[2]
   escape_turn = actions[3]
 
-  s0 = extract_sensory(obs)
-  e0 = clamp(obs.body[3], 0.0, 1.0)
-  h0 = clamp(obs.body[4], 0.0, 1.0)
-  t0 = obs.body[6]
-
-  mut best_idx: Nat = 0
-  mut best_action = actions[0]
+  mut best_idx: 0..9 = 0
+  mut second_idx: 0..9 = 1
+  mut third_idx: 0..9 = 2
   mut best_efe: f32 = 1000000.0
+  mut second_efe: f32 = 1000000.0
+  mut third_efe: f32 = 1000000.0
 
   loop i in 0..9 {
     a1 = actions[i]
-
-    // Branch 0: sustained maneuver (a1, a1, a1).
     efe0 = expected_free_energy_plan_sensory(policy, s0, e0, h0, t0, a1, a1, a1)
-    if efe0 < best_efe {
-      best_efe = efe0
-      best_idx = i
-      best_action = a1
-    }
-
-    // Branch 1: turn-then-thrust (a1, straight, straight).
     efe1 = expected_free_energy_plan_sensory(policy, s0, e0, h0, t0, a1, straight, straight)
-    if efe1 < best_efe {
-      best_efe = efe1
-      best_idx = i
-      best_action = a1
-    }
-
-    // Branch 2: route-around-obstacle / escape arc.
     a2_alt = if a1.turn > 0.1 {
       gentle_right
     } else if a1.turn < -0.1 {
@@ -1030,14 +1225,184 @@ pub fn select_action(
       escape_turn
     }
     efe2 = expected_free_energy_plan_sensory(policy, s0, e0, h0, t0, a1, a2_alt, straight)
-    if efe2 < best_efe {
-      best_efe = efe2
+    best_01 = if efe0 < efe1 { efe0 } else { efe1 }
+    best_i = if best_01 < efe2 { best_01 } else { efe2 }
+
+    if best_i < best_efe {
+      third_efe = second_efe
+      third_idx = second_idx
+      second_efe = best_efe
+      second_idx = best_idx
+      best_efe = best_i
       best_idx = i
-      best_action = a1
+    } else if best_i < second_efe {
+      third_efe = second_efe
+      third_idx = second_idx
+      second_efe = best_i
+      second_idx = i
+    } else if best_i < third_efe {
+      third_efe = best_i
+      third_idx = i
     }
   }
 
-  ActionChoice(action: best_action, idx: best_idx, efe: best_efe)
+  DepthPass(
+    best_idx: best_idx,
+    best_action: actions[best_idx],
+    best_efe: best_efe,
+    second_best_efe: second_efe,
+    top0: best_idx,
+    top1: second_idx,
+    top2: third_idx,
+  )
+}
+
+fn plan_depth_5(
+  policy: Policy,
+  actions: [9]Action,
+  s0: [15]f32,
+  e0: f32,
+  h0: f32,
+  t0: f32,
+  top0: 0..9,
+  top1: 0..9,
+  top2: 0..9,
+) -> ActionChoice {
+  straight = actions[0]
+  gentle_left = actions[1]
+  gentle_right = actions[2]
+  escape_turn = actions[3]
+  cands: [3]0..9 = [top0, top1, top2]
+
+  mut best_idx: 0..9 = top0
+  mut best_efe: f32 = 1000000.0
+
+  loop c in 0..3 {
+    idx = cands[c]
+    a1 = actions[idx]
+    efe0 = expected_free_energy_5step_sensory(policy, s0, e0, h0, t0, a1, a1, a1, a1, a1)
+    if efe0 < best_efe {
+      best_efe = efe0
+      best_idx = idx
+    }
+    efe1 = expected_free_energy_5step_sensory(policy, s0, e0, h0, t0, a1, straight, straight, straight, straight)
+    if efe1 < best_efe {
+      best_efe = efe1
+      best_idx = idx
+    }
+    a2_alt = if a1.turn > 0.1 {
+      gentle_right
+    } else if a1.turn < -0.1 {
+      gentle_left
+    } else {
+      escape_turn
+    }
+    efe2 = expected_free_energy_5step_sensory(policy, s0, e0, h0, t0, a1, a2_alt, straight, straight, straight)
+    if efe2 < best_efe {
+      best_efe = efe2
+      best_idx = idx
+    }
+  }
+
+  ActionChoice(
+    action: actions[best_idx],
+    idx: best_idx,
+    efe: best_efe,
+    plan_depth: 5,
+  )
+}
+
+// Pure anytime iterative-deepening Active Inference planner (Depth 1, 2, 3, 5).
+// Exits early at Depth 1 or 2 when calm and decisive, evaluates full 27-branch
+// Depth 3 when uncertain, and deepens top candidates to Depth 5 under threat,
+// high free energy, hunger, or close wall proximity. 100% RGB-symmetric.
+pub fn select_action_with_fe(
+  policy: Policy,
+  _latent: [20]f32,
+  obs: Obs,
+  free_energy: f32,
+) -> ActionChoice {
+  actions = candidate_actions()
+  s0 = extract_sensory(obs)
+  e0 = clamp(obs.body[3], 0.0, 1.0)
+  h0 = clamp(obs.body[4], 0.0, 1.0)
+  shock = clamp(obs.body[5], 0.0, 1.0)
+  t0 = obs.body[6]
+  w_max = max3(s0[12], s0[13], s0[14])
+
+  is_high_threat = free_energy > 0.12 or shock > 0.10 or e0 < 0.45 or w_max > 0.35
+  is_calm = free_energy <= 0.06 and shock <= 0.05 and e0 >= 0.55 and w_max <= 0.25
+
+  p1 = plan_depth_1(policy, actions, s0, e0, h0, t0)
+  margin1 = p1.second_best_efe - p1.best_efe
+  if is_calm and margin1 > 0.15 {
+    return ActionChoice(action: p1.best_action, idx: p1.best_idx, efe: p1.best_efe, plan_depth: 1)
+  }
+
+  p2 = plan_depth_2(policy, actions, s0, e0, h0, t0)
+  margin2 = p2.second_best_efe - p2.best_efe
+  if is_calm and margin2 > 0.18 {
+    return ActionChoice(action: p2.best_action, idx: p2.best_idx, efe: p2.best_efe, plan_depth: 2)
+  }
+
+  p3 = plan_depth_3(policy, actions, s0, e0, h0, t0)
+  if not is_high_threat {
+    return ActionChoice(action: p3.best_action, idx: p3.best_idx, efe: p3.best_efe, plan_depth: 3)
+  }
+
+  plan_depth_5(policy, actions, s0, e0, h0, t0, p3.top0, p3.top1, p3.top2)
+}
+
+// Pure anytime iterative-deepening Active Inference planner with default calm
+// free energy (`0.0`). 100% RGB-symmetric.
+pub fn select_action(
+  policy: Policy,
+  latent: [20]f32,
+  obs: Obs,
+) -> ActionChoice {
+  select_action_with_fe(policy, latent, obs, 0.0)
+}
+
+// Wall-clock budgeted anytime iterative-deepening Active Inference planner via
+// `std.time.Time`. Always executes Depth 1, then deepens to Depth 2, 3, and 5
+// only while remaining time allows and the state is not calm/decisive.
+pub fn select_action_budgeted(
+  policy: Policy,
+  _latent: [20]f32,
+  obs: Obs,
+  free_energy: f32,
+  budget_ms: Nat,
+) -> ActionChoice <Time> {
+  start = now()
+  actions = candidate_actions()
+  s0 = extract_sensory(obs)
+  e0 = clamp(obs.body[3], 0.0, 1.0)
+  h0 = clamp(obs.body[4], 0.0, 1.0)
+  shock = clamp(obs.body[5], 0.0, 1.0)
+  t0 = obs.body[6]
+  w_max = max3(s0[12], s0[13], s0[14])
+
+  is_high_threat = free_energy > 0.12 or shock > 0.10 or e0 < 0.45 or w_max > 0.35
+  is_calm = free_energy <= 0.06 and shock <= 0.05 and e0 >= 0.55 and w_max <= 0.25
+
+  p1 = plan_depth_1(policy, actions, s0, e0, h0, t0)
+  margin1 = p1.second_best_efe - p1.best_efe
+  if (is_calm and margin1 > 0.15) or budget_ms == 0 or elapsed_ms(start) >= budget_ms {
+    return ActionChoice(action: p1.best_action, idx: p1.best_idx, efe: p1.best_efe, plan_depth: 1)
+  }
+
+  p2 = plan_depth_2(policy, actions, s0, e0, h0, t0)
+  margin2 = p2.second_best_efe - p2.best_efe
+  if (is_calm and margin2 > 0.18) or elapsed_ms(start) >= budget_ms {
+    return ActionChoice(action: p2.best_action, idx: p2.best_idx, efe: p2.best_efe, plan_depth: 2)
+  }
+
+  p3 = plan_depth_3(policy, actions, s0, e0, h0, t0)
+  if not is_high_threat or elapsed_ms(start) >= budget_ms {
+    return ActionChoice(action: p3.best_action, idx: p3.best_idx, efe: p3.best_efe, plan_depth: 3)
+  }
+
+  plan_depth_5(policy, actions, s0, e0, h0, t0, p3.top0, p3.top1, p3.top2)
 }
 
 struct StepDecision {
@@ -1049,22 +1414,31 @@ struct StepDecision {
   pred_next_tokens: [48, 16]f32
   pixel_pred_error: f32
   free_energy: f32
+  deq_iters: Nat
+  deq_residual: f32
   settle_steps: Nat
   settle_ms: Nat
   budget_hit: bool
+  plan_depth: Nat
   surprise: f32
   memory_gate: f32
   transition_error: f32
   homeostatic_error: f32
 }
 
-// Pure Homeostatic Active Inference transition/homeostasis update and branching
-// action selection from a settled `CortexStep`.
-fn decide_from_cortex_step(
+struct PolicyLearnOut {
+  policy: Policy
+  cur_sensory: [15]f32
+  pixel_pred_error: f32
+  transition_error: f32
+  homeostatic_error: f32
+}
+
+fn update_policy_online(
   c_step: CortexStep,
   policy: Policy,
   obs: Obs,
-) -> StepDecision {
+) -> PolicyLearnOut {
   mut pol = policy
   cur_sensory = extract_sensory(obs)
   pixel_err = if pol.has_prev {
@@ -1117,12 +1491,27 @@ fn decide_from_cortex_step(
     )
   }
 
-  choice = select_action(pol, c_step.latent, obs)
+  PolicyLearnOut(
+    policy: pol,
+    cur_sensory: cur_sensory,
+    pixel_pred_error: pixel_err,
+    transition_error: trans_err,
+    homeostatic_error: homeo_err,
+  )
+}
+
+fn finalize_decision(
+  c_step: CortexStep,
+  learned: PolicyLearnOut,
+  obs: Obs,
+  choice: ActionChoice,
+) -> StepDecision {
+  mut pol = learned.policy
   pred_next_latent = predict_next(pol, c_step.latent, choice.action)
   (pred_next_obs, pred_next_tokens) = predict_observation_with_tokens(c_step.cortex, pred_next_latent)
 
   pol.prev_latent = c_step.latent
-  pol.prev_sensory = cur_sensory
+  pol.prev_sensory = learned.cur_sensory
   pol.prev_obs = obs
   pol.prev_predicted_obs = pred_next_obs
   pol.prev_action = choice.action
@@ -1137,16 +1526,43 @@ fn decide_from_cortex_step(
     predicted_next_obs: pred_next_obs,
     attended_tokens: c_step.attended_tokens,
     pred_next_tokens: pred_next_tokens,
-    pixel_pred_error: pixel_err,
+    pixel_pred_error: learned.pixel_pred_error,
     free_energy: c_step.free_energy,
+    deq_iters: c_step.deq_iters,
+    deq_residual: c_step.deq_residual,
     settle_steps: c_step.settle_steps,
     settle_ms: c_step.settle_ms,
     budget_hit: c_step.budget_hit,
+    plan_depth: choice.plan_depth,
     surprise: c_step.surprise,
     memory_gate: c_step.memory_gate,
-    transition_error: trans_err,
-    homeostatic_error: homeo_err,
+    transition_error: learned.transition_error,
+    homeostatic_error: learned.homeostatic_error,
   )
+}
+
+// Pure Homeostatic Active Inference transition/homeostasis update and anytime
+// iterative-deepening action selection from a settled `CortexStep`.
+fn decide_from_cortex_step(
+  c_step: CortexStep,
+  policy: Policy,
+  obs: Obs,
+) -> StepDecision {
+  learned = update_policy_online(c_step, policy, obs)
+  choice = select_action_with_fe(learned.policy, c_step.latent, obs, c_step.free_energy)
+  finalize_decision(c_step, learned, obs, choice)
+}
+
+// Wall-clock budgeted Homeostatic Active Inference update and anytime planning.
+fn decide_from_cortex_step_budgeted(
+  c_step: CortexStep,
+  policy: Policy,
+  obs: Obs,
+  plan_budget_ms: Nat,
+) -> StepDecision <Time> {
+  learned = update_policy_online(c_step, policy, obs)
+  choice = select_action_budgeted(learned.policy, c_step.latent, obs, c_step.free_energy, plan_budget_ms)
+  finalize_decision(c_step, learned, obs, choice)
 }
 
 // Pure fixed-size perception + local learning + Homeostatic Active Inference
@@ -1179,9 +1595,12 @@ fn finish_tick(world: WorldState, obs: Obs, dec: StepDecision) -> AgentTick {
     pred_next_tokens: dec.pred_next_tokens,
     pixel_pred_error: dec.pixel_pred_error,
     free_energy: dec.free_energy,
+    deq_iters: dec.deq_iters,
+    deq_residual: dec.deq_residual,
     settle_steps: dec.settle_steps,
     settle_ms: dec.settle_ms,
     budget_hit: dec.budget_hit,
+    plan_depth: dec.plan_depth,
     surprise: dec.surprise,
     memory_gate: dec.memory_gate,
     transition_error: dec.transition_error,
@@ -1194,9 +1613,9 @@ fn finish_tick(world: WorldState, obs: Obs, dec: StepDecision) -> AgentTick {
 
 // Closed-loop sensorimotor tick:
 //   1. Render current 64x48 RGB 3D camera + whisker + internal vitals observation.
-//   2. Settle Predictive Coding cortex + surprise-gated Titans update.
+//   2. Settle DEQ attention + Predictive Coding cortex + surprise-gated Titans update.
 //   3. Update local transition model and local homeostatic outcome predictor.
-//   4. Select action via branching multi-step Homeostatic Active Inference.
+//   4. Select action via anytime iterative-deepening Homeostatic Active Inference.
 //   5. Imagine next 64x48 observation via top-down `PatchPcTransformer` weights and step world.
 pub fn agent_step(
   world: WorldState,
@@ -1209,8 +1628,8 @@ pub fn agent_step(
 }
 
 // GPU-capable closed-loop sensorimotor tick fusing 64x48 observation rendering,
-// cortex settling + local learning, and Homeostatic Active Inference into a
-// single `device(gpu)` dispatch (eliminating an intermediate host round-trip).
+// DEQ + PC cortex settling + local learning, and anytime Active Inference into
+// a single `device(gpu)` dispatch (eliminating an intermediate host round-trip).
 pub fn agent_step_gpu(
   world: WorldState,
   cortex: Cortex,
@@ -1223,15 +1642,45 @@ pub fn agent_step_gpu(
   finish_tick(world, obs, dec)
 }
 
-// Real-time wall-clock budgeted closed-loop sensorimotor tick using `std.time.Time`.
+// Real-time wall-clock budgeted closed-loop sensorimotor tick using `std.time.Time`
+// cascading remaining time from a single shared frame deadline (`ai_start`,
+// `ai_budget_ms`) across Stage 1 (DEQ + PC) and Stage 2 (Anytime Planner).
+pub fn agent_step_framed(
+  world: WorldState,
+  cortex: Cortex,
+  policy: Policy,
+  ai_start: Instant,
+  ai_budget_ms: Nat,
+  perception_cap_ms: Nat,
+  plan_cap_ms: Nat,
+) -> AgentTick <Gpu, Time> {
+  obs = observe(world)
+  used_0 = elapsed_ms(ai_start)
+  rem_0: Nat = if used_0 < ai_budget_ms { ai_budget_ms - used_0 } else { 0 }
+  rem_1_raw: Nat = if rem_0 < perception_cap_ms { rem_0 } else { perception_cap_ms }
+  rem_1: Nat = if rem_1_raw < 1 { 1 } else { rem_1_raw }
+  c_step = perceive_and_learn_budgeted(cortex, obs, rem_1)
+
+  used_1 = elapsed_ms(ai_start)
+  rem_after_1: Nat = if used_1 < ai_budget_ms { ai_budget_ms - used_1 } else { 0 }
+  rem_2: Nat = if rem_after_1 < plan_cap_ms { rem_after_1 } else { plan_cap_ms }
+  dec = decide_from_cortex_step_budgeted(c_step, policy, obs, rem_2)
+  finish_tick(world, obs, dec)
+}
+
+// Real-time wall-clock budgeted closed-loop sensorimotor tick sharing a single
+// `budget_ms` deadline across DEQ attention, PC settling, and anytime planning.
 pub fn agent_step_budgeted(
   world: WorldState,
   cortex: Cortex,
   policy: Policy,
   budget_ms: Nat,
 ) -> AgentTick <Gpu, Time> {
+  t_start = now()
   obs = observe(world)
   c_step = perceive_and_learn_budgeted(cortex, obs, budget_ms)
-  dec = decide_from_cortex_step(c_step, policy, obs)
+  used = elapsed_ms(t_start)
+  rem_plan: Nat = if used < budget_ms { budget_ms - used } else { 0 }
+  dec = decide_from_cortex_step_budgeted(c_step, policy, obs, rem_plan)
   finish_tick(world, obs, dec)
 }

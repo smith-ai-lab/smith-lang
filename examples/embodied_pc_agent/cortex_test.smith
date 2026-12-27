@@ -1,4 +1,4 @@
-use cortex (attend_patches, decode_patch_tokens, infer_latent, init_cortex, perceive_and_learn, perceive_and_learn_budgeted, perceive_and_learn_gpu, pixel_mse, predict_observation, predict_patch_tokens, settle_within_budget)
+use cortex (attend_patches, attend_patches_budgeted, attend_patches_deq, attend_patches_deq_gpu, decode_patch_tokens, infer_latent, init_cortex, perceive_and_learn, perceive_and_learn_budgeted, perceive_and_learn_gpu, pixel_mse, predict_observation, predict_patch_tokens, settle_within_budget)
 use std.float (abs, is_finite, is_nan)
 use std.gpu
 use std.test (Failed, expect)
@@ -399,3 +399,60 @@ fn test_patch_token_dream_decoding_bounded_and_cpu_gpu_parity() -> Result[(), Fa
   expect { obs_diff < 0.001 }
 }
 
+fn test_deq_attention_converges_early_deepens_on_novelty_respects_budget_and_matches_gpu() -> Result[(), Failed] <Gpu> {
+  pose_a = WorldState(
+    ..init_world(67),
+    x: -1.5,
+    y: 0.0,
+    heading: 0.0,
+    bx: 1.6,
+    by: 0.0,
+  )
+  pose_b = WorldState(
+    ..pose_a,
+    x: 1.4,
+    y: 1.3,
+    heading: 2.2,
+    bx: -1.5,
+    by: -1.1,
+  )
+  (obs_a, obs_b) = gpu.cpu { (observe(pose_a), observe(pose_b)) }
+
+  mut cx = init_cortex(149)
+  // Low-novelty DEQ converges early (< max_deq_iters) with residual < deq_tol.
+  calm_deq = attend_patches_deq(cx, obs_a, 0.0)
+  // High-novelty DEQ tightens tolerance and requires >= 2 iterations.
+  novel_deq = attend_patches_deq(cx, obs_a, 1.2)
+  try expect { calm_deq.deq_iters >= 1 and calm_deq.deq_iters < cx.max_deq_iters }
+  try expect { is_finite(calm_deq.deq_residual) and calm_deq.deq_residual < cx.deq_tol }
+  try expect { novel_deq.deq_iters > calm_deq.deq_iters }
+  try expect { novel_deq.deq_iters >= 2 and novel_deq.deq_iters <= cx.max_deq_iters }
+  try expect { is_finite(novel_deq.deq_residual) and novel_deq.deq_residual <= calm_deq.deq_residual }
+
+  // Scripted Time budget expiring immediately stops DEQ at exactly 1 iteration.
+  budget_deq = stepping_clock(5) { attend_patches_budgeted(cx, obs_a, 1.2, 1) }
+  try expect { budget_deq.deq_iters == 1 }
+  try expect { budget_deq.budget_hit }
+  try expect { budget_deq.deq_ms >= 1 }
+
+  // CPU and device(gpu) DEQ fixed-point paths match identically.
+  gpu_deq = gpu.cpu { attend_patches_deq_gpu(cx, obs_a, 0.8) }
+  cpu_deq = attend_patches_deq(cx, obs_a, 0.8)
+  ca = cpu_deq.attended
+  ga = gpu_deq.attended
+  tok_diff = sum(for p, d { abs(ca[p, d] - ga[p, d]) })
+  try expect { cpu_deq.deq_iters == gpu_deq.deq_iters }
+  try expect { abs(cpu_deq.deq_residual - gpu_deq.deq_residual) < 0.0001 }
+  try expect { tok_diff < 0.0001 }
+
+  // End-to-end perceive_and_learn: familiar pose converges in fewer DEQ iters than novel pose.
+  mut fam_step = perceive_and_learn(cx, obs_a)
+  cx = fam_step.cortex
+  loop _ in 0..25 {
+    fam_step = perceive_and_learn(cx, obs_a)
+    cx = fam_step.cortex
+  }
+  nov_step = perceive_and_learn(cx, obs_b)
+  try expect { fam_step.deq_iters >= 1 and fam_step.deq_iters < cx.max_deq_iters }
+  expect { nov_step.deq_iters > fam_step.deq_iters }
+}

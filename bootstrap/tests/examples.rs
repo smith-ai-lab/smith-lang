@@ -415,6 +415,7 @@ fn example_embodied_pc_agent() {
                 "passed cortex_test.smith test_perceive_and_learn_budgeted_decreases_free_energy_online",
                 "passed cortex_test.smith test_spatial_attention_distant_patch_sensitivity",
                 "passed cortex_test.smith test_patch_token_dream_decoding_bounded_and_cpu_gpu_parity",
+                "passed cortex_test.smith test_deq_attention_converges_early_deepens_on_novelty_respects_budget_and_matches_gpu",
             ][..],
         ),
         (
@@ -458,6 +459,10 @@ fn example_embodied_pc_agent() {
             &["passed policy_test.smith test_three_phase_survival_forages_across_phases_with_low_deaths"][..],
         ),
         (
+            &["test", "policy_test.smith", "--name", "test_anytime_planner_exits_early_when_calm_deepens_on_threat_and_respects_budget"][..],
+            &["passed policy_test.smith test_anytime_planner_exits_early_when_calm_deepens_on_threat_and_respects_budget"][..],
+        ),
+        (
             &["test", "main_test.smith", "--name", "test_unbroken_three_phase_lifetime_and_rule_shift_recovery"][..],
             &["passed main_test.smith test_unbroken_three_phase_lifetime_and_rule_shift_recovery"][..],
         ),
@@ -489,6 +494,7 @@ fn example_embodied_pc_agent() {
                 "passed viz_test.smith test_run_window_handles_portable_keys_toggles_and_60fps_pacing",
                 "passed viz_test.smith test_paused_f_toggle_after_mean_tick_refreshes_flow_dream",
                 "passed viz_test.smith test_fm_ode_steps_badge_bounded_and_distinct_from_mean",
+                "passed viz_test.smith test_adaptive_compute_hud_and_shared_frame_budget_accounting",
             ][..],
         ),
     ] {

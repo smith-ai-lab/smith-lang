@@ -13,6 +13,7 @@ use viz (
   build_rgb_viewport_64x48,
   build_scene_vertices,
   build_surprise_viewport_64x48,
+  compute_stage_budget,
   dream_match_pct,
   dream_mse,
   heat_color,
@@ -23,6 +24,7 @@ use viz (
   push_nat,
   push_sparkline,
   push_text,
+  remaining_budget_ms,
   run_window,
 )
 use world (Obs, WorldState, init_world, set_phase, uniform_obs)
@@ -86,7 +88,12 @@ fn default_telem() -> VizTelemetry {
   VizTelemetry(
     free_energy: 0.8,
     settle_ms: 4,
-    budget_ms: 8,
+    budget_ms: 10,
+    ai_ms: 4,
+    ai_budget_ms: 10,
+    deq_iters: 2,
+    pc_steps: 3,
+    plan_depth: 1,
     memory_gate: 0.4,
     forage_rate_100: 14.0,
     fps: 60.0,
@@ -630,4 +637,81 @@ fn test_fm_ode_steps_badge_bounded_and_distinct_from_mean() -> Result[(), Failed
   try expect { scene_l1_diff(c_fm2, c_fm12) > 0.5 }
   expect { scene_l1_diff(c_fm2, c_mean) > 0.5 }
 }
+
+fn test_adaptive_compute_hud_and_shared_frame_budget_accounting() -> Result[(), Failed] <Alloc> {
+  // Verify shared 10 ms 60 FPS frame budget cascade: unused ms flow to Flow ODE,
+  // and expired budgets clamp cleanly to min_ms.
+  try expect { compute_stage_budget(0, 10, 5, 1) == 5 }
+  try expect { compute_stage_budget(2, 10, 3, 0) == 3 }
+  try expect { compute_stage_budget(3, 10, 10, 1) == 7 }
+  try expect { compute_stage_budget(9, 10, 3, 0) == 1 }
+  try expect { compute_stage_budget(12, 10, 10, 1) == 1 }
+  try expect { compute_stage_budget(12, 10, 3, 0) == 0 }
+
+  rem_t = Time(
+    now: { instant(104) },
+    sleep: fn(_d) {},
+    body: { remaining_budget_ms(instant(100), 10, 10, 1) },
+  )
+  try expect { rem_t == 6 }
+
+  // Verify DEQ / PC / PLN / ODE live HUD renders strictly inside [-1, 1] in
+  // the left viewport header with zero overlap with `TRUE 64X48` (`x <= -0.802`).
+  w = init_world(42)
+  obs = make_gradient_obs(false)
+  prev_pred = uniform_obs(0.3)
+
+  t_calm = VizTelemetry(
+    ..default_telem(),
+    deq_iters: 1,
+    pc_steps: 2,
+    plan_depth: 1,
+    flow_ode_steps: 2,
+    ai_ms: 2,
+    ai_budget_ms: 10,
+  )
+  t_spike = VizTelemetry(
+    ..default_telem(),
+    deq_iters: 6,
+    pc_steps: 12,
+    plan_depth: 5,
+    flow_ode_steps: 10,
+    ai_ms: 9,
+    ai_budget_ms: 10,
+  )
+
+  c_calm = build_chrome_and_hud_vertices(w, obs, prev_pred, true, t_calm)
+  c_spike = build_chrome_and_hud_vertices(w, obs, prev_pred, true, t_spike)
+  try expect { vertices_valid(c_calm) }
+  try expect { vertices_valid(c_spike) }
+
+  // Verify zero vertices in the gap (-0.795, -0.685) between `TRUE 64X48` and `DEQ`,
+  // and that 2-digit spike depths emit more vertices inside [-0.682, -0.040] than calm depths.
+  mut gap_verts: Nat = 0
+  mut calm_hud_verts: Nat = 0
+  mut spike_hud_verts: Nat = 0
+  loop i in 0..c_calm.size {
+    v = c_calm[i]
+    if v.pos.y >= 0.865 and v.pos.y <= 0.925 {
+      if v.pos.x > -0.795 and v.pos.x < -0.685 {
+        gap_verts = wrapping_add(gap_verts, 1)
+      }
+      if v.pos.x >= -0.682 and v.pos.x <= -0.040 {
+        calm_hud_verts = wrapping_add(calm_hud_verts, 1)
+      }
+    }
+  }
+  loop i in 0..c_spike.size {
+    v = c_spike[i]
+    if v.pos.y >= 0.865 and v.pos.y <= 0.925 and v.pos.x >= -0.682 and v.pos.x <= -0.040 {
+      spike_hud_verts = wrapping_add(spike_hud_verts, 1)
+    }
+  }
+
+  try expect { gap_verts == 0 }
+  try expect { calm_hud_verts > 100 }
+  try expect { spike_hud_verts > calm_hud_verts }
+  expect { scene_l1_diff(c_calm, c_spike) > 0.5 }
+}
+
 
