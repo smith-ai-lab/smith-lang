@@ -454,14 +454,13 @@ fn texel_index(coord: f32, limit: Pos) -> 0..limit {
   }
   mant: u32 = bit_or(bit_and(bits, 0x7FFFFF), 0x800000)
   e: u32 = exp - 127
-  val: u32 = if e <= 23 {
-    s: Byte = (23 - e) % 32
+  val_nat: Nat = if e <= 23 {
+    s: Byte = 23 - e
     shift_right(mant, s)
   } else {
-    s: Byte = (e - 23) % 32
+    s: Byte = e - 23
     shift_left(mant, s)
   }
-  val_nat: Nat = val
   if val_nat < limit {
     val_nat
   } else {

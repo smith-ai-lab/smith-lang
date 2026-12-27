@@ -1439,7 +1439,7 @@ fn split(
             }
         } else if slice
             .first()
-            .is_some_and(|t| t.tok == Tok::Keyword("derive"))
+            .is_some_and(|t| matches!(t.tok, Tok::Keyword("derive") | Tok::Keyword("without")))
             && let Some(for_at) = slice.iter().position(|t| t.tok == Tok::Keyword("for"))
             && let Some(Tok::Ident(ty_name)) = slice.get(for_at + 1).map(|t| &t.tok)
             && let Some(tpl) = found.iter_mut().find(|t| t.is_struct && t.name == *ty_name)
