@@ -1,0 +1,117 @@
+use std.html (Markup, attr, put_attr)
+use std.list (push)
+
+// How a fragment replaces or inserts into its target element.
+pub enum SwapMode {
+  inner
+  outer
+  before_end
+  after_begin
+  delete
+}
+
+// Where an element is anchored in spatial (AR/XR) space.
+pub enum AnchorSpace {
+  hud
+  world
+}
+
+// Arguments recorded for a `Ui.swap` operation.
+pub struct SwapOp {
+  pub target: str
+  pub mode: SwapMode
+  pub html: str
+}
+
+// Arguments recorded for a `Ui.set_attr` operation.
+pub struct SetAttrOp {
+  pub target: str
+  pub name: str
+  pub value: str
+}
+
+// A single `Ui` operation recorded by `capture`.
+pub enum UiOp {
+  render: str
+  swap: SwapOp
+  set_attr: SetAttrOp
+}
+
+// Client UI effect for full renders, targeted fragment swaps, and
+// high-frequency attribute updates.
+pub effect Ui {
+  pub fn render(html: str)
+  pub fn swap(target: str, mode: SwapMode, html: str)
+  pub fn set_attr(target: str, name: str, value: str)
+}
+
+// Runs `body` with `Ui` handled in memory, returning every `Ui` operation
+// performed in order.
+pub fn capture(body: fn() <Ui>) -> List[UiOp] <Alloc> {
+  mut ops: List[UiOp] = []
+  Ui(
+    render: fn(html) {
+      push(mut ops, .render(html))
+    },
+    swap: fn(target, mode, html) {
+      push(mut ops, .swap(SwapOp(target: target, mode: mode, html: html)))
+    },
+    set_attr: fn(target, name, value) {
+      push(mut ops, .set_attr(SetAttrOp(target: target, name: name, value: value)))
+    },
+    body: body,
+  )
+  ops
+}
+
+// Emits a `data-smith-click` attribute for client event dispatch.
+pub fn on_click(action: str) <Markup> {
+  put_attr(attr("data-smith-click", action))
+}
+
+// Emits declarative hypermedia attributes for a POST action triggered on click
+// (`data-on-click`, and optionally `data-swap` and `data-target`).
+pub fn post(url: str; swap: str = "", target: str = "") <Markup, Alloc> {
+  put_attr(attr("data-on-click", "post:{url}"))
+  if swap.size > 0 {
+    put_attr(attr("data-swap", swap))
+  }
+  if target.size > 0 {
+    put_attr(attr("data-target", target))
+  }
+}
+
+// Emits declarative hypermedia attributes for a GET action triggered on click
+// (`data-on-click`, and optionally `data-swap` and `data-target`).
+pub fn get(url: str; swap: str = "", target: str = "") <Markup, Alloc> {
+  put_attr(attr("data-on-click", "get:{url}"))
+  if swap.size > 0 {
+    put_attr(attr("data-swap", swap))
+  }
+  if target.size > 0 {
+    put_attr(attr("data-target", target))
+  }
+}
+
+// Emits declarative Server-Sent Events attributes (`data-sse`, and optionally
+// `data-sse-event` and `data-swap`).
+pub fn sse(url: str; on: str = "", swap: str = "") <Markup> {
+  put_attr(attr("data-sse", url))
+  if on.size > 0 {
+    put_attr(attr("data-sse-event", on))
+  }
+  if swap.size > 0 {
+    put_attr(attr("data-swap", swap))
+  }
+}
+
+// Emits declarative spatial anchor attributes (`data-xr-anchor` and
+// `data-xr-pos`) for AR/XR shells; harmlessly ignored in 2D browsers.
+pub fn anchor(space: AnchorSpace; x: f64 = 0.0, y: f64 = 0.0, z: f64 = -1.5) <Markup, Alloc> {
+  space_name = match space {
+    .hud { "hud" }
+    .world { "world" }
+  }
+  put_attr(attr("data-xr-anchor", space_name))
+  put_attr(attr("data-xr-pos", "{x} {y} {z}"))
+}

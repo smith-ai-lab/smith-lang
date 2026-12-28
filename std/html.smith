@@ -381,15 +381,19 @@ pub fn render(writes: fn() <Markup>) -> Html <Alloc> {
       open = true
     },
     attribute: fn(name, value) {
-      append(mut acc, " ")
-      append(mut acc, name)
-      append(mut acc, "=\"")
-      escape_into(mut acc, value)
-      append(mut acc, "\"")
+      if open {
+        append(mut acc, " ")
+        append(mut acc, name)
+        append(mut acc, "=\"")
+        escape_into(mut acc, value)
+        append(mut acc, "\"")
+      }
     },
     flag: fn(name) {
-      append(mut acc, " ")
-      append(mut acc, name)
+      if open {
+        append(mut acc, " ")
+        append(mut acc, name)
+      }
     },
     emit: fn(s) {
       closed(mut acc, open)
@@ -429,14 +433,20 @@ fn linked(name: str, to: Link) <Markup> {
   attribute(name, to.target)
 }
 
+// Writes one validated attribute onto the element currently open. Has no
+// effect if called after a child or text has already closed the opening tag.
+pub fn put_attr(a: Attr) <Markup> {
+  if a.boolean {
+    flag(a.name)
+  } else {
+    attribute(a.name, a.value)
+  }
+}
+
 // Additional validated attributes written in order.
 fn write_attrs(attrs: List[Attr]) <Markup> {
   loop a in attrs {
-    if a.boolean {
-      flag(a.name)
-    } else {
-      attribute(a.name, a.value)
-    }
+    put_attr(a)
   }
 }
 
