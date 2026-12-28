@@ -778,6 +778,7 @@ pub(super) fn declarations(
     resolution: &Resolution,
     effect_names: &ScopeTable<'_, usize>,
     main: usize,
+    allow_unhandled: bool,
     errors: &mut Vec<Error>,
 ) {
     for (i, e) in file.effects.iter().enumerate() {
@@ -793,6 +794,9 @@ pub(super) fn declarations(
                 ),
             ));
         }
+    }
+    if allow_unhandled {
+        return;
     }
     let mut reported: Vec<usize> = Vec::new();
     for (name, pos) in &file.functions[main].effects {

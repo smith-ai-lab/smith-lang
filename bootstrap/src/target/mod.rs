@@ -21,9 +21,13 @@ mod pe;
 mod shrink_wrap;
 pub mod spirv;
 pub mod vulkan;
-mod wasm;
+pub(crate) mod wasm;
 pub use wasm::check_modules_with;
 mod wasm_code;
+pub mod wasm_component;
+pub use wasm_component::{
+    COMPONENT_HEADER, CompiledComponent, ValidatedComponent, validate_component,
+};
 mod wasm_host;
 mod wasm_module;
 mod wasm_structure;
@@ -348,6 +352,7 @@ targets! {
     WindowsX64 => "windows_x64",
     WindowsArm64 => "windows_arm64",
     Wasm => "wasm",
+    WasmComponent => "wasm_component",
     Aarch64None => "aarch64-none",
 }
 
@@ -403,7 +408,7 @@ impl Target {
             | Target::MacosX64
             | Target::Aarch64None => stem.to_string(),
             Target::WindowsX64 | Target::WindowsArm64 => format!("{stem}.exe"),
-            Target::Wasm => format!("{stem}.wasm"),
+            Target::Wasm | Target::WasmComponent => format!("{stem}.wasm"),
         }
     }
 
@@ -418,7 +423,7 @@ impl Target {
     /// map of the executable is made of.
     pub fn emit_parts(self, program: &Program) -> (Vec<u8>, Vec<Part>) {
         // A target with no instruction for a fused product is given a call.
-        let unfused = if self == Target::Wasm {
+        let unfused = if matches!(self, Target::Wasm | Target::WasmComponent) {
             crate::scalar::unfuse(program)
         } else {
             None
@@ -445,13 +450,17 @@ impl Target {
                 self.name()
             );
         }
-        if (self == Target::Wasm || self.is_freestanding()) && program.asks_the_files() {
+        if (matches!(self, Target::Wasm | Target::WasmComponent) || self.is_freestanding())
+            && program.asks_the_files()
+        {
             panic!(
                 "{} does not build files yet: the program carries fs",
                 self.name()
             );
         }
-        if (self == Target::Wasm || self.is_freestanding()) && program.asks_the_process() {
+        if (matches!(self, Target::Wasm | Target::WasmComponent) || self.is_freestanding())
+            && program.asks_the_process()
+        {
             panic!(
                 "{} does not run external processes: the program carries process",
                 self.name()
@@ -485,6 +494,7 @@ impl Target {
             Target::LinuxArm64 => linux_arm64::emit(program),
             Target::WindowsArm64 => windows_arm64::emit(program),
             Target::Wasm => wasm::emit(program),
+            Target::WasmComponent => wasm_component::emit(program),
             Target::Aarch64None => aarch64_none::emit(program),
         }
     }
@@ -492,6 +502,11 @@ impl Target {
     /// Whether the target is freestanding (bare-metal, with no host operating system).
     pub fn is_freestanding(self) -> bool {
         matches!(self, Target::Aarch64None)
+    }
+
+    /// Whether the target emits a WebAssembly Component Model binary + `.wit`.
+    pub fn is_component(self) -> bool {
+        matches!(self, Target::WasmComponent)
     }
 
     /// Whether the target builds a function that has a float.
@@ -504,6 +519,7 @@ impl Target {
             | Target::LinuxArm64
             | Target::WindowsArm64
             | Target::Wasm
+            | Target::WasmComponent
             | Target::Aarch64None => true,
         }
     }
@@ -519,7 +535,7 @@ impl Target {
             | Target::LinuxArm64
             | Target::WindowsArm64
             | Target::Aarch64None => true,
-            Target::Wasm => false,
+            Target::Wasm | Target::WasmComponent => false,
         }
     }
 
@@ -534,14 +550,14 @@ impl Target {
             | Target::WindowsX64
             | Target::WindowsArm64
             | Target::Aarch64None => true,
-            Target::Wasm => false,
+            Target::Wasm | Target::WasmComponent => false,
         }
     }
 
     /// The files that are written beside the executable, each by the
     /// extension its name takes in place of the executable's, and what it holds.
-    /// A module is loaded by a file of JavaScript, which supplies what the
-    /// module imports.
+    /// A core Wasm module is loaded by a file of JavaScript; a Wasm Component
+    /// is accompanied by its `.wit` interface description.
     pub fn beside(self, program: &Program) -> Vec<(&'static str, Vec<u8>)> {
         match self {
             Target::LinuxX64
@@ -555,6 +571,7 @@ impl Target {
                 "js",
                 wasm_host::script(&wasm::imports(program)).into_bytes(),
             )],
+            Target::WasmComponent => vec![("wit", wasm_component::wit(program).into_bytes())],
         }
     }
 }
@@ -624,7 +641,7 @@ fn strip_unused_gpu_blobs(program: &Program, target: Target) -> Option<Program> 
     let keep_msl = match target {
         Target::MacosArm64 | Target::MacosX64 => true,
         Target::LinuxX64 | Target::LinuxArm64 | Target::WindowsX64 | Target::WindowsArm64 => false,
-        Target::Wasm | Target::Aarch64None => return None,
+        Target::Wasm | Target::WasmComponent | Target::Aarch64None => return None,
     };
     let disp_fn = program
         .functions

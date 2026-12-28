@@ -32,6 +32,7 @@ pub const BR_IF: u8 = 0x0D;
 pub const BR_TABLE: u8 = 0x0E;
 pub const RETURN: u8 = 0x0F;
 pub const CALL: u8 = 0x10;
+pub const CALL_INDIRECT: u8 = 0x11;
 pub const SELECT: u8 = 0x1B;
 pub const LOCAL_GET: u8 = 0x20;
 pub const LOCAL_SET: u8 = 0x21;
@@ -57,6 +58,7 @@ pub const I32_EQZ: u8 = 0x45;
 pub const I32_EQ: u8 = 0x46;
 pub const I32_LT_S: u8 = 0x48;
 pub const I32_LT_U: u8 = 0x49;
+pub const I32_GE_U: u8 = 0x4F;
 pub const I64_EQZ: u8 = 0x50;
 pub const I64_EQ: u8 = 0x51;
 pub const I64_NE: u8 = 0x52;
@@ -275,6 +277,13 @@ impl Code {
         self.op(op);
         self.bytes.push(0);
         self.bytes.push(0);
+    }
+
+    /// A load or store with explicit log2 alignment and byte offset.
+    pub fn load_store(&mut self, op: u8, align: u32, offset: u32) {
+        self.op(op);
+        unsigned(&mut self.bytes, u64::from(align));
+        unsigned(&mut self.bytes, u64::from(offset));
     }
 
     pub fn memory_size(&mut self) {

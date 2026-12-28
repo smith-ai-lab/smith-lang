@@ -217,7 +217,11 @@ fn a_module_reads_lines_as_the_evaluator_does() {
     ];
     inputs.push(given(&generate::sample(9104, 0, lines)).0);
     let program = scalar::passes(&lower(GREET_THEN_EVERY_LINE.as_bytes()).unwrap_or_else(|e| panic!("{e:?}")));
-    for target in Target::ALL.iter().copied().filter(|t| !t.is_machine_code()) {
+    for target in Target::ALL
+        .iter()
+        .copied()
+        .filter(|t| !t.is_machine_code() && !t.is_component())
+    {
         let dir = crate::cli::folder("module_console_input");
         std::fs::write(dir.join(target.executable_name("program")), target.emit(&program)).unwrap();
         for (extension, bytes) in target.beside(&program) {

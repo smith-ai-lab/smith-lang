@@ -3247,6 +3247,10 @@ impl<S: System> Writer<'_, S> {
                 call: Call::OwnedAlloc | Call::OwnedFree | Call::OwnedFreeze,
                 ..
             } => unreachable!("owned allocator operations are lowered before code generation"),
+            Op::System {
+                call: Call::ComponentImport(_),
+                ..
+            } => unreachable!("component imports are lowered only for wasm_component"),
         }
     }
 
