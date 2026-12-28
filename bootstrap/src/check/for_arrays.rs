@@ -506,7 +506,7 @@ impl<'a> Checker<'a> {
             Some(t) => Want::Ty(t.clone()),
             None => Want::Any,
         };
-        let given = match self.block(body, &f.round.body, &wanted) {
+        let mut given = match self.block(body, &f.round.body, &wanted) {
             End::Value(given, value) => {
                 if let Some(needed) = &element {
                     self.expect(body, value, &given, needed);
@@ -515,6 +515,9 @@ impl<'a> Checker<'a> {
             }
             End::Empty | End::Binding(_) => Ty::Nothing,
         };
+        if !given.unknown() && self.check_dyn_dims_escape(body, outer, &given, f.pos) {
+            given = Ty::Unknown;
+        }
         self.for_indices.pop();
         self.fors -= 1;
         body.facts.reset(&outer_facts);

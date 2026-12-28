@@ -22,10 +22,28 @@ fn head<'t>(defs: &Defs, ty: &'t Ty) -> Option<(String, Vec<Part<'t>>)> {
         _ => return None,
     };
     match crate::values::copy_of(name) {
-        Some((template, numbers)) => Some((
-            written_name(template).to_string(),
-            numbers.into_iter().map(Part::Number).collect(),
-        )),
+        Some((template, copy_args)) => {
+            if copy_args
+                .iter()
+                .all(|a| matches!(a, crate::values::CopyArg::Const(_)))
+            {
+                Some((
+                    written_name(template).to_string(),
+                    copy_args
+                        .into_iter()
+                        .filter_map(|a| match a {
+                            crate::values::CopyArg::Const(n) => Some(Part::Number(n)),
+                            crate::values::CopyArg::Dyn => None,
+                        })
+                        .collect(),
+                ))
+            } else {
+                Some((
+                    written_name(template).to_string(),
+                    args.iter().map(Part::Ty).collect(),
+                ))
+            }
+        }
         None => Some((
             written_name(name).to_string(),
             args.iter().map(Part::Ty).collect(),

@@ -255,11 +255,20 @@ fn copy_name(template: &str, args: &[CopyArg]) -> String {
     format!("{template}#{}", parts.join(","))
 }
 
-/// The template and the numbers of the copy a name is, if it is one.
-pub(crate) fn copy_of(name: &str) -> Option<(&str, Vec<u64>)> {
-    let (template, numbers) = name.split_once('#')?;
-    let numbers: Option<Vec<u64>> = numbers.split(',').map(|n| n.parse().ok()).collect();
-    Some((template, numbers?))
+/// The template and the arguments of the copy a name is, if it is one.
+pub(crate) fn copy_of(name: &str) -> Option<(&str, Vec<CopyArg>)> {
+    let (template, parts) = name.split_once('#')?;
+    let args: Option<Vec<CopyArg>> = parts
+        .split(',')
+        .map(|part| {
+            if part == "dyn" {
+                Some(CopyArg::Dyn)
+            } else {
+                part.parse().ok().map(CopyArg::Const)
+            }
+        })
+        .collect();
+    Some((template, args?))
 }
 
 /// What the whole number a token is written as is.
@@ -2178,6 +2187,7 @@ fn put_back_errors(state: &State, errors: Vec<Error>, says: bool) -> Vec<Error> 
             }
             e.message = format!("{}{note}", written(&e.message));
             e.fix = e.fix.map(|f| written(&f));
+            e.goal = e.goal.map(|g| written(&g));
             e
         })
         .collect()
@@ -2228,7 +2238,7 @@ fn put_back(state: &State, result: Result<Checked, Vec<Error>>) -> Result<Checke
 }
 
 /// The text with the name of each copy as a file writes it: `top#4` as
-/// `top[4]`.
+/// `top[4]`, and `blend#dyn,dyn` as `blend`.
 fn written(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -2237,22 +2247,58 @@ fn written(text: &str) -> String {
         if chars[i] == '#'
             && i > 0
             && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_')
-            && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit())
+            && let Some((parts, has_dyn, end)) = parse_copy_suffix(&chars, i + 1)
         {
-            let mut j = i + 1;
-            let mut numbers = String::new();
-            while j < chars.len() && (chars[j].is_ascii_digit() || chars[j] == ',') {
-                numbers.push(chars[j]);
-                j += 1;
+            if !has_dyn {
+                out.push('[');
+                out.push_str(&parts.join(", "));
+                out.push(']');
             }
-            out.push('[');
-            out.push_str(&numbers.replace(',', ", "));
-            out.push(']');
-            i = j;
+            i = end;
         } else {
             out.push(chars[i]);
             i += 1;
         }
     }
     out
+}
+
+/// Parses a `#...` copy suffix starting at `start` (after `#`), where each
+/// comma-separated part is either ASCII digits or `"dyn"`.
+fn parse_copy_suffix(chars: &[char], start: usize) -> Option<(Vec<String>, bool, usize)> {
+    let mut j = start;
+    let mut parts = Vec::new();
+    let mut has_dyn = false;
+    loop {
+        if j < chars.len() && chars[j].is_ascii_digit() {
+            let mut num = String::new();
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                num.push(chars[j]);
+                j += 1;
+            }
+            parts.push(num);
+        } else if chars.get(j..j + 3) == Some(&['d', 'y', 'n'])
+            && !chars
+                .get(j + 3)
+                .is_some_and(|c| c.is_alphanumeric() || *c == '_')
+        {
+            has_dyn = true;
+            parts.push("dyn".to_string());
+            j += 3;
+        } else {
+            return None;
+        }
+        if chars.get(j) == Some(&',') {
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    if chars
+        .get(j)
+        .is_some_and(|c| c.is_alphanumeric() || *c == '_')
+    {
+        return None;
+    }
+    Some((parts, has_dyn, j))
 }

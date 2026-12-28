@@ -930,7 +930,7 @@ impl<'a> Checker<'a> {
             Some(t) if settled.unknown() => &t.clone(),
             _ => &settled,
         };
-        let gives = match (end, result) {
+        let mut gives = match (end, result) {
             _ if proof::ends_in_exit(&l.body) => result.clone(),
             (End::Value(gives, value), Ty::Nothing) => {
                 if !matches!(gives, Ty::Nothing | Ty::Unknown) {
@@ -967,6 +967,9 @@ impl<'a> Checker<'a> {
             }
             (End::Empty | End::Binding(_), _) => Ty::Nothing,
         };
+        if !gives.unknown() && self.check_dyn_dims_escape(body, outer, &gives, l.end) {
+            gives = Ty::Unknown;
+        }
         body.truncate_names(outer);
         self.lambda_from.retain(|at, _| *at < outer);
         body.vars.truncate(vars);
@@ -1492,10 +1495,13 @@ impl<'a> Checker<'a> {
             };
             body.in_code += 1;
             let mark = body.names.len();
-            let inner_ty = match self.block(body, &l.body, &inner_want) {
+            let mut inner_ty = match self.block(body, &l.body, &inner_want) {
                 End::Value(ty, _) => ty,
                 End::Empty | End::Binding(_) => Ty::Nothing,
             };
+            if !inner_ty.unknown() && self.check_dyn_dims_escape(body, mark, &inner_ty, call.pos) {
+                inner_ty = Ty::Unknown;
+            }
             body.truncate_names(mark);
             body.in_code -= 1;
             return Ty::Enum(defs.code, vec![inner_ty]);
@@ -1936,13 +1942,13 @@ impl<'a> Checker<'a> {
             let is_print = defs.provided(f).is_some_and(|p| p.through.is_none());
             let subst_sig_owned;
             let sig = if sig_has_dyn_array(sig) {
-                let dim_subst = self.call_dim_subst(body, call, sig);
-                if !dim_subst.is_empty() {
+                let (dim_subst, bad_dims) = self.call_dim_subst(body, call, sig);
+                if !dim_subst.is_empty() || !bad_dims.is_empty() {
                     let mut s = sig.clone();
                     for (_, pt) in &mut s.params {
-                        *pt = pt.subst_dims(&dim_subst);
+                        *pt = pt.scrub_dyn_vars(&bad_dims).subst_dims(&dim_subst);
                     }
-                    s.gives = s.gives.subst_dims(&dim_subst);
+                    s.gives = s.gives.scrub_dyn_vars(&bad_dims).subst_dims(&dim_subst);
                     subst_sig_owned = s;
                     &subst_sig_owned
                 } else {
@@ -3680,14 +3686,24 @@ impl<'a> Checker<'a> {
     /// Builds a mapping from a callee's `Nat`/`Pos` parameter names to the
     /// caller's immutable binding names or compile-time constants so that
     /// `Ty::DynArray` parameter and return types are checked in the caller's
-    /// scope.
+    /// scope. Any callee dimension parameter that cannot be validly
+    /// substituted (e.g. passed a `mut` variable or a non-constant runtime
+    /// expression) is reported and returned in the second vector so it is
+    /// scrubbed before checking/returning the signature.
     fn call_dim_subst(
-        &self,
+        &mut self,
         body: &Body<'a>,
         call: &Call,
         sig: &Signature,
-    ) -> Vec<(String, DynDim)> {
+    ) -> (Vec<(String, DynDim)>, Vec<String>) {
+        let mut needed_dims = Vec::new();
+        for (_, pt) in &sig.params {
+            pt.collect_dyn_vars(&mut needed_dims);
+        }
+        sig.gives.collect_dyn_vars(&mut needed_dims);
+
         let mut out = Vec::new();
+        let mut bad = Vec::new();
         let by_position = sig.by_position();
         for (idx, arg) in call.args.iter().enumerate() {
             let param_idx = match &arg.name {
@@ -3702,15 +3718,32 @@ impl<'a> Checker<'a> {
             if !matches!(p_ty, Ty::Int(_)) {
                 continue;
             }
-            if let Expr::Name { name, .. } = &arg.value
-                && !body.vars.contains(name)
-            {
-                if let Some((_, Ty::Int(int))) = body.names.iter().rfind(|(n, _)| n == name) {
+            let is_dim_param = needed_dims.iter().any(|d| d == p_name);
+            if let Expr::Name { name, pos } = &arg.value {
+                if body.vars.contains(name) {
+                    if is_dim_param {
+                        self.errors.push(
+                            Error::new(
+                                *pos,
+                                format!(
+                                    "`{name}` is `mut`, so it cannot be passed as array dimension `{p_name}`"
+                                ),
+                            )
+                            .with_fix(
+                                "bind it to an immutable `Nat` name first, or pass an immutable binding",
+                            ),
+                        );
+                        bad.push(p_name.clone());
+                    }
+                } else if let Some((_, Ty::Int(int))) = body.names.iter().rfind(|(n, _)| n == name)
+                {
                     if int.min() == int.max() && int.min() >= 0 {
                         out.push((p_name.clone(), DynDim::Const(int.min() as u64)));
                     } else {
                         out.push((p_name.clone(), DynDim::Var(name.clone())));
                     }
+                } else if is_dim_param {
+                    bad.push(p_name.clone());
                 }
             } else if let Some(v) = for_arrays::eval_const_nat(
                 &arg.value,
@@ -3727,8 +3760,24 @@ impl<'a> Checker<'a> {
                 && let Ok(u) = u64::try_from(v)
             {
                 out.push((p_name.clone(), DynDim::Const(u)));
+            } else if is_dim_param {
+                self.errors.push(
+                    Error::new(
+                        arg.value.pos(),
+                        format!(
+                            "array dimension `{p_name}` must be an immutable `Nat` binding or a compile-time constant"
+                        ),
+                    )
+                    .with_fix("bind the size to an immutable `Nat` name before passing it"),
+                );
+                bad.push(p_name.clone());
             }
         }
-        out
+        for d in needed_dims {
+            if !out.iter().any(|(p, _)| p == &d) && !bad.iter().any(|b| b == &d) {
+                bad.push(d);
+            }
+        }
+        (out, bad)
     }
 }
