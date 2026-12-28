@@ -45,8 +45,12 @@ pub const ONCE: &[Test] = &[
         || a_choice_of_a_block_more_than_1_mb_away_goes_there(Target::ALL[6]),
     ),
     (
-        "a_choice_of_a_block_more_than_1_mb_away_goes_there_part_8_of_8",
+        "a_choice_of_a_block_more_than_1_mb_away_goes_there_part_8_of_9",
         || a_choice_of_a_block_more_than_1_mb_away_goes_there(Target::ALL[7]),
+    ),
+    (
+        "a_choice_of_a_block_more_than_1_mb_away_goes_there_part_9_of_9",
+        || a_choice_of_a_block_more_than_1_mb_away_goes_there(Target::ALL[8]),
     ),
     (
         "every_target_has_a_part_of_the_choice_more_than_1_mb_away",
@@ -239,7 +243,7 @@ fn a_choice_of_a_block_more_than_1_mb_away_goes_there(target: Target) {
 /// A target that is added has a part of the far choice of its own, as the
 /// parts are one for each target.
 fn every_target_has_a_part_of_the_choice_more_than_1_mb_away() {
-    assert_eq!(Target::ALL.len(), 8, "a target has no part, or a part has no target");
+    assert_eq!(Target::ALL.len(), 9, "a target has no part, or a part has no target");
     // One target is an executable for arm64 that can be run here, which is the
     // one whose part runs the far choice: a program that does nothing says what
     // a target writes as well as the far choice does, and builds at once.

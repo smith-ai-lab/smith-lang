@@ -3916,17 +3916,26 @@ pub struct Checked {
     pub gpu_kernels: Vec<crate::target::spirv::KernelSpec>,
     /// Extracted GPU graphics pipelines (`std.gpu.pipeline`) when requested via [`check_gpu_kernels`].
     pub gpu_graphics_pipelines: Vec<crate::target::spirv::GraphicsPipelineSpec>,
+    /// Extracted WebAssembly Component specification when requested via [`check_component`].
+    pub component: Option<crate::target::wasm_component::ComponentSpec>,
 }
 
 /// `check`, and the core term of the functions of the file that have one.
 pub fn check_core(file: File, library: &Library) -> Result<Checked, Vec<Error>> {
-    check_reading(file, library, &PRELUDE, None, true, false, true)
+    check_reading(file, library, &PRELUDE, None, true, false, false, true)
 }
 
 /// `check`, and extracts GPU compute kernel specifications for every `for`
 /// comprehension and reduction inside `with device(gpu)` or `std.gpu.run`.
 pub fn check_gpu_kernels(file: File, library: &Library) -> Result<Checked, Vec<Error>> {
-    check_reading(file, library, &PRELUDE, None, false, true, true)
+    check_reading(file, library, &PRELUDE, None, false, true, false, true)
+}
+
+/// Checks and lowers a file for `--target wasm_component`, allowing unhandled
+/// user-defined algebraic effects (mapped to WIT imports) and exporting public
+/// entrypoints (and/or `main`) as WIT functions.
+pub fn check_component(file: File, library: &Library) -> Result<Checked, Vec<Error>> {
+    check_reading(file, library, &PRELUDE, None, false, false, true, true)
 }
 
 /// Checks the file, and lowers what `main` reaches to the scalar form. Every
@@ -3978,7 +3987,7 @@ fn check_with(
     prelude: &Prelude,
     build: bool,
 ) -> Result<Checked, Vec<Error>> {
-    check_reading(file, library, prelude, None, false, false, build)
+    check_reading(file, library, prelude, None, false, false, false, build)
 }
 
 /// Which of the prelude's traits of numbers the module writes a name of: a
@@ -4001,8 +4010,55 @@ fn calls_for_numbers(prelude: &Prelude, (name, source): (&str, &str), wanted: &m
     }
 }
 
+/// Returns the indices of component entrypoint functions in module 0:
+/// - If any non-operation, non-generic function in module 0 is marked `pub`,
+///   returns all such `pub` functions (plus `main` if present).
+/// - Else if `main` exists in module 0, returns `[main]`.
+/// - Else returns all non-operation, non-generic functions in module 0.
+fn component_entrypoints(file: &File) -> Vec<usize> {
+    let op_names: Set<&str> = file
+        .effects
+        .iter()
+        .filter(|e| module_of(e.pos) == 0)
+        .flat_map(|e| e.operations.iter().map(String::as_str))
+        .collect();
+    let export_names: Set<&str> = file.exports.iter().map(String::as_str).collect();
+    let mut all_top: Vec<usize> = Vec::new();
+    let mut pub_top: Vec<usize> = Vec::new();
+    let mut main_idx: Option<usize> = None;
+    for (i, f) in file.functions.iter().enumerate() {
+        if module_of(f.pos) != 0 || !f.generics.is_empty() {
+            continue;
+        }
+        let name = written_name(&f.name);
+        if op_names.contains(name) {
+            continue;
+        }
+        if name == "main" {
+            main_idx = Some(i);
+        }
+        all_top.push(i);
+        if export_names.contains(name) {
+            pub_top.push(i);
+        }
+    }
+    if !pub_top.is_empty() {
+        if let Some(m) = main_idx
+            && !pub_top.contains(&m)
+        {
+            pub_top.push(m);
+        }
+        pub_top
+    } else if let Some(m) = main_idx {
+        vec![m]
+    } else {
+        all_top
+    }
+}
+
 /// `check_with`, in which `whole` names a module of the standard library that
 /// is read whole, and everything in the library is reached.
+#[allow(clippy::too_many_arguments)]
 fn check_reading(
     mut file: File,
     library: &Library,
@@ -4010,6 +4066,7 @@ fn check_reading(
     whole: Option<&str>,
     want_core: bool,
     want_gpu: bool,
+    want_component: bool,
     build: bool,
 ) -> Result<Checked, Vec<Error>> {
     let entry_path = library.project.as_ref().and_then(|p| p.entry).map_or_else(
@@ -4023,6 +4080,7 @@ fn check_reading(
     let use_entry_cache = use_cache
         && !want_core
         && !want_gpu
+        && !want_component
         && file.unbuilt.is_empty()
         && file.text.is_some()
         && !crate::values::active();
@@ -4171,7 +4229,7 @@ fn check_reading(
         lazy,
         (errors, warnings, &refused),
         (prelude, &numeric),
-        (whole, want_core, want_gpu, build),
+        (whole, want_core, want_gpu, want_component, build),
         skip_std_proofs,
         verified_spans,
         &mut newly_verified,
@@ -4278,6 +4336,7 @@ fn check_library_part(library: &Library, part: usize, parts: usize) -> Vec<Error
             Some(&format!("std.{name}")),
             false,
             false,
+            false,
             true,
         ) {
             found.extend(errors);
@@ -4340,7 +4399,7 @@ fn check_file(
     mut lazy: Lazy,
     (mut errors, import_warnings, refused_qualified): (Vec<Error>, Vec<Error>, &[Pos]),
     (prelude, numeric): (&Prelude, &[bool]),
-    (whole, want_core, want_gpu, build): (bool, bool, bool, bool),
+    (whole, want_core, want_gpu, want_component, build): (bool, bool, bool, bool, bool),
     skip_std_proofs: Set<usize>,
     verified_spans: Map<usize, Vec<(Pos, Pos)>>,
     newly_verified: &mut Map<usize, Vec<(Pos, Pos)>>,
@@ -4376,14 +4435,25 @@ fn check_file(
             .collect();
         lazy.append(&mut file);
         let names = Names::of(&file);
+        let comp_entries = if want_component {
+            component_entrypoints(&file)
+        } else {
+            Vec::new()
+        };
         let Some(start_at) = names
             .functions
             .get_prelude(START)
             .or_else(|| names.functions.get_in(0, "main"))
+            .or_else(|| comp_entries.first().copied())
         else {
             break;
         };
         let mut roots = roots_of(&file, start_at, whole);
+        for &e in &comp_entries {
+            if !roots.contains(&Item::Fn(e)) {
+                roots.push(Item::Fn(e));
+            }
+        }
         let mut found = reach(&file, (&names, &lazy.resolution), &roots, true);
         let random_helpers = random_array_helpers_needed(&file, &found.items);
         if let Some((home, _, ref helpers)) = random_helpers {
@@ -4563,7 +4633,15 @@ fn check_file(
             }
         }
     }
-    let Some(main) = function_names.get_in(0, "main") else {
+    let comp_entries = if want_component {
+        component_entrypoints(&file)
+    } else {
+        Vec::new()
+    };
+    let Some(main) = function_names
+        .get_in(0, "main")
+        .or_else(|| comp_entries.first().copied())
+    else {
         errors.push(Error::new(
             Pos::START,
             "there is no function named `main`, where the program starts",
@@ -4578,7 +4656,14 @@ fn check_file(
         effect_names.insert(e.pos, &e.name, i);
     }
     check_groups(&file, &resolution, &effect_names, &mut errors);
-    declarations(&file, &resolution, &effect_names, main, &mut errors);
+    declarations(
+        &file,
+        &resolution,
+        &effect_names,
+        main,
+        want_component,
+        &mut errors,
+    );
     let start_at = function_names.get_prelude(START).unwrap_or(main);
     let names = Names {
         functions: function_names,
@@ -4587,6 +4672,11 @@ fn check_file(
         trait_fns,
     };
     let mut roots = roots_of(&file, start_at, whole);
+    for &e in &comp_entries {
+        if !roots.contains(&Item::Fn(e)) {
+            roots.push(Item::Fn(e));
+        }
+    }
     let mut found = reach(&file, (&names, &resolution), &roots, true);
     // What the `Random` a type is given draws with is called by no line, so
     // it is checked when the program reaches the trait.
@@ -4725,12 +4815,13 @@ fn check_file(
             import_warnings,
             main,
             start_at,
+            &comp_entries,
             &reached,
             &unbuilt,
             &loaded,
             prelude,
             numeric,
-            (whole, want_core, want_gpu, build),
+            (whole, want_core, want_gpu, want_component, build),
             Some(&mut body_cache),
             newly_verified,
         );
@@ -4758,12 +4849,13 @@ fn check_file(
         import_warnings,
         main,
         start_at,
+        &comp_entries,
         &reached,
         &unbuilt,
         &loaded,
         prelude,
         numeric,
-        (whole, want_core, want_gpu, build),
+        (whole, want_core, want_gpu, want_component, build),
         None,
         newly_verified,
     )
@@ -4777,12 +4869,13 @@ fn finish_check_file(
     import_warnings: Vec<Error>,
     main: usize,
     start_at: usize,
+    comp_entries: &[usize],
     reached: &[Item],
     unbuilt: &Set<usize>,
     loaded: &[usize],
     prelude: &Prelude<'_>,
     numeric: &[bool],
-    (whole, want_core, want_gpu, build): (bool, bool, bool, bool),
+    (whole, want_core, want_gpu, want_component, build): (bool, bool, bool, bool, bool),
     body_cache: Option<&mut BodySpliceCache>,
     newly_verified: &mut Map<usize, Vec<(Pos, Pos)>>,
 ) -> Result<Checked, Vec<Error>> {
@@ -4849,13 +4942,31 @@ fn finish_check_file(
         comptime_alloc: checker.comptime_alloc,
     };
     let mut errors = Vec::new();
-    typed.copies(
-        &start,
-        Pos::START,
-        &mut Map::default(),
-        &mut Set::default(),
-        &mut errors,
-    );
+    let mut copy_seen = Set::default();
+    let mut copy_visited = Map::default();
+    if want_component {
+        for &e in comp_entries {
+            let inst = Instance {
+                template: Template::Free(e),
+                args: Vec::new(),
+            };
+            typed.copies(
+                &inst,
+                Pos::START,
+                &mut copy_visited,
+                &mut copy_seen,
+                &mut errors,
+            );
+        }
+    } else {
+        typed.copies(
+            &start,
+            Pos::START,
+            &mut copy_visited,
+            &mut copy_seen,
+            &mut errors,
+        );
+    }
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -4910,14 +5021,22 @@ fn finish_check_file(
     } else {
         (Vec::new(), Vec::new())
     };
-    let program = if holes.is_empty() {
-        to_scalar::lower(&typed, start)?
-    } else {
-        crate::scalar::Program {
-            data: Vec::new(),
-            functions: Vec::new(),
-            main: 0,
+    let (program, component) = if holes.is_empty() {
+        if want_component {
+            let (prog, spec) = to_scalar::lower_component(&typed, &comp_entries)?;
+            (prog, Some(spec))
+        } else {
+            (to_scalar::lower(&typed, start)?, None)
         }
+    } else {
+        (
+            crate::scalar::Program {
+                data: Vec::new(),
+                functions: Vec::new(),
+                main: 0,
+            },
+            None,
+        )
     };
     let core = if want_core {
         typed.core_terms()
@@ -4938,6 +5057,7 @@ fn finish_check_file(
         proved,
         gpu_kernels,
         gpu_graphics_pipelines,
+        component,
         prelude_numeric: (prelude.numeric.iter().zip(numeric))
             .filter(|(_, wanted)| **wanted)
             .map(|(n, _)| n.names[0].to_string())
@@ -11104,6 +11224,9 @@ impl<'a> Checker<'a> {
     /// the words the program was started with.
     fn main(&mut self, index: usize) {
         let f = &self.defs.file.functions[index];
+        if written_name(&f.name) != "main" {
+            return;
+        }
         if let Some(g) = f.generics.first() {
             self.errors
                 .push(Error::unsupported(g.pos, "a type parameter of `main`"));

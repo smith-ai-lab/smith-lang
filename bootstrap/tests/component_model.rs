@@ -1,0 +1,515 @@
+//! Tests for the WebAssembly Component Model target (component binary +
+//! `.wit` interface description + `cabi_realloc` + Canonical ABI adapters).
+//!
+//! Discovers the component target dynamically from `Target::ALL` via
+//! `Target::is_component`.
+
+use std::process::Command;
+
+use smith::compile_component;
+use smith::target::{COMPONENT_HEADER, Target, validate_component};
+
+use crate::Test;
+use crate::cli::{folder, smith, stderr};
+use crate::webassembly::node;
+
+pub const ONCE: &[Test] = &[
+    (
+        "component_binary_header_and_validator_accept_compiled_component_and_reject_corrupt_bytes",
+        component_binary_header_and_validator_accept_compiled_component_and_reject_corrupt_bytes,
+    ),
+    (
+        "ui_effect_and_on_event_entrypoint_maps_1_to_1_to_wit_and_runs_in_node",
+        ui_effect_and_on_event_entrypoint_maps_1_to_1_to_wit_and_runs_in_node,
+    ),
+    (
+        "cabi_realloc_allocates_aligns_grows_and_copies_in_node",
+        cabi_realloc_allocates_aligns_grows_and_copies_in_node,
+    ),
+    (
+        "canonical_abi_roundtrip_primitives_strings_lists_records_variants_options_results_in_node",
+        canonical_abi_roundtrip_primitives_strings_lists_records_variants_options_results_in_node,
+    ),
+    (
+        "cli_build_writes_component_binary_and_beside_wit_file",
+        cli_build_writes_component_binary_and_beside_wit_file,
+    ),
+];
+
+fn component_target() -> Target {
+    Target::ALL
+        .iter()
+        .copied()
+        .find(|t| t.is_component())
+        .expect("a WebAssembly Component target exists in Target::ALL")
+}
+
+fn run_node_script(dir: &std::path::Path, script: &str) -> String {
+    let script_path = dir.join("run.js");
+    std::fs::write(&script_path, script).unwrap();
+    let output = crate::clock::output_within(
+        Command::new("node").arg(&script_path).current_dir(dir),
+        true,
+    )
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "node script failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr(&output)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn component_binary_header_and_validator_accept_compiled_component_and_reject_corrupt_bytes() {
+    let source = b"fn main() {}\n";
+    let compiled = compile_component(source).unwrap_or_else(|e| panic!("{e:?}"));
+
+    assert!(compiled.bytes.starts_with(&COMPONENT_HEADER));
+    assert!(compiled.core_bytes.starts_with(b"\0asm\x01\0\0\0"));
+
+    let validated = validate_component(&compiled.bytes).expect("valid component binary");
+    assert_eq!(validated.core_modules.len(), 1);
+    assert_eq!(validated.exports, vec!["main"]);
+    assert_eq!(validated.canon_lifts, 1);
+    assert!(compiled.wit.contains("package smith:app;"));
+    assert!(compiled.wit.contains("export main: func();"));
+
+    // Corrupt header must be rejected.
+    let mut bad_header = compiled.bytes.clone();
+    bad_header[4] = 0x01;
+    assert!(validate_component(&bad_header).is_err());
+
+    // Truncated component must be rejected.
+    assert!(validate_component(&compiled.bytes[..4]).is_err());
+    assert!(validate_component(&compiled.bytes[..compiled.bytes.len() - 1]).is_err());
+
+    if node() {
+        let dir = folder("component_basic_validate");
+        std::fs::write(dir.join("core.bin"), &compiled.core_bytes).unwrap();
+        let out = run_node_script(
+            &dir,
+            r#"
+const fs = require("fs");
+const bytes = fs.readFileSync("core.bin");
+const mod = new WebAssembly.Module(bytes);
+const inst = new WebAssembly.Instance(mod, {});
+if (typeof inst.exports.cabi_realloc !== "function") throw new Error("missing cabi_realloc");
+if (!(inst.exports.memory instanceof WebAssembly.Memory)) throw new Error("missing memory");
+if (typeof inst.exports.main !== "function") throw new Error("missing main");
+inst.exports.main();
+console.log("ok");
+"#,
+        );
+        assert_eq!(out.trim(), "ok");
+    }
+}
+
+fn ui_effect_and_on_event_entrypoint_maps_1_to_1_to_wit_and_runs_in_node() {
+    let source = br##"
+effect Ui {
+  fn render(html: str)
+  fn swap(target: str, html: str)
+  fn set_attr(target: str, name: str, value: str)
+}
+
+pub fn on_event(action: str) <Ui> {
+  if action == "recenter" {
+    set_attr("#arrow", "transform", "rotate(0)")
+  }
+}
+"##;
+    let compiled = compile_component(source).unwrap_or_else(|e| panic!("{e:?}"));
+
+    assert!(compiled.bytes.starts_with(&COMPONENT_HEADER));
+    assert!(
+        compiled.wit.contains("interface ui {"),
+        "WIT missing interface ui:\n{}",
+        compiled.wit
+    );
+    assert!(
+        compiled
+            .wit
+            .contains("set-attr: func(target: string, name: string, value: string);"),
+        "WIT missing set-attr:\n{}",
+        compiled.wit
+    );
+    assert!(
+        compiled.wit.contains("import ui;"),
+        "WIT missing import ui:\n{}",
+        compiled.wit
+    );
+    assert!(
+        compiled.wit.contains("export on-event: func(action: string);"),
+        "WIT missing export on-event:\n{}",
+        compiled.wit
+    );
+
+    let validated = validate_component(&compiled.bytes).expect("valid component binary");
+    // Because `ui.set-attr` takes `string` params, the 3-module Component Model
+    // indirect-table trampoline is emitted (main + shim + fixup).
+    assert_eq!(validated.core_modules.len(), 3);
+    assert_eq!(validated.imports, vec!["ui"]);
+    assert_eq!(validated.exports, vec!["on-event"]);
+    assert_eq!(validated.canon_lowers, 1);
+    assert_eq!(validated.canon_lifts, 1);
+
+    if node() {
+        let dir = folder("component_ui_effect");
+        for (i, core) in validated.core_modules.iter().enumerate() {
+            std::fs::write(dir.join(format!("core_{i}.bin")), core).unwrap();
+        }
+        let out = run_node_script(
+            &dir,
+            r#"
+const fs = require("fs");
+// Validate every embedded core module (main, shim, fixup) with V8's WebAssembly validator.
+for (let i = 0; i < 3; i++) {
+  new WebAssembly.Module(fs.readFileSync(`core_${i}.bin`));
+}
+const mainMod = new WebAssembly.Module(fs.readFileSync("core_0.bin"));
+let memory;
+const calls = [];
+const dec = new TextDecoder("utf-8");
+const enc = new TextEncoder();
+const inst = new WebAssembly.Instance(mainMod, {
+  ui: {
+    "set-attr"(tPtr, tLen, nPtr, nLen, vPtr, vLen) {
+      const target = dec.decode(new Uint8Array(memory.buffer, tPtr, tLen));
+      const name = dec.decode(new Uint8Array(memory.buffer, nPtr, nLen));
+      const value = dec.decode(new Uint8Array(memory.buffer, vPtr, vLen));
+      calls.push([target, name, value]);
+    },
+  },
+});
+memory = inst.exports.memory;
+function writeStr(s) {
+  const bytes = enc.encode(s);
+  const ptr = inst.exports.cabi_realloc(0, 0, 1, bytes.length);
+  new Uint8Array(memory.buffer, ptr, bytes.length).set(bytes);
+  return [ptr, bytes.length];
+}
+const [p1, l1] = writeStr("other");
+inst.exports["on-event"](p1, l1);
+const [p2, l2] = writeStr("recenter");
+inst.exports["on-event"](p2, l2);
+console.log(JSON.stringify(calls));
+"#,
+        );
+        assert_eq!(
+            out.trim(),
+            r##"[["#arrow","transform","rotate(0)"]]"##
+        );
+    }
+}
+
+fn cabi_realloc_allocates_aligns_grows_and_copies_in_node() {
+    if !node() {
+        return;
+    }
+    let compiled = compile_component(b"fn main() {}\n").unwrap_or_else(|e| panic!("{e:?}"));
+    let dir = folder("component_cabi_realloc");
+    std::fs::write(dir.join("core.bin"), &compiled.core_bytes).unwrap();
+    let out = run_node_script(
+        &dir,
+        r#"
+const fs = require("fs");
+const mod = new WebAssembly.Module(fs.readFileSync("core.bin"));
+const inst = new WebAssembly.Instance(mod, {});
+const { cabi_realloc, memory } = inst.exports;
+
+// Zero-size returns align.
+const z = cabi_realloc(0, 0, 4, 0);
+if (z !== 4) throw new Error("zero-size expected 4, got " + z);
+
+// 8-byte aligned allocation.
+const p1 = cabi_realloc(0, 0, 8, 32);
+if (p1 % 8 !== 0) throw new Error("p1 not 8-byte aligned: " + p1);
+const view1 = new Uint8Array(memory.buffer, p1, 32);
+for (let i = 0; i < 32; i++) view1[i] = i + 1;
+
+// Realloc with 16-byte alignment copies old bytes.
+const p2 = cabi_realloc(p1, 32, 16, 64);
+if (p2 % 16 !== 0) throw new Error("p2 not 16-byte aligned: " + p2);
+const view2 = new Uint8Array(memory.buffer, p2, 32);
+for (let i = 0; i < 32; i++) {
+  if (view2[i] !== i + 1) throw new Error("copy mismatch at " + i);
+}
+
+// Growth beyond initial page (131072 bytes = 2 pages).
+const pagesBefore = memory.buffer.byteLength / 65536;
+const p3 = cabi_realloc(0, 0, 16, 131072);
+const pagesAfter = memory.buffer.byteLength / 65536;
+if (pagesAfter <= pagesBefore) throw new Error("expected memory growth");
+new Uint8Array(memory.buffer, p3, 131072).fill(0xAB);
+console.log("ok");
+"#,
+    );
+    assert_eq!(out.trim(), "ok");
+}
+
+fn canonical_abi_roundtrip_primitives_strings_lists_records_variants_options_results_in_node() {
+    let source = br#"
+pub struct Point {
+  pub x: i32
+  pub y: i32
+  pub label: str
+}
+
+pub enum Action {
+  reset
+  step: i32
+  rename: str
+}
+
+pub fn add_nums(a: i32, b: i64, c: f32, d: f64, flag: bool, byte: u8) -> i64 {
+  mut sum: i64 = 0
+  if flag {
+    sum = 1
+  }
+  if c > 0.0 and d > 0.0 {
+    sum = sum + 10
+  }
+  if a > 0 and b > 0 and byte > 0 {
+    sum = sum + 100
+  }
+  sum
+}
+
+pub fn echo_str(s: str) -> str <Alloc> {
+  "hi:{s}"
+}
+
+pub fn sum_ints(xs: List[i32]) -> i32 {
+  mut total: i32 = 0
+  loop i in 0..xs.size {
+    v = xs[i]
+    if total >= -1000000 and total <= 1000000 and v >= -1000000 and v <= 1000000 {
+      total = total + v
+    }
+  }
+  total
+}
+
+pub fn count_strings(xs: List[str]) -> i32 {
+  mut n: i32 = 0
+  loop i in 0..xs.size {
+    s = xs[i]
+    if s.size > 0 and n < 1000000 {
+      n = n + 1
+    }
+  }
+  n
+}
+
+pub fn shift_point(p: Point, dx: i32) -> Point {
+  mut nx: i32 = p.x
+  if p.x >= -1000000 and p.x <= 1000000 and dx >= -1000000 and dx <= 1000000 {
+    nx = p.x + dx
+  }
+  Point(x: nx, y: p.y, label: p.label)
+}
+
+pub fn describe_action(a: Action) -> i32 {
+  match a {
+    .reset { 0 }
+    .step(n) { n }
+    .rename(s) {
+      if s == "ok" {
+        99
+      } else {
+        42
+      }
+    }
+  }
+}
+
+pub fn unwrap_or(x: Option[i32], fallback: i32) -> i32 {
+  match x {
+    .some(v) { v }
+    .none { fallback }
+  }
+}
+
+pub fn maybe_double(x: i32) -> Option[i32] {
+  if x > 0 and x <= 1000000 {
+    .some(x + x)
+  } else {
+    .none
+  }
+}
+
+pub fn safe_div(a: i32, b: i32) -> Result[i32, str] {
+  if b == 0 {
+    .err("zero")
+  } else if a >= -1000000 and a <= 1000000 and b >= 1 and b <= 1000000 {
+    .ok(a / b)
+  } else {
+    .err("range")
+  }
+}
+"#;
+    let compiled = compile_component(source).unwrap_or_else(|e| panic!("{e:?}"));
+    let validated = validate_component(&compiled.bytes).expect("valid component binary");
+    assert_eq!(validated.exports.len(), 9);
+    assert_eq!(validated.canon_lifts, 9);
+
+    // Check WIT contains all compound types.
+    for expected in [
+        "record point {",
+        "variant action {",
+        "list<s32>",
+        "list<string>",
+        "option<s32>",
+        "result<s32, string>",
+        "export add-nums:",
+        "export echo-str:",
+        "export sum-ints:",
+        "export count-strings:",
+        "export shift-point:",
+        "export describe-action:",
+        "export unwrap-or:",
+        "export maybe-double:",
+        "export safe-div:",
+    ] {
+        assert!(
+            compiled.wit.contains(expected),
+            "WIT missing `{expected}`:\n{}",
+            compiled.wit
+        );
+    }
+
+    if node() {
+        let dir = folder("component_cabi_roundtrip");
+        std::fs::write(dir.join("core.bin"), &compiled.core_bytes).unwrap();
+        let out = run_node_script(
+            &dir,
+            r#"
+const fs = require("fs");
+const mod = new WebAssembly.Module(fs.readFileSync("core.bin"));
+const inst = new WebAssembly.Instance(mod, {});
+const { cabi_realloc, memory } = inst.exports;
+const enc = new TextEncoder();
+const dec = new TextDecoder("utf-8");
+
+function allocStr(s) {
+  const bytes = enc.encode(s);
+  const ptr = cabi_realloc(0, 0, 1, bytes.length);
+  new Uint8Array(memory.buffer, ptr, bytes.length).set(bytes);
+  return [ptr, bytes.length];
+}
+function readStr(ptr, len) {
+  return dec.decode(new Uint8Array(memory.buffer, ptr, len));
+}
+
+// 1. Numeric primitives
+const sum = inst.exports["add-nums"](5, 7n, 1.5, 2.5, 1, 3);
+if (sum !== 111n) throw new Error("add-nums expected 111n, got " + sum);
+
+// 2. String param + string return via retptr
+const [sp, sl] = allocStr("smith");
+const retStrPtr = inst.exports["echo-str"](sp, sl);
+const dv0 = new DataView(memory.buffer);
+const outStr = readStr(dv0.getInt32(retStrPtr, true), dv0.getInt32(retStrPtr + 4, true));
+if (outStr !== "hi:smith") throw new Error("echo-str expected hi:smith, got " + outStr);
+
+// 3. Primitive list<s32>
+const listPtr = cabi_realloc(0, 0, 4, 12);
+const dv1 = new DataView(memory.buffer);
+dv1.setInt32(listPtr, 10, true);
+dv1.setInt32(listPtr + 4, 20, true);
+dv1.setInt32(listPtr + 8, 12, true);
+const total = inst.exports["sum-ints"](listPtr, 3);
+if (total !== 42) throw new Error("sum-ints expected 42, got " + total);
+
+// 4. Compound list<string>
+const [a0, l0] = allocStr("alpha");
+const [a1, l1] = allocStr("");
+const [a2, l2] = allocStr("beta");
+const strListPtr = cabi_realloc(0, 0, 4, 24);
+const dv2 = new DataView(memory.buffer);
+dv2.setInt32(strListPtr + 0, a0, true);
+dv2.setInt32(strListPtr + 4, l0, true);
+dv2.setInt32(strListPtr + 8, a1, true);
+dv2.setInt32(strListPtr + 12, l1, true);
+dv2.setInt32(strListPtr + 16, a2, true);
+dv2.setInt32(strListPtr + 20, l2, true);
+const nonEmpty = inst.exports["count-strings"](strListPtr, 3);
+if (nonEmpty !== 2) throw new Error("count-strings expected 2, got " + nonEmpty);
+
+// 5. Record param + record return via retptr
+const [lp, ll] = allocStr("origin");
+const retPt = inst.exports["shift-point"](10, 20, lp, ll, 5);
+const dv3 = new DataView(memory.buffer);
+const px = dv3.getInt32(retPt + 0, true);
+const py = dv3.getInt32(retPt + 4, true);
+const pl = readStr(dv3.getInt32(retPt + 8, true), dv3.getInt32(retPt + 12, true));
+if (px !== 15 || py !== 20 || pl !== "origin") {
+  throw new Error(`shift-point mismatch: ${px}, ${py}, ${pl}`);
+}
+
+// 6. Variant param (disc=0 reset, disc=1 step(7), disc=2 rename("ok"))
+if (inst.exports["describe-action"](0, 0, 0) !== 0) throw new Error("variant reset failed");
+if (inst.exports["describe-action"](1, 7, 0) !== 7) throw new Error("variant step failed");
+const [okp, okl] = allocStr("ok");
+if (inst.exports["describe-action"](2, okp, okl) !== 99) throw new Error("variant rename failed");
+
+// 7. Option<s32> param & return (Canonical ABI: 0=none, 1=some!)
+if (inst.exports["unwrap-or"](0, 0, 77) !== 77) throw new Error("option none failed");
+if (inst.exports["unwrap-or"](1, 13, 77) !== 13) throw new Error("option some failed");
+const optSomePtr = inst.exports["maybe-double"](21);
+const dv4 = new DataView(memory.buffer);
+if (dv4.getUint8(optSomePtr) !== 1 || dv4.getInt32(optSomePtr + 4, true) !== 42) {
+  throw new Error("maybe-double(21) failed");
+}
+const optNonePtr = inst.exports["maybe-double"](0);
+if (dv4.getUint8(optNonePtr) !== 0) {
+  throw new Error("maybe-double(0) expected none (0)");
+}
+
+// 8. Result<s32, string> return (Canonical ABI: 0=ok, 1=err)
+const resOkPtr = inst.exports["safe-div"](84, 2);
+const dv5 = new DataView(memory.buffer);
+if (dv5.getUint8(resOkPtr) !== 0 || dv5.getInt32(resOkPtr + 4, true) !== 42) {
+  throw new Error("safe-div(84, 2) failed");
+}
+const resErrPtr = inst.exports["safe-div"](10, 0);
+if (dv5.getUint8(resErrPtr) !== 1) throw new Error("safe-div(10, 0) expected err (1)");
+const errMsg = readStr(dv5.getInt32(resErrPtr + 4, true), dv5.getInt32(resErrPtr + 8, true));
+if (errMsg !== "zero") throw new Error("safe-div err message expected zero, got " + errMsg);
+
+console.log("all-passed");
+"#,
+        );
+        assert_eq!(out.trim(), "all-passed");
+    }
+}
+
+fn cli_build_writes_component_binary_and_beside_wit_file() {
+    let target = component_target();
+    let dir = folder("component_cli_build");
+    std::fs::write(
+        dir.join("app.smith"),
+        r#"
+effect Greeter {
+  fn greet(who: str)
+}
+
+pub fn run(name: str) <Greeter> {
+  greet(name)
+}
+"#,
+    )
+    .unwrap();
+    let built = smith(&dir, &["build", "--target", target.name(), "app.smith"]);
+    assert!(built.status.success(), "{}", stderr(&built));
+
+    let out_bytes = std::fs::read(dir.join(target.executable_name("app"))).expect("component written");
+    let wit_text = std::fs::read_to_string(dir.join("app.wit")).expect("app.wit written");
+    assert!(out_bytes.starts_with(&COMPONENT_HEADER));
+    let validated = validate_component(&out_bytes).expect("CLI output is valid component");
+    assert_eq!(validated.imports, vec!["greeter"]);
+    assert_eq!(validated.exports, vec!["run"]);
+    assert!(wit_text.contains("interface greeter {"));
+    assert!(wit_text.contains("export run: func(name: string);"));
+}

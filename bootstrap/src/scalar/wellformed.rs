@@ -638,6 +638,15 @@ fn function_of(program: &Program, f: &Function) -> Result<(), Why> {
                     }
                 }
                 Op::System {
+                    call: System::ComponentImport(_),
+                    args,
+                } => {
+                    for arg in args {
+                        let ty = f.types.get(arg.0).copied().ok_or(Why::Missing)?;
+                        used(arg, i, ty)?;
+                    }
+                }
+                Op::System {
                     call: System::ParallelFor { worker, runner },
                     args,
                 } => {

@@ -1943,6 +1943,10 @@ impl Machine<'_> {
                         call: System::Halt, ..
                     } => return Err(Ended(0)),
                     Op::System {
+                        call: System::ComponentImport(_),
+                        ..
+                    } => return Err(Ended(1)),
+                    Op::System {
                         call: System::ParallelFor { worker, .. },
                         args,
                     } => {
