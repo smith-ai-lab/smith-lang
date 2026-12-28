@@ -1910,7 +1910,11 @@ impl<'a> Lowering<'a> {
         let Stmt::Expr(Expr::Call(call)) = last_stmt else {
             return None;
         };
-        if call.qualifier.is_some() || call.through.is_some() || call.args.len() != 1 {
+        if call.qualifier.is_some()
+            || call.through.is_some()
+            || call.args.len() != 1
+            || !matches!(self.typed.callee(call, env), Callee::Reduction)
+        {
             return None;
         }
         let kind = match call.callee.as_str() {
