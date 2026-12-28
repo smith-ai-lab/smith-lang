@@ -212,7 +212,7 @@ fn modules() -> Vec<Target> {
     Target::ALL
         .iter()
         .copied()
-        .filter(|t| !t.is_machine_code())
+        .filter(|t| !t.is_machine_code() && !t.is_component())
         .collect()
 }
 

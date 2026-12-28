@@ -66,6 +66,7 @@ pub(crate) fn decode_checked(bytes: &[u8]) -> Option<Checked> {
         proved,
         gpu_kernels: Vec::new(),
         gpu_graphics_pipelines: Vec::new(),
+        component: None,
     })
 }
 
@@ -731,6 +732,10 @@ fn encode_system(w: &mut Encoder, s: System) {
             w.usize(worker);
             w.usize(runner);
         }
+        System::ComponentImport(idx) => {
+            w.u8(33);
+            w.u32(idx);
+        }
     }
 }
 
@@ -772,6 +777,7 @@ fn decode_system(r: &mut Decoder<'_>) -> Option<System> {
             worker: r.usize()?,
             runner: r.usize()?,
         }),
+        33 => Some(System::ComponentImport(r.u32()?)),
         _ => None,
     }
 }

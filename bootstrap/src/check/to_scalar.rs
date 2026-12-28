@@ -212,6 +212,358 @@ pub(super) fn lower_gpu_kernels(
     Ok((kernels, pipelines))
 }
 
+/// Converts a checked Smith `Ty` to a WebAssembly Component Model `WitType`.
+fn ty_to_wit(
+    defs: &Defs<'_>,
+    ty: &Ty,
+    pos: Pos,
+) -> Result<crate::target::wasm_component::WitType, Error> {
+    use crate::target::wasm_component::{WitType, to_kebab_case};
+    match ty {
+        Ty::Int(int_ty) => {
+            let bits = bits_of(*int_ty);
+            let is_signed = int_ty.signed();
+            Ok(match (bits, is_signed) {
+                (form::Bits::B8, false) => WitType::U8,
+                (form::Bits::B8, true) => WitType::S8,
+                (form::Bits::B16, false) => WitType::U16,
+                (form::Bits::B16, true) => WitType::S16,
+                (form::Bits::B32, false) => WitType::U32,
+                (form::Bits::B32, true) => WitType::S32,
+                (form::Bits::B64, false) => WitType::U64,
+                (form::Bits::B64, true) => WitType::S64,
+            })
+        }
+        Ty::Float(f) => Ok(match float_bits(*f) {
+            form::FloatBits::F32 => WitType::F32,
+            form::FloatBits::F64 => WitType::F64,
+        }),
+        Ty::Text => Ok(WitType::String),
+        Ty::List(items) => {
+            let elem = ty_to_wit(defs, &items[0], pos)?;
+            Ok(WitType::List(Box::new(elem)))
+        }
+        Ty::Struct(s, args) => {
+            let sdef = &defs.file.structs[*s];
+            let mut fields = Vec::with_capacity(defs.fields[*s].len());
+            for (i, fty) in defs.fields[*s].iter().enumerate() {
+                let sub = fty.subst(args);
+                let wty = ty_to_wit(defs, &sub, pos)?;
+                let fname = sdef
+                    .fields
+                    .get(i)
+                    .map(|f| f.name.clone())
+                    .unwrap_or_else(|| format!("field_{i}"));
+                fields.push((fname, wty));
+            }
+            Ok(WitType::Record {
+                name: to_kebab_case(written_name(&sdef.name)),
+                fields,
+            })
+        }
+        Ty::Enum(e, args) => {
+            let edef = &defs.file.enums[*e];
+            if of_prelude(edef.pos) {
+                if edef.name == "bool" {
+                    return Ok(WitType::Bool);
+                }
+                if edef.name == "Option" && args.len() == 1 {
+                    return Ok(WitType::Option(Box::new(ty_to_wit(defs, &args[0], pos)?)));
+                }
+                if edef.name == "Result" && args.len() == 2 {
+                    let ok = if args[0] == Ty::Nothing {
+                        None
+                    } else {
+                        Some(Box::new(ty_to_wit(defs, &args[0], pos)?))
+                    };
+                    let err = if args[1] == Ty::Nothing {
+                        None
+                    } else {
+                        Some(Box::new(ty_to_wit(defs, &args[1], pos)?))
+                    };
+                    return Ok(WitType::Result { ok, err });
+                }
+            }
+            let mut cases = Vec::with_capacity(defs.cases[*e].len());
+            for (i, cty) in defs.cases[*e].iter().enumerate() {
+                let wty = match cty {
+                    Some(t) => {
+                        let sub = t.subst(args);
+                        if sub == Ty::Nothing {
+                            None
+                        } else {
+                            Some(ty_to_wit(defs, &sub, pos)?)
+                        }
+                    }
+                    None => None,
+                };
+                let cname = edef
+                    .cases
+                    .get(i)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| format!("case_{i}"));
+                cases.push((cname, wty));
+            }
+            Ok(WitType::Variant {
+                name: to_kebab_case(written_name(&edef.name)),
+                cases,
+            })
+        }
+        other => Err(Error::new(
+            pos,
+            format!("type `{other:?}` is not supported at a WebAssembly Component WIT boundary"),
+        )),
+    }
+}
+
+/// Lowers all component entrypoints and their unhandled algebraic effects into
+/// a `scalar::Program` plus its `ComponentSpec` for `--target wasm_component`.
+pub(super) fn lower_component(
+    typed: &Typed,
+    entrypoints: &[usize],
+) -> Result<(form::Program, crate::target::wasm_component::ComponentSpec), Vec<Error>> {
+    use crate::target::wasm_component::{ComponentSpec, WitFunc, WitInterface, to_kebab_case};
+
+    let defs = typed.defs;
+    let allow_boxed_arrays = entrypoints
+        .iter()
+        .any(|&f| defs.signatures[f].effects.iter().any(Effect::is_alloc));
+    let mut lowering = Lowering::new(typed, false, allow_boxed_arrays);
+    lowering.component_imports = Some(ComponentImportCollector::default());
+
+    let mut exports = Vec::with_capacity(entrypoints.len());
+    let mut errors = Vec::new();
+    let mut main_fn_idx: Option<usize> = None;
+
+    for &f in entrypoints {
+        let fdef = &defs.file.functions[f];
+        let sig = &defs.signatures[f];
+        let mut params = Vec::with_capacity(fdef.params.len());
+        for (i, p) in fdef.params.iter().enumerate() {
+            match ty_to_wit(defs, &sig.params[i].1, p.pos) {
+                Ok(wty) => params.push((to_kebab_case(&p.name), wty)),
+                Err(e) => errors.push(e),
+            }
+        }
+        let result = if sig.gives == Ty::Nothing {
+            None
+        } else {
+            match ty_to_wit(defs, &sig.gives, fdef.pos) {
+                Ok(wty) => Some(wty),
+                Err(e) => {
+                    errors.push(e);
+                    None
+                }
+            }
+        };
+        let instance = Instance {
+            template: Template::Free(f),
+            args: Vec::new(),
+        };
+        let core_idx = lowering.place(Body::Copy(instance));
+        let smith_name = written_name(&fdef.name).to_string();
+        if smith_name == "main" && params.is_empty() && result.is_none() {
+            main_fn_idx = Some(core_idx);
+        }
+        exports.push(WitFunc {
+            wit_name: to_kebab_case(&smith_name),
+            smith_name,
+            params,
+            result,
+            index: core_idx,
+        });
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    let mut functions = Vec::new();
+    while functions.len() < lowering.bodies.len() {
+        let body = lowering.bodies[functions.len()].clone();
+        functions.push(match body {
+            Body::ComptimeRoot => unreachable!("only used in comptime mini-programs"),
+            Body::Copy(instance) => lowering.function(&instance),
+            Body::DeviceCopy(instance, f16_mode) => {
+                lowering.in_device += 1;
+                if f16_mode {
+                    lowering.in_f16_device += 1;
+                }
+                let f = lowering.function(&instance);
+                if f16_mode {
+                    lowering.in_f16_device -= 1;
+                }
+                lowering.in_device -= 1;
+                f
+            }
+            Body::Under(instance, ids) => lowering.function_under(&instance, &ids),
+            Body::Runtime(kind) => runtime::build(kind, &mut |k| lowering.place(Body::Runtime(k))),
+            Body::Lambda(k) => lowering.lambda_function(k),
+            Body::Starter(k) => lowering.starter_function(k),
+            Body::PollAny => frames::poll_any_stub(&[]),
+            Body::Detach(ty, asking) => lowering.detach_function(&ty, asking),
+            Body::DrawnAt(ty) => lowering.drawn_at(&ty),
+            Body::Prebuilt(f) => f,
+        });
+    }
+    if !lowering.errors.is_empty() {
+        return Err(lowering.errors);
+    }
+
+    let main = match main_fn_idx {
+        Some(idx) => idx,
+        None => {
+            let idx = functions.len();
+            let mut b = form::Builder::new();
+            b.ret(Vec::new());
+            functions.push(b.finish(&[]).named("<component_main>"));
+            idx
+        }
+    };
+
+    let program = form::Program {
+        data: lowering.data,
+        functions,
+        main,
+    };
+    let floats = (program.functions.iter())
+        .any(|f| f.types.iter().any(|t| matches!(t, form::Type::Float(_))));
+    let program = form::tail(if floats {
+        form::fuse(&program)
+    } else {
+        program
+    });
+
+    // Group collected component imports by effect index into WIT interfaces.
+    let collector = lowering.component_imports.take().unwrap_or_default();
+    let mut iface_order: Vec<usize> = Vec::new();
+    let mut iface_funcs: Map<usize, Vec<WitFunc>> = Map::default();
+    for (eff_idx, wf) in collector.entries {
+        if !iface_funcs.contains_key(&eff_idx) {
+            iface_order.push(eff_idx);
+        }
+        iface_funcs.entry(eff_idx).or_default().push(wf);
+    }
+    let imports: Vec<WitInterface> = iface_order
+        .into_iter()
+        .map(|eff_idx| {
+            let smith_name = written_name(&defs.file.effects[eff_idx].name).to_string();
+            WitInterface {
+                wit_name: to_kebab_case(&smith_name),
+                smith_name,
+                funcs: iface_funcs.remove(&eff_idx).unwrap_or_default(),
+            }
+        })
+        .collect();
+
+    let builtin_imports = crate::target::wasm::imports(&program);
+    let spec = ComponentSpec {
+        package: "smith:app".to_string(),
+        world: "app".to_string(),
+        imports,
+        builtin_imports,
+        exports,
+        export_start_as_main: false,
+    };
+    Ok((program, spec))
+}
+
+impl<'a> Lowering<'a> {
+    /// Lowers a call to an unhandled user-defined effect operation into
+    /// `Op::System { call: System::ComponentImport(id), args }` and records
+    /// its WIT signature in `self.component_imports`.
+    pub(super) fn component_import_call(
+        &mut self,
+        out: &mut Out<'a>,
+        call: &'a Call,
+        f: usize,
+        effect: usize,
+        instance: Instance,
+        gives: Ty,
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        use crate::target::wasm_component::{WitFunc, to_kebab_case};
+
+        let defs = self.typed.defs;
+        let params = defs.params(instance.template);
+        let mut arg_groups: Vec<Option<Vec<form::Value>>> = vec![None; params.len()];
+        for (arg, at) in call.args.iter().zip(
+            params_of(&params, defs.by_position(instance.template), &call.args).expect("checked"),
+        ) {
+            arg_groups[at] = Some(self.passed(out, &arg.value, &params[at].1, env));
+        }
+        for (at, default) in defs.left_out(call) {
+            arg_groups[at] = Some(self.passed(out, default, &params[at].1, &[]));
+        }
+        let flat_args: Vec<form::Value> = arg_groups
+            .into_iter()
+            .flat_map(|g| g.expect("given"))
+            .collect();
+
+        let import_id = {
+            let collector = self
+                .component_imports
+                .as_mut()
+                .expect("component_imports active");
+            if let Some(&id) = collector.seen.get(&(effect, f)) {
+                id
+            } else {
+                let id = collector.entries.len() as u32;
+                let fdef = &defs.file.functions[f];
+                let mut wit_params = Vec::with_capacity(params.len());
+                for (i, (_, pty)) in params.iter().enumerate() {
+                    let pname = fdef
+                        .params
+                        .get(i)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| format!("arg_{i}"));
+                    match ty_to_wit(defs, pty, fdef.pos) {
+                        Ok(wty) => wit_params.push((to_kebab_case(&pname), wty)),
+                        Err(e) => self.errors.push(e),
+                    }
+                }
+                let wit_result = if gives == Ty::Nothing {
+                    None
+                } else {
+                    match ty_to_wit(defs, &gives, fdef.pos) {
+                        Ok(wty) => Some(wty),
+                        Err(e) => {
+                            self.errors.push(e);
+                            None
+                        }
+                    }
+                };
+                let smith_name = written_name(&fdef.name).to_string();
+                collector.seen.insert((effect, f), id);
+                collector.entries.push((
+                    effect,
+                    WitFunc {
+                        wit_name: to_kebab_case(&smith_name),
+                        smith_name,
+                        params: wit_params,
+                        result: wit_result,
+                        index: id as usize,
+                    },
+                ));
+                id
+            }
+        };
+
+        let result_types = if gives == Ty::Nothing {
+            Vec::new()
+        } else {
+            self.scalars(&gives)
+        };
+        let results = out.emit(
+            form::Op::System {
+                call: form::System::ComponentImport(import_id),
+                args: flat_args,
+            },
+            result_types,
+        );
+        (gives, results)
+    }
+}
+
 /// The program that `start` runs, in the scalar form, with the stacks of tasks
 /// and of `alloc` passed when `tasks` says so. A program without them is one
 /// the evaluator runs from `start`, which then gives what it gives.
@@ -609,6 +961,20 @@ struct Lowering<'a> {
     /// no-`<Alloc>` programs and freestanding bare-metal targets never emit
     /// hidden `System::Allocate` calls for fixed-size arrays.
     allow_boxed_arrays: bool,
+    /// When `Some`, collects unhandled user-defined algebraic effects as WIT
+    /// imports for `--target wasm_component`.
+    component_imports: Option<ComponentImportCollector>,
+}
+
+/// Collects unhandled user-defined effect operations encountered while lowering
+/// a WebAssembly Component, mapping each `(effect_idx, fn_idx)` to a unique
+/// `System::ComponentImport(id)` index.
+#[derive(Default)]
+struct ComponentImportCollector {
+    /// `(effect_idx, fn_idx) -> import_id`
+    seen: Map<(usize, usize), u32>,
+    /// Ordered list of `(effect_idx, WitFunc)` entries.
+    entries: Vec<(usize, crate::target::wasm_component::WitFunc)>,
 }
 
 impl<'a> Lowering<'a> {
@@ -666,6 +1032,7 @@ impl<'a> Lowering<'a> {
             in_gpu_run: 0,
             inlining_gpu_helpers: HashSet::new(),
             allow_boxed_arrays,
+            component_imports: None,
         }
     }
 }

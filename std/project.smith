@@ -14,6 +14,7 @@ pub enum Target {
   windows_x64
   windows_arm64
   wasm
+  wasm_component
   aarch64_none
 }
 
@@ -75,6 +76,7 @@ fn target_cli_name(target: Target) -> str {
     .windows_x64 { "windows_x64" }
     .windows_arm64 { "windows_arm64" }
     .wasm { "wasm" }
+    .wasm_component { "wasm_component" }
     .aarch64_none { "aarch64-none" }
   }
 }
@@ -94,6 +96,8 @@ fn target_from_cli_name(name: str) -> Target {
     .windows_arm64
   } else if name == "wasm" {
     .wasm
+  } else if name == "wasm_component" {
+    .wasm_component
   } else if name == "aarch64-none" {
     .aarch64_none
   } else {

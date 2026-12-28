@@ -238,7 +238,11 @@ fn a_kernel_that_gives_no_bytes_ends_the_program_and_says_so_before_anything_is_
 /// that the system gave no random bytes, prints nothing, and ends with a
 /// failing status.
 fn a_host_that_gives_no_bytes_ends_the_module_and_says_so_before_anything_is_used() {
-    for target in Target::ALL.iter().copied().filter(|t| !t.is_machine_code()) {
+    for target in Target::ALL
+        .iter()
+        .copied()
+        .filter(|t| !t.is_machine_code() && !t.is_component())
+    {
         let refuse = "globalThis.crypto.getRandomValues = () => { throw new Error('no bytes'); };\n";
         let Some(ran) = run_module(target, DRAW, Some(refuse)) else {
             continue;

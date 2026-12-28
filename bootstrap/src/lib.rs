@@ -398,8 +398,28 @@ pub fn compile_project_files_timed(
     } else {
         project.library()
     };
+    if target.is_component() {
+        let checked = checked_component_in(source, &library, timings)?;
+        return emit_component(checked, map, timings);
+    }
     let program = checked_in(source, &library, timings)?.program;
     emit(program, target, map, timings)
+}
+
+/// Compiles a Smith source file into a self-contained WebAssembly Component
+/// (`.wasm` component binary, `.wit` interface description, and embedded core
+/// `.wasm` module), mapping unhandled algebraic effects 1:1 to WIT imports and
+/// public entrypoints (and/or `main`) to WIT exports.
+pub fn compile_component(
+    source: &[u8],
+) -> Result<target::wasm_component::CompiledComponent, Vec<diag::Error>> {
+    let mut timings = Timings::new();
+    let checked = checked_component_in(source, &check::Library::standard(), &mut timings)?;
+    let spec = checked
+        .component
+        .unwrap_or_else(|| target::wasm_component::default_spec(&checked.program));
+    let program = optimize_component_program(checked.program, &mut timings);
+    Ok(target::wasm_component::emit_with_spec(&program, &spec))
 }
 
 /// `compile_project_timed` for the program of the tests that `smith test`
@@ -459,8 +479,52 @@ pub fn compile_timed(
     target: Target,
     timings: &mut Timings,
 ) -> Result<Vec<u8>, Vec<diag::Error>> {
+    if target.is_component() {
+        let checked = checked_component_in(source, &check::Library::standard(), timings)?;
+        return Ok(emit_component(checked, false, timings)?.executable);
+    }
     let program = lower_timed(source, timings)?;
     Ok(emit(program, target, false, timings)?.executable)
+}
+
+fn optimize_component_program(program: scalar::Program, timings: &mut Timings) -> scalar::Program {
+    // Preserve exported function indices and signatures: run tail-call
+    // conversion and per-function optimizations (which keep `functions` 1:1)
+    // and unfuse floats for Wasm.
+    let program = timings.stage("tail", || scalar::tail(program));
+    let program = scalar::optimize_per_function(program, |stage, elapsed| {
+        timings.record(stage, elapsed);
+    });
+    scalar::unfuse(&program).unwrap_or(program)
+}
+
+fn emit_component(
+    checked: check::Checked,
+    map: bool,
+    timings: &mut Timings,
+) -> Result<Built, Vec<diag::Error>> {
+    let spec = checked
+        .component
+        .unwrap_or_else(|| target::wasm_component::default_spec(&checked.program));
+    let program = optimize_component_program(checked.program, timings);
+    Ok(timings.stage("emit", || {
+        let uses_gpu = program.uses_gpu();
+        let uses_window = program.uses_window();
+        let (compiled, parts) = target::wasm_component::emit_with_spec_parts(&program, &spec);
+        let beside = vec![("wit", compiled.wit.into_bytes())];
+        let map = map.then(|| {
+            let names = program.functions.into_iter().map(|f| f.name).collect();
+            (parts, names)
+        });
+        Built {
+            executable: compiled.bytes,
+            beside,
+            map,
+            proved: std::collections::BTreeSet::new(),
+            uses_gpu,
+            uses_window,
+        }
+    }))
 }
 
 fn emit(
@@ -541,6 +605,11 @@ pub fn compile_in(
     library: &[(&str, &str)],
     target: Target,
 ) -> Result<Vec<u8>, Vec<diag::Error>> {
+    if target.is_component() {
+        let mut timings = Timings::new();
+        let checked = checked_component_in(source, &check::Library::new(library), &mut timings)?;
+        return Ok(emit_component(checked, false, &mut timings)?.executable);
+    }
     let program = lower_in(source, library)?;
     Ok(emit(program, target, false, &mut Timings::new())?.executable)
 }
@@ -652,6 +721,31 @@ fn checked_in_mode(
                     check::check_only(file, library)
                 }
             })
+            .map_err(in_order)
+    })
+    .map_err(in_order)
+}
+
+fn checked_component_in(
+    source: &[u8],
+    library: &check::Library,
+    timings: &mut Timings,
+) -> Result<check::Checked, Vec<diag::Error>> {
+    let tokens = timings
+        .stage("lex", || lexer::lex(source))
+        .map_err(in_order)?;
+    values::run(tokens, library, timings, |tokens, unbuilt, timings| {
+        let mut file = timings
+            .stage("parse", || {
+                parser::parse_with_groups(&tokens, &|p, n| library.is_module_group(p, n))
+            })
+            .map_err(in_order)?;
+        timings.stage("prepare", || {
+            file.unbuilt.extend(unbuilt);
+            with_function_args(&mut file, source);
+        });
+        timings
+            .stage("check", || check::check_component(file, library))
             .map_err(in_order)
     })
     .map_err(in_order)

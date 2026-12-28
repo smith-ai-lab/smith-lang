@@ -504,6 +504,10 @@ pub enum System {
     /// targets (Wasm, freestanding, evaluator). Takes
     /// `(total: u64, ctx: Address, max_threads: u64)` and gives nothing.
     ParallelFor { worker: usize, runner: usize },
+    /// Calls a WebAssembly Component Model WIT-imported effect operation by
+    /// its component import index, taking and returning Smith scalar values
+    /// bridged through the Canonical ABI adapter.
+    ComponentImport(u32),
 }
 
 /// The calls of the kernel that a program asks for with `System::Raw`, each

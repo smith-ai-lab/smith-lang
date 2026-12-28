@@ -380,7 +380,11 @@ fn a_module_makes_its_requests_through_the_import_of_its_host() {
         eprintln!("skipped: node is not installed");
         return;
     }
-    for target in smith::target::Target::ALL.iter().copied().filter(|t| !t.is_machine_code()) {
+    for target in smith::target::Target::ALL
+        .iter()
+        .copied()
+        .filter(|t| !t.is_machine_code() && !t.is_component())
+    {
         let (listener, port) = listening();
         let (closed, closed_port) = listening();
         drop(closed);

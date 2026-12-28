@@ -287,6 +287,7 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
         stack_end: image.stack.map(|from| from + STACK_BYTES),
         gpu_state: image.gpu_state,
         first,
+        component_imports: &[],
     };
     for f in &functions {
         let (signature, body) = lower(f, &context);
@@ -450,6 +451,399 @@ struct Context<'a> {
     gpu_state: Option<u32>,
     /// The number of the first function the program defines.
     first: u32,
+    /// Core function indices of Component Model import bridges, indexed by
+    /// `System::ComponentImport(idx)`.
+    component_imports: &'a [u32],
+}
+
+/// Core Wasm module state prepared for wrapping in a WebAssembly Component.
+pub(super) struct CoreForComponent {
+    pub module: Module,
+    /// Core function index of the first function in `program.functions`.
+    pub first_program_fn: u32,
+    /// Core function index of each registered extra component import, in order.
+    pub component_core_imports: Vec<u32>,
+    /// Core function index of Smith's `allocate(bytes: i64) -> i32`.
+    pub allocate_fn: u32,
+    /// Core function index of `<start>` (invoking `program.main`).
+    pub start_fn: u32,
+    /// Core function index of `<status>`.
+    pub status_fn: u32,
+    /// Static 8-byte-aligned return area address in linear memory (`ret_area_bytes` long).
+    pub ret_area: u32,
+    /// Number of helper functions appended after `program.functions` (`high_unsigned`, `high_signed`).
+    pub helper_count: usize,
+}
+
+/// Builds the core Wasm module for a WebAssembly Component, registering built-in
+/// effect imports plus `extra_imports`, lowering all functions in `program`,
+/// reserving a static `ret_area` of `ret_area_bytes` bytes for Canonical ABI
+/// multi-value returns, and leaving `module` open for `cabi_realloc`, import
+/// bridges, and export adapters to be appended before `module.finish()`.
+pub(super) fn build_core_for_component(
+    program: &Program,
+    extra_imports: &[(String, String, Signature)],
+    ret_area_bytes: u32,
+) -> CoreForComponent {
+    let imports = imports_of(program);
+    let mut module = Module::default();
+    let mut print = None;
+    if imports.print {
+        print = Some(module.import(
+            "console",
+            "print",
+            Signature {
+                params: vec![Kind::I32; 3],
+                results: vec![],
+            },
+        ));
+    }
+    let mut read = None;
+    if imports.read {
+        read = Some(module.import(
+            "console",
+            "read",
+            Signature {
+                params: vec![Kind::I32; 2],
+                results: vec![Kind::I32],
+            },
+        ));
+    }
+    let mut entropy = None;
+    if imports.entropy {
+        entropy = Some(module.import(
+            "entropy",
+            "fill",
+            Signature {
+                params: vec![Kind::I32; 2],
+                results: vec![Kind::I32],
+            },
+        ));
+    }
+    let mut fetch = None;
+    if imports.fetch {
+        let send = module.import(
+            "fetch",
+            "send",
+            Signature {
+                params: vec![Kind::I32; 2],
+                results: vec![Kind::I32],
+            },
+        );
+        let take = module.import(
+            "fetch",
+            "take",
+            Signature {
+                params: vec![Kind::I32],
+                results: vec![],
+            },
+        );
+        fetch = Some((send, take));
+    }
+    let mut sql = None;
+    if imports.sql {
+        let send = module.import(
+            "sql",
+            "send",
+            Signature {
+                params: vec![Kind::I32; 2],
+                results: vec![Kind::I32],
+            },
+        );
+        let take = module.import(
+            "sql",
+            "take",
+            Signature {
+                params: vec![Kind::I32; 2],
+                results: vec![],
+            },
+        );
+        sql = Some((send, take));
+    }
+    let mut component_core_imports = Vec::with_capacity(extra_imports.len());
+    for (mod_name, field_name, sig) in extra_imports {
+        component_core_imports.push(module.import(mod_name, field_name, sig.clone()));
+    }
+
+    let frames = program
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+        .any(|i| matches!(i.op, Op::Frame { .. }));
+    let mut img = image(program, frames);
+    // Reserve static 8-byte-aligned return area for Canonical ABI multi-value returns.
+    let ret_area_size = ret_area_bytes.max(64).next_multiple_of(8);
+    let ret_area = if let Some(stack_from) = img.stack {
+        // Place ret_area just before stack; shift stack and heap up.
+        img.bytes.resize(img.bytes.len().next_multiple_of(8), 0);
+        let at = DATA_START + img.bytes.len() as u32;
+        img.bytes
+            .resize(img.bytes.len() + ret_area_size as usize, 0);
+        let new_stack = (DATA_START + img.bytes.len() as u32).next_multiple_of(16);
+        let _ = stack_from;
+        img.stack = Some(new_stack);
+        img.heap = new_stack + STACK_BYTES;
+        at
+    } else {
+        img.bytes.resize(img.bytes.len().next_multiple_of(8), 0);
+        let at = DATA_START + img.bytes.len() as u32;
+        img.bytes
+            .resize(img.bytes.len() + ret_area_size as usize, 0);
+        img.heap = (DATA_START + img.bytes.len() as u32).next_multiple_of(16);
+        at
+    };
+
+    let needs_high = (program.functions.iter()).any(|f| {
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .any(|i| needs_high(f, i))
+    });
+    let mut functions: Vec<&Function> = program.functions.iter().collect();
+    let helpers = if needs_high {
+        let first = program.functions.len();
+        vec![high_unsigned(), high_signed(first)]
+    } else {
+        Vec::new()
+    };
+    let helper_count = helpers.len();
+    functions.extend(&helpers);
+
+    let first = u32::from(imports.print)
+        + u32::from(imports.read)
+        + u32::from(imports.entropy)
+        + 2 * u32::from(imports.fetch)
+        + 2 * u32::from(imports.sql)
+        + extra_imports.len() as u32;
+    let ends = first + functions.len() as u32;
+    // Bridge functions will be emitted right after:
+    //   allocate (ends), exit (ends+1), start (ends+2), status (ends+3), cabi_realloc (ends+4)
+    let bridge_indices: Vec<u32> = (0..extra_imports.len())
+        .map(|i| ends + 5 + i as u32)
+        .collect();
+
+    let context = Context {
+        starts: &img.starts,
+        print,
+        read,
+        entropy,
+        fetch,
+        sql,
+        high_unsigned: first + program.functions.len() as u32,
+        high_signed: first + program.functions.len() as u32 + 1,
+        allocate: ends,
+        exit: ends + 1,
+        stack_end: img.stack.map(|from| from + STACK_BYTES),
+        gpu_state: img.gpu_state,
+        first,
+        component_imports: &bridge_indices,
+    };
+    for f in &functions {
+        let (signature, body) = lower(f, &context);
+        module.function(signature, body);
+    }
+    let allocate_fn = module.function(
+        Signature {
+            params: vec![Kind::I64],
+            results: vec![Kind::I32],
+        },
+        allocate(),
+    );
+    module.function(
+        Signature {
+            params: vec![Kind::I32],
+            results: vec![],
+        },
+        exit(),
+    );
+    let start_fn = module.function(
+        Signature {
+            params: vec![],
+            results: vec![],
+        },
+        start(program, &img, first + program.main as u32),
+    );
+    let status_fn = module.function(
+        Signature {
+            params: vec![],
+            results: vec![Kind::I32],
+        },
+        status(),
+    );
+
+    module.pages = (img.heap as usize).div_ceil(PAGE as usize).max(1) as u32;
+    module.globals = vec![
+        Global {
+            initial: img.heap as i32,
+        },
+        Global { initial: -1 },
+    ];
+    if let Some(from) = img.stack {
+        module.globals.push(Global {
+            initial: from as i32,
+        });
+    }
+    module.export("memory", Export::Memory);
+    if !img.bytes.is_empty() {
+        module.data.push((DATA_START, img.bytes));
+    }
+
+    CoreForComponent {
+        module,
+        first_program_fn: first,
+        component_core_imports,
+        allocate_fn,
+        start_fn,
+        status_fn,
+        ret_area,
+        helper_count,
+    }
+}
+
+/// Emits `cabi_realloc(old_ptr: i32, old_size: i32, align: i32, new_size: i32) -> i32`
+/// backed by Smith's linear memory `HEAP` allocator (with alignment, `memory.grow`,
+/// and copy-on-realloc when `old_ptr != 0 && old_size != 0`).
+pub(super) fn cabi_realloc_body() -> Body {
+    let mut code = Code::default();
+    // Params:
+    //   0: old_ptr (i32)
+    //   1: old_size (i32)
+    //   2: align (i32)
+    //   3: new_size (i32)
+    // Locals:
+    //   4: aligned_ptr (i32)
+    //   5: copy_len (i32)
+    //   6: i (i32)
+    //   7: new_end (i64)
+    //   8: mem_end (i64)
+
+    // Ensure align >= 1: if align == 0, align = 1.
+    code.local_get(2);
+    code.op(I32_EQZ);
+    code.open(IF);
+    code.i32_const(1);
+    code.local_set(2);
+    code.op(END);
+
+    // If new_size == 0, return align (a valid non-zero aligned pointer).
+    code.local_get(3);
+    code.op(I32_EQZ);
+    code.open(IF);
+    code.local_get(2);
+    code.op(RETURN);
+    code.op(END);
+
+    // aligned_ptr = (HEAP + (align - 1)) & !(align - 1)
+    code.global_get(HEAP);
+    code.local_get(2);
+    code.i32_const(1);
+    code.op(I32_SUB);
+    code.op(I32_ADD);
+    code.local_get(2);
+    code.i32_const(1);
+    code.op(I32_SUB);
+    code.i32_const(-1);
+    code.op(I32_XOR);
+    code.op(I32_AND);
+    code.local_set(4);
+
+    // new_end = i64(aligned_ptr) + i64(new_size)
+    code.local_get(4);
+    code.op(I64_EXTEND_I32_U);
+    code.local_get(3);
+    code.op(I64_EXTEND_I32_U);
+    code.op(I64_ADD);
+    code.local_set(7);
+
+    // mem_end = i64(memory.size) << 16
+    code.memory_size();
+    code.op(I64_EXTEND_I32_U);
+    code.i64_const(16);
+    code.op(I64_SHL);
+    code.local_set(8);
+
+    // Grow memory if new_end > mem_end
+    code.local_get(7);
+    code.local_get(8);
+    code.op(I64_GT_U);
+    code.open(IF);
+    code.local_get(7);
+    code.i64_const(0xFFFF_FFFF);
+    code.op(I64_GT_U);
+    code.open(IF);
+    fail(&mut code);
+    code.op(END);
+    code.local_get(7);
+    code.local_get(8);
+    code.op(I64_SUB);
+    code.i64_const(PAGE - 1);
+    code.op(I64_ADD);
+    code.i64_const(16);
+    code.op(I64_SHR_U);
+    code.op(I32_WRAP_I64);
+    code.memory_grow();
+    code.i32_const(-1);
+    code.op(I32_EQ);
+    code.open(IF);
+    fail(&mut code);
+    code.op(END);
+    code.op(END);
+
+    // HEAP = i32(new_end)
+    code.local_get(7);
+    code.op(I32_WRAP_I64);
+    code.global_set(HEAP);
+
+    // If old_ptr != 0 && old_size != 0, copy min(old_size, new_size) bytes
+    code.local_get(0);
+    code.open(IF);
+    code.local_get(1);
+    code.open(IF);
+    // copy_len = old_size < new_size ? old_size : new_size
+    code.local_get(1);
+    code.local_get(3);
+    code.local_get(1);
+    code.local_get(3);
+    code.op(I32_LT_U);
+    code.op(SELECT);
+    code.local_set(5);
+
+    code.i32_const(0);
+    code.local_set(6);
+    code.open(BLOCK);
+    code.open(LOOP);
+    code.local_get(6);
+    code.local_get(5);
+    code.op(I32_GE_U);
+    code.br_if(1);
+    // mem[aligned_ptr + i] = mem[old_ptr + i]
+    code.local_get(4);
+    code.local_get(6);
+    code.op(I32_ADD);
+    code.local_get(0);
+    code.local_get(6);
+    code.op(I32_ADD);
+    code.load_store(I32_LOAD8_U, 0, 0);
+    code.load_store(I32_STORE8, 0, 0);
+    // i += 1
+    code.local_get(6);
+    code.i32_const(1);
+    code.op(I32_ADD);
+    code.local_set(6);
+    code.br(0);
+    code.op(END); // loop
+    code.op(END); // block
+    code.op(END); // if old_size
+    code.op(END); // if old_ptr
+
+    code.local_get(4);
+    code.op(END);
+    Body {
+        locals: vec![(3, Kind::I32), (2, Kind::I64)],
+        code: code.bytes,
+        places: Vec::new(),
+    }
 }
 
 fn kind(ty: Type) -> Kind {
@@ -1721,6 +2115,16 @@ impl Lowering<'_> {
                 self.get(args[0]);
                 self.get(args[1]);
                 self.code.call(self.context.first + worker as u32);
+            }
+            System::ComponentImport(idx) => {
+                let bridge = self.context.component_imports[idx as usize];
+                for &arg in args {
+                    self.get(arg);
+                }
+                self.code.call(bridge);
+                for &result in results.iter().rev() {
+                    self.set(result);
+                }
             }
             System::Raw(crate::scalar::Raw::FetchSend) => {
                 let (send, _) = self.context.fetch.expect("a send is an import");

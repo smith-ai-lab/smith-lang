@@ -1146,6 +1146,9 @@ impl<'a> Lowering<'a> {
         let (effect, at) = defs.operation_of(f);
         let Some(handler) = out.handlers.iter().rposition(|h| h.effect == effect) else {
             // No handler is in force, so the target answers it.
+            if self.component_imports.is_some() && defs.provided(f).is_none() {
+                return self.component_import_call(out, call, f, effect, instance, gives, env);
+            }
             assert!(
                 defs.provided(f).is_some(),
                 "an effect that is handled where it is asked of"
