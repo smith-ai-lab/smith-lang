@@ -20,6 +20,10 @@ pub const ONCE: &[Test] = &[
         "multi_output_reductions_evaluator_cpu_parity",
         multi_output_reductions_evaluator_cpu_parity,
     ),
+    (
+        "shadowed_sum_and_mean_not_lowered_as_gpu_tree_reduction",
+        shadowed_sum_and_mean_not_lowered_as_gpu_tree_reduction,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -38,6 +42,10 @@ pub const MACHINE: &[Test] = &[
     (
         "gpu_parallel_reductions_smith_test_parity",
         gpu_parallel_reductions_smith_test_parity,
+    ),
+    (
+        "gpu_shadowed_sum_and_mean_match_cpu",
+        gpu_shadowed_sum_and_mean_match_cpu,
     ),
 ];
 
@@ -613,3 +621,182 @@ fn test_parallel_reduction_parity() -> Result[(), Failed] <Gpu> {
         String::from_utf8_lossy(&test_out.stderr)
     );
 }
+
+const SHADOWED_REDUCTION_KERNELS: &str = r#"fn sum(xs: [7]f32) -> f32 {
+  999.0 + xs[0]
+}
+
+fn mean(xs: [7]f32) -> f32 {
+  -50.0 + xs[6]
+}
+
+fn use_shadowed_sum(a: [3, 7]f32) -> [3]f32 <Gpu> {
+  with device(gpu)
+  for k { sum(for i { a[k, i] }) }
+}
+
+fn use_shadowed_mean(a: [3, 7]f32) -> [3]f32 <Gpu> {
+  with device(gpu)
+  for k { mean(for i { a[k, i] }) }
+}
+
+fn main() <Gpu> {
+  a: [3, 7]f32 = for k, i { float(k * 7 + i + 1) }
+  _ = use_shadowed_sum(a)
+  _ = use_shadowed_mean(a)
+}
+"#;
+
+fn shadowed_sum_and_mean_not_lowered_as_gpu_tree_reduction() {
+    let spirv_kernels =
+        emit_gpu_kernels(SHADOWED_REDUCTION_KERNELS.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(spirv_kernels.len(), 2, "expected 2 shadowed kernels");
+    for (idx, sk) in spirv_kernels.iter().enumerate() {
+        assert_eq!(
+            sk.spec.reduction,
+            ReductionKind::None,
+            "shadowed kernel {idx} must not lower as built-in reduction"
+        );
+        assert!(
+            !sk.spec.is_multi_output_reduction(),
+            "shadowed kernel {idx} must not be multi-output tree reduction"
+        );
+        let spv_summary = spirv::validate_spirv(&sk.words)
+            .unwrap_or_else(|err| panic!("SPIR-V validation failed for shadowed[{idx}]: {err}"));
+        assert!(
+            !spv_summary.has_workgroup_memory && !spv_summary.has_control_barrier,
+            "shadowed kernel {idx} should not emit workgroup tree reduction"
+        );
+        let mk = msl::emit_kernel(&sk.spec)
+            .unwrap_or_else(|err| panic!("MSL emit failed for shadowed[{idx}]: {err}"));
+        let msl_summary = msl::validate_msl(mk.source())
+            .unwrap_or_else(|err| panic!("MSL validation failed for shadowed[{idx}]: {err}"));
+        assert!(
+            !msl_summary.is_reduction,
+            "shadowed kernel {idx} must not validate as MSL reduction"
+        );
+    }
+}
+
+fn gpu_shadowed_sum_and_mean_match_cpu() {
+    let a_data: Vec<f32> = (0..21).map(|i| (i + 1) as f32).collect();
+    let a_bytes = f32_slice_to_bytes(&a_data);
+    // Expected from user-defined `sum` (`999.0 + xs[0]`) and `mean` (`-50.0 + xs[6]`),
+    // NOT built-in sum (`28.0, 77.0, 126.0`) or mean (`4.0, 11.0, 18.0`).
+    let exp_sum = [1000.0f32, 1007.0, 1014.0];
+    let exp_mean = [-43.0f32, -36.0, -29.0];
+
+    if let Some(mut ctx) = VulkanContext::new() {
+        let kernels = emit_gpu_kernels(SHADOWED_REDUCTION_KERNELS.as_bytes())
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let out_sum = ctx
+            .run_kernel(&kernels[0], &[&a_bytes])
+            .expect("vk shadowed sum");
+        assert_close(&bytes_to_f32_vec(&out_sum), &exp_sum, 1e-4, "vk shadowed sum");
+        let out_mean = ctx
+            .run_kernel(&kernels[1], &[&a_bytes])
+            .expect("vk shadowed mean");
+        assert_close(
+            &bytes_to_f32_vec(&out_mean),
+            &exp_mean,
+            1e-4,
+            "vk shadowed mean",
+        );
+    }
+
+    if let Some(mut ctx) = MetalContext::new() {
+        let kernels = emit_gpu_msl_kernels(SHADOWED_REDUCTION_KERNELS.as_bytes())
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let out_sum = ctx
+            .run_kernel(&kernels[0], &[&a_bytes])
+            .expect("mtl shadowed sum");
+        assert_close(
+            &bytes_to_f32_vec(&out_sum),
+            &exp_sum,
+            1e-4,
+            "mtl shadowed sum",
+        );
+        let out_mean = ctx
+            .run_kernel(&kernels[1], &[&a_bytes])
+            .expect("mtl shadowed mean");
+        assert_close(
+            &bytes_to_f32_vec(&out_mean),
+            &exp_mean,
+            1e-4,
+            "mtl shadowed mean",
+        );
+    }
+
+    let Some(host) = Target::host() else {
+        return;
+    };
+    let parity_src = r#"use std.console (Console, print)
+use std.float (abs)
+use std.gpu
+
+fn sum(xs: [7]f32) -> f32 {
+  999.0 + xs[0]
+}
+
+fn mean(xs: [7]f32) -> f32 {
+  -50.0 + xs[6]
+}
+
+fn run_shadowed(a: [3, 7]f32) -> [6]f32 <Gpu> {
+  with device(gpu)
+  s = for k { sum(for i { a[k, i] }) }
+  m = for k { mean(for i { a[k, i] }) }
+  [s[0], s[1], s[2], m[0], m[1], m[2]]
+}
+
+fn run_shadowed_cpu(a: [3, 7]f32) -> [6]f32 {
+  with gpu.cpu()
+  run_shadowed(a)
+}
+
+fn main() <Gpu, Console, Alloc> {
+  a: [3, 7]f32 = for k, i { float(k * 7 + i + 1) }
+  cpu_out = run_shadowed_cpu(a)
+  if gpu.available() {
+    gpu_out = run_shadowed(a)
+    mut max_diff: f32 = 0.0
+    loop i in 0..6 {
+      diff = abs(gpu_out[i] - cpu_out[i])
+      if diff > max_diff {
+        max_diff = diff
+      }
+    }
+    if max_diff > 0.001 or abs(gpu_out[0] - 1000.0) > 0.001 or abs(gpu_out[3] + 43.0) > 0.001 {
+      print("FAIL {gpu_out[0]} {gpu_out[3]} {max_diff}")
+    } else {
+      print("OK")
+    }
+  } else {
+    if abs(cpu_out[0] - 1000.0) > 0.001 or abs(cpu_out[3] + 43.0) > 0.001 {
+      print("FAIL {cpu_out[0]} {cpu_out[3]}")
+    } else {
+      print("OK")
+    }
+  }
+}
+"#;
+    let dir = crate::scratch::path("gpu_shadowed_reduction_build");
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    let bin = dir.join(host.executable_name("gpu_shadowed_red"));
+    let bytes =
+        compile(parity_src.as_bytes(), host).unwrap_or_else(|e| panic!("compile shadowed: {e:?}"));
+    crate::executable::write(&bin, &bytes);
+    let mut cmd = std::process::Command::new(&bin);
+    let out = crate::clock::output_within(&mut cmd, true).expect("run shadowed exe");
+    assert!(
+        out.status.success(),
+        "shadowed standalone executable failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("OK") && !stdout.contains("FAIL"),
+        "unexpected shadowed output: {stdout}"
+    );
+}
+
