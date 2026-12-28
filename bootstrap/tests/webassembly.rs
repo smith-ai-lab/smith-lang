@@ -189,6 +189,10 @@ pub const ONCE: &[Test] = &[
         "a_program_that_reads_standard_input_imports_console_read_and_runs_under_node_and_custom_hosts",
         a_program_that_reads_standard_input_imports_console_read_and_runs_under_node_and_custom_hosts,
     ),
+    (
+        "a_module_with_console_input_and_entropy_calls_both_imports_cleanly",
+        a_module_with_console_input_and_entropy_calls_both_imports_cleanly,
+    ),
 ];
 
 /// The targets that write a module for a host.
@@ -1322,6 +1326,93 @@ process.stdout.write(Buffer.concat(chunks));
             "custom host {}",
             target.name()
         );
+
+        // 5. External host returning -1 on I/O error traps and exits cleanly with status 1.
+        let failing_host = r#"
+const fs = require("fs");
+const [wasmPath] = process.argv.slice(1);
+const bytes = fs.readFileSync(wasmPath);
+const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
+  console: {
+    print() {},
+    read() { return -1; },
+  },
+});
+try {
+  instance.exports.main();
+  process.exitCode = 0;
+} catch (error) {
+  const status = instance.exports.status();
+  if (status < 0) throw error;
+  process.exitCode = status;
+}
+"#;
+        let failed = crate::clock::output_within(
+            Command::new("node")
+                .arg("-e")
+                .arg(failing_host)
+                .arg(&wasm_path),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            failed.status.code(),
+            Some(1),
+            "expected status 1 on console.read -1, got {:?}: {}",
+            failed.status.code(),
+            stderr(&failed)
+        );
     }
 }
+
+/// A program that uses both `Console.input` and `Entropy.fill` imports
+/// `console.print`, `console.read`, and `entropy.fill` in order and calls all
+/// three cleanly under `node`, exercising shifted import indices.
+fn a_module_with_console_input_and_entropy_calls_both_imports_cleanly() {
+    if !node() {
+        return;
+    }
+    let source = r#"use std.console (Console, input, print)
+use std.entropy (Entropy, fill)
+use std.text (hex)
+
+fn main() <Console, Entropy, Alloc> {
+  prefix = match input() {
+    .some(s) { s }
+    .none { "none" }
+  }
+  mut bytes: List[Byte] = [0, 0, 0, 0, 0, 0, 0, 0]
+  fill(mut bytes)
+  mut line = "{prefix}:"
+  loop b in bytes {
+    line = "{line}{hex(b, width: 2, letters: .lower)}"
+  }
+  print(line)
+}
+"#;
+    for target in modules() {
+        let (dir, output) = built(target, "input_and_entropy", source.as_bytes());
+        assert!(output.status.success(), "{}", stderr(&output));
+        let wasm_path = dir.join(target.executable_name("input_and_entropy"));
+        let inspected = inspect(std::slice::from_ref(&wasm_path));
+        let (_, imports) = inspected[0].split_once(' ').unwrap();
+        assert_eq!(
+            imports,
+            "console.print:function,console.read:function,entropy.fill:function"
+        );
+        let ran = run_host_given(&dir, "input_and_entropy", b"nonce\n");
+        assert_eq!(ran.status, 0);
+        let line = String::from_utf8(ran.stdout).unwrap();
+        let hex_part = line
+            .strip_prefix("nonce:")
+            .and_then(|s| s.strip_suffix('\n'))
+            .unwrap_or_else(|| panic!("unexpected output: {line:?}"));
+        assert_eq!(hex_part.len(), 16, "{line:?}");
+        assert!(
+            hex_part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{line:?}"
+        );
+    }
+}
+
 
