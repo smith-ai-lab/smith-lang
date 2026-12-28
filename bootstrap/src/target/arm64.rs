@@ -1128,6 +1128,8 @@ pub trait System {
                     | Raw::CloseQueue
                     | Raw::FetchSend
                     | Raw::FetchTake
+                    | Raw::SqlSend
+                    | Raw::SqlTake
                     | Raw::GpuRead
                     | Raw::GpuWrite
                     | Raw::GpuOpen

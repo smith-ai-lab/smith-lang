@@ -179,6 +179,16 @@ fn operation_script(effect: &str, operation: &str) -> String {
     },
 "#
         .to_string(),
+        // Default SQL host stub when no database is attached: returns -38 (ENOSYS).
+        ("sql", "send") => r#"    send(_address, _length) {
+      return -38;
+    },
+"#
+        .to_string(),
+        // Default SQL host take stub (no-op).
+        ("sql", "take") => r#"    take(_address, _length) {},
+"#
+        .to_string(),
         _ => panic!("no host supplies the operation {operation} of {effect}"),
     }
 }

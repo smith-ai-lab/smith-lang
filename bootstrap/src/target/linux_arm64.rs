@@ -190,6 +190,8 @@ impl System for Linux {
             | Raw::Kevent
             | Raw::FetchSend
             | Raw::FetchTake
+            | Raw::SqlSend
+            | Raw::SqlTake
             | Raw::ProcessRun
             | Raw::ProcessEnv => {
                 // Linux has no `kqueue`, and no host that makes a request, and what is built

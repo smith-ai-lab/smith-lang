@@ -1055,6 +1055,8 @@ impl<'a> Lowering<'a> {
                     ProcessWrite,
                     ProcessClose,
                     ProcessEnv,
+                    SqlSend,
+                    SqlTake,
                 ];
                 let raw = order[*magnitude as usize];
                 let call = form::System::Raw(raw);

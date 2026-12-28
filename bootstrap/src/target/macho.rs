@@ -141,6 +141,8 @@ pub fn slot(call: Raw) -> usize {
         | Raw::GetRandom
         | Raw::FetchSend
         | Raw::FetchTake
+        | Raw::SqlSend
+        | Raw::SqlTake
         | Raw::ProcessRun
         | Raw::ProcessPipe
         | Raw::ProcessFork

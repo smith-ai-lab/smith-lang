@@ -1826,7 +1826,9 @@ impl Machine<'_> {
                                 | super::Raw::AtomicAdd32
                                 | super::Raw::FutexWait
                                 | super::Raw::FutexWake
-                                | super::Raw::CpuPause,
+                                | super::Raw::CpuPause
+                                | super::Raw::SqlSend
+                                | super::Raw::SqlTake,
                             ),
                         ..
                     } => vec![Word::Int(-38i64 as u64)],
