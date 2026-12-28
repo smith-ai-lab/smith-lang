@@ -24,8 +24,8 @@ pub const ONCE: &[Test] = &[
         ui_helpers_escape_attribute_values_and_ignore_calls_after_children,
     ),
     (
-        "ui_programs_compile_for_every_target_including_wasm",
-        ui_programs_compile_for_every_target_including_wasm,
+        "ui_programs_compile_for_every_target",
+        ui_programs_compile_for_every_target,
     ),
     (
         "ui_unhandled_in_main_is_refused",
@@ -235,7 +235,7 @@ fn main() <Console, Alloc> {
     );
 }
 
-fn ui_programs_compile_for_every_target_including_wasm() {
+fn ui_programs_compile_for_every_target() {
     let source = r##"use std.html (Html, button, div, render, text)
 use std.ui
 

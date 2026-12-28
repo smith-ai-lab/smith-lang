@@ -211,15 +211,14 @@ fn calls_of_functions_with_effects(g: &mut Gen) -> File {
             let effect = match g.below(4) {
                 0 | 1 if built != "none" => built,
                 0 => "consol",
-                1 => "Exec",
-                2 => "Ui",
+                1 | 2 => "Exec",
                 _ => "consol",
             };
             if listed.contains(&effect) {
                 file.mistake(effect, format!("`{effect}` effect is already listed"));
             } else if effect == "consol" {
                 file.mistake(effect, "no effect named `consol`");
-            } else if effect == "Exec" || effect == "Ui" {
+            } else if effect == "Exec" {
                 file.mistake(effect, format!("the `{effect}` effect is not supported yet"));
             } else {
                 file.push(effect);
