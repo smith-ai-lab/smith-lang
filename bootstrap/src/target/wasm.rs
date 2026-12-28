@@ -2314,7 +2314,7 @@ impl Lowering<'_> {
             System::Raw(_) => {
                 unreachable!("a module that asks the kernel is refused before it is built")
             }
-            System::ArenaOpen => {
+            System::ArenaOpen | System::RegionNew => {
                 if self.context.is_component {
                     self.code.i32_const(0);
                     self.set(results[0]);
@@ -2322,7 +2322,24 @@ impl Lowering<'_> {
                     unreachable!("an arena is gone once the stacks of `alloc` are passed")
                 }
             }
-            System::ArenaClose | System::OwnedFree | System::RegionKeep => {
+            System::TaskFrame => {
+                if self.context.is_component {
+                    self.get(args[0]);
+                    self.code.call(self.context.allocate);
+                    self.set(results[0]);
+                } else {
+                    unreachable!("an arena is gone once the stacks of `alloc` are passed")
+                }
+            }
+            System::ArenaClose
+            | System::OwnedFree
+            | System::RegionKeep
+            | System::TaskMark
+            | System::TaskRelease
+            | System::TaskFree
+            | System::TaskMove
+            | System::RegionFree
+            | System::RegionMove => {
                 if !self.context.is_component {
                     unreachable!("an arena is gone once the stacks of `alloc` are passed")
                 }
@@ -2345,16 +2362,6 @@ impl Lowering<'_> {
                 } else {
                     unreachable!("an arena is gone once the stacks of `alloc` are passed")
                 }
-            }
-            System::TaskMark
-            | System::TaskRelease
-            | System::TaskFrame
-            | System::TaskFree
-            | System::TaskMove
-            | System::RegionNew
-            | System::RegionFree
-            | System::RegionMove => {
-                unreachable!("an arena is gone once the stacks of `alloc` are passed")
             }
             // Nothing goes up the frames of a module, so no landing is entered.
             System::Unwinding => {

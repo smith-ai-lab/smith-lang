@@ -405,6 +405,9 @@ pub(super) fn lower_component(
             Body::Prebuilt(f) => f,
         });
     }
+    if let Some(at) = lowering.poll_any {
+        functions[at] = frames::poll_any_stub(&lowering.through.clone().unwrap_or_default());
+    }
     if !lowering.errors.is_empty() {
         return Err(lowering.errors);
     }
@@ -425,6 +428,11 @@ pub(super) fn lower_component(
         functions,
         main,
     };
+    let frames = form::Frames {
+        poll_any: lowering.poll_any,
+        starters: lowering.starters,
+        through: lowering.through.clone().unwrap_or_default(),
+    };
     let floats = (program.functions.iter())
         .any(|f| f.types.iter().any(|t| matches!(t, form::Type::Float(_))));
     let program = form::tail(if floats {
@@ -432,6 +440,10 @@ pub(super) fn lower_component(
     } else {
         program
     });
+    let program = match form::suspend_frames(form::recur(program), &frames) {
+        Ok(suspended) => suspended.program,
+        Err(message) => return Err(vec![Error::new(Pos { line: 1, col: 1 }, message)]),
+    };
 
     // Group collected component imports by effect index into WIT interfaces.
     let collector = lowering.component_imports.take().unwrap_or_default();
@@ -471,6 +483,7 @@ impl<'a> Lowering<'a> {
     /// Lowers a call to an unhandled user-defined effect operation into
     /// `Op::System { call: System::ComponentImport(id), args }` and records
     /// its WIT signature in `self.component_imports`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn component_import_call(
         &mut self,
         out: &mut Out<'a>,
