@@ -1744,8 +1744,7 @@ fn effects(b: &mut Builder, func: &Func, no_console: bool, main: bool) {
     if main {
         let extra = match b.kind {
             Some(Kind::EffectNotBuilt) => {
-                let name =
-                    *b.g.pick(&["Ui", "Exec"]);
+                let name = *b.g.pick(&["Exec"]);
                 Some((name, NOT_BUILT.to_string()))
             }
             Some(Kind::UnknownEffect) => {
