@@ -3124,7 +3124,7 @@ pub fn validate_component(bytes: &[u8]) -> Result<ValidatedComponent, String> {
                                             "inline core instance references out-of-bounds core memory {idx}"
                                         ));
                                     }
-                                    0x00 | 0x01 | 0x02 | 0x03 => {}
+                                    0x00..=0x03 => {}
                                     _ => return Err(format!("unknown core export sort {sort:#x}")),
                                 }
                             }
@@ -3319,7 +3319,7 @@ fn validate_canon_opts(
     let n = s.u32()?;
     for _ in 0..n {
         match s.byte()? {
-            0x00 | 0x01 | 0x02 => {} // utf8 / utf16 / latin1+utf16
+            0x00..=0x02 => {} // utf8 / utf16 / latin1+utf16
             0x03 => {
                 let mem = s.u32()?;
                 if mem >= core_memories {
