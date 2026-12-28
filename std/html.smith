@@ -477,7 +477,7 @@ pub fn body(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Att
   holds_block("body", block)
 }
 
-pub fn main(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+pub fn main_el(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
   start("main")
   common(class, id, attrs)
   holds_block("main", block)
