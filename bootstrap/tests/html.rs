@@ -1098,13 +1098,13 @@ fn semantic_html_elements_render_without_alloc() {
 use std.console (Console, print)
 use std.html (
   Markup, aside, button, details, dialog, footer, form, h3, h4, header, label,
-  link, main as html_main, nav, option, render, section, select, small, strong,
+  link, main_el, nav, option, render, section, select, small, strong,
   summary, table, tbody, td, text, textarea, th, thead, time, tr
 )
 
 fn page_body() <Markup> {
   header { nav { h3 { text(\"Nav\") } } }
-  html_main {
+  main_el {
     section {
       h4 { text(\"Sub\") }
       strong { text(\"Bold\") }
