@@ -53,6 +53,12 @@ struct Imports {
     /// Whether the program runs SQL through the host: the operations `send` and
     /// `take` of the effect `sql`.
     sql: bool,
+    /// Whether the program emits structured logs through the host: the
+    /// operation `emit` of `telemetry`.
+    telemetry_emit: bool,
+    /// Whether the program opens or closes spans through the host: the
+    /// operations `span_enter` and `span_exit` of `telemetry`.
+    telemetry_span: bool,
 }
 
 /// What a module of the program asks of its host, by the effect and the
@@ -76,6 +82,13 @@ pub fn imports(program: &Program) -> Vec<(&'static str, &'static str)> {
     if all.sql {
         found.push(("sql", "send"));
         found.push(("sql", "take"));
+    }
+    if all.telemetry_emit {
+        found.push(("telemetry", "emit"));
+    }
+    if all.telemetry_span {
+        found.push(("telemetry", "span_enter"));
+        found.push(("telemetry", "span_exit"));
     }
     found
 }
@@ -121,12 +134,45 @@ fn imports_of(program: &Program) -> Imports {
                 }
             )
         });
+    let telemetry_emit = program
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+        .any(|i| {
+            matches!(
+                i.op,
+                Op::System {
+                    call: System::Raw(crate::scalar::Raw::TelemetryEmit),
+                    ..
+                }
+            )
+        });
+    let telemetry_span = program
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+        .any(|i| {
+            matches!(
+                i.op,
+                Op::System {
+                    call: System::Raw(
+                        crate::scalar::Raw::TelemetrySpanEnter
+                            | crate::scalar::Raw::TelemetrySpanExit
+                    ),
+                    ..
+                }
+            )
+        });
     Imports {
         print,
         read: program.reads(),
         entropy: program.asks_for_entropy(),
         fetch,
         sql,
+        telemetry_emit,
+        telemetry_span,
     }
 }
 
@@ -244,6 +290,41 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
         );
         sql = Some((send, take));
     }
+    let mut telemetry_emit = None;
+    if imports.telemetry_emit {
+        // The address and length of a JSON-encoded structured log event.
+        let emit = module.import(
+            "telemetry",
+            "emit",
+            Signature {
+                params: vec![Kind::I32; 2],
+                results: vec![],
+            },
+        );
+        telemetry_emit = Some(emit);
+    }
+    let mut telemetry_span = None;
+    if imports.telemetry_span {
+        // `span_enter(address, length) -> i32` enters a JSON-encoded span and
+        // returns its host span id; `span_exit(span_id)` closes that span.
+        let enter = module.import(
+            "telemetry",
+            "span_enter",
+            Signature {
+                params: vec![Kind::I32; 2],
+                results: vec![Kind::I32],
+            },
+        );
+        let exit = module.import(
+            "telemetry",
+            "span_exit",
+            Signature {
+                params: vec![Kind::I32],
+                results: vec![],
+            },
+        );
+        telemetry_span = Some((enter, exit));
+    }
     let frames = program
         .functions
         .iter()
@@ -271,7 +352,9 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
         + u32::from(imports.read)
         + u32::from(imports.entropy)
         + 2 * u32::from(imports.fetch)
-        + 2 * u32::from(imports.sql);
+        + 2 * u32::from(imports.sql)
+        + u32::from(imports.telemetry_emit)
+        + 2 * u32::from(imports.telemetry_span);
     let ends = first + functions.len() as u32;
     let context = Context {
         starts: &image.starts,
@@ -280,6 +363,8 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
         entropy,
         fetch,
         sql,
+        telemetry_emit,
+        telemetry_span,
         high_unsigned: first + program.functions.len() as u32,
         high_signed: first + program.functions.len() as u32 + 1,
         allocate: ends,
@@ -440,6 +525,10 @@ struct Context<'a> {
     fetch: Option<(u32, u32)>,
     /// The functions `send` and `take` of the host that runs SQL.
     sql: Option<(u32, u32)>,
+    /// The function `emit` of the host that receives structured logs.
+    telemetry_emit: Option<u32>,
+    /// The functions `span_enter` and `span_exit` of the host that tracks spans.
+    telemetry_span: Option<(u32, u32)>,
     high_unsigned: u32,
     high_signed: u32,
     allocate: u32,
@@ -1750,6 +1839,38 @@ impl Lowering<'_> {
                 self.get_wrapped(args[0]);
                 self.get_wrapped(args[1]);
                 self.code.call(take);
+                self.code.i64_const(0);
+                self.set(results[0]);
+            }
+            System::Raw(crate::scalar::Raw::TelemetryEmit) => {
+                let emit = self
+                    .context
+                    .telemetry_emit
+                    .expect("a telemetry emit is an import");
+                self.get_wrapped(args[0]);
+                self.get_wrapped(args[1]);
+                self.code.call(emit);
+                self.code.i64_const(0);
+                self.set(results[0]);
+            }
+            System::Raw(crate::scalar::Raw::TelemetrySpanEnter) => {
+                let (enter, _) = self
+                    .context
+                    .telemetry_span
+                    .expect("a telemetry span enter is an import");
+                self.get_wrapped(args[0]);
+                self.get_wrapped(args[1]);
+                self.code.call(enter);
+                self.code.op(I64_EXTEND_I32_S);
+                self.set(results[0]);
+            }
+            System::Raw(crate::scalar::Raw::TelemetrySpanExit) => {
+                let (_, exit) = self
+                    .context
+                    .telemetry_span
+                    .expect("a telemetry span exit is an import");
+                self.get_wrapped(args[0]);
+                self.code.call(exit);
                 self.code.i64_const(0);
                 self.set(results[0]);
             }

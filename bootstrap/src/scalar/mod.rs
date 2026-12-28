@@ -600,6 +600,19 @@ pub enum Raw {
     /// `take(address, length)` of the `sql` host of a WebAssembly module, which
     /// copies the response bytes of the last `SqlSend` into `(address, length)`.
     SqlTake,
+    /// `emit(address, length)` of the `telemetry` host of a WebAssembly module,
+    /// which forwards a JSON-encoded structured log event at `(address, length)`
+    /// to the host. Only WebAssembly modules import it; other targets return minus 38.
+    TelemetryEmit,
+    /// `span_enter(address, length)` of the `telemetry` host of a WebAssembly
+    /// module, which enters a JSON-encoded span at `(address, length)` and
+    /// returns the host span id (or a negative error code). Only WebAssembly
+    /// modules import it; other targets return minus 38.
+    TelemetrySpanEnter,
+    /// `span_exit(span_id)` of the `telemetry` host of a WebAssembly module,
+    /// which closes the span with `span_id`. Only WebAssembly modules import it;
+    /// other targets return minus 38.
+    TelemetrySpanExit,
     /// `close(descriptor)` of a file, which is `CloseHandle` on Windows, where a
     /// socket is closed by `closesocket` and a file is not.
     CloseFile,

@@ -189,6 +189,18 @@ fn operation_script(effect: &str, operation: &str) -> String {
         ("sql", "take") => r#"    take(_address, _length) {},
 "#
         .to_string(),
+        // Default telemetry host stubs (no-op when no collector is attached).
+        ("telemetry", "emit") => r#"    emit(_address, _length) {},
+"#
+        .to_string(),
+        ("telemetry", "span_enter") => r#"    span_enter(_address, _length) {
+      return 0;
+    },
+"#
+        .to_string(),
+        ("telemetry", "span_exit") => r#"    span_exit(_span_id) {},
+"#
+        .to_string(),
         _ => panic!("no host supplies the operation {operation} of {effect}"),
     }
 }

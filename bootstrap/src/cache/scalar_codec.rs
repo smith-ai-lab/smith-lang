@@ -611,6 +611,9 @@ fn encode_raw(w: &mut Encoder, raw: Raw) {
         Raw::CpuPause => 66,
         Raw::SqlSend => 67,
         Raw::SqlTake => 68,
+        Raw::TelemetryEmit => 69,
+        Raw::TelemetrySpanEnter => 70,
+        Raw::TelemetrySpanExit => 71,
     });
 }
 
@@ -685,6 +688,9 @@ fn decode_raw(r: &mut Decoder<'_>) -> Option<Raw> {
         66 => Some(Raw::CpuPause),
         67 => Some(Raw::SqlSend),
         68 => Some(Raw::SqlTake),
+        69 => Some(Raw::TelemetryEmit),
+        70 => Some(Raw::TelemetrySpanEnter),
+        71 => Some(Raw::TelemetrySpanExit),
         _ => None,
     }
 }

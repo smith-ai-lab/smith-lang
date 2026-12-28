@@ -441,6 +441,9 @@ impl<const FILES: bool, const PROCESS: bool> System for Macos<FILES, PROCESS> {
                 | Raw::GpuClose
                 | Raw::SqlSend
                 | Raw::SqlTake
+                | Raw::TelemetryEmit
+                | Raw::TelemetrySpanEnter
+                | Raw::TelemetrySpanExit
         ) || of_files && !FILES
         {
             asm.mov64(RAX, -38i64 as u64);

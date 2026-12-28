@@ -192,6 +192,9 @@ impl System for Linux {
             | Raw::FetchTake
             | Raw::SqlSend
             | Raw::SqlTake
+            | Raw::TelemetryEmit
+            | Raw::TelemetrySpanEnter
+            | Raw::TelemetrySpanExit
             | Raw::ProcessRun
             | Raw::ProcessEnv => {
                 // Linux has no `kqueue`, and no host that makes a request, and what is built

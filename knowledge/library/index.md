@@ -58,6 +58,7 @@ The modules of the standard library, one file each, named for the module. A modu
 - [alloc.md](alloc.md): `std.alloc`, with `arena`, which gives the rest of a block an arena of its own that is freed whole when the block ends.
 - [task.md](task.md): `std.task`, with `tasks`, `spawn`, and `join`, which open a task group, start a child in it, and wait for the child's value.
 - [console.md](console.md): the `Console` effect, for a program's standard input, output, and error.
+- [telemetry.md](telemetry.md): `std.telemetry`, with the `Log` and `Trace` effects for structured logging and scoped spans, in-memory `capture`, OTel-compatible `json` output, and WebAssembly `host` imports.
 - [time.md](time.md): `std.time`, with the `Time` effect, `Instant`, and `Duration`, by which a program reads the clock, waits for a time, and works with points and spans of time.
 - [entropy.md](entropy.md): the `Entropy` effect, which gives a program bytes nobody can predict from the operating system or the WebAssembly host.
 - [gpu.md](gpu.md): `std.gpu`, with persistent `Buffer[T]` handles, `Vec2`/`Vec4`, typed vertex and fragment shaders compiled to SPIR-V (Vulkan) and MSL (Metal), `Mesh[V]`, `Pipeline[V, U]`, `draw`, and `offscreen`.

@@ -163,6 +163,9 @@ impl System for Linux {
             | Raw::FetchTake
             | Raw::SqlSend
             | Raw::SqlTake
+            | Raw::TelemetryEmit
+            | Raw::TelemetrySpanEnter
+            | Raw::TelemetrySpanExit
             | Raw::ProcessRun
             | Raw::ProcessEnv
             | Raw::GpuGetenv => {
