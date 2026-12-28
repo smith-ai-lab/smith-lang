@@ -1,8 +1,8 @@
+use std.bits (bit_and, shift_right)
 use std.console (Console, Stream, print)
 use std.int (narrow)
-use std.json (encode as encode_json)
 use std.list (copy, push)
-use std.text (Text, append, finish, new as new_text)
+use std.text (Text, append, append_ascii, finish, from_utf8, new as new_text)
 
 // The severity level of a structured log event.
 pub enum Level {
@@ -228,10 +228,63 @@ fn severity_number(level: Level) -> str {
   }
 }
 
+fn append_hex_digit(buf: mut Text, d: Byte) <Alloc> {
+  if d < 10 {
+    append_ascii(mut buf, d + 48)
+  } else if d < 16 {
+    append_ascii(mut buf, d + 87)
+  }
+}
+
+fn append_run(buf: mut Text, s: str, from: Nat, end: Nat) <Alloc> {
+  if from == 0 and end == s.size {
+    append(mut buf, s)
+  } else if from < end and end <= s.size {
+    match from_utf8(s.bytes[from..end]) {
+      .ok(t) { append(mut buf, t) }
+      .err(_) { }
+    }
+  }
+}
+
+fn append_json_str(buf: mut Text, s: str) <Alloc> {
+  append_ascii(mut buf, '"')
+  raw = s.bytes
+  mut from: Nat = 0
+  loop i in 0..raw.size {
+    b = raw[i]
+    if b == '"' or b == '\\' or b < 32 {
+      append_run(mut buf, s, from, i)
+      if b == '"' {
+        append(mut buf, "\\\"")
+      } else if b == '\\' {
+        append(mut buf, "\\\\")
+      } else if b == '\n' {
+        append(mut buf, "\\n")
+      } else if b == '\t' {
+        append(mut buf, "\\t")
+      } else if b == 13 {
+        append(mut buf, "\\r")
+      } else if b == 8 {
+        append(mut buf, "\\b")
+      } else if b == 12 {
+        append(mut buf, "\\f")
+      } else {
+        append(mut buf, "\\u00")
+        append_hex_digit(mut buf, shift_right(b, 4))
+        append_hex_digit(mut buf, bit_and(b, 15))
+      }
+      from = i + 1
+    }
+  }
+  append_run(mut buf, s, from, raw.size)
+  append_ascii(mut buf, '"')
+}
+
 fn append_attr_value(buf: mut Text, v: AttrValue) <Alloc> {
   match v {
-    .text(s) { append(mut buf, encode_json(s)) }
-    .integer(n) { append(mut buf, encode_json(n)) }
+    .text(s) { append_json_str(mut buf, s) }
+    .integer(n) { append(mut buf, "{n}") }
     .float(f) {
       if f >= -1.7976931348623157e308 and f <= 1.7976931348623157e308 {
         append(mut buf, "{f}")
@@ -256,7 +309,7 @@ fn append_attrs_object(buf: mut Text, attrs: List[Attr]) <Alloc> {
       append(mut buf, ",")
     }
     a = attrs[i]
-    append(mut buf, encode_json(a.key))
+    append_json_str(mut buf, a.key)
     append(mut buf, ":")
     append_attr_value(mut buf, a.value)
   }
@@ -270,7 +323,7 @@ fn format_log_json(level: Level, message: str, attrs: List[Attr], span_id: Optio
   append(mut buf, "\",\"severityNumber\":")
   append(mut buf, severity_number(level))
   append(mut buf, ",\"message\":")
-  append(mut buf, encode_json(message))
+  append_json_str(mut buf, message)
   match span_id {
     .some(id) {
       append(mut buf, ",\"spanId\":")
@@ -302,7 +355,7 @@ fn format_span_start_json(span_id: Option[Nat], parent_id: Option[Nat], name: st
     .none { }
   }
   append(mut buf, ",\"name\":")
-  append(mut buf, encode_json(name))
+  append_json_str(mut buf, name)
   append(mut buf, ",\"attributes\":")
   append_attrs_object(mut buf, attrs)
   append(mut buf, "\}")
