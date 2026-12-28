@@ -134,13 +134,183 @@ pub fn check_link(t: str) -> Result[Link, LinkError] {
   }
 }
 
+// Whether a byte is an ASCII letter.
+fn is_ascii_letter(b: Byte) -> bool {
+  (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')
+}
+
+// Whether a byte is an ASCII digit.
+fn is_ascii_digit(b: Byte) -> bool {
+  b >= '0' and b <= '9'
+}
+
+// Whether `a` equals the all-lowercase ASCII text `lower_b`, whatever the case
+// of `a`'s letters.
+fn eq_ascii_ci(a: str, lower_b: str) -> bool {
+  ab = a.bytes
+  bb = lower_b.bytes
+  if ab.size != bb.size {
+    false
+  } else {
+    mut same = true
+    loop i in 0..ab.size {
+      if lowered(ab[i]) != bb[i] {
+        same = false
+        break
+      }
+    }
+    same
+  }
+}
+
+// Whether a text is a valid HTML/SVG attribute name: non-empty, starting with
+// an ASCII letter, and holding only ASCII letters, digits, `-`, `_`, `:`, and
+// `.`.
+pub fn valid_attr_name(name: str) -> bool {
+  bytes = name.bytes
+  if bytes.size == 0 {
+    false
+  } else if not is_ascii_letter(bytes[0]) {
+    false
+  } else {
+    mut ok = true
+    loop i in 1..bytes.size {
+      b = bytes[i]
+      if not (is_ascii_letter(b) or is_ascii_digit(b) or b == '-' or b == '_' or b == ':' or b == '.') {
+        ok = false
+        break
+      }
+    }
+    ok
+  }
+}
+
+// Whether an attribute name is an inline event handler (`on*` in any case).
+pub fn is_event_handler(name: str) -> bool {
+  bytes = name.bytes
+  bytes.size >= 2 and lowered(bytes[0]) == 'o' and lowered(bytes[1]) == 'n'
+}
+
+// Whether an attribute name is safe for a plain string value: not an inline
+// event handler (`on*`), not `srcdoc`, and not a link attribute (`href`,
+// `src`, `action`, `formaction`, `xlink:href`), which require a `Link`.
+pub fn safe_attr_name(name: str) -> bool {
+  not is_event_handler(name) and not eq_ascii_ci(name, "srcdoc") and not eq_ascii_ci(name, "href") and not eq_ascii_ci(name, "src") and not eq_ascii_ci(name, "action") and not eq_ascii_ci(name, "formaction") and not eq_ascii_ci(name, "xlink:href")
+}
+
+// Whether an attribute name is safe for a `Link` value: not an inline event
+// handler (`on*`) and not `srcdoc`.
+pub fn safe_link_attr_name(name: str) -> bool {
+  not is_event_handler(name) and not eq_ascii_ci(name, "srcdoc")
+}
+
+// Whether a text is a valid HTML/SVG tag name: non-empty, starting with an
+// ASCII letter, and holding only ASCII letters, digits, and `-`.
+pub fn valid_tag_name(tag: str) -> bool {
+  bytes = tag.bytes
+  if bytes.size == 0 {
+    false
+  } else if not is_ascii_letter(bytes[0]) {
+    false
+  } else {
+    mut ok = true
+    loop i in 1..bytes.size {
+      b = bytes[i]
+      if not (is_ascii_letter(b) or is_ascii_digit(b) or b == '-') {
+        ok = false
+        break
+      }
+    }
+    ok
+  }
+}
+
+// Whether a tag name is safe for `el` and `void_el`: not `script` or `style`,
+// which are raw-text elements that run code or bypass HTML entity escaping.
+pub fn safe_tag_name(tag: str) -> bool {
+  not eq_ascii_ci(tag, "script") and not eq_ascii_ci(tag, "style")
+}
+
+// An attribute that an element may carry, with a validated name and an escaped
+// value (or no value for a boolean attribute). Only `attr`, `bool_attr`,
+// `link_attr`, `check_attr`, and `check_bool_attr` make one.
+pub struct Attr {
+  name: str
+  value: str
+  boolean: bool
+}
+
+// Why a text is not a safe attribute name.
+pub enum AttrError {
+  invalid_name: str
+  unsafe_name: str
+}
+
+impl Fmt[AttrError] {
+  fn fmt(value: AttrError) -> str <Alloc> {
+    match value {
+      .invalid_name(n) { "{n}: not an attribute name, which begins with a letter and holds only letters, digits, -, _, :, and ." }
+      .unsafe_name(n) { "{n}: attribute name is not allowed" }
+    }
+  }
+}
+
+// An attribute written out, with its name checked where the call is written.
+pub fn attr(name: str, value: str) -> Attr
+  requires valid_attr_name(name)
+  requires safe_attr_name(name)
+{
+  Attr(name: name, value: value, boolean: false)
+}
+
+// A boolean attribute (such as `disabled`, `open`, `checked`, `required`, or
+// `hidden`), written without a value when present.
+pub fn bool_attr(name: str) -> Attr
+  requires valid_attr_name(name)
+  requires safe_attr_name(name)
+{
+  Attr(name: name, value: "", boolean: true)
+}
+
+// A link-valued attribute (such as `src`, `formaction`, or `xlink:href`),
+// carrying a `Link` that runs no code.
+pub fn link_attr(name: str, to: Link) -> Attr
+  requires valid_attr_name(name)
+  requires safe_link_attr_name(name)
+{
+  Attr(name: name, value: to.target, boolean: false)
+}
+
+// An attribute whose name is known only when the program runs.
+pub fn check_attr(name: str, value: str) -> Result[Attr, AttrError] {
+  if not valid_attr_name(name) {
+    .err(.invalid_name(name))
+  } else if not safe_attr_name(name) {
+    .err(.unsafe_name(name))
+  } else {
+    .ok(Attr(name: name, value: value, boolean: false))
+  }
+}
+
+// A boolean attribute whose name is known only when the program runs.
+pub fn check_bool_attr(name: str) -> Result[Attr, AttrError] {
+  if not valid_attr_name(name) {
+    .err(.invalid_name(name))
+  } else if not safe_attr_name(name) {
+    .err(.unsafe_name(name))
+  } else {
+    .ok(Attr(name: name, value: "", boolean: true))
+  }
+}
+
 // What a page is written through, as it runs. A tag is left open until
-// something that is not an attribute is written, so that `attribute` may
-// follow `start`. `render` escapes text nodes and attribute values directly
-// into its accumulator, so callers carry only `markup` and not `alloc`.
+// something that is not an attribute is written, so that `attribute` and
+// `flag` may follow `start`. `render` escapes text nodes and attribute values
+// directly into its accumulator, so callers carry only `markup` and not `alloc`.
 pub effect Markup {
   fn start(tag: str)
   fn attribute(name: str, value: str)
+  fn flag(name: str)
   fn emit(s: str)
   fn include(page: Html)
   fn void()
@@ -215,6 +385,10 @@ pub fn render(writes: fn() <Markup>) -> Html <Alloc> {
       escape_into(mut acc, value)
       append(mut acc, "\"")
     },
+    flag: fn(name) {
+      append(mut acc, " ")
+      append(mut acc, name)
+    },
     emit: fn(s) {
       closed(mut acc, open)
       escape_into(mut acc, s)
@@ -253,10 +427,22 @@ fn linked(name: str, to: Link) <Markup> {
   attribute(name, to.target)
 }
 
+// Additional validated attributes written in order.
+fn write_attrs(attrs: List[Attr]) <Markup> {
+  loop a in attrs {
+    if a.boolean {
+      flag(a.name)
+    } else {
+      attribute(a.name, a.value)
+    }
+  }
+}
+
 // The attributes every element may have, written after its own.
-fn common(class: str, id: str) <Markup> {
+fn common(class: str, id: str, attrs: List[Attr]) <Markup> {
   given("class", class)
   given("id", id)
+  write_attrs(attrs)
 }
 
 // An element that holds what its block writes.
@@ -265,104 +451,374 @@ fn holds_block(tag: str, block: fn() <Markup>) <Markup> {
   end(tag)
 }
 
-pub fn html(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
+pub fn html(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
   start("html")
-  common(class, id)
+  common(class, id, attrs)
   holds_block("html", block)
 }
 
-pub fn head(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
+pub fn head(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
   start("head")
-  common(class, id)
+  common(class, id, attrs)
   holds_block("head", block)
 }
 
-pub fn title(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
+pub fn title(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
   start("title")
-  common(class, id)
+  common(class, id, attrs)
   holds_block("title", block)
 }
 
-pub fn body(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
+pub fn body(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
   start("body")
-  common(class, id)
+  common(class, id, attrs)
   holds_block("body", block)
 }
 
-pub fn h1(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
+pub fn main(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("main")
+  common(class, id, attrs)
+  holds_block("main", block)
+}
+
+pub fn section(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("section")
+  common(class, id, attrs)
+  holds_block("section", block)
+}
+
+pub fn nav(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("nav")
+  common(class, id, attrs)
+  holds_block("nav", block)
+}
+
+pub fn header(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("header")
+  common(class, id, attrs)
+  holds_block("header", block)
+}
+
+pub fn footer(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("footer")
+  common(class, id, attrs)
+  holds_block("footer", block)
+}
+
+pub fn aside(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("aside")
+  common(class, id, attrs)
+  holds_block("aside", block)
+}
+
+pub fn dialog(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("dialog")
+  common(class, id, attrs)
+  holds_block("dialog", block)
+}
+
+pub fn h1(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
   start("h1")
-  common(class, id)
+  common(class, id, attrs)
   holds_block("h1", block)
 }
 
-pub fn h2(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
+pub fn h2(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
   start("h2")
-  common(class, id)
+  common(class, id, attrs)
   holds_block("h2", block)
 }
 
-pub fn p(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
+pub fn h3(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("h3")
+  common(class, id, attrs)
+  holds_block("h3", block)
+}
+
+pub fn h4(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("h4")
+  common(class, id, attrs)
+  holds_block("h4", block)
+}
+
+pub fn p(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
   start("p")
-  common(class, id)
+  common(class, id, attrs)
   holds_block("p", block)
 }
 
-pub fn b(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
+pub fn b(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
   start("b")
-  common(class, id)
+  common(class, id, attrs)
   holds_block("b", block)
 }
 
-pub fn span(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
+pub fn strong(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("strong")
+  common(class, id, attrs)
+  holds_block("strong", block)
+}
+
+pub fn small(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("small")
+  common(class, id, attrs)
+  holds_block("small", block)
+}
+
+pub fn time(block: fn() <Markup>; datetime: str = "", class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("time")
+  given("datetime", datetime)
+  common(class, id, attrs)
+  holds_block("time", block)
+}
+
+pub fn span(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
   start("span")
-  common(class, id)
+  common(class, id, attrs)
   holds_block("span", block)
 }
 
-pub fn div(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
+pub fn div(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
   start("div")
-  common(class, id)
+  common(class, id, attrs)
   holds_block("div", block)
 }
 
-pub fn ul(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
+pub fn ul(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
   start("ul")
-  common(class, id)
+  common(class, id, attrs)
   holds_block("ul", block)
 }
 
-pub fn li(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
+pub fn li(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
   start("li")
-  common(class, id)
+  common(class, id, attrs)
   holds_block("li", block)
 }
 
-pub fn article(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
+pub fn article(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
   start("article")
-  common(class, id)
+  common(class, id, attrs)
   holds_block("article", block)
 }
 
-pub fn a(block: fn() <Markup>; href: Link, class: str = "", id: str = "") <Markup> {
+pub fn details(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("details")
+  common(class, id, attrs)
+  holds_block("details", block)
+}
+
+pub fn summary(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("summary")
+  common(class, id, attrs)
+  holds_block("summary", block)
+}
+
+pub fn a(block: fn() <Markup>; href: Link, class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
   start("a")
   linked("href", href)
-  common(class, id)
+  common(class, id, attrs)
   holds_block("a", block)
 }
 
-pub fn br(; class: str = "", id: str = "") <Markup> {
+pub fn form(block: fn() <Markup>; action: Option[Link] = .none, method: str = "", class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("form")
+  match action {
+    .some(to) { linked("action", to) }
+    .none { }
+  }
+  given("method", method)
+  common(class, id, attrs)
+  holds_block("form", block)
+}
+
+pub fn button(block: fn() <Markup>; type: str = "", name: str = "", value: str = "", class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("button")
+  given("type", type)
+  given("name", name)
+  given("value", value)
+  common(class, id, attrs)
+  holds_block("button", block)
+}
+
+pub fn label(block: fn() <Markup>; for_id: str = "", class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("label")
+  given("for", for_id)
+  common(class, id, attrs)
+  holds_block("label", block)
+}
+
+pub fn textarea(block: fn() <Markup>; name: str = "", placeholder: str = "", class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("textarea")
+  given("name", name)
+  given("placeholder", placeholder)
+  common(class, id, attrs)
+  holds_block("textarea", block)
+}
+
+pub fn select(block: fn() <Markup>; name: str = "", class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("select")
+  given("name", name)
+  common(class, id, attrs)
+  holds_block("select", block)
+}
+
+pub fn option(block: fn() <Markup>; value: str = "", class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("option")
+  given("value", value)
+  common(class, id, attrs)
+  holds_block("option", block)
+}
+
+pub fn table(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("table")
+  common(class, id, attrs)
+  holds_block("table", block)
+}
+
+pub fn thead(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("thead")
+  common(class, id, attrs)
+  holds_block("thead", block)
+}
+
+pub fn tbody(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("tbody")
+  common(class, id, attrs)
+  holds_block("tbody", block)
+}
+
+pub fn tr(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("tr")
+  common(class, id, attrs)
+  holds_block("tr", block)
+}
+
+pub fn th(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("th")
+  common(class, id, attrs)
+  holds_block("th", block)
+}
+
+pub fn td(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("td")
+  common(class, id, attrs)
+  holds_block("td", block)
+}
+
+pub fn br(; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
   start("br")
-  common(class, id)
+  common(class, id, attrs)
   void()
 }
 
-pub fn input(; name: str = "", placeholder: str = "", type: str = "", value: str = "", class: str = "", id: str = "") <Markup> {
+pub fn input(; name: str = "", placeholder: str = "", type: str = "", value: str = "", class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
   start("input")
   given("name", name)
   given("placeholder", placeholder)
   given("type", type)
   given("value", value)
-  common(class, id)
+  common(class, id, attrs)
+  void()
+}
+
+// Inline SVG elements. Leaf SVG elements emit explicit closing tags so they
+// close cleanly in HTML5 foreign content mode.
+
+pub fn svg(block: fn() <Markup>; view_box: str = "", width: str = "", height: str = "", class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("svg")
+  given("viewBox", view_box)
+  given("width", width)
+  given("height", height)
+  common(class, id, attrs)
+  holds_block("svg", block)
+}
+
+pub fn g(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("g")
+  common(class, id, attrs)
+  holds_block("g", block)
+}
+
+pub fn path(; d: str = "", fill: str = "", stroke: str = "", class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("path")
+  given("d", d)
+  given("fill", fill)
+  given("stroke", stroke)
+  common(class, id, attrs)
+  end("path")
+}
+
+pub fn rect(; x: str = "", y: str = "", width: str = "", height: str = "", rx: str = "", fill: str = "", stroke: str = "", class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("rect")
+  given("x", x)
+  given("y", y)
+  given("width", width)
+  given("height", height)
+  given("rx", rx)
+  given("fill", fill)
+  given("stroke", stroke)
+  common(class, id, attrs)
+  end("rect")
+}
+
+pub fn circle(; cx: str = "", cy: str = "", r: str = "", fill: str = "", stroke: str = "", class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("circle")
+  given("cx", cx)
+  given("cy", cy)
+  given("r", r)
+  given("fill", fill)
+  given("stroke", stroke)
+  common(class, id, attrs)
+  end("circle")
+}
+
+pub fn line(; x1: str = "", y1: str = "", x2: str = "", y2: str = "", stroke: str = "", class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("line")
+  given("x1", x1)
+  given("y1", y1)
+  given("x2", x2)
+  given("y2", y2)
+  given("stroke", stroke)
+  common(class, id, attrs)
+  end("line")
+}
+
+pub fn polyline(; points: str = "", fill: str = "", stroke: str = "", class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("polyline")
+  given("points", points)
+  given("fill", fill)
+  given("stroke", stroke)
+  common(class, id, attrs)
+  end("polyline")
+}
+
+pub fn polygon(; points: str = "", fill: str = "", stroke: str = "", class: str = "", id: str = "", attrs: List[Attr] = []) <Markup> {
+  start("polygon")
+  given("points", points)
+  given("fill", fill)
+  given("stroke", stroke)
+  common(class, id, attrs)
+  end("polygon")
+}
+
+// A generic paired element with a validated, safe tag name.
+pub fn el(tag: str, block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup>
+  requires valid_tag_name(tag)
+  requires safe_tag_name(tag)
+{
+  start(tag)
+  common(class, id, attrs)
+  holds_block(tag, block)
+}
+
+// A generic void element with a validated, safe tag name.
+pub fn void_el(tag: str; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup>
+  requires valid_tag_name(tag)
+  requires safe_tag_name(tag)
+{
+  start(tag)
+  common(class, id, attrs)
   void()
 }
 

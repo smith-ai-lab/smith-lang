@@ -7,10 +7,10 @@ built:
   - "`std.html` declares the effect `Markup`, which a page is written through as it runs, with `text`, which writes a text with `<`, `>`, `&`, `\"`, and `'` written as `&lt;`, `&gt;`, `&amp;`, `&quot;`, and `&#39;`, and `insert`, which puts an `Html` inside the page being written"
   - "`render`, the handler of `Markup`, which keeps the page in a `Text` its operations append to, escaping text nodes and attribute values directly into it, and gives it as an `Html`, whose field is private to `std.html`, and which has `Fmt`, so `print(\"{page}\")` writes the page as its text"
   - "the operations of `Markup` are private to `std.html`: a program that imports one, or handles `Markup`, is refused, so `render` is the only handler and no function writes a text as HTML"
-  - "a tag stays open until something that is not an attribute is written, so an attribute follows the tag it belongs to, and a handler answers `markup` with the operations `start`, `attribute`, `emit`, `include`, `void`, and `end`"
-  - "the elements `html`, `head`, `title`, `body`, `h1`, `h2`, `p`, `b`, `span`, `div`, `ul`, `li`, `article`, and `a`, each one function that takes its attributes by name, after the `;` of its parameters, and a block as its one parameter by position, as `h1 { text(\"Hi\") }`, with text written only by `text`, and `br` and `input`, which hold nothing and take no block, with attributes by name, each written only when it is given and not empty; `text` and every element carry `Markup` alone, while `render` carries `Alloc`"
-  - "`Link`, which `a` takes as its `href`, made by `link` from a link written out, which is refused where it is written when it holds a space or a control character or has a scheme but `http`, `https`, or `mailto`, and by `check_link` from a text known when the program runs, as a `Result` with a `LinkError`; no element has `src` yet"
-  - "not `attr`, whose name is a text written in the source and checked when the program is built, which waits on functions over code"
+  - "a tag stays open until something that is not an attribute is written, so an attribute follows the tag it belongs to, and a handler answers `markup` with the operations `start`, `attribute`, `flag`, `emit`, `include`, `void`, and `end`"
+  - "the semantic HTML elements `html`, `head`, `title`, `body`, `main`, `section`, `nav`, `header`, `footer`, `aside`, `dialog`, `h1`, `h2`, `h3`, `h4`, `p`, `b`, `strong`, `small`, `time`, `span`, `div`, `ul`, `li`, `article`, `details`, `summary`, `a`, `form`, `button`, `label`, `textarea`, `select`, `option`, `table`, `thead`, `tbody`, `tr`, `th`, `td`, void elements `br` and `input`, inline SVG elements `svg`, `g`, `path`, `rect`, `circle`, `line`, `polyline`, `polygon`, and generic `el` and `void_el` (with compile-time tag name validation refusing invalid names and raw-text tags `script`/`style`); every element accepts `class: str = \"\"`, `id: str = \"\"`, and `attrs: List[Attr] = []`, and carries `Markup` alone without `Alloc`, while `render` carries `Alloc`"
+  - "`Attr` and `AttrError`, with `attr`, `bool_attr`, and `link_attr` checked at compile time via `requires` (`valid_attr_name`, `safe_attr_name`, `safe_link_attr_name`) and `check_attr` / `check_bool_attr` for runtime attribute names, refusing invalid characters, inline `on*` event handlers, `srcdoc`, and raw-string link attributes (`href`, `src`, `action`, `formaction`, `xlink:href`), and HTML-escaping all attribute values"
+  - "`Link`, which `a` takes as `href`, `form` takes as optional `action: Option[Link] = .none`, and `link_attr` takes for link-valued attributes, made by `link` from a link written out and by `check_link` from a text known when the program runs"
 ---
 
 # HTML
@@ -60,9 +60,9 @@ A block is statements and gives no value, so what an element holds is never the 
 An attribute is a parameter after the `;`, so it is given by name, and the name of one is checked when the program is built.
 
 ```
-fn p(block: fn() <Markup>; class: str = "", id: str = "") <Markup>
-fn a(block: fn() <Markup>; href: Link, class: str = "", id: str = "") <Markup>
-fn input(; name: str = "", placeholder: str = "", type: str = "", value: str = "", class: str = "", id: str = "") <Markup>
+fn p(block: fn() <Markup>; class: str = "", id: str = "", attrs: List[Attr] = []) <Markup>
+fn a(block: fn() <Markup>; href: Link, class: str = "", id: str = "", attrs: List[Attr] = []) <Markup>
+fn input(; name: str = "", placeholder: str = "", type: str = "", value: str = "", class: str = "", id: str = "", attrs: List[Attr] = []) <Markup>
 ```
 
 ```
@@ -71,20 +71,33 @@ a(href: link("/notes/7"), class: "button") { text("Open") }
 input(name: "title", placeholder: "Title")
 ```
 
-These write `<a href="/notes/7" class="button">Open</a>` and `<input name="title" placeholder="Title">`. Every element has the attributes every element may have, as `class` and `id`, and its own, as `href` on `a`. Each but `href` has a default that writes nothing, so only what is given is written. `a(hreff: link("/")) { text("Open") }` is refused, as `a` has no parameter `hreff`. The compiler does not build `std.html`, so no words are quoted.
+These write `<a href="/notes/7" class="button">Open</a>` and `<input name="title" placeholder="Title">`. Every element has the attributes every element may have (`class`, `id`, and `attrs`) and its own, as `href` on `a` or `action` on `form`. Each optional attribute has a default that writes nothing, so only what is given is written. `a(hreff: link("/")) { text("Open") }` is refused, as `a` has no parameter `hreff`.
 
-An attribute the library has no parameter for, as one that begins `data-`, is written by `attr`, on the first lines of the element's block.
+Attributes the library has no dedicated parameter for — such as `data-*`, `data-hx-*`, `aria-*`, `role`, `tabindex`, or boolean attributes like `disabled`, `open`, `checked`, `required`, and `hidden` — are passed through `attrs: List[Attr] = []`:
 
 ```
-li {
-  attr("data-id", "7")
-  text("First")
+button(
+  type: "submit",
+  class: "btn",
+  attrs: [
+    attr("data-hx-post", "/items"),
+    attr("aria-label", "Save item"),
+    bool_attr("disabled"),
+  ],
+) {
+  text("Save")
 }
 ```
 
-This writes `<li data-id="7">First</li>`.
+This writes `<button type="submit" class="btn" data-hx-post="/items" aria-label="Save item" disabled>Save</button>`.
 
-The value is escaped, as every text is. The name cannot be escaped, since a name that holds a space or a `=` is more markup and no name. So the name is a text written in the source, and it is checked when the program is built: letters, digits, `-`, `_`, `:`, and `.`, and nothing else. `attr("data id", "7")` is refused, and so is a name that is not written out, as `attr(key, "7")`. `attr` is a [function over code](../language/code.md), which is how it reads the name where the call is written. No page is built that holds a name the library did not check.
+Every value is HTML-escaped. Attribute names are validated so that they start with an ASCII letter and hold only ASCII letters, digits, `-`, `_`, `:`, and `.`, and refuse inline event handlers (`on*`), `srcdoc`, and raw-string link attributes (`href`, `src`, `action`, `formaction`, `xlink:href`):
+
+- **`attr(name, value)`** and **`bool_attr(name)`** check `valid_attr_name(name)` and `safe_attr_name(name)` via `requires`, refusing invalid or unsafe literal names at compile time.
+- **`link_attr(name, to: Link)`** writes a link-valued attribute (such as `formaction` or `src`) with `Link` safety preserved.
+- **`check_attr(name, value)`** and **`check_bool_attr(name)`** validate attribute names known only at runtime, returning `Result[Attr, AttrError]`.
+
+Generic elements **`el(tag, block; class, id, attrs)`** and **`void_el(tag; class, id, attrs)`** validate `tag` with `valid_tag_name(tag)` and `safe_tag_name(tag)`, refusing invalid tag names and raw-text elements (`script` and `style`). Inline SVG leaf elements (`path`, `rect`, `circle`, `line`, `polyline`, `polygon`) emit explicit closing tags so they close cleanly in HTML5 foreign content mode.
 
 ## A link
 
@@ -251,7 +264,11 @@ A file imports each element it uses, as any name, or imports the module and writ
 | `a(href: link("/")) { ... }` | An attribute, as an argument with a name |
 | `link("/notes/7")` | A `Link` from a link written out, checked where the program is built |
 | `check_link(text)` | A `Result` of a `Link` or a `LinkError` from a text known when the program runs |
-| `attr("data-id", "7")` | An attribute the library has no parameter for |
+| `attr("data-id", "7")` | A validated `Attr` passed via `attrs: [...]` |
+| `bool_attr("disabled")` | A validated boolean `Attr` passed via `attrs: [...]` |
+| `link_attr("formaction", link("/go"))` | A `Link`-checked `Attr` passed via `attrs: [...]` |
+| `check_attr(name, val)` / `check_bool_attr(name)` | A `Result` of an `Attr` or `AttrError` for a runtime attribute name |
+| `el("custom-card") { ... }` / `void_el("hr")` | Generic paired or void element with a validated, safe tag name |
 | `fn card(n: Note) <Markup>` | A component |
 | `fn layout(inside: fn() <Markup>)` | A component that takes its caller's content |
 | `render() { ... }` | The page its block writes, as an `Html` |
