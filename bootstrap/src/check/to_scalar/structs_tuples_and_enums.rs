@@ -464,15 +464,14 @@ impl<'a> Lowering<'a> {
             }
             let mut overridden = vec![false; def.fields.len()];
             for Arg { name, value, .. } in call.field_args() {
-                let (arg_ty, value) = self.expr(out, value, env);
+                let (_, value) = self.expr(out, value, env);
                 let (name, _) = name.as_ref().expect("checked");
                 let at = def
                     .fields
                     .iter()
                     .position(|f| &f.name == name)
                     .expect("checked");
-                let field_ty = defs.fields[s][at].subst(inner);
-                fields[at] = self.coerce_to_dyn_array(out, &arg_ty, value, &field_ty);
+                fields[at] = value;
                 overridden[at] = true;
             }
             let consumes = self.typed.drops.consumed_updates.contains(&addr(call));
@@ -502,6 +501,7 @@ impl<'a> Lowering<'a> {
                     .filter(|a| {
                         !self.typed.widened.contains_key(&addr(&a.value))
                             && !self.typed.wrapped.contains_key(&addr(&a.value))
+                            && !self.typed.dyn_coerced.contains_key(&addr(&a.value))
                             && self.expr_supports_gpu_resident(&a.value, env)
                     })
                     .count();
@@ -511,6 +511,7 @@ impl<'a> Lowering<'a> {
                     .filter(|a| {
                         !self.typed.widened.contains_key(&addr(&a.value))
                             && !self.typed.wrapped.contains_key(&addr(&a.value))
+                            && !self.typed.dyn_coerced.contains_key(&addr(&a.value))
                             && matches!(&a.value, Expr::Name { name, .. } if out.gpu_handles.contains_key(name))
                     })
                     .count();
@@ -527,7 +528,8 @@ impl<'a> Lowering<'a> {
                     .position(|f| &f.name == name)
                     .expect("checked");
                 let no_coercion = !self.typed.widened.contains_key(&addr(value))
-                    && !self.typed.wrapped.contains_key(&addr(value));
+                    && !self.typed.wrapped.contains_key(&addr(value))
+                    && !self.typed.dyn_coerced.contains_key(&addr(value));
                 if no_coercion && self.expr_supports_gpu_resident(value, env) {
                     self.last_gpu_handle = None;
                     self.last_gpu_handle_is_f16 = false;
@@ -557,9 +559,7 @@ impl<'a> Lowering<'a> {
                         deferred.push((at, fty, fvals, handle, false, is_f16));
                     }
                 } else {
-                    let (arg_ty, val) = self.expr(out, value, env);
-                    let field_ty = defs.fields[s][at].subst(inner);
-                    fields[at] = self.coerce_to_dyn_array(out, &arg_ty, val, &field_ty);
+                    fields[at] = self.expr(out, value, env).1;
                 }
             }
             for (at, fty, fvals, handle, free_after, is_f16) in deferred {
@@ -568,15 +568,10 @@ impl<'a> Lowering<'a> {
             }
         } else {
             for Arg { name, value, .. } in &call.args {
-                let (arg_ty, value) = self.expr(out, value, env);
+                let (_, value) = self.expr(out, value, env);
                 let (name, _) = name.as_ref().expect("checked");
-                let at = def
-                    .fields
-                    .iter()
-                    .position(|f| &f.name == name)
-                    .expect("checked");
-                let field_ty = defs.fields[s][at].subst(inner);
-                fields[at] = self.coerce_to_dyn_array(out, &arg_ty, value, &field_ty);
+                let at = def.fields.iter().position(|f| &f.name == name);
+                fields[at.expect("checked")] = value;
             }
         }
         for (at, default) in defs.left_out(call) {

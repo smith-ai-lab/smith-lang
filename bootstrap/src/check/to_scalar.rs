@@ -3128,6 +3128,7 @@ impl<'a> Lowering<'a> {
                         && self.resident_for_addr.is_none()
                         && !self.typed.widened.contains_key(&addr(value))
                         && !self.typed.wrapped.contains_key(&addr(value))
+                        && !self.typed.dyn_coerced.contains_key(&addr(value))
                         && (self.expr_supports_gpu_resident(value, env) || rhs_is_resident_name)
                         && (for_match_return
                             || loop_carried_prev.is_some()
@@ -3248,7 +3249,8 @@ impl<'a> Lowering<'a> {
                     if !*var && self.typed.comptime_known.contains(&addr(written)) {
                         let at = out.find(&key).expect("defined");
                         let adjusted = self.typed.widened.contains_key(&addr(written))
-                            || self.typed.wrapped.contains_key(&addr(written));
+                            || self.typed.wrapped.contains_key(&addr(written))
+                            || self.typed.dyn_coerced.contains_key(&addr(written));
                         out.names_mut()[at].comptime = Some(match comptime_fixed {
                             Some((fixed_addr, fixed))
                                 if fixed_addr == addr(written) && !adjusted =>
@@ -3291,6 +3293,7 @@ impl<'a> Lowering<'a> {
                         && self.resident_for_addr.is_none()
                         && !self.typed.widened.contains_key(&addr(value))
                         && !self.typed.wrapped.contains_key(&addr(value))
+                        && !self.typed.dyn_coerced.contains_key(&addr(value))
                         && self.expr_supports_gpu_resident(value, env)
                         && (loop_carried_prev.is_some()
                             || (local_mut_names.contains(name.as_str())
@@ -3847,6 +3850,14 @@ impl<'a> Lowering<'a> {
                 let to = to.subst(env);
                 let values = self.wrap_case(out, &to, *k, &given.1);
                 (to, values)
+            }
+            None => given,
+        };
+        let given = match self.typed.dyn_coerced.get(&addr(expr)) {
+            Some(target_ty) => {
+                let target_ty = target_ty.subst(env);
+                let values = self.coerce_to_dyn_array(out, &given.0, given.1, &target_ty);
+                (target_ty, values)
             }
             None => given,
         };
