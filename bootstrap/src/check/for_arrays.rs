@@ -480,11 +480,8 @@ impl<'a> Checker<'a> {
                     body.names.push((name.to_string(), index));
                 }
                 Some(DynDim::Var(dim_name)) => {
-                    let upper = body
-                        .names
-                        .iter()
-                        .rfind(|(n, _)| n == dim_name)
-                        .and_then(|(_, t)| match t {
+                    let upper = dyn_dim_ty(self.defs, &body.names, dim_name)
+                        .and_then(|t| match t {
                             Ty::Int(int) => Some(int.max()),
                             _ => None,
                         })

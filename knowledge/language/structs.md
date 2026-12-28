@@ -10,6 +10,7 @@ built:
   - "a value at the top level of a file, `x = e` or `x: T = e`, with optional `pub` for cross-module imports, inferring its type from `e` when `: T` is omitted (and refusing ambiguous initializers such as `xs = []`), worked out when the program is built from literals, structs, enums, tuples, lists, other top-level values, and calls of functions that carry no effect, and read with no call and no memory asked for; one that needs an effect or is defined by itself, an assignment to one, and a second definition of its name are refused at the name"
   - "a list or a slice at the top level whose elements hold a text or a list, as `keywords: List[str]`, on every target, read with no call and no memory asked for, and copied by a `push` to a list read from it"
   - "base-first struct update syntax `S(..base, field: e)` (and `S(..take base, field: e)` for non-`Copy` structs), evaluating `base` once, copying or moving every unmentioned field from `base`, dropping overridden non-`Copy` fields when `base` is consumed, and refusing unknown or duplicate fields, a mismatched base type, misplaced `..`, `..` on a non-struct call, and private fields from another module"
+  - "dependent struct fields where a field's array dimensions reference earlier `Nat` or `Pos` fields of the same struct, checking shapes on construction and struct update (refusing mismatched shapes, forward references, and non-`Nat` fields), projecting `img.pixels` on an immutable binding with type `[img.h, img.w, ...]T` (refusing `mut` bindings, temporary values, and assigning to a field named by another field's type), and passing projected fields into generic functions with compile-time shape and bounds proofs"
 ---
 
 # Structs
@@ -213,6 +214,59 @@ struct Grid[h: Nat, w: Nat, p: Nat] {
 
 The expression is evaluated when the program is built. Division or remainder by zero, a result below zero, a result that does not fit a `Nat`, or `0` for a `Pos` parameter is refused at compile time.
 
+## Dependent fields
+
+A field whose type is an [array](arrays.md) may name an earlier `Nat` or `Pos` field of the same struct as a dimension. The struct then carries its runtime dimensions alongside the array, and functions can construct, return, and unpack runtime-dimensioned arrays with compile-time shape proofs.
+
+```
+use std.console (Console, print)
+
+struct Image {
+  h: Pos
+  w: Pos
+  pixels: [h, w, 3]f32
+}
+
+fn brighten[h: Pos, w: Pos](x: [h, w, 3]f32) -> [h, w, 3]f32 {
+  for i, j, c { x[i, j, c] + 1.0 }
+}
+
+fn make_image(h: Pos, w: Pos) -> Image {
+  px: [h, w, 3]f32 = for i, j, c { float(i + j + c) }
+  Image(h: h, w: w, pixels: px)
+}
+
+fn main() <Console, Alloc> {
+  h: Pos = 2
+  w: Pos = 3
+  img = make_image(h, w)
+  bright = brighten(img.pixels)
+  print("{sum(bright)}")
+}
+```
+
+This prints `63.0`. Constructing `Image(h: a, w: b, pixels: arr)` checks at compile time that `arr` has shape `[a, b, 3]f32`, regardless of the order the fields are given in. Passing an array of a different shape (such as `[b, a, 3]f32` or `[4, 4, 3]f32` when `a` and `b` are runtime values without a proof that they are equal) is refused:
+
+```
+fn bad(a: Pos, b: Pos) -> Image {
+  arr: [b, a, 3]f32 = zeros()
+  Image(h: a, w: b, pixels: arr)
+}
+```
+
+This gives "this gives `[b, a, 3]f32`, where `[a, b, 3]f32` is needed". Referencing a field declared later in the struct or a field whose type is not a `Nat` is also refused.
+
+Reading `img.pixels` from an immutable binding `img: Image` gives type `[img.h, img.w, 3]f32`. Callers can index it in `loop i in 0..img.h` / `loop j in 0..img.w` or pass `img.pixels` directly into a generic function such as `brighten` without losing compile-time shape or bounds proofs. Updating a struct with `Image(..img, pixels: bright)` checks that `bright` matches `[img.h, img.w, 3]f32`, and updating a dimension field without updating the dependent field (`Image(..img, h: other)`) is refused unless `other == img.h` is proven.
+
+A field named by another field's array dimension cannot be assigned on a `mut` (as [Changing a field](proof-fields.md#changing-a-field) says: "`h` cannot be assigned, as the type of `pixels` names it"). Projecting a dependent field from a `mut` binding or a temporary value is refused because the dimension fields could change or have no binding in scope:
+
+```
+mut m = img
+sum(m.pixels)
+```
+
+This gives "cannot project dependent field `pixels` from `mut` binding `m`", with the fix "bind `m` to an immutable name first, as `x = m`". Reading from a temporary, as `make_image(h, w).pixels`, gives "cannot project dependent field `pixels` from a temporary `Image` value".
+
 ## At the top level of a file
 
 A value may be defined at the top level of a file, outside every function. It may omit its type and infer it from its initializer, or state its type explicitly. Here `unit` is a `Rect` that any function of the file can read.
@@ -249,6 +303,7 @@ A top-level value that needs an effect is refused: one that prints, reads a file
 | `s.a = e` | Replaces the field `a` of the `mut` `s` |
 | `struct S[n: Nat] { a: 0..n }` | A struct whose field has a bound that is a whole number the type names |
 | `S[10]` | The type of that struct for `n` as 10, which is no other type |
+| `struct S { h: Pos; w: Pos; data: [h, w]f32 }` (one field per line) | A struct whose array field dimensions reference earlier `Nat`/`Pos` fields |
 | `x = e` or `x: T = e` at the top level | A fixed value, worked out when the program is built, from what carries no effect |
 
 Next: [Tuples](tuples.md)

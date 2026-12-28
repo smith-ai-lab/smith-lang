@@ -2084,20 +2084,71 @@ impl<'a> Lowering<'a> {
     }
 
     /// Evaluates a `DynDim` to a `B64` integer scalar in the current function.
-    pub(super) fn dyn_dim_value(&self, out: &mut Out<'a>, dim: &DynDim) -> form::Value {
+    pub(super) fn dyn_dim_value(&mut self, out: &mut Out<'a>, dim: &DynDim) -> form::Value {
         match dim {
             DynDim::Const(n) => out.int(form::Bits::B64, i128::from(*n)),
             DynDim::Var(name) => {
-                let at = out.find(name).expect("runtime dimension binding in scope");
-                let val = out.names()[at].values[0];
-                self.dyn_to_b64(out, val)
+                let mut parts = name.split('.');
+                let root = parts.next().expect("non-empty dim name");
+                let at = out.find(root).expect("runtime dimension binding in scope");
+                let mut cur_ty = out.names()[at].ty.clone();
+                let mut cur_vals = out.names()[at].values.clone();
+                for field in parts {
+                    let opened = self.open(out, &cur_ty, &cur_vals);
+                    let Ty::Struct(s, args) = cur_ty else {
+                        unreachable!("checked struct field dimension `{name}`")
+                    };
+                    let defs = self.typed.defs;
+                    let mut offset = 0;
+                    let mut found = None;
+                    for (f, ft) in defs.file.structs[s].fields.iter().zip(&defs.fields[s]) {
+                        let ft = ft.subst(&args);
+                        let sz = self.size(&ft);
+                        if f.name == field {
+                            found = Some((ft, opened[offset..offset + sz].to_vec()));
+                            break;
+                        }
+                        offset += sz;
+                    }
+                    let (next_ty, next_vals) =
+                        found.expect("checked struct field in runtime dimension path");
+                    cur_ty = next_ty;
+                    cur_vals = next_vals;
+                }
+                self.dyn_to_b64(out, cur_vals[0])
             }
         }
     }
 
+    /// Coerces an unboxed static `Ty::Array` / `Ty::Matrix` value into a
+    /// region-allocated `Address` pointer when stored into a `Ty::DynArray`
+    /// field or target.
+    pub(super) fn coerce_to_dyn_array(
+        &mut self,
+        out: &mut Out<'a>,
+        arg_ty: &Ty,
+        vals: Vec<form::Value>,
+        target_ty: &Ty,
+    ) -> Vec<form::Value> {
+        if !matches!(target_ty, Ty::DynArray(..)) {
+            return vals;
+        }
+        if matches!(arg_ty, Ty::DynArray(..)) || self.is_boxed_array(arg_ty) {
+            return vals;
+        }
+        let Some((elem, n)) = arg_ty.elements() else {
+            return vals;
+        };
+        let (ptr, layout, stride) = self.alloc_boxed_array(out, elem, n);
+        if n > 0 {
+            self.store_subarray(out, ptr, (&layout, stride), n, (arg_ty, &vals));
+        }
+        vec![ptr]
+    }
+
     /// Computes the total element count (product of all dimensions) of a
     /// `Ty::DynArray` as a `B64` integer scalar.
-    pub(super) fn dyn_total_elems(&self, out: &mut Out<'a>, dims: &[DynDim]) -> form::Value {
+    pub(super) fn dyn_total_elems(&mut self, out: &mut Out<'a>, dims: &[DynDim]) -> form::Value {
         let mut iter = dims.iter();
         let Some(first) = iter.next() else {
             return out.int(form::Bits::B64, 1);
@@ -2113,7 +2164,7 @@ impl<'a> Lowering<'a> {
     /// Allocates region memory for a runtime-dimensioned array of `dims`
     /// elements of type `elem`, returning `(ptr, total_elems, scalars, stride)`.
     pub(super) fn alloc_dyn_array(
-        &self,
+        &mut self,
         out: &mut Out<'a>,
         elem: &Ty,
         dims: &[DynDim],
