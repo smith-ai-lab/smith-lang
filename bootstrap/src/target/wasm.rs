@@ -1650,8 +1650,15 @@ impl Lowering<'_> {
                 self.get(args[0]);
                 self.get_wrapped(args[1]);
                 self.code.call(read);
-                self.code.op(I64_EXTEND_I32_U);
+                self.code.op(I64_EXTEND_I32_S);
                 self.set(results[0]);
+                self.get(results[0]);
+                self.code.i64_const(0);
+                self.code.op(I64_LT_S);
+                self.code.open(IF);
+                self.code.i32_const(1);
+                self.code.call(self.context.exit);
+                self.code.op(END);
             }
             System::MmioWriteU8
             | System::MmioReadU8

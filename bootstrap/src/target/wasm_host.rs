@@ -122,7 +122,7 @@ fn operation_script(effect: &str, operation: &str) -> String {
 "#
         .to_string(),
         // Reads at most `length` bytes from standard input into `address` and
-        // returns how many were read, or 0 at the end of input.
+        // returns how many were read, 0 at the end of input, or -1 on error.
         ("console", "read") => r#"    read(address, length) {
       if (length === 0) return 0;
       const bytes = new Uint8Array(memory.buffer, address, length);
@@ -132,7 +132,7 @@ fn operation_script(effect: &str, operation: &str) -> String {
         } catch (error) {
           if (error.code === "EAGAIN") continue;
           if (error.code === "EOF") return 0;
-          throw error;
+          return -1;
         }
       }
     },
