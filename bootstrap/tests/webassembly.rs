@@ -185,6 +185,10 @@ pub const ONCE: &[Test] = &[
         "memory_is_grown_and_a_request_that_cannot_be_met_ends_the_program",
         memory_is_grown_and_a_request_that_cannot_be_met_ends_the_program,
     ),
+    (
+        "a_program_that_reads_standard_input_imports_console_read_and_runs_under_node_and_custom_hosts",
+        a_program_that_reads_standard_input_imports_console_read_and_runs_under_node_and_custom_hosts,
+    ),
 ];
 
 /// The targets that write a module for a host.
@@ -216,6 +220,28 @@ fn run_host(dir: &Path, stem: &str) -> Outcome {
         Command::new("node")
             .arg(dir.join(format!("{stem}.js")))
             .current_dir(dir),
+        true,
+    )
+    .unwrap();
+    assert!(
+        output.status.code().is_some(),
+        "{stem} ended by a signal: {}",
+        stderr(&output)
+    );
+    Outcome {
+        stdout: output.stdout,
+        status: output.status.code().unwrap(),
+    }
+}
+
+/// What the file of JavaScript beside a module does when `node` runs it with
+/// `input` on standard input.
+pub fn run_host_given(dir: &Path, stem: &str, input: &[u8]) -> Outcome {
+    let output = crate::clock::output_within_given(
+        Command::new("node")
+            .arg(dir.join(format!("{stem}.js")))
+            .current_dir(dir),
+        input,
         true,
     )
     .unwrap();
@@ -1176,3 +1202,126 @@ fn a_module_of_a_call_that_gives_its_arguments_and_takes_its_results_as_if_all_w
     }
     generate::check(108, 12, crate::targets::a_pass, agree);
 }
+
+/// A program that calls `Console.input` builds for WebAssembly with the
+/// `console.read` import, reads UTF-8 JSON input, transforms it with
+/// `std.text` and `std.html`, handles empty input cleanly, and runs under both
+/// the generated Node.js host and a custom in-memory host (such as `wasmtime`
+/// or a browser host).
+fn a_program_that_reads_standard_input_imports_console_read_and_runs_under_node_and_custom_hosts() {
+    if !node() {
+        return;
+    }
+    let source = r#"use std.console (Console, input, print)
+use std.deserialize (ReadError)
+use std.html (article, h1, p, render, text)
+use std.json (from_json)
+use std.text (trim)
+
+struct Card {
+  title: str
+  body: str
+}
+
+fn main() <Console, Alloc> {
+  match input() {
+    .none { print("empty") }
+    .some(line) {
+      r: Result[Card, ReadError] = from_json(line)
+      match r {
+        .ok(card) {
+          title = trim(card.title)
+          body = trim(card.body)
+          page = render() {
+            article {
+              h1 { text(title) }
+              p { text(body) }
+            }
+          }
+          print("{page}")
+        }
+        .err(_) { print("invalid") }
+      }
+    }
+  }
+}
+"#;
+    let json_input = "{\"title\":\"  Caf\u{e9} & <Tea>  \",\"body\":\"  \\\"quoted\\\" \u{2014} ok  \"}\n";
+    let expected_html = "<article><h1>Caf\u{e9} &amp; &lt;Tea&gt;</h1><p>&quot;quoted&quot; \u{2014} ok</p></article>\n";
+
+    let custom_host = r#"
+const fs = require("fs");
+const [wasmPath, payload] = process.argv.slice(1);
+const bytes = fs.readFileSync(wasmPath);
+const input = Buffer.from(payload, "utf8");
+let cursor = 0;
+const chunks = [];
+let memory;
+const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
+  console: {
+    print(_to, address, length) {
+      chunks.push(Buffer.from(new Uint8Array(memory.buffer, address, length)));
+    },
+    read(address, length) {
+      const n = Math.min(length, input.length - cursor);
+      if (n > 0) {
+        new Uint8Array(memory.buffer, address, n).set(input.subarray(cursor, cursor + n));
+        cursor += n;
+      }
+      return n;
+    },
+  },
+});
+memory = instance.exports.memory;
+instance.exports.main();
+process.stdout.write(Buffer.concat(chunks));
+"#;
+
+    for target in modules() {
+        let (dir, output) = built(target, "card_render", source.as_bytes());
+        assert!(output.status.success(), "{}", stderr(&output));
+        let wasm_path = dir.join(target.executable_name("card_render"));
+        let inspected = inspect(std::slice::from_ref(&wasm_path));
+        let (_, imports) = inspected[0].split_once(' ').unwrap();
+        assert_eq!(imports, "console.print:function,console.read:function");
+
+        // 1. Generated Node.js host: UTF-8 JSON -> std.text.trim -> std.html.render.
+        let ran = run_host_given(&dir, "card_render", json_input.as_bytes());
+        assert_eq!(ran.status, 0);
+        assert_eq!(
+            String::from_utf8(ran.stdout).unwrap(),
+            expected_html,
+            "{}",
+            target.name()
+        );
+
+        // 2. Generated Node.js host: empty input -> EOF (.none).
+        let empty = run_host_given(&dir, "card_render", b"");
+        assert_eq!(empty.status, 0);
+        assert_eq!(empty.stdout, b"empty\n", "{}", target.name());
+
+        // 3. Generated Node.js host: empty line -> .some("") -> JSON parse error handled cleanly.
+        let blank = run_host_given(&dir, "card_render", b"\n");
+        assert_eq!(blank.status, 0);
+        assert_eq!(blank.stdout, b"invalid\n", "{}", target.name());
+
+        // 4. External in-memory host (no stdin, no generated JS loader).
+        let custom = crate::clock::output_within(
+            Command::new("node")
+                .arg("-e")
+                .arg(custom_host)
+                .arg(&wasm_path)
+                .arg(json_input),
+            true,
+        )
+        .unwrap();
+        assert!(custom.status.success(), "{}", stderr(&custom));
+        assert_eq!(
+            String::from_utf8(custom.stdout).unwrap(),
+            expected_html,
+            "custom host {}",
+            target.name()
+        );
+    }
+}
+

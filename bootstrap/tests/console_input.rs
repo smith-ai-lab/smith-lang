@@ -37,8 +37,12 @@ pub const ONCE: &[Test] = &[
         an_arm64_executable_reads_lines_as_the_evaluator_does,
     ),
     (
-        "a_module_that_reads_standard_input_is_refused_with_one_message",
-        a_module_that_reads_standard_input_is_refused_with_one_message,
+        "a_freestanding_target_that_reads_standard_input_is_refused_with_one_message",
+        a_freestanding_target_that_reads_standard_input_is_refused_with_one_message,
+    ),
+    (
+        "a_module_reads_lines_as_the_evaluator_does",
+        a_module_reads_lines_as_the_evaluator_does,
     ),
 ];
 
@@ -184,20 +188,47 @@ fn input_writes_the_prompt_before_it_reads() {
     assert!(found, "the program reads");
 }
 
-fn a_module_that_reads_standard_input_is_refused_with_one_message() {
+fn a_freestanding_target_that_reads_standard_input_is_refused_with_one_message() {
     let program = lower(GREET.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
-    let module = *Target::ALL
+    let freestanding = *Target::ALL
         .iter()
-        .find(|t| !t.is_machine_code())
-        .expect("a target that is a module");
-    let said = std::panic::catch_unwind(|| module.emit(&program))
+        .find(|t| t.is_freestanding())
+        .expect("a freestanding target");
+    let said = std::panic::catch_unwind(|| freestanding.emit(&program))
         .err()
         .map(|p| match p.downcast::<String>() {
             Ok(message) => *message,
             Err(p) => p.downcast_ref::<&str>().map(|m| m.to_string()).unwrap_or_default(),
         })
-        .expect("the module is refused");
+        .expect("the freestanding target is refused");
     assert!(said.contains("input"), "{said}");
+}
+
+fn a_module_reads_lines_as_the_evaluator_does() {
+    if !crate::webassembly::node() {
+        return;
+    }
+    let long = "y".repeat(5000);
+    let mut inputs: Vec<Vec<u8>> = vec![
+        b"".to_vec(),
+        b"ada\n".to_vec(),
+        format!("first\r\n\r\nb\r\n\n{long}\nlast").into_bytes(),
+        b"tail\r".to_vec(),
+    ];
+    inputs.push(given(&generate::sample(9104, 0, lines)).0);
+    let program = scalar::passes(&lower(GREET_THEN_EVERY_LINE.as_bytes()).unwrap_or_else(|e| panic!("{e:?}")));
+    for target in Target::ALL.iter().copied().filter(|t| !t.is_machine_code()) {
+        let dir = crate::cli::folder("wasm_console_input");
+        std::fs::write(dir.join(target.executable_name("program")), target.emit(&program)).unwrap();
+        for (extension, bytes) in target.beside(&program) {
+            std::fs::write(dir.join(format!("program.{extension}")), bytes).unwrap();
+        }
+        for input in &inputs {
+            let expected = scalar::run_with_input(&program, input);
+            let ran = crate::webassembly::run_host_given(&dir, "program", input);
+            assert_eq!(ran, expected, "{} for input {:?}", target.name(), input);
+        }
+    }
 }
 
 /// The executable for arm64 on Linux is run by the interpreter of the tests,

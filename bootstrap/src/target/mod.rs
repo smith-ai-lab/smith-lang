@@ -439,7 +439,7 @@ impl Target {
                 self.name()
             );
         }
-        if (self == Target::Wasm || self.is_freestanding()) && program.reads() {
+        if self.is_freestanding() && program.reads() {
             panic!(
                 "{} does not read standard input yet: the program calls input",
                 self.name()
