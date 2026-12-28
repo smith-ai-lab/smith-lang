@@ -380,7 +380,12 @@ impl<'a> Checker<'a> {
                     format!("`{}` is already a field of `{}`", field.name, def.name),
                 ));
             }
+            *defs.bound_params.borrow_mut() = def.fields[..i]
+                .iter()
+                .map(|prev| (prev.name.clone(), prev.ty.clone(), false))
+                .collect();
             self.ty(&field.ty, scope);
+            defs.bound_params.borrow_mut().clear();
         }
         for (field, ty) in def.fields.iter().zip(&defs.fields[s]) {
             if let Some(value) = &field.default {
@@ -466,13 +471,21 @@ impl<'a> Checker<'a> {
                                 let modules = &defs.file.modules;
                                 self.errors.push(assigned_abroad(def, field, *pos, modules));
                             }
+                            let held: Vec<&str> =
+                                fields[..k].iter().map(|(f, _)| f.as_str()).collect();
+                            let held = [name].into_iter().chain(held).collect::<Vec<_>>();
+                            let prefix = held.join(".");
                             if k + 1 == fields.len() {
-                                let held: Vec<&str> =
-                                    fields[..k].iter().map(|(f, _)| f.as_str()).collect();
-                                let held = [name].into_iter().chain(held).collect::<Vec<_>>();
-                                self.refuse_named_field(def, field, *pos, &held.join("."), indexed);
+                                self.refuse_named_field(def, field, *pos, &prefix, indexed);
                             }
-                            defs.fields[s][at].subst(&args)
+                            let mut field_ty = defs.fields[s][at].subst(&args);
+                            let mut dyn_vars = Vec::new();
+                            field_ty.collect_dyn_vars(&mut dyn_vars);
+                            if !dyn_vars.is_empty() {
+                                let map = struct_field_dim_map(defs, s, &args, &prefix);
+                                field_ty = field_ty.subst_dims(&map);
+                            }
+                            field_ty
                         }
                         None => {
                             if let Some(vec_len) = defs.gpu_vec_len(s) {
@@ -630,7 +643,7 @@ impl<'a> Checker<'a> {
                         if hidden(def, &def.fields[at], pos) {
                             self.errors.push(private_field(def, name, pos));
                         }
-                        match defs.fields[s][at].subst(&args) {
+                        let held = match defs.fields[s][at].subst(&args) {
                             // A function that is not known yet is of the
                             // function type the field is written with.
                             Ty::Param(_) if defs.field_items[s][at].is_some() => {
@@ -644,6 +657,46 @@ impl<'a> Checker<'a> {
                                 )
                             }
                             held => held,
+                        };
+                        let mut dyn_vars = Vec::new();
+                        held.collect_dyn_vars(&mut dyn_vars);
+                        if dyn_vars.is_empty() {
+                            return held;
+                        }
+                        match expr_dyn_path(of) {
+                            Some((root, base_path)) if !body.vars.iter().any(|v| v == root) => {
+                                let map = struct_field_dim_map(defs, s, &args, &base_path);
+                                held.subst_dims(&map)
+                            }
+                            Some((root, _)) => {
+                                self.errors.push(
+                                    Error::new(
+                                        pos,
+                                        format!(
+                                            "cannot project dependent field `{name}` from `mut` binding `{root}`"
+                                        ),
+                                    )
+                                    .with_fix(format!(
+                                        "bind `{root}` to an immutable name first, as `x = {root}`"
+                                    )),
+                                );
+                                Ty::Unknown
+                            }
+                            None => {
+                                let sname = written_name(&def.name);
+                                self.errors.push(
+                                    Error::new(
+                                        pos,
+                                        format!(
+                                            "cannot project dependent field `{name}` from a temporary `{sname}` value"
+                                        ),
+                                    )
+                                    .with_fix(format!(
+                                        "bind the `{sname}` to an immutable name first"
+                                    )),
+                                );
+                                Ty::Unknown
+                            }
                         }
                     }
                     None => {
@@ -1018,6 +1071,11 @@ impl<'a> Checker<'a> {
         }
         let before = self.errors.len();
         let mut unknown = false;
+        let mut needed_dims = Vec::new();
+        for ft in &defs.fields[s] {
+            ft.collect_dyn_vars(&mut needed_dims);
+        }
+        let has_dep_fields = !needed_dims.is_empty();
         if let Some(base) = call.base() {
             let base_want = Want::Ty(Ty::structure(
                 s,
@@ -1032,6 +1090,11 @@ impl<'a> Checker<'a> {
             self.fit(body, &base.value, &base_gives, &pattern, &mut sol, vars);
             self.settled = false;
         }
+        let (dim_subst, bad_dims, base_dim_map) = if has_dep_fields {
+            self.struct_dim_subst(body, call, s, &needed_dims)
+        } else {
+            (Vec::new(), Vec::new(), None)
+        };
         for arg in call.field_args() {
             let field = (arg.name.as_ref())
                 .and_then(|(name, _)| def.fields.iter().position(|f| &f.name == name));
@@ -1066,15 +1129,24 @@ impl<'a> Checker<'a> {
                 by_position |= arg.name.is_none() && !arg.after;
                 continue;
             }
-            let wanted = match field {
-                Some(i) if def.fields[i].ty.statement.is_some() => Want::Proof,
-                Some(i) => match defs.fields[s][i].partial(&sol) {
+            let field_ty = field.map(|i| {
+                if has_dep_fields {
+                    defs.fields[s][i]
+                        .scrub_dyn_vars(&bad_dims)
+                        .subst_dims(&dim_subst)
+                } else {
+                    defs.fields[s][i].clone()
+                }
+            });
+            let wanted = match (field, &field_ty) {
+                (Some(i), _) if def.fields[i].ty.statement.is_some() => Want::Proof,
+                (Some(_), Some(ft)) => match ft.partial(&sol) {
                     // A type that is not known yet is not one a mistake
                     // already explains.
-                    Ty::Unknown if defs.fields[s][i] != Ty::Unknown => Want::Any,
+                    Ty::Unknown if *ft != Ty::Unknown => Want::Any,
                     t => Want::Ty(t),
                 },
-                None => Want::Ty(Ty::Unknown),
+                _ => Want::Ty(Ty::Unknown),
             };
             let written =
                 field.map(|i| (defs.fields[s][i].clone(), written_type(&def.fields[i].ty)));
@@ -1106,7 +1178,7 @@ impl<'a> Checker<'a> {
                     )),
                     Some(i) => {
                         given[i] = true;
-                        let pattern = &defs.fields[s][i];
+                        let pattern = field_ty.as_ref().expect("field present");
                         // `Never` (an enum with no case) is accepted wherever
                         // any statement is owed.
                         if matches!(wanted, Want::Proof)
@@ -1149,6 +1221,38 @@ impl<'a> Checker<'a> {
                         format!("`{}` has no field named `{name}`", def.name),
                     )),
                 },
+            }
+        }
+        if has_dep_fields && let Some(base) = call.base() {
+            for (i, f) in def.fields.iter().enumerate() {
+                if given[i] {
+                    continue;
+                }
+                let mut fvars = Vec::new();
+                defs.fields[s][i].collect_dyn_vars(&mut fvars);
+                if fvars.is_empty() {
+                    continue;
+                }
+                let needed_ty = defs.fields[s][i]
+                    .scrub_dyn_vars(&bad_dims)
+                    .subst_dims(&dim_subst);
+                let Some(ref base_map) = base_dim_map else {
+                    continue;
+                };
+                let base_ty = defs.fields[s][i].subst_dims(base_map);
+                if let (Ty::DynArray(_, bd), Ty::DynArray(_, nd)) = (&base_ty, &needed_ty)
+                    && !self.dyn_shapes_equal(body, bd, nd)
+                {
+                    let got = defs.describe(&base_ty, body.scope);
+                    let need = defs.describe(&needed_ty, body.scope);
+                    self.errors.push(Error::new(
+                        base.value.pos(),
+                        format!(
+                            "field `{}` from `..` has type {got}, where {need} is needed",
+                            f.name
+                        ),
+                    ));
+                }
             }
         }
         if call.base().is_none() {
@@ -1216,6 +1320,127 @@ impl<'a> Checker<'a> {
         }
         let args = sol.into_iter().map(|t| t.unwrap_or(Ty::Unknown)).collect();
         Ty::structure(s, args)
+    }
+
+    /// Computes dimension substitutions for a struct construction whose fields
+    /// include dependent array dimensions referencing earlier `Nat`/`Pos`
+    /// fields of the same struct.
+    #[allow(clippy::type_complexity)]
+    fn struct_dim_subst(
+        &mut self,
+        body: &Body<'a>,
+        call: &Call,
+        s: usize,
+        needed_dims: &[String],
+    ) -> (
+        Vec<(String, DynDim)>,
+        Vec<String>,
+        Option<Vec<(String, DynDim)>>,
+    ) {
+        let defs = self.defs;
+        let def = &defs.file.structs[s];
+        let base_dim_map = call.base().and_then(|base| {
+            let (root, prefix) = expr_dyn_path(&base.value)?;
+            if body.vars.iter().any(|v| v == root) {
+                return None;
+            }
+            Some(struct_field_dim_map(defs, s, &[], &prefix))
+        });
+
+        let mut out = Vec::new();
+        let mut bad = Vec::new();
+        for dim_name in needed_dims {
+            let Some(fi) = def.fields.iter().position(|f| &f.name == dim_name) else {
+                bad.push(dim_name.clone());
+                continue;
+            };
+            let explicit = call
+                .field_args()
+                .iter()
+                .find(|a| a.name.as_ref().is_some_and(|(n, _)| n == dim_name));
+            if let Some(arg) = explicit {
+                if let Some((root, path)) = expr_dyn_path(&arg.value) {
+                    if body.vars.iter().any(|v| v == root) {
+                        self.errors.push(
+                            Error::new(
+                                arg.value.pos(),
+                                format!(
+                                    "`{root}` is `mut`, so it cannot be passed as array dimension `{dim_name}`"
+                                ),
+                            )
+                            .with_fix(
+                                "bind it to an immutable `Nat` name first, or pass an immutable binding",
+                            ),
+                        );
+                        bad.push(dim_name.clone());
+                    } else if let Some(Ty::Int(int)) = dyn_dim_ty(defs, &body.names, &path) {
+                        if int.min() == int.max() && int.min() >= 0 {
+                            out.push((dim_name.clone(), DynDim::Const(int.min() as u64)));
+                        } else {
+                            out.push((dim_name.clone(), DynDim::Var(path)));
+                        }
+                    } else {
+                        bad.push(dim_name.clone());
+                    }
+                } else if let Some(v) = for_arrays::eval_const_nat(
+                    &arg.value,
+                    &|e| match e {
+                        Expr::Name { name, .. } => body
+                            .names
+                            .iter()
+                            .rfind(|(n, _)| n == name)
+                            .map(|(_, t)| t.clone()),
+                        _ => None,
+                    },
+                    &|n| body.lookup_const_int(n),
+                ) && v >= 0
+                    && let Ok(u) = u64::try_from(v)
+                {
+                    out.push((dim_name.clone(), DynDim::Const(u)));
+                } else {
+                    self.errors.push(
+                        Error::new(
+                            arg.value.pos(),
+                            format!(
+                                "array dimension `{dim_name}` must be an immutable `Nat` binding or a compile-time constant"
+                            ),
+                        )
+                        .with_fix("bind the size to an immutable `Nat` name before passing it"),
+                    );
+                    bad.push(dim_name.clone());
+                }
+            } else if let Some(ref bmap) = base_dim_map {
+                if let Some((_, d)) = bmap.iter().find(|(k, _)| k == dim_name) {
+                    out.push((dim_name.clone(), d.clone()));
+                } else {
+                    bad.push(dim_name.clone());
+                }
+            } else if let Some(base) = call.base() {
+                self.errors.push(
+                    Error::new(
+                        base.value.pos(),
+                        format!(
+                            "updating `{}` without `{dim_name}` requires an immutable base binding",
+                            written_name(&def.name)
+                        ),
+                    )
+                    .with_fix(format!(
+                        "bind the `{}` to an immutable name first, or pass `{dim_name}: ` explicitly",
+                        written_name(&def.name)
+                    )),
+                );
+                bad.push(dim_name.clone());
+            } else if let Some(default) = &def.fields[fi].default
+                && let Some(v) = for_arrays::eval_const_nat(default, &|_| None, &|_| None)
+                && v >= 0
+                && let Ok(u) = u64::try_from(v)
+            {
+                out.push((dim_name.clone(), DynDim::Const(u)));
+            } else {
+                bad.push(dim_name.clone());
+            }
+        }
+        (out, bad, base_dim_map)
     }
 
     /// A construction owes the proof of each proof field of the struct: one

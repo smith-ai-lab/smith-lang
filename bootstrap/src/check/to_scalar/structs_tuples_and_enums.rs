@@ -318,7 +318,12 @@ impl<'a> Lowering<'a> {
             let ty = ty.subst(&args);
             let size = self.size(&ty);
             if field.name == name {
-                return (ty, values[at..at + size].to_vec());
+                let result_ty = if matches!(ty, Ty::DynArray(..)) {
+                    typed.type_of(expr, env)
+                } else {
+                    ty
+                };
+                return (result_ty, values[at..at + size].to_vec());
             }
             at += size;
         }
@@ -459,14 +464,15 @@ impl<'a> Lowering<'a> {
             }
             let mut overridden = vec![false; def.fields.len()];
             for Arg { name, value, .. } in call.field_args() {
-                let (_, value) = self.expr(out, value, env);
+                let (arg_ty, value) = self.expr(out, value, env);
                 let (name, _) = name.as_ref().expect("checked");
                 let at = def
                     .fields
                     .iter()
                     .position(|f| &f.name == name)
                     .expect("checked");
-                fields[at] = value;
+                let field_ty = defs.fields[s][at].subst(inner);
+                fields[at] = self.coerce_to_dyn_array(out, &arg_ty, value, &field_ty);
                 overridden[at] = true;
             }
             let consumes = self.typed.drops.consumed_updates.contains(&addr(call));
@@ -551,7 +557,9 @@ impl<'a> Lowering<'a> {
                         deferred.push((at, fty, fvals, handle, false, is_f16));
                     }
                 } else {
-                    fields[at] = self.expr(out, value, env).1;
+                    let (arg_ty, val) = self.expr(out, value, env);
+                    let field_ty = defs.fields[s][at].subst(inner);
+                    fields[at] = self.coerce_to_dyn_array(out, &arg_ty, val, &field_ty);
                 }
             }
             for (at, fty, fvals, handle, free_after, is_f16) in deferred {
@@ -560,10 +568,15 @@ impl<'a> Lowering<'a> {
             }
         } else {
             for Arg { name, value, .. } in &call.args {
-                let (_, value) = self.expr(out, value, env);
+                let (arg_ty, value) = self.expr(out, value, env);
                 let (name, _) = name.as_ref().expect("checked");
-                let at = def.fields.iter().position(|f| &f.name == name);
-                fields[at.expect("checked")] = value;
+                let at = def
+                    .fields
+                    .iter()
+                    .position(|f| &f.name == name)
+                    .expect("checked");
+                let field_ty = defs.fields[s][at].subst(inner);
+                fields[at] = self.coerce_to_dyn_array(out, &arg_ty, value, &field_ty);
             }
         }
         for (at, default) in defs.left_out(call) {

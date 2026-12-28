@@ -1093,6 +1093,32 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// The linear expression for a runtime array dimension (`"n"` or `"img.h"`
+    /// or `"a.b.h"`), matching the `Key::Name` or `Key::Field` produced for
+    /// user-written expressions of the same name or field path.
+    fn dyn_dim_lin(&mut self, name: &str) -> Option<Lin> {
+        let Some((root_name, rest)) = name.split_once('.') else {
+            return self.lin(&Expr::Name {
+                name: name.to_string(),
+                pos: Pos { line: 0, col: 0 },
+            });
+        };
+        if self.facts.subst.is_some() {
+            return None;
+        }
+        let at = self.body.names.iter().rposition(|(n, _)| n == root_name)?;
+        let ty = super::dyn_dim_ty(self.checker.defs, &self.body.names, name)?;
+        let Ty::Int(t) = ty else {
+            return None;
+        };
+        if t.ends().is_none() {
+            self.overflow = true;
+            return None;
+        }
+        let path = format!("{}.{rest}", root(self.body, self.facts, at));
+        Some(self.variable(Key::Field(path, t.min(), t.max())))
+    }
+
     /// The sum the size of the list `of` stands for.
     pub(super) fn list_size(&mut self, of: &Expr) -> Option<Lin> {
         // A list or a text written out has the size of what is written.
@@ -1977,6 +2003,19 @@ impl<'a> Checker<'a> {
             }
             return;
         }
+        if let Some((name, Ty::Struct(s, _))) = body.names.last().cloned()
+            && !body.vars.contains(&name)
+            && self.defs.fields[s].iter().any(|t| {
+                let mut v = Vec::new();
+                t.collect_dyn_vars(&mut v);
+                !v.is_empty()
+            })
+        {
+            if Self::decided(body) {
+                self.give_struct_dims(body, s, value);
+            }
+            return;
+        }
         if let Some((name, ty @ Ty::Enum(..))) = body.names.last().cloned()
             && !body.vars.contains(&name)
         {
@@ -2074,6 +2113,52 @@ impl<'a> Checker<'a> {
                 format!("{}.{end}", root(body, &facts, at)),
                 0,
                 u64::MAX as i128,
+            ));
+            if let (Some(given), false) = (given, overflow)
+                && let Some(same) = self.equal(body, &mut facts, id, &given)
+            {
+                facts.known.push(same);
+            }
+        }
+        body.facts = facts;
+    }
+
+    /// Notes the integer dimension fields of a newly constructed struct with
+    /// dependent array fields (e.g. `img = Image(h: a, w: b, pixels: arr)`
+    /// records `img.h == a` and `img.w == b`).
+    fn give_struct_dims(&mut self, body: &mut Body<'a>, s: usize, value: &Expr) {
+        let Expr::Call(call) = value else {
+            return;
+        };
+        let defs = self.defs;
+        let def = &defs.file.structs[s];
+        let mut needed = Vec::new();
+        for ft in &defs.fields[s] {
+            ft.collect_dyn_vars(&mut needed);
+        }
+        let at = body.names.len() - 1;
+        let mut facts = std::mem::take(&mut body.facts);
+        for dim_name in &needed {
+            let Some(fi) = def.fields.iter().position(|f| &f.name == dim_name) else {
+                continue;
+            };
+            let Ty::Int(int) = defs.fields[s][fi] else {
+                continue;
+            };
+            let Some(arg) = call
+                .field_args()
+                .iter()
+                .find(|a| a.name.as_ref().is_some_and(|(n, _)| n == dim_name))
+            else {
+                continue;
+            };
+            let mut builder = self.builder(body, &mut facts, false);
+            let given = builder.lin(&arg.value);
+            let overflow = builder.overflow;
+            let id = facts.id(Key::Field(
+                format!("{}.{dim_name}", root(body, &facts, at)),
+                int.min(),
+                int.max(),
             ));
             if let (Some(given), false) = (given, overflow)
                 && let Some(same) = self.equal(body, &mut facts, id, &given)
@@ -2221,11 +2306,8 @@ impl<'a> Checker<'a> {
         };
         let to = {
             let mut builder = self.builder(body, &mut facts, false);
-            let e = Expr::Name {
-                name: dim_name.to_string(),
-                pos,
-            };
-            let to = builder.lin(&e);
+            let _ = pos;
+            let to = builder.dyn_dim_lin(dim_name);
             if builder.overflow { None } else { to }
         };
         let zero = constant(0);
@@ -2252,10 +2334,7 @@ impl<'a> Checker<'a> {
         let mut builder = self.builder(body, &mut facts, true);
         let lin_of = |builder: &mut Builder<'_, '_>, d: &DynDim| match d {
             DynDim::Const(n) => Some(constant(i128::from(*n))),
-            DynDim::Var(name) => builder.lin(&Expr::Name {
-                name: name.clone(),
-                pos: Pos { line: 0, col: 0 },
-            }),
+            DynDim::Var(name) => builder.dyn_dim_lin(name),
         };
         let la = lin_of(&mut builder, a);
         let lb = lin_of(&mut builder, b);
@@ -2296,7 +2375,7 @@ impl<'a> Checker<'a> {
         match dim {
             DynDim::Const(n) => *n > 0,
             DynDim::Var(name) => {
-                if let Some((_, Ty::Int(t))) = body.names.iter().rfind(|(n, _)| n == name)
+                if let Some(Ty::Int(t)) = super::dyn_dim_ty(self.defs, &body.names, name)
                     && t.min() >= 1
                 {
                     return true;
@@ -2306,10 +2385,7 @@ impl<'a> Checker<'a> {
                 }
                 let mut facts = std::mem::take(&mut body.facts);
                 let mut builder = self.builder(body, &mut facts, true);
-                let ld = builder.lin(&Expr::Name {
-                    name: name.clone(),
-                    pos: Pos { line: 0, col: 0 },
-                });
+                let ld = builder.dyn_dim_lin(name);
                 let overflow = builder.overflow;
                 let one = constant(1);
                 let goal = match ld {
@@ -2359,10 +2435,7 @@ impl<'a> Checker<'a> {
         // list's is the size of its name.
         let size = match bound {
             ArrayBound::Const(n) => Some(constant(i128::from(n))),
-            ArrayBound::Var(name) => builder.lin(&Expr::Name {
-                name: name.to_string(),
-                pos,
-            }),
+            ArrayBound::Var(name) => builder.dyn_dim_lin(name),
             ArrayBound::List => builder.list_size(of),
         };
         let at = builder.lin(index);

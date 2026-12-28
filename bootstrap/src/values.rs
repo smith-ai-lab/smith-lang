@@ -896,7 +896,12 @@ impl State {
                 if k > 0 {
                     out.push(Token::new(Tok::Punct(","), pos));
                 }
-                out.push(Token::new(Tok::Ident(var.clone()), pos));
+                for (j, part) in var.split('.').enumerate() {
+                    if j > 0 {
+                        out.push(Token::new(Tok::Punct("."), pos));
+                    }
+                    out.push(Token::new(Tok::Ident(part.to_string()), pos));
+                }
             }
             if tokens.get(i).map(|t| &t.tok) != Some(&Tok::Punct(")")) {
                 out.push(Token::new(Tok::Punct(","), pos));

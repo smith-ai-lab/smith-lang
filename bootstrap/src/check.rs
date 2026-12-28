@@ -994,6 +994,68 @@ impl DynDim {
     }
 }
 
+/// The root binding name of a runtime dimension path (`"h"` -> `"h"`,
+/// `"img.h"` -> `"img"`).
+fn dyn_dim_root(name: &str) -> &str {
+    name.split('.').next().unwrap_or(name)
+}
+
+/// If `expr` is a plain binding or a chain of field reads rooted at a binding,
+/// returns `(root_name, dotted_path)`.
+fn expr_dyn_path(expr: &Expr) -> Option<(&str, String)> {
+    match expr {
+        Expr::Name { name, .. } => Some((name.as_str(), name.clone())),
+        Expr::Field { of, name, .. } => {
+            let (root, prefix) = expr_dyn_path(of)?;
+            Some((root, format!("{prefix}.{name}")))
+        }
+        _ => None,
+    }
+}
+
+/// Looks up the type of a runtime dimension path (`"h"` or `"img.h"` or
+/// `"a.b.h"`) from a slice of `(name, Ty)` bindings.
+fn dyn_dim_ty(defs: &Defs, names: &[(String, Ty)], dim_name: &str) -> Option<Ty> {
+    let mut parts = dim_name.split('.');
+    let root = parts.next()?;
+    let mut ty = names.iter().rfind(|(n, _)| n == root)?.1.clone();
+    for field in parts {
+        let Ty::Struct(s, args) = ty else {
+            return None;
+        };
+        let at = defs.file.structs[s]
+            .fields
+            .iter()
+            .position(|f| f.name == field)?;
+        ty = defs.fields[s][at].subst(&args);
+    }
+    Some(ty)
+}
+
+/// Builds a `DynDim` substitution mapping each field name of struct `s` to
+/// `{prefix}.{field}` (or `DynDim::Const` if the field has a singleton
+/// non-negative integer range).
+fn struct_field_dim_map(defs: &Defs, s: usize, args: &[Ty], prefix: &str) -> Vec<(String, DynDim)> {
+    let def = &defs.file.structs[s];
+    def.fields
+        .iter()
+        .zip(&defs.fields[s])
+        .filter_map(|(f, ft)| {
+            let ft = ft.subst(args);
+            match ft {
+                Ty::Int(int) if int.min() >= 0 => {
+                    if int.min() == int.max() {
+                        Some((f.name.clone(), DynDim::Const(int.min() as u64)))
+                    } else {
+                        Some((f.name.clone(), DynDim::Var(format!("{prefix}.{}", f.name))))
+                    }
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// The float types that are built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Float {
@@ -2409,7 +2471,14 @@ impl<'a> Defs<'a> {
             .iter()
             .find(|(n, _, _)| n == name)
             .map(|(_, t, is_mut)| (t.clone(), *is_mut));
-        let resolved = found.map(|(p, is_mut)| (self.resolve(&p, scope, errors), is_mut));
+        let resolved = found.map(|(p, is_mut)| {
+            let ty = if !p.sizes.is_empty() {
+                Ty::Array(vec![Ty::Unknown], 0)
+            } else {
+                self.resolve(&p, scope, errors)
+            };
+            (ty, is_mut)
+        });
         *self.bound_params.borrow_mut() = params;
         match resolved {
             None => {
@@ -5070,9 +5139,18 @@ fn build_defs<'a>(
         .collect();
     defs.fields = (file.structs.iter().enumerate())
         .map(|(i, s)| {
-            (s.fields.iter())
-                .map(|f| defs.quietly(&f.ty, &defs.struct_scopes[i]))
-                .collect()
+            let resolved: Vec<Ty> = (s.fields.iter().enumerate())
+                .map(|(fi, f)| {
+                    *defs.bound_params.borrow_mut() = s.fields[..fi]
+                        .iter()
+                        .map(|prev| (prev.name.clone(), prev.ty.clone(), false))
+                        .collect();
+                    let ty = defs.quietly(&f.ty, &defs.struct_scopes[i]);
+                    defs.bound_params.borrow_mut().clear();
+                    ty
+                })
+                .collect();
+            resolved
         })
         .collect();
     defs.constructions = (0..file.structs.len())
@@ -11400,8 +11478,10 @@ impl<'a> Checker<'a> {
             (given, needed) if given.differs_in_function(needed) => {
                 self.errors.push(Error::new(value.pos(), WHICH_FUNCTION));
             }
-            (Ty::DynArray(ge, gd), Ty::DynArray(ne, nd))
-                if ge == ne && self.dyn_shapes_equal(body, gd, nd) => {}
+            (given, Ty::DynArray(ne, nd))
+                if let Some((ge, gd)) = for_arrays::any_array_shape(given)
+                    && ge == &ne[0]
+                    && self.dyn_shapes_equal(body, &gd, nd) => {}
             (given, needed) if given != needed => {
                 let message = self.mismatch(
                     body,
@@ -11580,6 +11660,18 @@ impl<'a> Checker<'a> {
             }
             (given, pattern) if given.differs_in_function(&pattern.subst(&sol_types(sol))) => {
                 self.errors.push(Error::new(value.pos(), WHICH_FUNCTION));
+            }
+            (given, Ty::DynArray(ne, nd))
+                if let Some((ge, gd)) = for_arrays::any_array_shape(given)
+                    && self.dyn_shapes_equal(body, &gd, nd) =>
+            {
+                let before = sol.to_vec();
+                if !unify(&ne[0], ge, sol) {
+                    let needed = defs.describe_pattern(pattern, &before, vars, body.scope);
+                    let message =
+                        self.mismatch(body, value, defs.describe(given, body.scope), needed);
+                    self.errors.push(Error::new(value.pos(), message));
+                }
             }
             (given, pattern) => {
                 use_at(value.pos());
@@ -12797,8 +12889,9 @@ impl<'a> Checker<'a> {
         ty.collect_dyn_vars(&mut vars);
         let mut bad = false;
         for d in vars {
-            let local = body.names[outer..].iter().any(|(n, _)| n == &d);
-            let in_outer = body.names[..outer].iter().any(|(n, _)| n == &d);
+            let root = dyn_dim_root(&d);
+            let local = body.names[outer..].iter().any(|(n, _)| n == root);
+            let in_outer = body.names[..outer].iter().any(|(n, _)| n == root);
             if local || !in_outer {
                 self.errors.push(
                     Error::new(

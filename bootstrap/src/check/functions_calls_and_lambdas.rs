@@ -3719,14 +3719,14 @@ impl<'a> Checker<'a> {
                 continue;
             }
             let is_dim_param = needed_dims.iter().any(|d| d == p_name);
-            if let Expr::Name { name, pos } = &arg.value {
-                if body.vars.contains(name) {
+            if let Some((root, path)) = expr_dyn_path(&arg.value) {
+                if body.vars.iter().any(|v| v == root) {
                     if is_dim_param {
                         self.errors.push(
                             Error::new(
-                                *pos,
+                                arg.value.pos(),
                                 format!(
-                                    "`{name}` is `mut`, so it cannot be passed as array dimension `{p_name}`"
+                                    "`{root}` is `mut`, so it cannot be passed as array dimension `{p_name}`"
                                 ),
                             )
                             .with_fix(
@@ -3735,12 +3735,11 @@ impl<'a> Checker<'a> {
                         );
                         bad.push(p_name.clone());
                     }
-                } else if let Some((_, Ty::Int(int))) = body.names.iter().rfind(|(n, _)| n == name)
-                {
+                } else if let Some(Ty::Int(int)) = dyn_dim_ty(self.defs, &body.names, &path) {
                     if int.min() == int.max() && int.min() >= 0 {
                         out.push((p_name.clone(), DynDim::Const(int.min() as u64)));
                     } else {
-                        out.push((p_name.clone(), DynDim::Var(name.clone())));
+                        out.push((p_name.clone(), DynDim::Var(path)));
                     }
                 } else if is_dim_param {
                     bad.push(p_name.clone());

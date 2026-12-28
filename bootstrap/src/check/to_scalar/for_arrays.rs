@@ -9077,9 +9077,13 @@ impl<'a> Lowering<'a> {
                     Int::between(0, *n as i128 - 1).map_or(Ty::Int(Int::U64), Ty::Int)
                 }
                 DynDim::Var(dim_name) => {
-                    let upper = out
-                        .find(dim_name)
-                        .and_then(|at| match &out.names()[at].ty {
+                    let names: Vec<(String, Ty)> = out
+                        .names()
+                        .iter()
+                        .map(|l| (l.name.clone(), l.ty.clone()))
+                        .collect();
+                    let upper = super::super::dyn_dim_ty(self.typed.defs, &names, dim_name)
+                        .and_then(|t| match t {
                             Ty::Int(int) => Some(int.max()),
                             _ => None,
                         })
