@@ -1,7 +1,8 @@
 use std.bits (bit_and, bit_or, bit_xor, shift_right)
 use std.deserialize (Deserialize, Problem, ReadError, Reader, read)
 use std.fs (Error as FsError, Fs, memory as fs_memory, read_all, write_all)
-use std.int (wrapping_mul, wrapping_shift_left)
+use std.int (narrow, wrapping_mul, wrapping_shift_left)
+use std.json (describe as describe_json, encode as encode_json, from_json)
 use std.list (freeze, push)
 use std.serialize (Serialize, Writer, write)
 use std.text (Text, append, finish, from_utf8, new as new_text)
@@ -2096,6 +2097,120 @@ pub fn memory[T](body: fn() -> T <Sql>) -> T <Alloc> {
       state = next
       ans
     },
+    body: body,
+  )
+}
+
+// --- WebAssembly host handler (`sql.send` / `sql.take` JSON wire protocol) ---
+
+struct HostStatementRequest {
+  op: str
+  sql: str
+  params: List[Value]
+}
+
+struct HostBeginRequest {
+  op: str
+}
+
+struct HostTxRequest {
+  op: str
+  tx: Nat
+}
+
+fn sql_through_host(payload: str) -> Result[str, Error] <Alloc> {
+  mut request: List[Byte] = []
+  raw = payload.bytes
+  loop i in 0..raw.size {
+    push(mut request, raw[i])
+  }
+  given = __system(43, request, request.size, 0, 0, 0, 0)
+  size: Option[Nat] = narrow(given)
+  match size {
+    .some(n) {
+      buffer: List[Byte] = __reserve(n)
+      _ = __system(44, buffer, n, 0, 0, 0, 0)
+      got = __sized(take buffer, n)
+      match from_utf8(freeze(take got)) {
+        .ok(text) { .ok(text) }
+        .err(_) { .err(.storage("host returned invalid utf-8")) }
+      }
+    }
+    .none {
+      if given == -38 {
+        .err(.storage("this machine has no host that answers sql"))
+      } else {
+        .err(.storage("the host refused the sql request ({given})"))
+      }
+    }
+  }
+}
+
+fn host_query(stmt: Statement) -> Result[List[RowData], Error] <Alloc> {
+  rendered = render_sqlite(stmt)
+  payload = encode_json(HostStatementRequest(op: "query", sql: rendered.sql, params: rendered.params))
+  text = try sql_through_host(payload)
+  parsed: Result[Result[List[RowData], Error], ReadError] = from_json(text)
+  match parsed {
+    .ok(ans) { ans }
+    .err(e) { .err(.storage("invalid sql host response: {describe_json(e)}")) }
+  }
+}
+
+fn host_execute(stmt: Statement) -> Result[Nat, Error] <Alloc> {
+  rendered = render_sqlite(stmt)
+  payload = encode_json(HostStatementRequest(op: "execute", sql: rendered.sql, params: rendered.params))
+  text = try sql_through_host(payload)
+  parsed: Result[Result[Nat, Error], ReadError] = from_json(text)
+  match parsed {
+    .ok(ans) { ans }
+    .err(e) { .err(.storage("invalid sql host response: {describe_json(e)}")) }
+  }
+}
+
+fn host_begin() -> Result[Tx, Error] <Alloc> {
+  payload = encode_json(HostBeginRequest(op: "begin"))
+  text = try sql_through_host(payload)
+  parsed: Result[Result[Nat, Error], ReadError] = from_json(text)
+  match parsed {
+    .ok(.ok(id)) { .ok(make_tx(id)) }
+    .ok(.err(e)) { .err(e) }
+    .err(e) { .err(.storage("invalid sql host response: {describe_json(e)}")) }
+  }
+}
+
+fn host_commit(tx: take Tx) -> Result[(), Error] <Alloc> {
+  id = release_tx(take tx)
+  payload = encode_json(HostTxRequest(op: "commit", tx: id))
+  text = try sql_through_host(payload)
+  parsed: Result[Result[(), Error], ReadError] = from_json(text)
+  match parsed {
+    .ok(ans) { ans }
+    .err(e) { .err(.storage("invalid sql host response: {describe_json(e)}")) }
+  }
+}
+
+fn host_rollback(tx: take Tx) -> Result[(), Error] <Alloc> {
+  id = release_tx(take tx)
+  payload = encode_json(HostTxRequest(op: "rollback", tx: id))
+  text = try sql_through_host(payload)
+  parsed: Result[Result[(), Error], ReadError] = from_json(text)
+  match parsed {
+    .ok(ans) { ans }
+    .err(e) { .err(.storage("invalid sql host response: {describe_json(e)}")) }
+  }
+}
+
+// The handler of a WebAssembly module: it answers `Sql` for the block by
+// sending each rendered SQL request as JSON through the host's `sql.send` and
+// `sql.take` imports and decoding the host's JSON response.
+pub fn host[T](body: fn() -> T <Sql>) -> T <Alloc> {
+  Sql(
+    query: fn(stmt) { host_query(stmt) },
+    execute: fn(stmt) { host_execute(stmt) },
+    begin: { host_begin() },
+    commit: fn(tx) { host_commit(take tx) },
+    rollback: fn(tx) { host_rollback(take tx) },
     body: body,
   )
 }

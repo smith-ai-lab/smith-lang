@@ -161,6 +161,8 @@ impl System for Linux {
             | Raw::Kevent
             | Raw::FetchSend
             | Raw::FetchTake
+            | Raw::SqlSend
+            | Raw::SqlTake
             | Raw::ProcessRun
             | Raw::ProcessEnv
             | Raw::GpuGetenv => {

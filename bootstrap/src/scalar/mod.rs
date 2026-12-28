@@ -592,6 +592,14 @@ pub enum Raw {
     /// `take(address)` of the host of a WebAssembly module, which copies the
     /// answer that the last `FetchSend` said how long it is to the address.
     FetchTake,
+    /// `send(address, length)` of the `sql` host of a WebAssembly module, which
+    /// runs the JSON-encoded SQL request at `(address, length)` and returns the
+    /// response length in bytes, or a negative error code on host failure. Only
+    /// WebAssembly modules import it; other targets return minus 38.
+    SqlSend,
+    /// `take(address, length)` of the `sql` host of a WebAssembly module, which
+    /// copies the response bytes of the last `SqlSend` into `(address, length)`.
+    SqlTake,
     /// `close(descriptor)` of a file, which is `CloseHandle` on Windows, where a
     /// socket is closed by `closesocket` and a file is not.
     CloseFile,

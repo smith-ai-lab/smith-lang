@@ -609,6 +609,8 @@ fn encode_raw(w: &mut Encoder, raw: Raw) {
         Raw::FutexWait => 64,
         Raw::FutexWake => 65,
         Raw::CpuPause => 66,
+        Raw::SqlSend => 67,
+        Raw::SqlTake => 68,
     });
 }
 
@@ -681,6 +683,8 @@ fn decode_raw(r: &mut Decoder<'_>) -> Option<Raw> {
         64 => Some(Raw::FutexWait),
         65 => Some(Raw::FutexWake),
         66 => Some(Raw::CpuPause),
+        67 => Some(Raw::SqlSend),
+        68 => Some(Raw::SqlTake),
         _ => None,
     }
 }

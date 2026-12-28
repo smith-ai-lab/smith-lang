@@ -439,6 +439,8 @@ impl<const FILES: bool, const PROCESS: bool> System for Macos<FILES, PROCESS> {
                 | Raw::ProcessEnv
                 | Raw::GpuOpen
                 | Raw::GpuClose
+                | Raw::SqlSend
+                | Raw::SqlTake
         ) || of_files && !FILES
         {
             asm.mov64(RAX, -38i64 as u64);

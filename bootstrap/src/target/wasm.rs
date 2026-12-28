@@ -50,6 +50,9 @@ struct Imports {
     /// Whether the program has a request made by the host: the operations `send`
     /// and `take` of the effect `fetch`.
     fetch: bool,
+    /// Whether the program runs SQL through the host: the operations `send` and
+    /// `take` of the effect `sql`.
+    sql: bool,
 }
 
 /// What a module of the program asks of its host, by the effect and the
@@ -69,6 +72,10 @@ pub fn imports(program: &Program) -> Vec<(&'static str, &'static str)> {
     if all.fetch {
         found.push(("fetch", "send"));
         found.push(("fetch", "take"));
+    }
+    if all.sql {
+        found.push(("sql", "send"));
+        found.push(("sql", "take"));
     }
     found
 }
@@ -100,11 +107,26 @@ fn imports_of(program: &Program) -> Imports {
                 }
             )
         });
+    let sql = program
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+        .any(|i| {
+            matches!(
+                i.op,
+                Op::System {
+                    call: System::Raw(crate::scalar::Raw::SqlSend | crate::scalar::Raw::SqlTake),
+                    ..
+                }
+            )
+        });
     Imports {
         print,
         read: program.reads(),
         entropy: program.asks_for_entropy(),
         fetch,
+        sql,
     }
 }
 
@@ -199,6 +221,29 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
         );
         fetch = Some((send, take));
     }
+    let mut sql = None;
+    if imports.sql {
+        // The address and length of the JSON-encoded SQL request, returning the
+        // response byte length or a negative error code; and the address and
+        // length of the buffer to copy the response into.
+        let send = module.import(
+            "sql",
+            "send",
+            Signature {
+                params: vec![Kind::I32; 2],
+                results: vec![Kind::I32],
+            },
+        );
+        let take = module.import(
+            "sql",
+            "take",
+            Signature {
+                params: vec![Kind::I32; 2],
+                results: vec![],
+            },
+        );
+        sql = Some((send, take));
+    }
     let frames = program
         .functions
         .iter()
@@ -225,7 +270,8 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
     let first = u32::from(imports.print)
         + u32::from(imports.read)
         + u32::from(imports.entropy)
-        + 2 * u32::from(imports.fetch);
+        + 2 * u32::from(imports.fetch)
+        + 2 * u32::from(imports.sql);
     let ends = first + functions.len() as u32;
     let context = Context {
         starts: &image.starts,
@@ -233,6 +279,7 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
         read,
         entropy,
         fetch,
+        sql,
         high_unsigned: first + program.functions.len() as u32,
         high_signed: first + program.functions.len() as u32 + 1,
         allocate: ends,
@@ -391,6 +438,8 @@ struct Context<'a> {
     entropy: Option<u32>,
     /// The functions `send` and `take` of the host that makes a request.
     fetch: Option<(u32, u32)>,
+    /// The functions `send` and `take` of the host that runs SQL.
+    sql: Option<(u32, u32)>,
     high_unsigned: u32,
     high_signed: u32,
     allocate: u32,
@@ -1684,6 +1733,22 @@ impl Lowering<'_> {
             System::Raw(crate::scalar::Raw::FetchTake) => {
                 let (_, take) = self.context.fetch.expect("a take is an import");
                 self.get_wrapped(args[0]);
+                self.code.call(take);
+                self.code.i64_const(0);
+                self.set(results[0]);
+            }
+            System::Raw(crate::scalar::Raw::SqlSend) => {
+                let (send, _) = self.context.sql.expect("a sql send is an import");
+                self.get_wrapped(args[0]);
+                self.get_wrapped(args[1]);
+                self.code.call(send);
+                self.code.op(I64_EXTEND_I32_S);
+                self.set(results[0]);
+            }
+            System::Raw(crate::scalar::Raw::SqlTake) => {
+                let (_, take) = self.context.sql.expect("a sql take is an import");
+                self.get_wrapped(args[0]);
+                self.get_wrapped(args[1]);
                 self.code.call(take);
                 self.code.i64_const(0);
                 self.set(results[0]);

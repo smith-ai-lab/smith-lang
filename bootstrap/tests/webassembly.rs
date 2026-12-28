@@ -193,6 +193,18 @@ pub const ONCE: &[Test] = &[
         "a_module_with_console_input_and_entropy_calls_both_imports_cleanly",
         a_module_with_console_input_and_entropy_calls_both_imports_cleanly,
     ),
+    (
+        "a_module_imports_sql_send_and_take_if_and_only_if_sql_host_is_installed",
+        a_module_imports_sql_send_and_take_if_and_only_if_sql_host_is_installed,
+    ),
+    (
+        "std_sql_host_runs_queries_values_transactions_and_errors_under_a_node_host",
+        std_sql_host_runs_queries_values_transactions_and_errors_under_a_node_host,
+    ),
+    (
+        "a_module_with_console_input_and_sql_host_imports_all_four_cleanly",
+        a_module_with_console_input_and_sql_host_imports_all_four_cleanly,
+    ),
 ];
 
 /// The targets that write a module for a host.
@@ -1415,4 +1427,410 @@ fn main() <Console, Entropy, Alloc> {
     }
 }
 
+/// A WebAssembly module imports `sql.send` and `sql.take` if and only if the
+/// program installs `std.sql.host()`, and the default generated JS host returns
+/// `-38` which `std.sql.host()` maps to `Error.storage(...)`.
+fn a_module_imports_sql_send_and_take_if_and_only_if_sql_host_is_installed() {
+    if !node() {
+        return;
+    }
+    let with_host = br#"use std.console (Console, print)
+use std.sql (Error, Sql, Table, all, from, host, table)
+
+struct Item {
+  id: Int
+}
+
+fn run() -> Result[List[Item], Error] <Sql, Alloc> {
+  items: Table[Item] = table("items")
+  from(items) |> all()
+}
+
+fn main() <Console, Alloc> {
+  res = host { run() }
+  match res {
+    .ok(_) { print("ok") }
+    .err(.storage(msg)) { print("storage:{msg}") }
+    .err(e) { print("other:{e}") }
+  }
+}
+"#;
+    let without_host = br#"use std.console (Console, print)
+use std.sql (Error, Sql, Table, all, from, insert, memory, table)
+
+struct Item {
+  id: Int
+}
+
+fn run() -> Result[List[Item], Error] <Sql, Alloc> {
+  items: Table[Item] = table("items")
+  try insert(items, Item(id: 7))
+  from(items) |> all()
+}
+
+fn main() <Console, Alloc> {
+  res = memory { run() }
+  match res {
+    .ok(rows) { print("rows:{rows.size}") }
+    .err(e) { print("err:{e}") }
+  }
+}
+"#;
+    for target in modules() {
+        let (dir_with, out_with) = built(target, "sql_with_host", with_host);
+        assert!(out_with.status.success(), "{}", stderr(&out_with));
+        let path_with = dir_with.join(target.executable_name("sql_with_host"));
+
+        let (dir_without, out_without) = built(target, "sql_without_host", without_host);
+        assert!(out_without.status.success(), "{}", stderr(&out_without));
+        let path_without = dir_without.join(target.executable_name("sql_without_host"));
+
+        let inspected = inspect(&[path_with, path_without]);
+        let (_, imports_with) = inspected[0].split_once(' ').unwrap();
+        let (_, imports_without) = inspected[1].split_once(' ').unwrap();
+        assert!(
+            imports_with.contains("sql.send:function")
+                && imports_with.contains("sql.take:function"),
+            "expected sql.send and sql.take imports, got: {imports_with}"
+        );
+        assert!(
+            !imports_without.contains("sql.send") && !imports_without.contains("sql.take"),
+            "did not expect sql imports without std.sql.host(), got: {imports_without}"
+        );
+
+        let ran = run_host(&dir_with, "sql_with_host");
+        assert_eq!(ran.status, 0);
+        let stdout = String::from_utf8(ran.stdout).unwrap();
+        assert!(
+            stdout.contains("storage:this machine has no host that answers sql"),
+            "expected -38 to map to Error.storage, got: {stdout}"
+        );
+    }
+}
+
+/// Compiles a program using `std.sql.host()` and runs it under a custom `node`
+/// host exercising `execute`, `query` (with all `Value` variants), `transaction`
+/// (both commit and rollback), JSON `Error` responses, and negative `sql.send`
+/// return codes (`-1` -> `Error.storage`), asserting serialized `params` and
+/// transaction ids (`tx`) on the wire.
+fn std_sql_host_runs_queries_values_transactions_and_errors_under_a_node_host() {
+    if !node() {
+        return;
+    }
+    let source = br#"use std.console (Console, print)
+use std.sql (Error, Sql, Table, all, delete, from, host, insert, table, transaction)
+
+struct Record {
+  id: Int
+  count: u64
+  active: bool
+  name: str
+  note: Option[str]
+}
+
+fn exercise() <Console, Sql, Alloc> {
+  records: Table[Record] = table("records")
+
+  // 1. execute (insert with all Value variants)
+  match insert(records, Record(id: -42, count: 99, active: true, name: "ada", note: .none)) {
+    .ok(_) { print("insert:ok") }
+    .err(e) { print("insert:err:{e}") }
+  }
+
+  // 2. query (returns row with all Value variants)
+  match from(records) |> all() {
+    .ok(rows) {
+      print("query:count={rows.size}")
+      if rows.size == 1 {
+        r = rows[0]
+        note_str = match r.note {
+          .some(s) { s }
+          .none { "none" }
+        }
+        print("row:id={r.id},count={r.count},active={r.active},name={r.name},note={note_str}")
+      }
+    }
+    .err(e) { print("query:err:{e}") }
+  }
+
+  // 3. transaction commit path
+  tx_ok: Result[Int, Error] = transaction {
+    try insert(records, Record(id: 2, count: 10, active: false, name: "bob", note: .some("hi")))
+    .ok(2)
+  }
+  match tx_ok {
+    .ok(v) { print("tx_commit:ok={v}") }
+    .err(e) { print("tx_commit:err:{e}") }
+  }
+
+  // 4. transaction rollback path
+  tx_rb: Result[Int, Error] = transaction {
+    try insert(records, Record(id: 3, count: 1, active: true, name: "eve", note: .none))
+    .err(.query("abort_me"))
+  }
+  match tx_rb {
+    .ok(v) { print("tx_rollback:ok={v}") }
+    .err(.query(msg)) { print("tx_rollback:err={msg}") }
+    .err(e) { print("tx_rollback:other={e}") }
+  }
+
+  // 5. host returns negative error code (-1) -> Error.storage
+  match from(records) |> delete() {
+    .ok(n) { print("neg:ok={n}") }
+    .err(.storage(msg)) { print("neg:storage={msg}") }
+    .err(e) { print("neg:other={e}") }
+  }
+
+  // 6. host returns structured JSON Error (.query)
+  match from(records) |> all() {
+    .ok(_) { print("json_err:ok") }
+    .err(.query(msg)) { print("json_err:query={msg}") }
+    .err(e) { print("json_err:other={e}") }
+  }
+}
+
+fn main() <Console, Alloc> {
+  host { exercise() }
+}
+"#;
+
+    let custom_host = r#"
+"use strict";
+const assert = require("assert");
+const fs = require("fs");
+const modulePath = process.argv[2];
+const bytes = fs.readFileSync(modulePath);
+let memory;
+let pending = Buffer.alloc(0);
+const requests = [];
+let queryCall = 0;
+
+const imports = {
+  console: {
+    print(to, address, length) {
+      const text = new Uint8Array(memory.buffer, address, length);
+      fs.writeSync(to, text, 0, length);
+    },
+  },
+  sql: {
+    send(address, length) {
+      const raw = Buffer.from(new Uint8Array(memory.buffer, address, length)).toString("utf8");
+      const req = JSON.parse(raw);
+      requests.push(req);
+      let resp;
+      if (req.op === "execute" && req.sql.startsWith("DELETE")) {
+        pending = Buffer.alloc(0);
+        return -1;
+      } else if (req.op === "execute") {
+        resp = { ok: 1 };
+      } else if (req.op === "query") {
+        queryCall += 1;
+        if (queryCall === 1) {
+          resp = {
+            ok: [
+              {
+                columns: [
+                  { name: "id", value: { integer: -42 } },
+                  { name: "count", value: { unsigned: 99 } },
+                  { name: "active", value: { boolean: true } },
+                  { name: "name", value: { text: "ada" } },
+                  { name: "note", value: "null" },
+                ],
+              },
+            ],
+          };
+        } else {
+          resp = { err: { query: "boom" } };
+        }
+      } else if (req.op === "begin") {
+        resp = { ok: requests.length };
+      } else if (req.op === "commit" || req.op === "rollback") {
+        resp = { ok: null };
+      } else {
+        return -38;
+      }
+      pending = Buffer.from(JSON.stringify(resp), "utf8");
+      return pending.length;
+    },
+    take(address, length) {
+      new Uint8Array(memory.buffer, address, length).set(pending.subarray(0, length));
+      pending = Buffer.alloc(0);
+    },
+  },
+};
+
+const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), imports);
+memory = instance.exports.memory;
+instance.exports.main();
+
+assert.deepStrictEqual(requests[0].params, [
+  { integer: -42 },
+  { unsigned: 99 },
+  { boolean: true },
+  { text: "ada" },
+  "null",
+]);
+assert.strictEqual(requests[4].op, "commit");
+assert.strictEqual(requests[4].tx, 3);
+assert.strictEqual(requests[7].op, "rollback");
+assert.strictEqual(requests[7].tx, 6);
+
+const ops = requests.map((r) => r.op).join(",");
+process.stdout.write("OPS:" + ops + "\n");
+"#;
+
+    for target in modules() {
+        let (dir, out) = built(target, "sql_host_e2e", source);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let module_path = dir.join(target.executable_name("sql_host_e2e"));
+        let host_js = dir.join("custom_host.js");
+        std::fs::write(&host_js, custom_host).unwrap();
+        let output = crate::clock::output_within(
+            Command::new("node")
+                .arg(&host_js)
+                .arg(&module_path)
+                .current_dir(&dir),
+            true,
+        )
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "custom host failed: {}",
+            stderr(&output)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "insert:ok",
+                "query:count=1",
+                "row:id=-42,count=99,active=true,name=ada,note=none",
+                "tx_commit:ok=2",
+                "tx_rollback:err=abort_me",
+                "neg:storage=the host refused the sql request (-1)",
+                "json_err:query=boom",
+                "OPS:execute,query,begin,execute,commit,begin,execute,rollback,execute,query",
+            ],
+            "unexpected output:\n{stdout}"
+        );
+    }
+}
+
+/// A module using both `Console.input` and `std.sql.host()` imports
+/// `console.print`, `console.read`, `sql.send`, and `sql.take` in order and
+/// executes both cleanly under a custom `node` host.
+fn a_module_with_console_input_and_sql_host_imports_all_four_cleanly() {
+    if !node() {
+        return;
+    }
+    let source = br#"use std.console (Console, input, print)
+use std.sql (Error, Sql, Table, all, from, host, insert, table)
+
+struct Note {
+  body: str
+}
+
+fn save_and_count(text: str) -> Result[Nat, Error] <Sql, Alloc> {
+  notes: Table[Note] = table("notes")
+  try insert(notes, Note(body: text))
+  rows = try (from(notes) |> all())
+  .ok(rows.size)
+}
+
+fn main() <Console, Alloc> {
+  line = match input() {
+    .some(s) { s }
+    .none { "" }
+  }
+  res = host { save_and_count(line) }
+  match res {
+    .ok(n) { print("saved:{line}:{n}") }
+    .err(e) { print("err:{e}") }
+  }
+}
+"#;
+    let custom_host = r#"
+"use strict";
+const assert = require("assert");
+const fs = require("fs");
+const modulePath = process.argv[2];
+const bytes = fs.readFileSync(modulePath);
+const stdinBuf = Buffer.from("hello-sql\n", "utf8");
+let cursor = 0;
+let memory;
+let pending = Buffer.alloc(0);
+const seen = [];
+
+const imports = {
+  console: {
+    print(to, address, length) {
+      fs.writeSync(to, new Uint8Array(memory.buffer, address, length), 0, length);
+    },
+    read(address, length) {
+      const n = Math.min(length, stdinBuf.length - cursor);
+      if (n > 0) {
+        new Uint8Array(memory.buffer, address, n).set(stdinBuf.subarray(cursor, cursor + n));
+        cursor += n;
+      }
+      return n;
+    },
+  },
+  sql: {
+    send(address, length) {
+      const req = JSON.parse(
+        Buffer.from(new Uint8Array(memory.buffer, address, length)).toString("utf8")
+      );
+      seen.push(req);
+      const resp =
+        req.op === "execute"
+          ? { ok: 1 }
+          : { ok: [{ columns: [{ name: "body", value: { text: "hello-sql" } }] }] };
+      pending = Buffer.from(JSON.stringify(resp), "utf8");
+      return pending.length;
+    },
+    take(address, length) {
+      new Uint8Array(memory.buffer, address, length).set(pending.subarray(0, length));
+      pending = Buffer.alloc(0);
+    },
+  },
+};
+
+const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), imports);
+memory = instance.exports.memory;
+instance.exports.main();
+assert.deepStrictEqual(seen[0].params, [{ text: "hello-sql" }]);
+"#;
+
+    for target in modules() {
+        let (dir, out) = built(target, "console_and_sql_host", source);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let module_path = dir.join(target.executable_name("console_and_sql_host"));
+        let inspected = inspect(std::slice::from_ref(&module_path));
+        let (_, imports) = inspected[0].split_once(' ').unwrap();
+        assert_eq!(
+            imports,
+            "console.print:function,console.read:function,sql.send:function,sql.take:function"
+        );
+        let host_js = dir.join("custom_host.js");
+        std::fs::write(&host_js, custom_host).unwrap();
+        let output = crate::clock::output_within(
+            Command::new("node")
+                .arg(&host_js)
+                .arg(&module_path)
+                .current_dir(&dir),
+            true,
+        )
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "custom host failed: {}",
+            stderr(&output)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "saved:hello-sql:1\n"
+        );
+    }
+}
 
