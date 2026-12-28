@@ -651,6 +651,7 @@ fn spirv_rejects_cyclic_kernel_body_cleanly() {
         name: "irreducible_test".to_string(),
         shape: vec![4],
         total_elements: 4,
+        dynamic_total_binding: None,
         local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
         inputs: vec![BufferBinding {
             binding: 0,

@@ -12,6 +12,7 @@ built:
   - "Explicit `with gpu.cpu()` handler discharging `<Gpu>` to execute device scopes and `std.gpu` buffers on the host CPU (in `smith build`, `smith run`, and `smith test`), and `gpu.available() -> bool` capability query reporting whether a hardware GPU device is present"
   - "`std.gpu` persistent device buffers: `gpu.Buffer[T]` (`without Copy`), `gpu.upload`, `gpu.run`, and `gpu.download`"
   - "Full device-legal GPU lowering across `with device(gpu)`, `device(gpu) { ... }`, `std.gpu.run`, and `std.gpu.run_f16` — propagating through called functions, structs, `loop`s, `if`/`match`, reductions, tiled contractions, local arrays, transcendental math (`exp`, `ln`, `sin`, `cos`), and `HalfBuffer` (`f16`) — to both SPIR-V 1.3 and MSL, with any non-lowerable GPU construct rejected as a compile error rather than silently emitting CPU-only code"
+  - "Runtime-valued dependent array dimensions inside `with device(gpu)` (such as `[h, w, 3]f32` for runtime `h: Pos, w: Pos`), compiling elementwise `for`, `map`, arithmetic operators, and `sum`/`mean` reductions to parameterized MSL and SPIR-V kernels that take runtime extents and dispatch the exact grid size at runtime while keeping static-extent optimizations (including tiled GEMM) for compile-time constant shapes"
 ---
 
 # Devices
@@ -42,6 +43,15 @@ fn train_on_gpu[n: Nat](
 }
 ```
 
+Arrays whose dimensions are known only at run time (see [A size known only when the program runs](arrays.md#a-size-known-only-when-the-program-runs)) run inside `with device(gpu)` in the same way. The compiler emits a parameterized kernel that takes the runtime extents and dispatches the exact grid size at run time, while compile-time constant shapes keep their static-extent optimizations.
+
+```
+fn brighten(h: Pos, w: Pos, img: [h, w, 3]f32, gain: f32) -> [h, w, 3]f32 <Gpu> {
+  with device(gpu)
+  for i, j, c { img[i, j, c] * gain }
+}
+```
+
 ## Inline device blocks
 
 Because [`with`](with.md) passes the rest of the block as a trailing lambda, `device(gpu) { ... }` scopes a single expression or block to the GPU and yields its value directly, without a wrapper function.
@@ -61,7 +71,7 @@ Outer fixed-size bindings like `xs` are captured into the block directly, while 
 
 ## What the scope may hold
 
-Code inside the scope must have no `Alloc` or I/O effects, no recursion other than a [tail call](recursion.md), and only fixed-size data. Anything else — and any expression or called function inside `with device(gpu)`, `gpu.run`, or `gpu.run_f16` that cannot be compiled to GPU code (MSL and SPIR-V) — is always a compile error that names the reason, never silently emitting CPU-only code.
+Code inside the scope must have no `Alloc` or I/O effects, no recursion other than a [tail call](recursion.md), and no dynamically grown collections (`List`, `Slice`, `str`) or recursive types. Arrays with runtime dimensions such as `[h, w, 3]f32` are allowed when their element type is fixed-size. Anything else — and any expression or called function inside `with device(gpu)`, `gpu.run`, or `gpu.run_f16` that cannot be compiled to GPU code (MSL and SPIR-V) — is always a compile error that names the reason, never silently emitting CPU-only code.
 
 - An `Alloc` or I/O effect is refused: "`with device(gpu)` allows no effects, and `print` needs the `Console` effect". `print` carries `Console`, which is I/O.
 
@@ -80,7 +90,7 @@ Code inside the scope must have no `Alloc` or I/O effects, no recursion other th
     power_slow(x, 3)
   }
   ```
-- Data of a size known only at run time is refused: "`with device(gpu)` allows only fixed-size data, and `List[f32]` is not fixed-size (`List` has a dynamic size)". A `List` is such data.
+- Dynamically grown collections and recursive types are refused: "`with device(gpu)` allows only fixed-size data, and `List[f32]` is not fixed-size (`List` has a dynamic size)". A `List` is such data.
 
   ```
   fn collected(xs: [3]f32) -> List[f32] <Gpu, Alloc> {

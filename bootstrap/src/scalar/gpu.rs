@@ -1197,6 +1197,12 @@ pub(super) fn init_vulkan() -> Function {
     let a = at_off(&mut b, ext_ptrs, 8);
     b.store(a, ext1);
 
+    let vk_feats = frame(&mut b, 224);
+    zero_mem(&mut b, vk_feats, 224);
+    // VkPhysicalDeviceFeatures.shaderInt64 is field 40 (offset 160).
+    let a = at_off(&mut b, vk_feats, 160);
+    b.store(a, one32);
+
     let dev_info = frame(&mut b, 72);
     zero_mem(&mut b, dev_info, 72);
     let stype_dev = b.int(Bits::B32, 3);
@@ -1212,6 +1218,8 @@ pub(super) fn init_vulkan() -> Function {
     b.store(a, two32);
     let a = at_off(&mut b, dev_info, 56);
     b.store(a, ext_ptrs);
+    let a = at_off(&mut b, dev_info, 64);
+    b.store(a, vk_feats);
 
     let dev_out = frame(&mut b, 8);
     b.store(dev_out, zero64);
@@ -1223,11 +1231,12 @@ pub(super) fn init_vulkan() -> Function {
     );
     let rc_dev1_32 = b.narrow(rc_dev1, Bits::B32);
     let dev1_ok = b.compare(Compare::Equal, rc_dev1_32, zero32);
-    let (dev_fallback, _) = b.block(&[]);
+    let (dev_fallback_i64, _) = b.block(&[]);
+    let (dev_fallback_bare, _) = b.block(&[]);
     let (dev_ready, _) = b.block(&[]);
-    branch(&mut b, dev1_ok, dev_ready, vec![], dev_fallback, vec![]);
+    branch(&mut b, dev1_ok, dev_ready, vec![], dev_fallback_i64, vec![]);
 
-    b.at(dev_fallback);
+    b.at(dev_fallback_i64);
     let a = at_off(&mut b, dev_info, 8);
     b.store(a, zero64);
     let a = at_off(&mut b, dev_info, 48);
@@ -1242,7 +1251,27 @@ pub(super) fn init_vulkan() -> Function {
     );
     let rc_dev2_32 = b.narrow(rc_dev2, Bits::B32);
     let dev2_ok = b.compare(Compare::Equal, rc_dev2_32, zero32);
-    branch(&mut b, dev2_ok, dev_ready, vec![], fail_blk, vec![]);
+    branch(
+        &mut b,
+        dev2_ok,
+        dev_ready,
+        vec![],
+        dev_fallback_bare,
+        vec![],
+    );
+
+    b.at(dev_fallback_bare);
+    let a = at_off(&mut b, dev_info, 64);
+    b.store(a, zero64);
+    let rc_dev3 = call_c(
+        &mut b,
+        arg_buf,
+        vk_create_dev,
+        &[phys_dev, dev_info, zero64, dev_out],
+    );
+    let rc_dev3_32 = b.narrow(rc_dev3, Bits::B32);
+    let dev3_ok = b.compare(Compare::Equal, rc_dev3_32, zero32);
+    branch(&mut b, dev3_ok, dev_ready, vec![], fail_blk, vec![]);
 
     b.at(dev_ready);
     let device = b.load(U64, dev_out);
@@ -2197,10 +2226,11 @@ pub(super) fn dispatch(
         blob_ptr,
         bindings_ptr,
         binding_count,
+        grid_x,
         out_mode,
         out_ptr,
         out_bytes,
-    ] = b.params(&[U32, ADDR, ADDR, U64, U32, ADDR, U64])[..]
+    ] = b.params(&[U32, ADDR, ADDR, U64, U32, U32, ADDR, U64])[..]
     else {
         unreachable!()
     };
@@ -2956,8 +2986,10 @@ pub(super) fn dispatch(
 
     let sizes = frame(&mut b, 48);
     let mdx = {
-        let _v = load_off(&mut b, U32, pipe_entry, 48);
-        b.widen(false, _v, Bits::B64)
+        let static_dx = load_off(&mut b, U32, pipe_entry, 48);
+        let has_dyn_gx = b.compare(Compare::LessU, zero32, grid_x);
+        let eff_dx = b.choose(has_dyn_gx, grid_x, static_dx);
+        b.widen(false, eff_dx, Bits::B64)
     };
     let mdy = {
         let _v = load_off(&mut b, U32, pipe_entry, 52);
@@ -3199,8 +3231,10 @@ pub(super) fn dispatch(
     );
 
     let vdx = {
-        let _v = load_off(&mut b, U32, pipe_entry, 48);
-        b.widen(false, _v, Bits::B64)
+        let static_dx = load_off(&mut b, U32, pipe_entry, 48);
+        let has_dyn_gx = b.compare(Compare::LessU, zero32, grid_x);
+        let eff_dx = b.choose(has_dyn_gx, grid_x, static_dx);
+        b.widen(false, eff_dx, Bits::B64)
     };
     let vdy = {
         let _v = load_off(&mut b, U32, pipe_entry, 52);

@@ -280,6 +280,7 @@ pub struct KernelSpec {
     pub name: String,
     pub shape: Vec<u32>,
     pub total_elements: u32,
+    pub dynamic_total_binding: Option<u32>,
     pub local_size: [u32; 3],
     pub inputs: Vec<BufferBinding>,
     pub output: BufferBinding,
@@ -1841,7 +1842,6 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledKernel, String> {
     let bool_ty = e.ty(SpirvTy::Bool);
     let ptr_in_u32 = e.ty(SpirvTy::PtrInputU32);
     let c0 = e.const_u32(0);
-    let c_total = e.const_u32(spec.total_elements);
 
     let mut fn_body = Vec::new();
     Emitter::emit_inst(
@@ -1852,6 +1852,28 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledKernel, String> {
     let entry_label = e.fresh();
     Emitter::emit_inst(&mut fn_body, OP_LABEL, &[entry_label]);
     e.declare_function_frames(&mut fn_body, &spec.body);
+
+    let c_total = if let Some(dyn_bind) = spec.dynamic_total_binding {
+        let bind_idx = dyn_bind as usize;
+        if bind_idx >= spec.inputs.len() {
+            return Err(format!(
+                "dynamic_total_binding {dyn_bind} out of range ({} inputs)",
+                spec.inputs.len()
+            ));
+        }
+        let ptr_u32 = e.ty(SpirvTy::PtrStorageElem(ElementType::U32));
+        let p = e.fresh();
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_ACCESS_CHAIN,
+            &[ptr_u32, p, buffer_vars[bind_idx], c0, c0],
+        );
+        let v = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_LOAD, &[u32_ty, v, p]);
+        v
+    } else {
+        e.const_u32(spec.total_elements)
+    };
 
     // Load GlobalInvocationID.x (or LocalInvocationID.x for reduction).
     let id_ptr = e.fresh();
@@ -2152,15 +2174,52 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledKernel, String> {
         );
         let mut final_val = e.fresh();
         Emitter::emit_inst(&mut fn_body, OP_LOAD, &[out_elem_ty, final_val, wg_ptr_0]);
-        if spec.reduction == ReductionKind::Mean && spec.total_elements > 0 {
-            let denom = match acc_elem {
-                ElementType::F16 | ElementType::F32 => {
-                    e.const_f32((spec.total_elements as f32).to_bits())
+        if spec.reduction == ReductionKind::Mean
+            && (spec.dynamic_total_binding.is_some() || spec.total_elements > 0)
+        {
+            let denom = if spec.dynamic_total_binding.is_some() {
+                match acc_elem {
+                    ElementType::F16 | ElementType::F32 | ElementType::F64 => {
+                        let id = e.fresh();
+                        Emitter::emit_inst(
+                            &mut fn_body,
+                            OP_CONVERT_U_TO_F,
+                            &[out_elem_ty, id, c_total],
+                        );
+                        id
+                    }
+                    ElementType::I32 => {
+                        let id = e.fresh();
+                        Emitter::emit_inst(&mut fn_body, OP_BITCAST, &[out_elem_ty, id, c_total]);
+                        id
+                    }
+                    ElementType::U32 => c_total,
+                    ElementType::I64 => {
+                        let u64_ty = e.ty(SpirvTy::U64);
+                        let w = e.fresh();
+                        Emitter::emit_inst(&mut fn_body, OP_U_CONVERT, &[u64_ty, w, c_total]);
+                        let id = e.fresh();
+                        Emitter::emit_inst(&mut fn_body, OP_BITCAST, &[out_elem_ty, id, w]);
+                        id
+                    }
+                    ElementType::U64 => {
+                        let id = e.fresh();
+                        Emitter::emit_inst(&mut fn_body, OP_U_CONVERT, &[out_elem_ty, id, c_total]);
+                        id
+                    }
                 }
-                ElementType::F64 => e.const_f64((spec.total_elements as f64).to_bits()),
-                ElementType::I32 => e.const_i32(spec.total_elements as i32),
-                ElementType::U32 => e.const_u32(spec.total_elements),
-                ElementType::I64 | ElementType::U64 => e.const_u64(u64::from(spec.total_elements)),
+            } else {
+                match acc_elem {
+                    ElementType::F16 | ElementType::F32 => {
+                        e.const_f32((spec.total_elements as f32).to_bits())
+                    }
+                    ElementType::F64 => e.const_f64((spec.total_elements as f64).to_bits()),
+                    ElementType::I32 => e.const_i32(spec.total_elements as i32),
+                    ElementType::U32 => e.const_u32(spec.total_elements),
+                    ElementType::I64 | ElementType::U64 => {
+                        e.const_u64(u64::from(spec.total_elements))
+                    }
+                }
             };
             let div_op = match acc_elem {
                 ElementType::F16 | ElementType::F32 | ElementType::F64 => OP_F_DIV,

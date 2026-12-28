@@ -33,8 +33,8 @@ pub const ONCE: &[Test] = &[
         local_dim_cannot_escape_block,
     ),
     (
-        "runtime_arrays_gpu_refuses_runtime_dimensions",
-        gpu_refuses_runtime_dimensions,
+        "runtime_arrays_gpu_refuses_non_fixed_element_type",
+        gpu_refuses_non_fixed_element_type,
     ),
     (
         "runtime_arrays_no_dyn_name_leak_and_cross_module_generic",
@@ -369,18 +369,21 @@ fn local_dim_cannot_escape_block() {
     );
 }
 
-/// `with device(gpu)` refuses runtime-dimensioned arrays as non-fixed-size data.
-fn gpu_refuses_runtime_dimensions() {
+/// `with device(gpu)` still refuses runtime-dimensioned arrays whose element
+/// type is not fixed-size (such as `[n]List[f32]`).
+fn gpu_refuses_non_fixed_element_type() {
     let source = with_header(
-        "fn on_gpu(n: Pos) -> f32 <Gpu> {\n\
+        "fn on_gpu(n: Pos, xs: [n]List[f32]) -> Nat <Gpu> {\n\
          \x20 with device(gpu)\n\
-         \x20 xs: [n]f32 = for i { float(i) }\n\
-         \x20 sum(xs)\n\
+         \x20 xs[0].size\n\
          }\n\
-         fn main() <Console, Gpu> { print(\"{on_gpu(4)}\") }\n"
+         fn main() <Console, Gpu, Alloc> {\n\
+         \x20 xs: [1]List[f32] = [[1.0]]\n\
+         \x20 print(\"{on_gpu(1, xs)}\")\n\
+         }\n"
             .to_string(),
     );
-    let errs = check(source.as_bytes()).expect_err("must refuse runtime arrays on gpu");
+    let errs = check(source.as_bytes()).expect_err("must refuse [n]List[f32] on gpu");
     assert!(
         errs.iter().any(|e| e.message.contains("dynamic size")),
         "{errs:?}\nfor\n{source}"
