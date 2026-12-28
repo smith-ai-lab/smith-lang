@@ -14,13 +14,22 @@ use std::collections::{BTreeMap, HashMap};
 use super::arith::{Formula, Lin, proves, proves_one_of};
 use super::proof_functions::{Held, owed_by};
 use super::{
-    Body, Checker, Int, Numbers, Signature, Ty, addr, blocks, exprs, module_of, params_of,
+    Body, Checker, DynDim, Int, Numbers, Signature, Ty, addr, blocks, exprs, module_of, params_of,
     pattern_names, statements, written_expr, written_with,
 };
 use crate::diag::{Error, Pos};
 use crate::parser::{
     ArithOp, Call, Expr, Form, Function, Loop, Match, Pattern, Range, Stmt, gives_back,
 };
+
+/// Upper bound of an indexed container: a list/slice/str's `.size`, a static
+/// constant array dimension, or an immutable runtime `Nat`/`Pos` binding name.
+#[derive(Clone, Copy)]
+pub(super) enum ArrayBound<'b> {
+    List,
+    Const(u64),
+    Var(&'b str),
+}
 
 /// The greatest size of a `List`, a `Slice`, or a `str`, which is below 2 to the
 /// 48: each element has at least a byte, and no address has more than 48 bits.
@@ -2194,6 +2203,131 @@ impl<'a> Checker<'a> {
         body.facts = facts;
     }
 
+    /// Notes that the name defined last, an index of a `for` over a runtime
+    /// dimension `dim_name`, satisfies `0 <= i < dim_name`.
+    pub(super) fn assume_for_bound(&mut self, body: &mut Body<'a>, dim_name: &str, pos: Pos) {
+        let Some((_, Ty::Int(t))) = body.names.last().cloned() else {
+            return;
+        };
+        if !Self::decided(body) {
+            return;
+        }
+        let at = body.names.len() - 1;
+        let mut facts = std::mem::take(&mut body.facts);
+        let id = facts.id(Key::Name(at, t.min(), t.max()));
+        let me = Lin {
+            terms: BTreeMap::from([(id, 1)]),
+            constant: 0,
+        };
+        let to = {
+            let mut builder = self.builder(body, &mut facts, false);
+            let e = Expr::Name {
+                name: dim_name.to_string(),
+                pos,
+            };
+            let to = builder.lin(&e);
+            if builder.overflow { None } else { to }
+        };
+        let zero = constant(0);
+        if let Some(said) = self.sum(body, &mut facts, &me, &zero, 0) {
+            facts.known.push(said);
+        }
+        if let Some(to) = to
+            && let Some(said) = self.sum(body, &mut facts, &to, &me, -1)
+        {
+            facts.known.push(said);
+        }
+        body.facts = facts;
+    }
+
+    /// Whether `arith` proves that two dynamic dimensions `a` and `b` are equal.
+    pub(super) fn dyn_dims_equal(&mut self, body: &mut Body<'a>, a: &DynDim, b: &DynDim) -> bool {
+        if a == b {
+            return true;
+        }
+        if !Self::decided(body) || body.contract || body.skip_proofs {
+            return false;
+        }
+        let mut facts = std::mem::take(&mut body.facts);
+        let mut builder = self.builder(body, &mut facts, true);
+        let lin_of = |builder: &mut Builder<'_, '_>, d: &DynDim| match d {
+            DynDim::Const(n) => Some(constant(i128::from(*n))),
+            DynDim::Var(name) => builder.lin(&Expr::Name {
+                name: name.clone(),
+                pos: Pos { line: 0, col: 0 },
+            }),
+        };
+        let la = lin_of(&mut builder, a);
+        let lb = lin_of(&mut builder, b);
+        let overflow = builder.overflow;
+        let (ge, le) = match (la, lb) {
+            (Some(la), Some(lb)) if !overflow => (
+                self.sum(body, &mut facts, &la, &lb, 0),
+                self.sum(body, &mut facts, &lb, &la, 0),
+            ),
+            _ => (None, None),
+        };
+        let ok = if let (Some(ge), Some(le)) = (ge, le) {
+            let used = background(&facts, [&ge, &le].into_iter());
+            proves(&used, &ge) && proves(&used, &le)
+        } else {
+            false
+        };
+        body.facts = facts;
+        ok
+    }
+
+    /// Whether `arith` proves that two dynamic shapes have the same rank and
+    /// equal dimensions at every axis.
+    pub(super) fn dyn_shapes_equal(
+        &mut self,
+        body: &mut Body<'a>,
+        a: &[DynDim],
+        b: &[DynDim],
+    ) -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(da, db)| self.dyn_dims_equal(body, da, db))
+    }
+
+    /// Whether `arith` proves that `dim >= 1` (needed by `mean`).
+    pub(super) fn dyn_dim_positive(&mut self, body: &mut Body<'a>, dim: &DynDim) -> bool {
+        match dim {
+            DynDim::Const(n) => *n > 0,
+            DynDim::Var(name) => {
+                if let Some((_, Ty::Int(t))) = body.names.iter().rfind(|(n, _)| n == name)
+                    && t.min() >= 1
+                {
+                    return true;
+                }
+                if !Self::decided(body) || body.contract || body.skip_proofs {
+                    return false;
+                }
+                let mut facts = std::mem::take(&mut body.facts);
+                let mut builder = self.builder(body, &mut facts, true);
+                let ld = builder.lin(&Expr::Name {
+                    name: name.clone(),
+                    pos: Pos { line: 0, col: 0 },
+                });
+                let overflow = builder.overflow;
+                let one = constant(1);
+                let goal = match ld {
+                    Some(ld) if !overflow => self.sum(body, &mut facts, &ld, &one, 0),
+                    _ => None,
+                };
+                let ok = if let Some(g) = &goal {
+                    let used = background(&facts, std::iter::once(g));
+                    proves(&used, g)
+                } else {
+                    false
+                };
+                body.facts = facts;
+                ok
+            }
+        }
+    }
+
     /// That variable `id` is `given`, or none when a number grew too large.
     fn equal(&self, body: &Body<'a>, facts: &mut Facts, id: usize, given: &Lin) -> Option<Formula> {
         let me = Lin {
@@ -2206,13 +2340,13 @@ impl<'a> Checker<'a> {
         (!builder.overflow).then(|| Formula::And(vec![at_least_zero(over), at_least_zero(under)]))
     }
 
-    /// Whether `arith` proves that `index` is below the size of the list
-    /// `of`, and if it does not, the goal it could not prove.
+    /// Whether `arith` proves that `index` is below the size of the list or
+    /// array `of`, and if it does not, the goal it could not prove.
     pub(super) fn in_range(
         &mut self,
         body: &mut Body<'a>,
         of: &Expr,
-        fixed: Option<u64>,
+        bound: ArrayBound<'_>,
         index: &Expr,
         pos: Pos,
     ) {
@@ -2221,10 +2355,15 @@ impl<'a> Checker<'a> {
         }
         let mut facts = std::mem::take(&mut body.facts);
         let mut builder = self.builder(body, &mut facts, true);
-        // An array's size is in its type, and a list's is the size of its name.
-        let size = match fixed {
-            Some(n) => Some(constant(i128::from(n))),
-            None => builder.list_size(of),
+        // An array's size is in its type (constant or immutable binding), and a
+        // list's is the size of its name.
+        let size = match bound {
+            ArrayBound::Const(n) => Some(constant(i128::from(n))),
+            ArrayBound::Var(name) => builder.lin(&Expr::Name {
+                name: name.to_string(),
+                pos,
+            }),
+            ArrayBound::List => builder.list_size(of),
         };
         let at = builder.lin(index);
         let overflow = builder.overflow;
@@ -2237,7 +2376,11 @@ impl<'a> Checker<'a> {
         body.facts = facts;
         if !goal.as_ref().is_some_and(|g| proves(&used, g)) {
             let (i, xs) = (written_expr(index), written_expr(of));
-            let size = fixed.map_or_else(|| format!("{xs}.size"), |n| n.to_string());
+            let size = match bound {
+                ArrayBound::Const(n) => n.to_string(),
+                ArrayBound::Var(name) => name.to_string(),
+                ArrayBound::List => format!("{xs}.size"),
+            };
             self.errors.push(
                 Error::new(
                     pos,

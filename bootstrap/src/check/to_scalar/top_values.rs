@@ -155,6 +155,9 @@ impl<'a> Lowering<'a> {
                     }
                 }
             }
+            Ty::DynArray(..) => {
+                return Err("a runtime-dimensioned array at the top level");
+            }
             Ty::Enum(e, args) => {
                 let case = word(scalars);
                 into.push((form::Constant::Int(case), form::Type::Int(form::Bits::B8)));

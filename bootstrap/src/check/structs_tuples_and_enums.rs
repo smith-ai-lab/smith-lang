@@ -1397,6 +1397,9 @@ fn names_the_field(t: &Type, field: &str) -> bool {
     let bound = |b: &Bound| matches!(b.named(), Some(n) if n == field);
     t.range.as_ref().is_some_and(|(a, b)| bound(a) || bound(b))
         || t.name == field
+        || t.sizes
+            .iter()
+            .any(|s| matches!(s, crate::parser::ArraySize::Var(n) if n == field))
         || t.args.iter().any(|a| names_the_field(a, field))
 }
 

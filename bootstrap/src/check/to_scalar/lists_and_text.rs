@@ -593,7 +593,7 @@ impl<'a> Lowering<'a> {
     pub(super) fn over_array(&self, e: &Expr, env: &[Ty]) -> bool {
         match e {
             Expr::Index { of, .. } => match self.typed.type_of(of, env) {
-                Ty::Array(..) | Ty::Matrix(..) => true,
+                Ty::Array(..) | Ty::Matrix(..) | Ty::DynArray(..) => true,
                 Ty::Struct(s, args)
                     if self.typed.defs.secret == Some(s)
                         && matches!(args.first(), Some(Ty::Array(..))) =>
@@ -790,6 +790,29 @@ impl<'a> Lowering<'a> {
             }
             other => (None, other),
         };
+        if let Ty::DynArray(of, dims) = &array {
+            let element = &of[0];
+            let kinds = self.scalars(element);
+            let (places, stride) = form::element(&kinds);
+            let scalars: Vec<(form::Type, u64)> = kinds.into_iter().zip(places).collect();
+            let address = self.dyn_element_address(out, values[0], stride, dims, index, env);
+            let k = match index {
+                Expr::Tuple { items, .. } => items.len(),
+                _ => 1,
+            };
+            if k == dims.len() {
+                return (element.clone(), self.load(out, address, &scalars));
+            }
+            let rem = &dims[k..];
+            let result_ty = super::super::for_arrays::with_any_array_shape(element.clone(), rem);
+            if matches!(result_ty, Ty::DynArray(..)) {
+                return (result_ty, vec![address]);
+            }
+            let (_, slice_elems) = result_ty.elements().expect("static sub-array");
+            let loaded =
+                self.load_subarray(out, address, &scalars, stride, slice_elems, &result_ty);
+            return (result_ty, loaded);
+        }
         let (element, n) = array.elements().expect("checked");
         let (sub_ty, slice_elems) = self.subarray_shape(&array, index);
         let leaf_ty = match secret_struct {

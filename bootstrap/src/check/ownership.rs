@@ -102,9 +102,11 @@ fn has(
         // (for example `[0]T` phantom fields such as `Task[T].gives`).
         Ty::Array(_, 0) => return Ok(()),
         Ty::Matrix(_, dims) if dims.contains(&0) => return Ok(()),
-        Ty::Tuple(items) | Ty::List(items) | Ty::Array(items, _) | Ty::Matrix(items, _) => {
-            items.clone()
-        }
+        Ty::Tuple(items)
+        | Ty::List(items)
+        | Ty::Array(items, _)
+        | Ty::Matrix(items, _)
+        | Ty::DynArray(items, _) => items.clone(),
         _ => return Ok(()),
     };
     // A type that holds itself, which is reported elsewhere, has what its
@@ -386,7 +388,9 @@ fn may_hold(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
         Ty::Enum(e, args) => (defs.cases[*e].iter().flatten())
             .map(|t| t.subst(args))
             .collect(),
-        Ty::Tuple(items) | Ty::Array(items, _) | Ty::Matrix(items, _) => items.clone(),
+        Ty::Tuple(items) | Ty::Array(items, _) | Ty::Matrix(items, _) | Ty::DynArray(items, _) => {
+            items.clone()
+        }
         _ => return false,
     };
     if seen.contains(ty) {
@@ -411,7 +415,9 @@ fn holds_concrete_owned(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
         Ty::Enum(e, args) => (defs.cases[*e].iter().flatten())
             .map(|t| t.subst(args))
             .collect(),
-        Ty::Tuple(items) | Ty::Array(items, _) | Ty::Matrix(items, _) => items.clone(),
+        Ty::Tuple(items) | Ty::Array(items, _) | Ty::Matrix(items, _) | Ty::DynArray(items, _) => {
+            items.clone()
+        }
         _ => return false,
     };
     if seen.contains(ty) {
@@ -444,9 +450,11 @@ fn handle_effects(defs: &Defs, ty: &Ty) -> Vec<&'static str> {
             Ty::Enum(e, args) => (defs.cases[*e].iter().flatten())
                 .map(|t| t.subst(args))
                 .collect(),
-            Ty::Tuple(items) | Ty::List(items) | Ty::Array(items, _) | Ty::Matrix(items, _) => {
-                items.clone()
-            }
+            Ty::Tuple(items)
+            | Ty::List(items)
+            | Ty::Array(items, _)
+            | Ty::Matrix(items, _)
+            | Ty::DynArray(items, _) => items.clone(),
             _ => return,
         };
         if seen.contains(ty) {
@@ -491,7 +499,11 @@ fn holds_handle(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
             seen.pop();
             return any;
         }
-        Ty::Tuple(items) | Ty::List(items) | Ty::Array(items, _) | Ty::Matrix(items, _) => {
+        Ty::Tuple(items)
+        | Ty::List(items)
+        | Ty::Array(items, _)
+        | Ty::Matrix(items, _)
+        | Ty::DynArray(items, _) => {
             if seen.contains(ty) {
                 return false;
             }
@@ -582,9 +594,11 @@ fn may_hold_borrow(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
         Ty::Enum(e, args) => (defs.cases[*e].iter().flatten())
             .map(|t| t.subst(args))
             .collect(),
-        Ty::Tuple(items) | Ty::List(items) | Ty::Array(items, _) | Ty::Matrix(items, _) => {
-            items.clone()
-        }
+        Ty::Tuple(items)
+        | Ty::List(items)
+        | Ty::Array(items, _)
+        | Ty::Matrix(items, _)
+        | Ty::DynArray(items, _) => items.clone(),
         _ => return false,
     };
     if seen.contains(ty) {
@@ -1882,7 +1896,13 @@ impl<'a> Walk<'a> {
                     inner.lent.or_else(|| {
                         matches!(
                             self.types.get(&addr(&**of)),
-                            Some(Ty::List(_) | Ty::Slice(_) | Ty::Array(..) | Ty::Matrix(..))
+                            Some(
+                                Ty::List(_)
+                                    | Ty::Slice(_)
+                                    | Ty::Array(..)
+                                    | Ty::Matrix(..)
+                                    | Ty::DynArray(..)
+                            )
                         )
                         .then(|| "this container".to_string())
                     })

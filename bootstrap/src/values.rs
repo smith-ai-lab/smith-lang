@@ -133,6 +133,33 @@ struct FileState {
     emitted: Option<usize>,
 }
 
+/// A value-parameter choice in a template instantiation: either a compile-time
+/// constant `u64` or a runtime `Nat`/`Pos` parameter passed as a leading
+/// function argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CopyArg {
+    Const(u64),
+    Dyn,
+}
+
+/// What the checker inferred for a call site's value parameter: either a
+/// compile-time constant `u64` or the name of an immutable runtime binding in
+/// scope at the call site.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CallArg {
+    Const(u64),
+    Var(String),
+}
+
+impl CallArg {
+    fn copy_arg(&self) -> CopyArg {
+        match self {
+            CallArg::Const(n) => CopyArg::Const(*n),
+            CallArg::Var(_) => CopyArg::Dyn,
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// The file that is built, and the modules.
@@ -145,12 +172,12 @@ struct State {
     /// is.
     placed: HashMap<usize, usize>,
     /// The copies made so far, in the order they were first asked for, each by
-    /// the file it is in, its template, and its numbers. A copy's place here
+    /// the file it is in, its template, and its arguments. A copy's place here
     /// says where its lines are, so it never changes.
-    copies: Vec<(usize, String, Vec<u64>)>,
+    copies: Vec<(usize, String, Vec<CopyArg>)>,
     /// What the checker said a name is, by where the name is written: the
-    /// file of the template, the template, and the numbers.
-    said: HashMap<Pos, (usize, String, Vec<u64>)>,
+    /// file of the template, the template, and the arguments.
+    said: HashMap<Pos, (usize, String, Vec<CallArg>)>,
     /// Whether the checker said something it had not said before.
     grew: bool,
 }
@@ -193,12 +220,12 @@ pub(crate) fn template_qualified(qual: &str, name: &str, at: Pos) -> Option<Rc<T
 }
 
 /// Says that the name written at `at` is the copy of `template` for these
-/// numbers.
-pub(crate) fn say(at: Pos, template: &Template, numbers: Vec<u64>) {
+/// arguments (compile-time constants and/or runtime variable names).
+pub(crate) fn say_args(at: Pos, template: &Template, args: Vec<CallArg>) {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         if let std::collections::hash_map::Entry::Vacant(slot) = s.said.entry(at) {
-            slot.insert((template.file, template.name.clone(), numbers));
+            slot.insert((template.file, template.name.clone(), args));
             s.grew = true;
         }
     });
@@ -216,10 +243,16 @@ pub(crate) fn grew() -> bool {
     STATE.with(|s| s.borrow().grew)
 }
 
-/// The name of the copy of an item for these numbers.
-fn copy_name(template: &str, numbers: &[u64]) -> String {
-    let numbers: Vec<String> = numbers.iter().map(u64::to_string).collect();
-    format!("{template}#{}", numbers.join(","))
+/// The name of the copy of an item for these arguments.
+fn copy_name(template: &str, args: &[CopyArg]) -> String {
+    let parts: Vec<String> = args
+        .iter()
+        .map(|a| match a {
+            CopyArg::Const(n) => n.to_string(),
+            CopyArg::Dyn => "dyn".to_string(),
+        })
+        .collect();
+    format!("{template}#{}", parts.join(","))
 }
 
 /// The template and the numbers of the copy a name is, if it is one.
@@ -806,13 +839,61 @@ fn plural(n: usize, thing: &str) -> String {
 }
 
 impl State {
-    /// The copy of the template for the numbers, which is made if it is new.
-    fn copy(&mut self, template: &Template, numbers: &[u64]) -> String {
-        let key = (template.file, template.name.clone(), numbers.to_vec());
+    /// The copy of the template for the arguments, which is made if it is new.
+    fn copy(&mut self, template: &Template, args: &[CopyArg]) -> String {
+        let key = (template.file, template.name.clone(), args.to_vec());
         if !self.copies.contains(&key) {
             self.copies.push(key);
         }
-        copy_name(&template.name, numbers)
+        copy_name(&template.name, args)
+    }
+
+    /// The copy of the template for compile-time constant numbers.
+    fn copy_const(&mut self, template: &Template, numbers: &[u64]) -> String {
+        let args: Vec<CopyArg> = numbers.iter().copied().map(CopyArg::Const).collect();
+        self.copy(template, &args)
+    }
+
+    /// Injects runtime dimension variable arguments right after `(` of a call
+    /// to a dynamic template copy (skipping any explicit `[type_args]` first).
+    #[allow(clippy::too_many_arguments)]
+    fn emit_dyn_call_args(
+        &mut self,
+        file: usize,
+        out: &mut Vec<Token>,
+        tokens: &[Token],
+        mut i: usize,
+        pos: Pos,
+        dyn_vars: &[String],
+        errors: &mut Vec<Error>,
+        needed: &mut Vec<(usize, String)>,
+    ) -> usize {
+        if dyn_vars.is_empty() {
+            return i;
+        }
+        if tokens.get(i).map(|t| &t.tok) == Some(&Tok::Punct("["))
+            && let Some(close) = closing(tokens, i)
+        {
+            out.push(tokens[i].clone());
+            let inner = self.rewrite(file, tokens[i + 1..close].to_vec(), errors, needed);
+            out.extend(inner);
+            out.push(tokens[close].clone());
+            i = close + 1;
+        }
+        if tokens.get(i).map(|t| &t.tok) == Some(&Tok::Punct("(")) {
+            out.push(tokens[i].clone());
+            i += 1;
+            for (k, var) in dyn_vars.iter().enumerate() {
+                if k > 0 {
+                    out.push(Token::new(Tok::Punct(","), pos));
+                }
+                out.push(Token::new(Tok::Ident(var.clone()), pos));
+            }
+            if tokens.get(i).map(|t| &t.tok) != Some(&Tok::Punct(")")) {
+                out.push(Token::new(Tok::Punct(","), pos));
+            }
+        }
+        i
     }
 
     /// The item with whole number parameters that a name is in a file: one it
@@ -870,18 +951,35 @@ impl State {
                 && let Some(template) = self.find_qualified(file, name, member)
             {
                 let member_pos = tokens[i + 2].pos;
-                if let Some((from, of, numbers)) = self.said.get(&member_pos).cloned() {
+                if let Some((from, of, args)) = self.said.get(&member_pos).cloned() {
+                    let copy_args: Vec<CopyArg> = args.iter().map(CallArg::copy_arg).collect();
+                    let dyn_vars: Vec<String> = args
+                        .iter()
+                        .filter_map(|a| match a {
+                            CallArg::Var(v) => Some(v.clone()),
+                            CallArg::Const(_) => None,
+                        })
+                        .collect();
                     if let Some(tpl) = self.files[from].templates.get(&of).cloned()
-                        && self.allowed(&tpl, &numbers, member_pos, errors)
+                        && self.allowed(&tpl, &copy_args, member_pos, errors)
                     {
-                        let copy = self.copy(&tpl, &numbers);
+                        let copy = self.copy(&tpl, &copy_args);
                         if tpl.file != file {
                             needed.push((tpl.file, copy.clone()));
                         }
                         out.push(t.clone());
                         out.push(tokens[i + 1].clone());
                         out.push(Token::new(Tok::Ident(copy), member_pos));
-                        i += 3;
+                        i = self.emit_dyn_call_args(
+                            file,
+                            &mut out,
+                            &tokens,
+                            i + 3,
+                            member_pos,
+                            &dyn_vars,
+                            errors,
+                            needed,
+                        );
                         continue;
                     }
                 } else if template.is_struct
@@ -896,7 +994,7 @@ impl State {
                 {
                     let numbers: Vec<u64> =
                         template.params.iter().filter_map(|p| p.default).collect();
-                    let copy = self.copy(&template, &numbers);
+                    let copy = self.copy_const(&template, &numbers);
                     if template.file != file {
                         needed.push((template.file, copy.clone()));
                     }
@@ -915,7 +1013,7 @@ impl State {
                     } else if let Some((numbers, rest_types)) =
                         self.written(&template, &tokens[i + 2..=close], errors)
                     {
-                        let copy = self.copy(&template, &numbers);
+                        let copy = self.copy_const(&template, &numbers);
                         if template.file != file {
                             needed.push((template.file, copy.clone()));
                         }
@@ -938,16 +1036,33 @@ impl State {
                     continue;
                 }
             }
-            if let Some((from, of, numbers)) = self.said.get(&t.pos).cloned() {
+            if let Some((from, of, args)) = self.said.get(&t.pos).cloned() {
+                let copy_args: Vec<CopyArg> = args.iter().map(CallArg::copy_arg).collect();
+                let dyn_vars: Vec<String> = args
+                    .iter()
+                    .filter_map(|a| match a {
+                        CallArg::Var(v) => Some(v.clone()),
+                        CallArg::Const(_) => None,
+                    })
+                    .collect();
                 if let Some(template) = self.files[from].templates.get(&of).cloned()
-                    && self.allowed(&template, &numbers, t.pos, errors)
+                    && self.allowed(&template, &copy_args, t.pos, errors)
                 {
-                    let name = self.copy(&template, &numbers);
+                    let name = self.copy(&template, &copy_args);
                     if template.file != file {
                         needed.push((template.file, name.clone()));
                     }
                     out.push(Token::new(Tok::Ident(name), t.pos));
-                    i += 1;
+                    i = self.emit_dyn_call_args(
+                        file,
+                        &mut out,
+                        &tokens,
+                        i + 1,
+                        t.pos,
+                        &dyn_vars,
+                        errors,
+                        needed,
+                    );
                     continue;
                 }
             } else if let Some(template) = self.find(file, name)
@@ -964,7 +1079,7 @@ impl State {
                 // A type written with every number left out is the one that
                 // writes the defaults.
                 let numbers: Vec<u64> = template.params.iter().filter_map(|p| p.default).collect();
-                let name = self.copy(&template, &numbers);
+                let name = self.copy_const(&template, &numbers);
                 if template.file != file {
                     needed.push((template.file, name.clone()));
                 }
@@ -980,7 +1095,7 @@ impl State {
                 } else if let Some((numbers, rest_types)) =
                     self.written(&template, &tokens[i..=close], errors)
                 {
-                    let name = self.copy(&template, &numbers);
+                    let name = self.copy_const(&template, &numbers);
                     if template.file != file {
                         needed.push((template.file, name.clone()));
                     }
@@ -1008,16 +1123,18 @@ impl State {
         out
     }
 
-    /// Whether the numbers suit the template, which is reported if they do not.
+    /// Whether the arguments suit the template, which is reported if they do not.
     fn allowed(
         &self,
         template: &Template,
-        numbers: &[u64],
+        args: &[CopyArg],
         at: Pos,
         errors: &mut Vec<Error>,
     ) -> bool {
-        for (p, n) in template.params.iter().zip(numbers) {
-            if p.kind == Kind::Pos && *n == 0 {
+        for (p, a) in template.params.iter().zip(args) {
+            if let CopyArg::Const(0) = a
+                && p.kind == Kind::Pos
+            {
                 errors.push(
                     Error::new(
                         at,
@@ -1226,7 +1343,7 @@ impl State {
     /// `Nat` that the body defines first, so that it is a value there and not a
     /// number written out.
     fn made(&self, id: usize) -> Vec<Token> {
-        let (from, name, numbers) = &self.copies[id];
+        let (from, name, copy_args) = &self.copies[id];
         let template = &self.files[*from].templates[name];
         let (open, close) = template.brackets;
         let mut tokens: Vec<Token> = template.tokens[..open].to_vec();
@@ -1245,7 +1362,51 @@ impl State {
             .iter()
             .position(|t| t.tok == Tok::Ident(template.name.clone()))
             .expect("the item is named");
-        tokens[name_at].tok = Tok::Ident(copy_name(name, numbers));
+        tokens[name_at].tok = Tok::Ident(copy_name(name, copy_args));
+        let mut const_params = Vec::new();
+        let mut const_numbers = Vec::new();
+        let mut dyn_params = Vec::new();
+        for (p, arg) in template.params.iter().zip(copy_args) {
+            match arg {
+                CopyArg::Const(n) => {
+                    const_params.push(p.clone());
+                    const_numbers.push(*n);
+                }
+                CopyArg::Dyn => dyn_params.push(p),
+            }
+        }
+        // For runtime-dimensioned copies of a function, prepend each runtime
+        // `Nat`/`Pos` parameter as a leading parameter in `(...)`.
+        if !dyn_params.is_empty() && !template.is_struct {
+            let mut paren = name_at + 1;
+            if tokens.get(paren).map(|t| &t.tok) == Some(&Tok::Punct("["))
+                && let Some(c) = closing(&tokens, paren)
+            {
+                paren = c + 1;
+            }
+            if tokens.get(paren).map(|t| &t.tok) == Some(&Tok::Punct("(")) {
+                let mut injected = Vec::new();
+                for (k, p) in dyn_params.iter().enumerate() {
+                    if k > 0 {
+                        injected.push(Token::new(Tok::Punct(","), p.pos));
+                    }
+                    injected.push(Token::new(Tok::Ident(p.name.clone()), p.pos));
+                    injected.push(Token::new(Tok::Punct(":"), p.pos));
+                    match p.kind {
+                        Kind::Nat => injected.push(Token::new(Tok::Ident("Nat".into()), p.pos)),
+                        Kind::Pos => injected.extend([
+                            Token::new(Tok::Number("1".into()), p.pos),
+                            Token::new(Tok::Punct(".."), p.pos),
+                            Token::new(Tok::Number("18446744073709551616".into()), p.pos),
+                        ]),
+                    }
+                }
+                if tokens.get(paren + 1).map(|t| &t.tok) != Some(&Tok::Punct(")")) {
+                    injected.push(Token::new(Tok::Punct(","), tokens[paren].pos));
+                }
+                tokens.splice(paren + 1..paren + 1, injected);
+            }
+        }
         let body = if template.is_struct {
             None
         } else {
@@ -1253,14 +1414,18 @@ impl State {
         };
         let at = body.unwrap_or(tokens.len());
         let (signature, body) = tokens.split_at_mut(at);
-        put_in(signature, &template.params, numbers);
+        if !const_params.is_empty() {
+            put_in(signature, &const_params, &const_numbers);
+        }
         let mut tokens = signature.to_vec();
         if let Some((open, rest)) = body.split_first() {
             let mut rest = rest.to_vec();
-            put_in_brackets(&mut rest, &template.params, numbers);
+            if !const_params.is_empty() {
+                put_in_brackets(&mut rest, &const_params, &const_numbers);
+            }
             let rest = &rest[..];
             tokens.push(open.clone());
-            for (p, n) in template.params.iter().zip(numbers) {
+            for (p, n) in const_params.iter().zip(&const_numbers) {
                 if mentions(rest, &p.name) {
                     tokens.extend(binding(p, *n));
                 }
@@ -1281,7 +1446,9 @@ impl State {
                 itoks.push(imp.tokens[iclose].clone());
             }
             itoks.extend(imp.tokens[iclose + 1..].iter().cloned());
-            put_in(&mut itoks, &template.params, numbers);
+            if !const_params.is_empty() {
+                put_in(&mut itoks, &const_params, &const_numbers);
+            }
             tokens.push(Token::new(Tok::Newline, imp.tokens[0].pos));
             tokens.extend(itoks);
         }
@@ -1291,7 +1458,7 @@ impl State {
                 && let Some(ty_tok) = dtoks.get_mut(for_at + 1)
                 && matches!(ty_tok.tok, Tok::Ident(_))
             {
-                ty_tok.tok = Tok::Ident(copy_name(name, numbers));
+                ty_tok.tok = Tok::Ident(copy_name(name, copy_args));
             }
             tokens.push(Token::new(Tok::Newline, deriv[0].pos));
             tokens.extend(dtoks);
@@ -1996,12 +2163,15 @@ fn put_back_errors(state: &State, errors: Vec<Error>, says: bool) -> Vec<Error> 
             if within >= LINES {
                 let id = within / LINES - 1;
                 e.pos.line = e.pos.line - within + within % LINES;
-                if let Some((file, name, numbers)) = state.copies.get(id)
+                if let Some((file, name, args)) = state.copies.get(id)
                     && let Some(template) = state.files[*file].templates.get(name)
                     && says
                 {
-                    let given: Vec<String> = (template.params.iter().zip(numbers))
-                        .map(|(p, n)| format!("`{}` as {n}", p.name))
+                    let given: Vec<String> = (template.params.iter().zip(args))
+                        .map(|(p, a)| match a {
+                            CopyArg::Const(n) => format!("`{}` as {n}", p.name),
+                            CopyArg::Dyn => format!("`{}` as a runtime size", p.name),
+                        })
                         .collect();
                     note = format!(", with {}", given.join(" and "));
                 }

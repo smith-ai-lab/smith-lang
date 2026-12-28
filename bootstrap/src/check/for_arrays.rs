@@ -150,12 +150,40 @@ pub(super) fn array_shape(ty: &Ty) -> Option<(&Ty, Vec<u64>)> {
     }
 }
 
+/// Element type and shape of any array or matrix (compile-time constant or
+/// runtime-dimensioned).
+pub(super) fn any_array_shape(ty: &Ty) -> Option<(&Ty, Vec<DynDim>)> {
+    match ty {
+        Ty::Array(of, n) => Some((&of[0], vec![DynDim::Const(*n)])),
+        Ty::Matrix(of, sizes) => Some((&of[0], sizes.iter().copied().map(DynDim::Const).collect())),
+        Ty::DynArray(of, dims) => Some((&of[0], dims.clone())),
+        _ => None,
+    }
+}
+
 /// Builds a fixed-size array or matrix type with the given element type and shape.
 pub(super) fn with_array_shape(elem: Ty, sizes: &[u64]) -> Ty {
     if sizes.len() == 1 {
         Ty::Array(vec![elem], sizes[0])
     } else {
         Ty::Matrix(vec![elem], sizes.to_vec())
+    }
+}
+
+/// Builds an array, matrix, or runtime-dimensioned array type with the given
+/// element type and dimensions.
+pub(super) fn with_any_array_shape(elem: Ty, dims: &[DynDim]) -> Ty {
+    if dims.iter().any(|d| matches!(d, DynDim::Var(_))) {
+        Ty::DynArray(vec![elem], dims.to_vec())
+    } else {
+        let consts: Vec<u64> = dims
+            .iter()
+            .map(|d| match d {
+                DynDim::Const(n) => *n,
+                DynDim::Var(_) => unreachable!(),
+            })
+            .collect();
+        with_array_shape(elem, &consts)
     }
 }
 
@@ -166,7 +194,7 @@ impl<'a> Checker<'a> {
         if ty.unknown() {
             return Ty::Unknown;
         }
-        let Some((elem, size)) = ty.elements() else {
+        let Some((elem_ref, dims)) = any_array_shape(&ty) else {
             let got = self.defs.describe(&ty, body.scope);
             self.errors.push(Error::new(
                 arg.pos(),
@@ -174,8 +202,9 @@ impl<'a> Checker<'a> {
             ));
             return Ty::Unknown;
         };
+        let elem = elem_ref.clone();
         if !matches!(elem, Ty::Float(_)) {
-            let got = self.defs.describe(elem, body.scope);
+            let got = self.defs.describe(&elem, body.scope);
             self.errors.push(Error::new(
                 arg.pos(),
                 format!(
@@ -185,18 +214,18 @@ impl<'a> Checker<'a> {
             ));
             return Ty::Unknown;
         }
-        if call.callee == "mean" && size == 0 {
+        if call.callee == "mean" && !dims.iter().all(|d| self.dyn_dim_positive(body, d)) {
             self.errors.push(Error::new(
                 arg.pos(),
                 "`mean` needs a view of at least 1 element",
             ));
             return Ty::Unknown;
         }
-        elem.clone()
+        elem
     }
 
-    /// Checks `map(f, v)`, which applies `f` to each element of the fixed-size
-    /// array or matrix `v` and returns an array or matrix of the same shape.
+    /// Checks `map(f, v)`, which applies `f` to each element of the array or
+    /// matrix `v` and returns an array or matrix of the same shape.
     pub(super) fn map_of(&mut self, body: &mut Body<'a>, call: &Call, want: &Want) -> Ty {
         let defs = self.defs;
         let fn_arg = &call.args[0].value;
@@ -213,8 +242,8 @@ impl<'a> Checker<'a> {
         {
             let param_ty = defs.signatures[f_idx].params[0].1.clone();
             match (want, arr_arg) {
-                (Want::Ty(w), _) if let Some((_, sizes)) = array_shape(w) => {
-                    Want::Ty(with_array_shape(param_ty, &sizes))
+                (Want::Ty(w), _) if let Some((_, sizes)) = any_array_shape(w) => {
+                    Want::Ty(with_any_array_shape(param_ty, &sizes))
                 }
                 (_, Expr::List { items, .. }) => {
                     Want::Ty(Ty::Array(vec![param_ty], items.len() as u64))
@@ -229,7 +258,7 @@ impl<'a> Checker<'a> {
         if arr_ty.unknown() {
             return Ty::Unknown;
         }
-        let Some((elem_ty_ref, sizes)) = array_shape(&arr_ty) else {
+        let Some((elem_ty_ref, sizes)) = any_array_shape(&arr_ty) else {
             let got = defs.describe(&arr_ty, body.scope);
             self.errors.push(Error::new(
                 arr_arg.pos(),
@@ -240,8 +269,8 @@ impl<'a> Checker<'a> {
         let elem_ty = elem_ty_ref.clone();
 
         let ret_want = match want {
-            Want::Ty(w) => match array_shape(w) {
-                Some((we, ws)) if ws == sizes => we.clone(),
+            Want::Ty(w) => match any_array_shape(w) {
+                Some((we, ws)) if self.dyn_shapes_equal(body, &ws, &sizes) => we.clone(),
                 _ => Ty::Unknown,
             },
             _ => Ty::Unknown,
@@ -381,20 +410,26 @@ impl<'a> Checker<'a> {
             ));
             return Ty::Unknown;
         }
-        with_array_shape(ret_ty, &sizes)
+        with_any_array_shape(ret_ty, &sizes)
     }
 
     pub(super) fn for_expr(&mut self, body: &mut Body<'a>, f: &For, want: &Want) -> Ty {
         let indices = &f.indices;
-        let (element, stated) = match want {
-            Want::Ty(Ty::Array(of, n)) if indices.len() == 1 => (Some(of[0].clone()), vec![*n]),
-            Want::Ty(Ty::Matrix(of, sizes)) if sizes.len() == indices.len() => {
-                (Some(of[0].clone()), sizes.clone())
+        let (element, stated): (Option<Ty>, Vec<DynDim>) = match want {
+            Want::Ty(Ty::Array(of, n)) if indices.len() == 1 => {
+                (Some(of[0].clone()), vec![DynDim::Const(*n)])
+            }
+            Want::Ty(Ty::Matrix(of, sizes)) if sizes.len() == indices.len() => (
+                Some(of[0].clone()),
+                sizes.iter().copied().map(DynDim::Const).collect(),
+            ),
+            Want::Ty(Ty::DynArray(of, dims)) if dims.len() == indices.len() => {
+                (Some(of[0].clone()), dims.clone())
             }
             Want::Ty(Ty::Unknown) => (Some(Ty::Unknown), Vec::new()),
             // A type with another number of sizes than the `for` has indices
             // says no size of any.
-            Want::Ty(wanted @ (Ty::Array(of, _) | Ty::Matrix(of, _))) => {
+            Want::Ty(wanted @ (Ty::Array(of, _) | Ty::Matrix(of, _) | Ty::DynArray(of, _))) => {
                 let wanted = self.defs.text(wanted, body.scope);
                 let gives = match indices.len() {
                     1 => "an array of one size".to_string(),
@@ -415,13 +450,13 @@ impl<'a> Checker<'a> {
             _ => (None, Vec::new()),
         };
         let unknown = element.is_some() && stated.is_empty();
-        let mut sizes = Vec::new();
+        let mut sizes: Vec<Option<DynDim>> = Vec::new();
         for (axis, (name, at)) in indices.iter().enumerate() {
             let mut found = self.read_sizes(body, f, name);
-            if let Some(n) = stated.get(axis) {
-                found.push((*n, "the type the `for` is written for".to_string()));
+            if let Some(d) = stated.get(axis) {
+                found.push((d.clone(), "the type the `for` is written for".to_string()));
             }
-            sizes.push(self.index_size(indices, (name, *at), &found, unknown));
+            sizes.push(self.index_size(body, indices, (name, *at), &found, unknown));
         }
         if !self.mutated_vars(body, &[&f.round.body]).is_empty() {
             self.errors.push(Error::unsupported(
@@ -430,16 +465,39 @@ impl<'a> Checker<'a> {
             ));
         }
         let outer = body.names.len();
+        let outer_facts = body.facts.mark();
         for (k, ((name, at), size)) in indices.iter().zip(&sizes).enumerate() {
             let twice = indices[..k].iter().any(|(n, _)| n == name);
             if twice || body.names[..outer].iter().any(|(n, _)| n == name) {
                 self.errors.push(self.defined_twice(body, name, *at));
             }
-            let index = match size.and_then(|n| Int::between(0, n as i128 - 1)) {
-                Some(range) => Ty::Int(range),
-                None => Ty::Unknown,
-            };
-            body.names.push((name.to_string(), index));
+            match size {
+                Some(DynDim::Const(n)) => {
+                    let index = match Int::between(0, *n as i128 - 1) {
+                        Some(range) => Ty::Int(range),
+                        None => Ty::Unknown,
+                    };
+                    body.names.push((name.to_string(), index));
+                }
+                Some(DynDim::Var(dim_name)) => {
+                    let upper = body
+                        .names
+                        .iter()
+                        .rfind(|(n, _)| n == dim_name)
+                        .and_then(|(_, t)| match t {
+                            Ty::Int(int) => Some(int.max()),
+                            _ => None,
+                        })
+                        .unwrap_or(u64::MAX as i128);
+                    let index =
+                        Int::between(0, (upper - 1).max(0)).map_or(Ty::Int(Int::U64), Ty::Int);
+                    body.names.push((name.to_string(), index));
+                    self.assume_for_bound(body, dim_name, *at);
+                }
+                None => {
+                    body.names.push((name.to_string(), Ty::Unknown));
+                }
+            }
         }
         self.fors += 1;
         self.for_indices
@@ -459,6 +517,7 @@ impl<'a> Checker<'a> {
         };
         self.for_indices.pop();
         self.fors -= 1;
+        body.facts.reset(&outer_facts);
         body.truncate_names(outer);
         let element = match element {
             Some(Ty::Unknown) | None => given,
@@ -470,10 +529,9 @@ impl<'a> Checker<'a> {
                 "a `for` whose elements have no `Copy`",
             ));
         }
-        match sizes.iter().copied().collect::<Option<Vec<u64>>>() {
+        match sizes.into_iter().collect::<Option<Vec<DynDim>>>() {
             _ if element.unknown() => Ty::Unknown,
-            Some(sizes) if sizes.len() == 1 => Ty::Array(vec![element], sizes[0]),
-            Some(sizes) => Ty::Matrix(vec![element], sizes),
+            Some(dims) => with_any_array_shape(element, &dims),
             None => Ty::Unknown,
         }
     }
@@ -483,11 +541,12 @@ impl<'a> Checker<'a> {
     /// mistake already reported is why.
     fn index_size(
         &mut self,
+        body: &mut Body<'a>,
         indices: &[(String, Pos)],
         (name, at): (&str, Pos),
-        found: &[(u64, String)],
+        found: &[(DynDim, String)],
         unknown: bool,
-    ) -> Option<u64> {
+    ) -> Option<DynDim> {
         match found {
             [] => {
                 if !unknown {
@@ -511,18 +570,22 @@ impl<'a> Checker<'a> {
                 None
             }
             [(n, first), rest @ ..] => {
-                if let Some((m, other)) = rest.iter().find(|(m, _)| m != n) {
-                    self.errors.push(Error::new(
-                        at,
-                        format!(
-                            "the index `{name}` has two sizes: {n} from {first}, and {m} from \
-                             {other}"
-                        ),
-                    ));
-                    None
-                } else {
-                    Some(*n)
+                for (m, other) in rest {
+                    if !self.dyn_dims_equal(body, n, m) {
+                        self.errors.push(Error::new(
+                            at,
+                            format!(
+                                "the index `{name}` has two sizes: {} from {first}, and {} from \
+                                 {other}",
+                                n.written(),
+                                m.written()
+                            ),
+                        ));
+                        return None;
+                    }
                 }
+                // Prefer a `Var` over a `Const` only if none, or keep the first.
+                Some(n.clone())
             }
         }
     }
@@ -530,7 +593,7 @@ impl<'a> Checker<'a> {
     /// The size each array that is a name, and is read at the index `name`
     /// alone along one of its axes, gives the index, with the name that gives
     /// it.
-    fn read_sizes(&self, body: &Body<'a>, f: &For, name: &str) -> Vec<(u64, String)> {
+    fn read_sizes(&self, body: &Body<'a>, f: &For, name: &str) -> Vec<(DynDim, String)> {
         let mut found = Vec::new();
         for e in exprs(values(&f.round.body)) {
             let Expr::Index { of, index, .. } = e else {
@@ -546,9 +609,10 @@ impl<'a> Checker<'a> {
                 Expr::Tuple { items, .. } => items.iter().collect(),
                 one => vec![one],
             };
-            let sizes = match ty {
-                Ty::Array(_, n) => vec![*n],
-                Ty::Matrix(_, sizes) => sizes.clone(),
+            let sizes: Vec<DynDim> = match ty {
+                Ty::Array(_, n) => vec![DynDim::Const(*n)],
+                Ty::Matrix(_, sizes) => sizes.iter().copied().map(DynDim::Const).collect(),
+                Ty::DynArray(_, dims) => dims.clone(),
                 _ => continue,
             };
             if at.len() > sizes.len() {
@@ -556,7 +620,7 @@ impl<'a> Checker<'a> {
             }
             for (n, e) in sizes.iter().zip(at) {
                 if matches!(e, Expr::Name { name: i, .. } if i == name) {
-                    found.push((*n, format!("`{array}`")));
+                    found.push((n.clone(), format!("`{array}`")));
                 }
             }
         }
@@ -592,7 +656,7 @@ impl<'a> Checker<'a> {
         let indexed = at.len();
         for (e, n) in at.into_iter().zip(sizes) {
             if !self.index_type(body, e).unknown() {
-                self.in_range(body, of, Some(*n), e, pos);
+                self.in_range(body, of, proof::ArrayBound::Const(*n), e, pos);
             }
         }
         if indexed == sizes.len() {
@@ -602,8 +666,50 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Checks `zeros()`, producing an all-zero fixed-size numeric array of the
-    /// expected shape from context.
+    /// Checks `of[i]` or `of[i, j, ...]` on a runtime-dimensioned array or
+    /// matrix, proving each index below its axis's constant or runtime binding.
+    pub(super) fn dyn_array_index(
+        &mut self,
+        body: &mut Body<'a>,
+        of: &Expr,
+        index: &Expr,
+        (element, dims): (&Ty, &[DynDim]),
+        pos: Pos,
+    ) -> Ty {
+        let at: Vec<&Expr> = match index {
+            Expr::Tuple { items, .. } => items.iter().collect(),
+            one => vec![one],
+        };
+        if at.is_empty() || at.len() > dims.len() {
+            let (written, axes, given) = (written_expr(of), dims.len(), at.len());
+            self.errors.push(Error::new(
+                pos,
+                format!(
+                    "`{written}` is an array of {axes} sizes, so it is read with at most {axes} \
+                     indices, and this has {given}"
+                ),
+            ));
+            return Ty::Unknown;
+        }
+        let indexed = at.len();
+        for (e, d) in at.into_iter().zip(dims) {
+            if !self.index_type(body, e).unknown() {
+                let bound = match d {
+                    DynDim::Const(n) => proof::ArrayBound::Const(*n),
+                    DynDim::Var(name) => proof::ArrayBound::Var(name),
+                };
+                self.in_range(body, of, bound, e, pos);
+            }
+        }
+        if indexed == dims.len() {
+            element.clone()
+        } else {
+            with_any_array_shape(element.clone(), &dims[indexed..])
+        }
+    }
+
+    /// Checks `zeros()`, producing an all-zero numeric array (compile-time or
+    /// runtime-dimensioned) of the expected shape from context.
     pub(super) fn zeros_of(&mut self, body: &mut Body<'a>, call: &Call, want: &Want) -> Ty {
         if !call.args.is_empty() {
             self.errors.push(
@@ -618,7 +724,7 @@ impl<'a> Checker<'a> {
         match want {
             Want::Ty(Ty::Unknown) => Ty::Unknown,
             Want::Ty(w) => {
-                let Some((elem, _)) = array_shape(w) else {
+                let Some((elem, _)) = any_array_shape(w) else {
                     let got = self.defs.describe(w, body.scope);
                     self.errors.push(Error::new(
                         call.pos,

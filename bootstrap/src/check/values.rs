@@ -4,7 +4,7 @@
 //! which copy of the item the call is, as `values` explains.
 
 use super::*;
-use crate::values::{Shape, Template};
+use crate::values::{CallArg, Shape, Template};
 
 /// What the type a name stands for is called, and the types and numbers in
 /// brackets after it.
@@ -33,25 +33,37 @@ fn head<'t>(defs: &Defs, ty: &'t Ty) -> Option<(String, Vec<Part<'t>>)> {
     }
 }
 
-/// Reads the numbers the type says off it, where the shape is written with the
-/// parameters of the template, and leaves the others as they are.
-fn read(defs: &Defs, template: &Template, shape: &Shape, ty: &Ty, found: &mut [Option<u64>]) {
+/// Reads the numbers or runtime dimension names the type says off it, where
+/// the shape is written with the parameters of the template, and leaves the
+/// others as they are.
+fn read(defs: &Defs, template: &Template, shape: &Shape, ty: &Ty, found: &mut [Option<CallArg>]) {
     let (name, args) = match (shape, ty) {
         (Shape::Name(name, args), _) => (name, args),
-        (Shape::Array(names, of), Ty::Array(..) | Ty::Matrix(..)) => {
-            let (element, sizes) = match ty {
-                Ty::Matrix(element, sizes) => (element, sizes.clone()),
-                Ty::Array(element, n) => (element, vec![*n]),
+        (Shape::Array(names, of), Ty::Array(..) | Ty::Matrix(..) | Ty::DynArray(..)) => {
+            let (element, dims): (&Vec<Ty>, Vec<CallArg>) = match ty {
+                Ty::Matrix(element, sizes) => {
+                    (element, sizes.iter().copied().map(CallArg::Const).collect())
+                }
+                Ty::Array(element, n) => (element, vec![CallArg::Const(*n)]),
+                Ty::DynArray(element, dims) => (
+                    element,
+                    dims.iter()
+                        .map(|d| match d {
+                            DynDim::Const(n) => CallArg::Const(*n),
+                            DynDim::Var(v) => CallArg::Var(v.clone()),
+                        })
+                        .collect(),
+                ),
                 _ => unreachable!("matched"),
             };
-            if names.len() != sizes.len() {
+            if names.len() != dims.len() {
                 return;
             }
-            for (name, n) in names.iter().zip(sizes) {
+            for (name, dim) in names.iter().zip(dims) {
                 if let Some(k) = (name.as_ref())
                     .and_then(|name| template.params.iter().position(|q| q.name == *name))
                 {
-                    found[k].get_or_insert(n);
+                    found[k].get_or_insert(dim);
                 }
             }
             return read(defs, template, of, &element[0], found);
@@ -68,7 +80,7 @@ fn read(defs: &Defs, template: &Template, shape: &Shape, ty: &Ty, found: &mut [O
         match (arg, part) {
             (Shape::Name(p, inner), Part::Number(n)) if inner.is_empty() => {
                 if let Some(k) = template.params.iter().position(|q| q.name == *p) {
-                    found[k].get_or_insert(n);
+                    found[k].get_or_insert(CallArg::Const(n));
                 }
             }
             (_, Part::Ty(t)) => read(defs, template, arg, t, found),
@@ -100,7 +112,7 @@ impl<'a> Checker<'a> {
             return Some(self.unknown_call(body, call));
         }
         let defs = self.defs;
-        let mut found: Vec<Option<u64>> = vec![None; template.params.len()];
+        let mut found: Vec<Option<CallArg>> = vec![None; template.params.len()];
         let mut unknown = false;
         if let (Want::Ty(wanted), Some(gives)) = (want, &template.gives) {
             unknown |= wanted.unknown();
@@ -138,12 +150,12 @@ impl<'a> Checker<'a> {
         if !unknown {
             for (n, p) in found.iter_mut().zip(&template.params) {
                 if n.is_none() {
-                    *n = p.default;
+                    *n = p.default.map(CallArg::Const);
                 }
             }
         }
-        if let Some(numbers) = found.iter().copied().collect::<Option<Vec<u64>>>() {
-            crate::values::say(call.name_pos, &template, numbers);
+        if let Some(args) = found.iter().cloned().collect::<Option<Vec<CallArg>>>() {
+            crate::values::say_args(call.name_pos, &template, args);
             // What the file is checked with now is not final, and no more of
             // it is lowered.
             self.errors.push(Error::new(
@@ -160,7 +172,11 @@ impl<'a> Checker<'a> {
             // A number an argument or the type the call must give says is
             // written as it is, and one that nothing says as an example.
             let written: Vec<String> = (found.iter())
-                .map(|n| n.map_or("4".to_string(), |n| n.to_string()))
+                .map(|n| match n {
+                    Some(CallArg::Const(k)) => k.to_string(),
+                    Some(CallArg::Var(v)) => v.clone(),
+                    None => "4".to_string(),
+                })
                 .collect();
             self.errors.push(
                 Error::new(

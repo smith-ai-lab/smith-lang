@@ -1015,7 +1015,9 @@ impl<'a> Checker<'a> {
         };
         let defs = self.defs;
         let array_wanted = match want {
-            Want::Ty(t @ (Ty::Array(..) | Ty::Matrix(..))) => Want::Ty(t.clone()),
+            Want::Ty(t @ (Ty::Array(..) | Ty::Matrix(..) | Ty::DynArray(..))) => {
+                Want::Ty(t.clone())
+            }
             Want::Ty(t) if defs.vector_float(t).is_some() => Want::Ty(t.clone()),
             _ => Want::Any,
         };
@@ -1027,7 +1029,9 @@ impl<'a> Checker<'a> {
             // `-x`, which is a float, float array, or `Vector` struct with its sign flipped.
             (true, false) if unary => {
                 let by = match want {
-                    Want::Ty(Ty::Float(_) | Ty::Array(..) | Ty::Matrix(..)) => want,
+                    Want::Ty(Ty::Float(_) | Ty::Array(..) | Ty::Matrix(..) | Ty::DynArray(..)) => {
+                        want
+                    }
                     Want::Ty(t) if defs.vector_float(t).is_some() => want,
                     _ => &Want::Any,
                 };
@@ -1035,7 +1039,7 @@ impl<'a> Checker<'a> {
                 if matches!(r, Ty::Float(_)) || defs.vector_float(&r).is_some() {
                     return r;
                 }
-                if let Some((elem, _)) = for_arrays::array_shape(&r) {
+                if let Some((elem, _)) = for_arrays::any_array_shape(&r) {
                     if matches!(elem, Ty::Float(_)) {
                         return r;
                     }
@@ -1144,7 +1148,7 @@ impl<'a> Checker<'a> {
                     ),
                     (true, false) => {
                         let r = self.expr(body, right, &array_wanted);
-                        let lw = if for_arrays::array_shape(&r).is_some() {
+                        let lw = if for_arrays::any_array_shape(&r).is_some() {
                             Want::Ty(r.clone())
                         } else {
                             array_wanted
@@ -1153,7 +1157,7 @@ impl<'a> Checker<'a> {
                     }
                     (false, true) => {
                         let l = self.expr(body, left, &array_wanted);
-                        let rw = if for_arrays::array_shape(&l).is_some() {
+                        let rw = if for_arrays::any_array_shape(&l).is_some() {
                             Want::Ty(l.clone())
                         } else {
                             array_wanted
@@ -1177,11 +1181,22 @@ impl<'a> Checker<'a> {
             self.divisor(body, expr, op_pos);
         }
         if !l.unknown() && !r.unknown() {
-            match (for_arrays::array_shape(&l), for_arrays::array_shape(&r)) {
+            match (
+                for_arrays::any_array_shape(&l).map(|(e, s)| (e.clone(), s)),
+                for_arrays::any_array_shape(&r).map(|(e, s)| (e.clone(), s)),
+            ) {
                 (Some((le, ls)), Some((re, rs))) => {
+                    let same_kind = matches!(
+                        (&l, &r),
+                        (Ty::DynArray(..), Ty::DynArray(..))
+                            | (
+                                Ty::Array(..) | Ty::Matrix(..),
+                                Ty::Array(..) | Ty::Matrix(..)
+                            )
+                    );
                     return match op {
                         ArithOp::Add | ArithOp::Sub => {
-                            if ls != rs {
+                            if !same_kind || !self.dyn_shapes_equal(body, &ls, &rs) {
                                 let (a, b) = (defs.text(&l, body.scope), defs.text(&r, body.scope));
                                 self.errors.push(
                                     Error::new(
@@ -1194,9 +1209,9 @@ impl<'a> Checker<'a> {
                                     .with_fix("combine arrays of different shapes with a `for`"),
                                 );
                                 Ty::Unknown
-                            } else if matches!((le, re), (Ty::Float(a), Ty::Float(b)) if a == b) {
+                            } else if matches!((&le, &re), (Ty::Float(a), Ty::Float(b)) if a == b) {
                                 l.clone()
-                            } else if matches!((le, re), (Ty::Float(_), Ty::Float(_))) {
+                            } else if matches!((&le, &re), (Ty::Float(_), Ty::Float(_))) {
                                 self.errors.push(Error::unsupported(
                                     op_pos,
                                     "an `f32` and an `f64` in one operator",
@@ -1232,9 +1247,9 @@ impl<'a> Checker<'a> {
                 (Some((ae, _)), None) => {
                     return match op {
                         ArithOp::Mul | ArithOp::Div => {
-                            if matches!((ae, &r), (Ty::Float(a), Ty::Float(b)) if a == b) {
+                            if matches!((&ae, &r), (Ty::Float(a), Ty::Float(b)) if a == b) {
                                 l.clone()
-                            } else if matches!((ae, &r), (Ty::Float(_), Ty::Float(_))) {
+                            } else if matches!((&ae, &r), (Ty::Float(_), Ty::Float(_))) {
                                 self.errors.push(Error::unsupported(
                                     op_pos,
                                     "an `f32` and an `f64` in one operator",
@@ -1270,9 +1285,9 @@ impl<'a> Checker<'a> {
                 (None, Some((ae, _))) => {
                     return match op {
                         ArithOp::Mul => {
-                            if matches!((&l, ae), (Ty::Float(a), Ty::Float(b)) if a == b) {
+                            if matches!((&l, &ae), (Ty::Float(a), Ty::Float(b)) if a == b) {
                                 r.clone()
-                            } else if matches!((&l, ae), (Ty::Float(_), Ty::Float(_))) {
+                            } else if matches!((&l, &ae), (Ty::Float(_), Ty::Float(_))) {
                                 self.errors.push(Error::unsupported(
                                     op_pos,
                                     "an `f32` and an `f64` in one operator",
@@ -1822,7 +1837,7 @@ impl<'a> Checker<'a> {
     /// fixed-size float arrays (`2.0 * a`, `a * 2.0`, `a / 2.0`) and `Vector`
     /// structs.
     fn float_side_want(&self, other: &Ty) -> Want {
-        if let Some((elem @ Ty::Float(_), _)) = for_arrays::array_shape(other) {
+        if let Some((elem @ Ty::Float(_), _)) = for_arrays::any_array_shape(other) {
             return Want::Ty(elem.clone());
         }
         if let Some(f) = self.defs.vector_float(other) {

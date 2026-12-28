@@ -939,6 +939,11 @@ enum Ty {
     /// holds its one element type and its sizes, and is held in place as an
     /// array of all its elements, the last axis the one that changes first.
     Matrix(Vec<Ty>, Vec<u64>),
+    /// A runtime-dimensioned (dependent) array or matrix `[d0, d1, ...]T`,
+    /// where at least one dimension is an immutable runtime `Nat`/`Pos`
+    /// binding. Always represented as a single `Type::Address` pointer to a
+    /// contiguous row-major region-allocated buffer.
+    DynArray(Vec<Ty>, Vec<DynDim>),
     /// A function: the types of its parameters, followed by the type it
     /// gives.
     Fn(Vec<Ty>),
@@ -961,6 +966,32 @@ enum Ty {
     /// is not known and nothing about it is reported again. A type that
     /// holds an unknown type is itself unknown.
     Unknown,
+}
+
+/// A dimension of a runtime-dimensioned array or matrix (`Ty::DynArray`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DynDim {
+    Const(u64),
+    Var(String),
+}
+
+impl DynDim {
+    pub(crate) fn written(&self) -> String {
+        match self {
+            DynDim::Const(n) => n.to_string(),
+            DynDim::Var(name) => name.clone(),
+        }
+    }
+
+    pub(crate) fn subst(&self, map: &[(String, DynDim)]) -> DynDim {
+        match self {
+            DynDim::Const(n) => DynDim::Const(*n),
+            DynDim::Var(name) => map
+                .iter()
+                .find(|(k, _)| k == name)
+                .map_or_else(|| self.clone(), |(_, v)| v.clone()),
+        }
+    }
 }
 
 /// The float types that are built.
@@ -1083,7 +1114,8 @@ impl Ty {
             | Ty::List(args)
             | Ty::Slice(args)
             | Ty::Array(args, _)
-            | Ty::Matrix(args, _) => args,
+            | Ty::Matrix(args, _)
+            | Ty::DynArray(args, _) => args,
             _ => &[],
         }
     }
@@ -1096,6 +1128,22 @@ impl Ty {
             Ty::Array(of, n) => Some((&of[0], *n)),
             Ty::Matrix(of, sizes) => Some((&of[0], sizes.iter().product())),
             _ => None,
+        }
+    }
+
+    /// Substitutes runtime dimension variable names in any `Ty::DynArray`
+    /// occurring inside `self`.
+    pub(super) fn subst_dims(&self, map: &[(String, DynDim)]) -> Ty {
+        if map.is_empty() {
+            return self.clone();
+        }
+        match self {
+            Ty::DynArray(of, dims) => {
+                let elem = of[0].subst_dims(map);
+                let dims: Vec<DynDim> = dims.iter().map(|d| d.subst(map)).collect();
+                Ty::DynArray(vec![elem], dims)
+            }
+            t => t.with_args(t.args().iter().map(|a| a.subst_dims(map)).collect()),
         }
     }
 
@@ -1123,6 +1171,7 @@ impl Ty {
             | (Ty::Slice(x), Ty::Slice(y)) => x.len() == y.len() && Ty::differ_in_function(x, y),
             (Ty::Array(x, n), Ty::Array(y, m)) => n == m && Ty::differ_in_function(x, y),
             (Ty::Matrix(x, n), Ty::Matrix(y, m)) => n == m && Ty::differ_in_function(x, y),
+            (Ty::DynArray(x, n), Ty::DynArray(y, m)) => n == m && Ty::differ_in_function(x, y),
             _ => false,
         }
     }
@@ -1163,6 +1212,14 @@ impl Ty {
                     Ty::Unknown
                 } else {
                     Ty::Matrix(vec![elem], sizes.clone())
+                }
+            }
+            Ty::DynArray(_, dims) => {
+                let elem = args.into_iter().next().expect("an element type");
+                if elem.unknown() {
+                    Ty::Unknown
+                } else {
+                    Ty::DynArray(vec![elem], dims.clone())
                 }
             }
             t => t.clone(),
@@ -1208,6 +1265,9 @@ impl Ty {
             Ty::Array(of, n) => Ty::Array(of.iter().map(|t| t.partial(args)).collect(), *n),
             Ty::Matrix(of, sizes) => {
                 Ty::Matrix(of.iter().map(|t| t.partial(args)).collect(), sizes.clone())
+            }
+            Ty::DynArray(of, dims) => {
+                Ty::DynArray(of.iter().map(|t| t.partial(args)).collect(), dims.clone())
             }
             Ty::Fn(of) => Ty::Fn(of.iter().map(|t| t.partial(args)).collect()),
             t => t.clone(),
@@ -1302,6 +1362,7 @@ fn unify(pattern: &Ty, given: &Ty, sol: &mut [Option<Ty>]) -> bool {
         }
         (Ty::Array(a, n), Ty::Array(b, m)) => n == m && unify(&a[0], &b[0], sol),
         (Ty::Matrix(a, sa), Ty::Matrix(b, sb)) => sa == sb && unify(&a[0], &b[0], sol),
+        (Ty::DynArray(a, da), Ty::DynArray(b, db)) => da == db && unify(&a[0], &b[0], sol),
         (a, b) => a == b,
     }
 }
@@ -1540,6 +1601,7 @@ enum ImplHead {
     Slice,
     Array,
     Matrix,
+    DynArray,
     Fn,
     Named,
     Nothing,
@@ -1558,6 +1620,7 @@ fn impl_head(ty: &Ty) -> Option<ImplHead> {
         Ty::Slice(_) => Some(ImplHead::Slice),
         Ty::Array(_, _) => Some(ImplHead::Array),
         Ty::Matrix(_, _) => Some(ImplHead::Matrix),
+        Ty::DynArray(_, _) => Some(ImplHead::DynArray),
         Ty::Fn(_) => Some(ImplHead::Fn),
         Ty::Named(_) => Some(ImplHead::Named),
         Ty::Nothing => Some(ImplHead::Nothing),
@@ -1786,9 +1849,12 @@ struct Defs<'a> {
     /// Places of qualified names refused by the import resolver, so that types
     /// and patterns at those places resolve to `Ty::Unknown` without cascading.
     refused_qualified: &'a [Pos],
-    /// The names and types of the parameters of the function whose signature
-    /// is being read, which a bound of a range may be.
-    bound_params: RefCell<Vec<(String, Type)>>,
+    /// The names, types, and mutability of the parameters of the function whose
+    /// signature is being read, which a bound of a range or an array size may be.
+    bound_params: RefCell<Vec<(String, Type, bool)>>,
+    /// The names, types, and mutability of local bindings in scope while
+    /// resolving a type inside a function body.
+    body_dims: RefCell<Option<Vec<(String, Ty, bool)>>>,
 }
 
 /// For each whole number type that has two names, whether the first name the
@@ -2208,8 +2274,8 @@ impl<'a> Defs<'a> {
         let params = self.bound_params.take();
         let found = params
             .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, t)| t.clone());
+            .find(|(n, _, _)| n == name)
+            .map(|(_, t, _)| t.clone());
         let ty = found.map(|p| self.resolve(&p, scope, errors));
         *self.bound_params.borrow_mut() = params;
         match ty {
@@ -2219,6 +2285,129 @@ impl<'a> Defs<'a> {
                 errors.push(Error::new(
                     t.pos,
                     format!("`{name}` is not a whole number, and a bound is one"),
+                ));
+                None
+            }
+        }
+    }
+
+    /// Resolves a named array dimension `[name]T` against either the local
+    /// bindings of a function body (`body_dims`) or the parameters of the
+    /// enclosing function signature (`bound_params`), refusing `mut` names and
+    /// non-`Nat` types.
+    fn resolve_array_dim(
+        &self,
+        name: &str,
+        pos: Pos,
+        scope: &Scope,
+        errors: &mut Vec<Error>,
+    ) -> Option<DynDim> {
+        let locals = self.body_dims.take();
+        if let Some(ref locals) = locals {
+            let found = locals
+                .iter()
+                .rfind(|(n, _, _)| n == name)
+                .map(|(_, ty, is_mut)| (ty.clone(), *is_mut));
+            *self.body_dims.borrow_mut() = Some(locals.clone());
+            return match found {
+                None => {
+                    errors.push(
+                        Error::new(
+                            pos,
+                            format!(
+                                "there is no name `{name}` defined before this, and an array size is one"
+                            ),
+                        )
+                        .with_fix("write the size as a number, or bind an immutable `Nat` name first"),
+                    );
+                    None
+                }
+                Some((_, true)) => {
+                    errors.push(
+                        Error::new(
+                            pos,
+                            format!(
+                                "`{name}` is a `mut`, which can change, so it cannot be an array size"
+                            ),
+                        )
+                        .with_fix("bind its value to an immutable name with `=`, and use that name"),
+                    );
+                    None
+                }
+                Some((Ty::Int(int), false)) => {
+                    if int.min() < 0 {
+                        errors.push(Error::new(
+                            pos,
+                            format!("`{name}` may be negative, and an array size is a `Nat`"),
+                        ));
+                        None
+                    } else if int.min() == int.max() {
+                        Some(DynDim::Const(int.min() as u64))
+                    } else {
+                        Some(DynDim::Var(name.to_string()))
+                    }
+                }
+                Some((Ty::Unknown, false)) => None,
+                Some((_, false)) => {
+                    errors.push(Error::new(
+                        pos,
+                        format!("`{name}` is not a `Nat`, and an array size is one"),
+                    ));
+                    None
+                }
+            };
+        }
+        *self.body_dims.borrow_mut() = locals;
+        let params = self.bound_params.take();
+        let found = params
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .map(|(_, t, is_mut)| (t.clone(), *is_mut));
+        let resolved = found.map(|(p, is_mut)| (self.resolve(&p, scope, errors), is_mut));
+        *self.bound_params.borrow_mut() = params;
+        match resolved {
+            None => {
+                errors.push(
+                    Error::new(
+                        pos,
+                        format!(
+                            "there is no name `{name}` defined before this, and an array size is one"
+                        ),
+                    )
+                    .with_fix("write the size as a number, or pass an immutable `Nat` parameter first"),
+                );
+                None
+            }
+            Some((_, true)) => {
+                errors.push(
+                    Error::new(
+                        pos,
+                        format!(
+                            "`{name}` is a `mut`, which can change, so it cannot be an array size"
+                        ),
+                    )
+                    .with_fix("pass it as an immutable parameter instead"),
+                );
+                None
+            }
+            Some((Ty::Int(int), false)) => {
+                if int.min() < 0 {
+                    errors.push(Error::new(
+                        pos,
+                        format!("`{name}` may be negative, and an array size is a `Nat`"),
+                    ));
+                    None
+                } else if int.min() == int.max() {
+                    Some(DynDim::Const(int.min() as u64))
+                } else {
+                    Some(DynDim::Var(name.to_string()))
+                }
+            }
+            Some((Ty::Unknown, false)) => None,
+            Some((_, false)) => {
+                errors.push(Error::new(
+                    pos,
+                    format!("`{name}` is not a `Nat`, and an array size is one"),
                 ));
                 None
             }
@@ -2259,20 +2448,48 @@ impl<'a> Defs<'a> {
             };
         }
         if !t.sizes.is_empty() {
-            return match self.resolve(&t.args[0], scope, errors) {
-                Ty::Unknown => Ty::Unknown,
+            let element = match self.resolve(&t.args[0], scope, errors) {
+                Ty::Unknown => return Ty::Unknown,
                 Ty::Fn(_) | Ty::Nothing => {
                     errors.push(Error::unsupported(
                         t.pos,
                         "an array of functions or of `()`",
                     ));
-                    Ty::Unknown
+                    return Ty::Unknown;
                 }
-                element => match t.sizes[..] {
-                    [length] => Ty::Array(vec![element], length),
-                    _ => Ty::Matrix(vec![element], t.sizes.clone()),
-                },
+                element => element,
             };
+            let mut dims = Vec::with_capacity(t.sizes.len());
+            let mut has_var = false;
+            for size in &t.sizes {
+                match size {
+                    crate::parser::ArraySize::Const(n) => dims.push(DynDim::Const(*n)),
+                    crate::parser::ArraySize::Var(dim_name) => {
+                        let Some(dim) = self.resolve_array_dim(dim_name, t.pos, scope, errors)
+                        else {
+                            return Ty::Unknown;
+                        };
+                        if matches!(dim, DynDim::Var(_)) {
+                            has_var = true;
+                        }
+                        dims.push(dim);
+                    }
+                }
+            }
+            if !has_var {
+                let consts: Vec<u64> = dims
+                    .into_iter()
+                    .map(|d| match d {
+                        DynDim::Const(n) => n,
+                        DynDim::Var(_) => unreachable!(),
+                    })
+                    .collect();
+                return match consts[..] {
+                    [length] => Ty::Array(vec![element], length),
+                    _ => Ty::Matrix(vec![element], consts),
+                };
+            }
+            return Ty::DynArray(vec![element], dims);
         }
         if name.is_empty() {
             let items: Vec<Ty> = (t.args.iter())
@@ -2659,7 +2876,7 @@ impl<'a> Defs<'a> {
     /// A function's signature among the type parameters of `scope`.
     fn signature(&self, f: &Function, scope: Scope) -> Signature {
         *self.bound_params.borrow_mut() = (f.params.iter())
-            .map(|p| (p.name.clone(), p.ty.clone()))
+            .map(|p| (p.name.clone(), p.ty.clone(), p.mutable))
             .collect();
         let signature = self.signature_read(f, scope);
         self.bound_params.borrow_mut().clear();
@@ -3107,6 +3324,10 @@ impl<'a> Defs<'a> {
             Ty::Matrix(items, sizes) => {
                 let sizes: Vec<String> = sizes.iter().map(u64::to_string).collect();
                 format!("[{}]{}", sizes.join(", "), self.text(&items[0], scope))
+            }
+            Ty::DynArray(items, dims) => {
+                let dims: Vec<String> = dims.iter().map(DynDim::written).collect();
+                format!("[{}]{}", dims.join(", "), self.text(&items[0], scope))
             }
             Ty::Fn(items) => {
                 let items: Vec<String> = items.iter().map(|t| self.text(t, scope)).collect();
@@ -4785,6 +5006,7 @@ fn build_defs<'a>(
             .collect(),
         refused_qualified,
         bound_params: RefCell::new(Vec::new()),
+        body_dims: RefCell::new(None),
     };
     alias_cycles(&mut defs, errors);
     cycles(&mut defs, reached_types, errors);
@@ -9569,7 +9791,13 @@ impl<'a> Typed<'a> {
         let gives = self.type_of(expr, env);
         if matches!(
             gives,
-            Ty::Int(_) | Ty::Float(_) | Ty::Flex(_) | Ty::Array(..) | Ty::Matrix(..) | Ty::Unknown
+            Ty::Int(_)
+                | Ty::Float(_)
+                | Ty::Flex(_)
+                | Ty::Array(..)
+                | Ty::Matrix(..)
+                | Ty::DynArray(..)
+                | Ty::Unknown
         ) || defs.vector_float(&gives).is_some()
         {
             return Ok(None);
@@ -9622,7 +9850,13 @@ impl<'a> Typed<'a> {
         let container = self.type_of(of, env);
         if matches!(
             container,
-            Ty::List(_) | Ty::Slice(_) | Ty::Array(..) | Ty::Matrix(..) | Ty::Text | Ty::Unknown
+            Ty::List(_)
+                | Ty::Slice(_)
+                | Ty::Array(..)
+                | Ty::Matrix(..)
+                | Ty::DynArray(..)
+                | Ty::Text
+                | Ty::Unknown
         ) || defs.is_secret_array(&container)
             || defs.is_secret_slice(&container)
             || defs.is_split_keys(&container)
@@ -10783,6 +11017,20 @@ impl<'a> Checker<'a> {
         if self.no_function(t) { ty } else { Ty::Unknown }
     }
 
+    /// Resolves a type written inside a function body, making the immutable
+    /// local bindings of `body` visible as array dimensions.
+    fn ty_in_body(&mut self, body: &Body<'a>, t: &Type) -> Ty {
+        let locals: Vec<(String, Ty, bool)> = body
+            .names
+            .iter()
+            .map(|(n, ty)| (n.clone(), ty.clone(), body.vars.contains(n)))
+            .collect();
+        let prev = self.defs.body_dims.replace(Some(locals));
+        let ty = self.ty(t, body.scope);
+        self.defs.body_dims.replace(prev);
+        ty
+    }
+
     /// Reports the first function type in a type, which only a parameter's
     /// type (or the inner type of `Code[...]`) may be.
     fn no_function(&mut self, t: &Type) -> bool {
@@ -11106,6 +11354,8 @@ impl<'a> Checker<'a> {
             (given, needed) if given.differs_in_function(needed) => {
                 self.errors.push(Error::new(value.pos(), WHICH_FUNCTION));
             }
+            (Ty::DynArray(ge, gd), Ty::DynArray(ne, nd))
+                if ge == ne && self.dyn_shapes_equal(body, gd, nd) => {}
             (given, needed) if given != needed => {
                 let message = self.mismatch(
                     body,
@@ -11986,7 +12236,7 @@ impl<'a> Checker<'a> {
                                     needed
                                 }
                                 Some(t) => {
-                                    let needed = self.ty(t, body.scope);
+                                    let needed = self.ty_in_body(body, t);
                                     let defs = self.defs;
                                     defs.writing(&needed, Some(written_type(t)), || {
                                         let gives =
@@ -12078,7 +12328,7 @@ impl<'a> Checker<'a> {
                     // as when it is read.
                     if let (Some(at), Some(held)) = (at, &needed) {
                         needed = match held {
-                            Ty::Array(..) | Ty::Matrix(..) | Ty::List(_) => {
+                            Ty::Array(..) | Ty::Matrix(..) | Ty::DynArray(..) | Ty::List(_) => {
                                 Some(self.index(body, &at.0, &at.1, *pos))
                             }
                             held if self.defs.is_secret_array(held) => {
@@ -12112,7 +12362,7 @@ impl<'a> Checker<'a> {
                 Stmt::Destructure { pattern, ty, value } => {
                     let gives = match ty {
                         Some(t) => {
-                            let needed = self.ty(t, body.scope);
+                            let needed = self.ty_in_body(body, t);
                             let defs = self.defs;
                             defs.writing(&needed, Some(written_type(t)), || {
                                 let gives = self.expr(body, value, &Want::Ty(needed.clone()));
@@ -12158,7 +12408,7 @@ impl<'a> Checker<'a> {
     /// `mut` that it is assigned to.
     fn kept_place(
         &mut self,
-        body: &Body,
+        body: &Body<'a>,
         pattern: &Pattern,
         value: &Expr,
         next: Option<&Stmt>,
@@ -12180,7 +12430,7 @@ impl<'a> Checker<'a> {
             }) if name == kept => {
                 // The binding reports what is wrong with its type itself.
                 let before = self.errors.len();
-                let t = self.ty(t, body.scope);
+                let t = self.ty_in_body(body, t);
                 self.errors.truncate(before);
                 t
             }

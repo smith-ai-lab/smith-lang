@@ -1698,6 +1698,9 @@ impl<'a> Lowering<'a> {
                     }
                 }
             }
+            Ty::DynArray(..) => {
+                put(form::Type::Address);
+            }
             Ty::Enum(e, args) => {
                 put(form::Type::Int(form::Bits::B8));
                 for &place in &self.layout_mode(*e, args, in_secret).places {
@@ -2063,6 +2066,109 @@ impl<'a> Lowering<'a> {
             vec![form::Type::Address],
         )[0];
         (ptr, kinds.into_iter().zip(places).collect(), stride)
+    }
+
+    /// Zero-extends an integer scalar value to `B64` if narrower than 64 bits.
+    pub(super) fn dyn_to_b64(&self, out: &mut Out<'a>, val: form::Value) -> form::Value {
+        match out.types[val.0] {
+            form::Type::Int(form::Bits::B64) => val,
+            form::Type::Int(_) => out.emit(
+                form::Op::Widen {
+                    value: val,
+                    signed: false,
+                },
+                vec![form::Type::Int(form::Bits::B64)],
+            )[0],
+            _ => val,
+        }
+    }
+
+    /// Evaluates a `DynDim` to a `B64` integer scalar in the current function.
+    pub(super) fn dyn_dim_value(&self, out: &mut Out<'a>, dim: &DynDim) -> form::Value {
+        match dim {
+            DynDim::Const(n) => out.int(form::Bits::B64, i128::from(*n)),
+            DynDim::Var(name) => {
+                let at = out.find(name).expect("runtime dimension binding in scope");
+                let val = out.names()[at].values[0];
+                self.dyn_to_b64(out, val)
+            }
+        }
+    }
+
+    /// Computes the total element count (product of all dimensions) of a
+    /// `Ty::DynArray` as a `B64` integer scalar.
+    pub(super) fn dyn_total_elems(&self, out: &mut Out<'a>, dims: &[DynDim]) -> form::Value {
+        let mut iter = dims.iter();
+        let Some(first) = iter.next() else {
+            return out.int(form::Bits::B64, 1);
+        };
+        let mut total = self.dyn_dim_value(out, first);
+        for d in iter {
+            let v = self.dyn_dim_value(out, d);
+            total = out.binary(form::Binary::Mul, total, v);
+        }
+        total
+    }
+
+    /// Allocates region memory for a runtime-dimensioned array of `dims`
+    /// elements of type `elem`, returning `(ptr, total_elems, scalars, stride)`.
+    pub(super) fn alloc_dyn_array(
+        &self,
+        out: &mut Out<'a>,
+        elem: &Ty,
+        dims: &[DynDim],
+    ) -> (form::Value, form::Value, Vec<(form::Type, u64)>, u64) {
+        let kinds = self.scalars(elem);
+        let (places, stride) = form::element(&kinds);
+        let total = self.dyn_total_elems(out, dims);
+        let stride_val = out.int(form::Bits::B64, i128::from(stride));
+        let bytes = out.binary(form::Binary::Mul, total, stride_val);
+        // Add 8 bytes so a 0-element runtime array never requests 0 bytes.
+        let pad = out.int(form::Bits::B64, 8);
+        let alloc_bytes = out.binary(form::Binary::Add, bytes, pad);
+        let ptr = out.emit(
+            form::Op::System {
+                call: form::System::Allocate,
+                args: vec![alloc_bytes],
+            },
+            vec![form::Type::Address],
+        )[0];
+        (ptr, total, kinds.into_iter().zip(places).collect(), stride)
+    }
+
+    /// Computes the byte address of `ptr[index]` for a `Ty::DynArray` with
+    /// element byte stride `stride` and dimensions `dims` in row-major order.
+    pub(super) fn dyn_element_address(
+        &mut self,
+        out: &mut Out<'a>,
+        ptr: form::Value,
+        stride: u64,
+        dims: &[DynDim],
+        index: &'a Expr,
+        env: &[Ty],
+    ) -> form::Value {
+        let at: Vec<&'a Expr> = match index {
+            Expr::Tuple { items, .. } => items.iter().collect(),
+            one => vec![one],
+        };
+        let mut flat = {
+            let (_, vals) = self.expr(out, at[0], env);
+            self.dyn_to_b64(out, vals[0])
+        };
+        for (k, e) in at.iter().enumerate().skip(1) {
+            let d = self.dyn_dim_value(out, &dims[k]);
+            let (_, vals) = self.expr(out, e, env);
+            let idx = self.dyn_to_b64(out, vals[0]);
+            let scaled = out.binary(form::Binary::Mul, flat, d);
+            flat = out.binary(form::Binary::Add, scaled, idx);
+        }
+        for d in &dims[at.len()..] {
+            let dv = self.dyn_dim_value(out, d);
+            flat = out.binary(form::Binary::Mul, flat, dv);
+        }
+        let stride_val = out.int(form::Bits::B64, i128::from(stride));
+        let offset = out.binary(form::Binary::Mul, flat, stride_val);
+        out.binary(form::Binary::Add, ptr, offset)
     }
 
     /// How many scalars a value of the type is lowered to.
@@ -3327,64 +3433,52 @@ impl<'a> Lowering<'a> {
                             }
                             other => (None, other),
                         };
-                        let (of, n) = array.elements().expect("checked");
-                        let (_, slice_elems) = self.subarray_shape(&array, &element.1);
-                        if n == 0 || slice_elems == 0 {
-                            let _ = self.expr(out, &element.1, env);
-                            size = 0;
-                            value = Vec::new();
-                        } else if secret_struct.is_none() && self.is_boxed_array(&array) {
+                        if let Ty::DynArray(of, dims) = &array {
                             let old_ptr = out.names()[at].values[start];
-                            let (new_ptr, scalars, stride) = self.alloc_boxed_array(out, of, n);
-                            let byte_len = out.int(form::Bits::B64, i128::from(n * stride));
+                            let (new_ptr, total_elems, scalars, stride) =
+                                self.alloc_dyn_array(out, &of[0], dims);
+                            let stride_val = out.int(form::Bits::B64, i128::from(stride));
+                            let byte_len = out.binary(form::Binary::Mul, total_elems, stride_val);
                             let _ = self.call_runtime(
                                 out,
                                 Runtime::Copy,
                                 vec![new_ptr, old_ptr, byte_len],
                                 Vec::new(),
                             );
-                            let address = match self.constant_index(&array, &element.1, env) {
-                                Some(place) => out.moved(new_ptr, place as u64 * stride),
-                                None => self.element_address(
-                                    out,
-                                    new_ptr,
-                                    stride,
-                                    (&array, &element.1),
-                                    env,
-                                ),
+                            let address = self
+                                .dyn_element_address(out, new_ptr, stride, dims, &element.1, env);
+                            let k = match &element.1 {
+                                Expr::Tuple { items, .. } => items.len(),
+                                _ => 1,
                             };
-                            self.store_subarray(
-                                out,
-                                address,
-                                (&scalars, stride),
-                                slice_elems,
-                                (&val_ty, &value),
-                            );
-                            value = vec![new_ptr];
-                        } else {
-                            let one = size / n as usize;
-                            match self.constant_index(&array, &element.1, env) {
-                                Some(place) => {
-                                    start += place * one;
-                                    size = slice_elems as usize * one;
-                                }
-                                None => {
-                                    // The array is written to the frame, the element
-                                    // or sub-array is stored in it, and the array is read back.
-                                    let held = out.names()[at].values[start..start + size].to_vec();
-                                    let elem_ty = match secret_struct {
-                                        Some(s) => Ty::Struct(s, vec![of.clone()]),
-                                        None => of.clone(),
-                                    };
-                                    let (frame, scalars, stride) =
-                                        self.written_to_frame(out, &elem_ty, n, &held);
-                                    let address = self.element_address(
+                            if k == dims.len() {
+                                self.store_subarray(
+                                    out,
+                                    address,
+                                    (&scalars, stride),
+                                    1,
+                                    (&val_ty, &value),
+                                );
+                            } else {
+                                let rem = &dims[k..];
+                                if matches!(val_ty, Ty::DynArray(..)) {
+                                    let rem_elems = self.dyn_total_elems(out, rem);
+                                    let rem_bytes =
+                                        out.binary(form::Binary::Mul, rem_elems, stride_val);
+                                    let _ = self.call_runtime(
                                         out,
-                                        frame,
-                                        stride,
-                                        (&array, &element.1),
-                                        env,
+                                        Runtime::Copy,
+                                        vec![address, value[0], rem_bytes],
+                                        Vec::new(),
                                     );
+                                } else {
+                                    let slice_elems: u64 = rem
+                                        .iter()
+                                        .map(|d| match d {
+                                            DynDim::Const(n) => *n,
+                                            DynDim::Var(_) => unreachable!(),
+                                        })
+                                        .product();
                                     self.store_subarray(
                                         out,
                                         address,
@@ -3392,14 +3486,86 @@ impl<'a> Lowering<'a> {
                                         slice_elems,
                                         (&val_ty, &value),
                                     );
-                                    let mut back = Vec::new();
-                                    for k in 0..n {
-                                        let base = out.int(form::Bits::B64, (k * stride) as i128);
-                                        let at = out.binary(form::Binary::Add, frame, base);
-                                        back.extend(self.load(out, at, &scalars));
+                                }
+                            }
+                            value = vec![new_ptr];
+                        } else {
+                            let (of, n) = array.elements().expect("checked");
+                            let (_, slice_elems) = self.subarray_shape(&array, &element.1);
+                            if n == 0 || slice_elems == 0 {
+                                let _ = self.expr(out, &element.1, env);
+                                size = 0;
+                                value = Vec::new();
+                            } else if secret_struct.is_none() && self.is_boxed_array(&array) {
+                                let old_ptr = out.names()[at].values[start];
+                                let (new_ptr, scalars, stride) = self.alloc_boxed_array(out, of, n);
+                                let byte_len = out.int(form::Bits::B64, i128::from(n * stride));
+                                let _ = self.call_runtime(
+                                    out,
+                                    Runtime::Copy,
+                                    vec![new_ptr, old_ptr, byte_len],
+                                    Vec::new(),
+                                );
+                                let address = match self.constant_index(&array, &element.1, env) {
+                                    Some(place) => out.moved(new_ptr, place as u64 * stride),
+                                    None => self.element_address(
+                                        out,
+                                        new_ptr,
+                                        stride,
+                                        (&array, &element.1),
+                                        env,
+                                    ),
+                                };
+                                self.store_subarray(
+                                    out,
+                                    address,
+                                    (&scalars, stride),
+                                    slice_elems,
+                                    (&val_ty, &value),
+                                );
+                                value = vec![new_ptr];
+                            } else {
+                                let one = size / n as usize;
+                                match self.constant_index(&array, &element.1, env) {
+                                    Some(place) => {
+                                        start += place * one;
+                                        size = slice_elems as usize * one;
                                     }
-                                    // What is assigned is the array, as it was read back.
-                                    value = back;
+                                    None => {
+                                        // The array is written to the frame, the element
+                                        // or sub-array is stored in it, and the array is read back.
+                                        let held =
+                                            out.names()[at].values[start..start + size].to_vec();
+                                        let elem_ty = match secret_struct {
+                                            Some(s) => Ty::Struct(s, vec![of.clone()]),
+                                            None => of.clone(),
+                                        };
+                                        let (frame, scalars, stride) =
+                                            self.written_to_frame(out, &elem_ty, n, &held);
+                                        let address = self.element_address(
+                                            out,
+                                            frame,
+                                            stride,
+                                            (&array, &element.1),
+                                            env,
+                                        );
+                                        self.store_subarray(
+                                            out,
+                                            address,
+                                            (&scalars, stride),
+                                            slice_elems,
+                                            (&val_ty, &value),
+                                        );
+                                        let mut back = Vec::new();
+                                        for k in 0..n {
+                                            let base =
+                                                out.int(form::Bits::B64, (k * stride) as i128);
+                                            let at = out.binary(form::Binary::Add, frame, base);
+                                            back.extend(self.load(out, at, &scalars));
+                                        }
+                                        // What is assigned is the array, as it was read back.
+                                        value = back;
+                                    }
                                 }
                             }
                         }

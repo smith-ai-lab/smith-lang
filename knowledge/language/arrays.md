@@ -11,7 +11,8 @@ built:
   - "a matrix, `[2, 3]f32`, with a size for each axis written as the size of an array is, as a parameter, a result, a binding and a `mut`, built by a [`for`](for.md) over its indices, which is the same type as another exactly when every size and the element are, and held row after row in the frame (or in the two-stack region when large in a program carrying `<Alloc>`, as [Memory](../compiler/memory.md) says)"
   - "the built-in array construction helpers `zeros()`, `concat(a, b)`, and `stack(a, b, ...)` / `stack([a, b, ...])`, which build an all-zero fixed-size numeric array of the expected shape, join two fixed-size arrays of matching element type and trailing dimensions along axis 0, and stack fixed-size arrays of matching shape along a new leading axis"
   - "the built-in `reshape[d0, d1, ...](x)` and context-inferred `reshape(x)` for fixed-size arrays, verifying at compile time that source and destination shapes have the same total element count and reinterpreting elements in row-major order across CPU, `device(gpu)`, and `std.autodiff`"
-  - "not a size that is an ordinary parameter, a binding, or a field, a size that uses an operation other than `+`, `-`, `*`, `/` and `%`, a matrix written out in brackets, or `Fmt` and `Repr` of a matrix"
+  - "runtime-valued dependent array dimensions on CPU: `[n]T` and `[h, w, 3]T` where each dimension is a compile-time constant or an immutable runtime `Nat`/`Pos` parameter or local binding (refusing `mut` variables and non-`Nat` types), supporting `zeros()`, `for`, element and sub-array indexing proven by `arith` (`0..n`, `loop i in 0..n`, `if i < n`, `requires i < n`), copy-on-write indexed assignment on `mut`, element-wise arithmetic (`+`, `-`, `*`, `/`, `-x`) with compile-time shape matching (refusing distinct bindings `n` and `m` unless `n == m` is proven), `sum`, `mean` (with positive dimensions proven), `map`, and passing runtime-dimensioned arrays to generic functions `[h: Pos, w: Pos]` (while keeping zero-cost static layout for compile-time constant dimensions), stored in contiguous row-major region buffers"
+  - "not a size that is a struct field, runtime-dimensioned arrays inside `with device(gpu)`, a size that uses an operation other than `+`, `-`, `*`, `/` and `%`, a matrix written out in brackets, or `Fmt` and `Repr` of a matrix or runtime-dimensioned array"
 ---
 
 # Arrays and sizes
@@ -66,7 +67,7 @@ A size is a `Nat`, and it may be any name that cannot change. There are four pla
   }
   ```
 
-A name that can change cannot be a size. [`mut`](mut.md) names are the ones that can.
+A name that can change cannot be a size. [`mut`](mut.md) names are the ones that can: writing `[n]f32` for `mut n: Nat` is refused with `` `n` is a `mut`, which can change, so it cannot be an array size ``.
 
 ## Arithmetic on sizes
 
@@ -80,7 +81,27 @@ fn widen[n: Nat, w: Nat](a: [n]f32, kernel: [w]f32) -> [n + w - 1]f32
 
 ## A size known only when the program runs
 
-A size may be known only when the program runs, as the `n` of `zeros` is. Whatever the size is, the program holds it as a `Nat`, and a `Nat` that the program holds is 64 bits on every target, so the size of an array that exists always fits.
+A size may be known only when the program runs, as an immutable `Nat` or `Pos` parameter or local binding. The unified `[n]T` and `[h, w, 3]T` syntax works for both compile-time constant dimensions and runtime bindings:
+
+```
+fn blend[h: Pos, w: Pos](a: [h, w, 3]f32, b: [h, w, 3]f32) -> [h, w, 3]f32 {
+  for i, j, c { a[i, j, c] * 0.5 + b[i, j, c] * 0.5 }
+}
+
+fn render(h: Pos, w: Pos) -> [h, w, 3]f32 {
+  a: [h, w, 3]f32 = for i, j, c { float(i + j + c) }
+  b: [h, w, 3]f32 = zeros()
+  blend(a, b)
+}
+```
+
+Compile-time shape and bounds checking apply unchanged to runtime dimensions:
+
+- Distinct runtime bindings `n: Nat` and `m: Nat` give distinct types `[n]f32` and `[m]f32`. Passing `[n]f32` where `[m]f32` is expected, or writing `a + b` on `[n]f32` and `[m]f32` without a proof that `n == m` (such as `if n == m` or `requires n == m`), is refused at compile time with a shape-mismatch error.
+- Indexing `a[i]` or `img[r, c, ch]` requires `arith` to prove each index below its dimension (`0..n`, `loop i in 0..n`, `if i < n`, or `requires i < n`), with no runtime bounds check.
+- Compile-time constant dimensions (such as `[48, 64, 3]f32`) keep their zero-cost static layout, and calling a generic function like `blend` with constant dimensions specializes it statically. Arrays with runtime dimensions are stored as contiguous row-major buffers in the region allocator and released automatically when their function or loop round ends, as [Memory](../compiler/memory.md) says.
+
+Whatever the size is, the program holds it as a `Nat`, and a `Nat` that the program holds is 64 bits on every target, so the size of an array that exists always fits.
 
 A `Nat` worked out from others, such as `n * 2`, is an ordinary integer once the program holds it, and it must be shown to fit, as any other integer must.
 

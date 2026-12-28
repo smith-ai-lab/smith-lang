@@ -3580,13 +3580,14 @@ impl<'a> Evaluator<'a> {
             Ty::Array(of, n) => {
                 let inner = self.ty_to_parser_type(of.first()?, pos)?;
                 let mut t = mk(String::new(), vec![inner], false);
-                t.sizes.push(*n);
+                t.sizes.push(crate::parser::ArraySize::Const(*n));
                 Some(t)
             }
             Ty::Matrix(of, dims) => {
                 let inner = self.ty_to_parser_type(of.first()?, pos)?;
                 let mut t = mk(String::new(), vec![inner], false);
-                t.sizes.extend(dims.iter().copied());
+                t.sizes
+                    .extend(dims.iter().copied().map(crate::parser::ArraySize::Const));
                 Some(t)
             }
             Ty::Fn(items) => {
