@@ -41,6 +41,9 @@ struct Imports {
     /// Whether the program writes to a stream: the operation `print` of the
     /// effect `console`.
     print: bool,
+    /// Whether the program reads from standard input: the operation `read` of
+    /// the effect `console`.
+    read: bool,
     /// Whether the program asks for random bytes: the operation `fill` of the
     /// effect `entropy`.
     entropy: bool,
@@ -52,14 +55,18 @@ struct Imports {
 /// What a module of the program asks of its host, by the effect and the
 /// operation, in the order of the imports.
 pub fn imports(program: &Program) -> Vec<(&'static str, &'static str)> {
+    let all = imports_of(program);
     let mut found = Vec::new();
-    if imports_of(program).print {
+    if all.print {
         found.push(("console", "print"));
     }
-    if imports_of(program).entropy {
+    if all.read {
+        found.push(("console", "read"));
+    }
+    if all.entropy {
         found.push(("entropy", "fill"));
     }
-    if imports_of(program).fetch {
+    if all.fetch {
         found.push(("fetch", "send"));
         found.push(("fetch", "take"));
     }
@@ -95,6 +102,7 @@ fn imports_of(program: &Program) -> Imports {
         });
     Imports {
         print,
+        read: program.reads(),
         entropy: program.asks_for_entropy(),
         fetch,
     }
@@ -141,6 +149,18 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
             Signature {
                 params: vec![Kind::I32; 3],
                 results: vec![],
+            },
+        ));
+    }
+    let mut read = None;
+    if imports.read {
+        // The address and the count, and how many bytes were read (0 at end of input).
+        read = Some(module.import(
+            "console",
+            "read",
+            Signature {
+                params: vec![Kind::I32; 2],
+                results: vec![Kind::I32],
             },
         ));
     }
@@ -202,12 +222,15 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
     };
     functions.extend(&helpers);
 
-    let first =
-        u32::from(imports.print) + u32::from(imports.entropy) + 2 * u32::from(imports.fetch);
+    let first = u32::from(imports.print)
+        + u32::from(imports.read)
+        + u32::from(imports.entropy)
+        + 2 * u32::from(imports.fetch);
     let ends = first + functions.len() as u32;
     let context = Context {
         starts: &image.starts,
         print,
+        read,
         entropy,
         fetch,
         high_unsigned: first + program.functions.len() as u32,
@@ -364,6 +387,7 @@ fn image(program: &Program, frames: bool) -> Image {
 struct Context<'a> {
     starts: &'a [u32],
     print: Option<u32>,
+    read: Option<u32>,
     entropy: Option<u32>,
     /// The functions `send` and `take` of the host that makes a request.
     fetch: Option<(u32, u32)>,
@@ -1621,7 +1645,14 @@ impl Lowering<'_> {
                 self.code.call(fill);
                 self.set(results[0]);
             }
-            System::Read => unreachable!("a module that reads is refused before it is built"),
+            System::Read => {
+                let read = self.context.read.expect("a read is an import");
+                self.get(args[0]);
+                self.get_wrapped(args[1]);
+                self.code.call(read);
+                self.code.op(I64_EXTEND_I32_U);
+                self.set(results[0]);
+            }
             System::MmioWriteU8
             | System::MmioReadU8
             | System::MmioWriteU32

@@ -121,6 +121,23 @@ fn operation_script(effect: &str, operation: &str) -> String {
     },
 "#
         .to_string(),
+        // Reads at most `length` bytes from standard input into `address` and
+        // returns how many were read, or 0 at the end of input.
+        ("console", "read") => r#"    read(address, length) {
+      if (length === 0) return 0;
+      const bytes = new Uint8Array(memory.buffer, address, length);
+      while (true) {
+        try {
+          return fs.readSync(0, bytes, 0, length, null);
+        } catch (error) {
+          if (error.code === "EAGAIN") continue;
+          if (error.code === "EOF") return 0;
+          throw error;
+        }
+      }
+    },
+"#
+        .to_string(),
         // Fills `length` bytes at `address` with bytes nobody can predict, in
         // pieces of at most 65536, which is the most `getRandomValues` takes,
         // and says whether it did: 0 when it did, and 1 when the host refused.
