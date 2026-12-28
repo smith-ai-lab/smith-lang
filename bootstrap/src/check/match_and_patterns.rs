@@ -554,7 +554,14 @@ impl<'a> Checker<'a> {
                 body.parts
                     .extend((outer..body.names.len()).map(|at| (at, k)));
             }
-            self.arm(body, arm, want, (&mut first, &mut later, &mut ends), what);
+            self.arm(
+                body,
+                outer,
+                arm,
+                want,
+                (&mut first, &mut later, &mut ends),
+                what,
+            );
             if proof::ends_in_exit(&arm.body) {
                 excluded = true;
             } else {
@@ -716,8 +723,10 @@ impl<'a> Checker<'a> {
         let mut first = None;
         let mut later = Vec::new();
         let mut ends = Vec::new();
+        let outer = probe_body.names.len();
         probe.arm(
             &mut probe_body,
+            outer,
             arm,
             want,
             (&mut first, &mut later, &mut ends),

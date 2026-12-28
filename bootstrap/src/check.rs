@@ -1147,6 +1147,52 @@ impl Ty {
         }
     }
 
+    /// Appends every runtime dimension variable name referenced in `self`
+    /// (deduplicated, preserving order).
+    pub(super) fn collect_dyn_vars(&self, out: &mut Vec<String>) {
+        match self {
+            Ty::DynArray(of, dims) => {
+                for d in dims {
+                    if let DynDim::Var(name) = d
+                        && !out.iter().any(|existing| existing == name)
+                    {
+                        out.push(name.clone());
+                    }
+                }
+                for a in of {
+                    a.collect_dyn_vars(out);
+                }
+            }
+            t => {
+                for a in t.args() {
+                    a.collect_dyn_vars(out);
+                }
+            }
+        }
+    }
+
+    /// Replaces any `Ty::DynArray` that references a dimension variable in
+    /// `bad` with `Ty::Unknown`, preventing unsubstituted callee dimension
+    /// parameter names from leaking into the caller's scope.
+    pub(super) fn scrub_dyn_vars(&self, bad: &[String]) -> Ty {
+        if bad.is_empty() {
+            return self.clone();
+        }
+        match self {
+            Ty::DynArray(of, dims) => {
+                if dims
+                    .iter()
+                    .any(|d| matches!(d, DynDim::Var(name) if bad.iter().any(|b| b == name)))
+                {
+                    Ty::Unknown
+                } else {
+                    Ty::DynArray(vec![of[0].scrub_dyn_vars(bad)], dims.clone())
+                }
+            }
+            t => t.with_args(t.args().iter().map(|a| a.scrub_dyn_vars(bad)).collect()),
+        }
+    }
+
     /// The type with each undecided whole number made an `i64`, which is
     /// what it is when nothing decides it.
     fn concrete(&self) -> Ty {
@@ -12737,9 +12783,44 @@ impl<'a> Checker<'a> {
     /// Where nothing says the type yet, a block that ends in a literal does
     /// not decide it: the literal waits in `later` for the type of a block
     /// that follows, which `settle` gives it.
+    /// Refuses a type that mentions a runtime array dimension bound inside the
+    /// scope starting at `outer` (so it would escape its block). Returns `true`
+    /// if an error was reported.
+    pub(super) fn check_dyn_dims_escape(
+        &mut self,
+        body: &Body<'a>,
+        outer: usize,
+        ty: &Ty,
+        pos: Pos,
+    ) -> bool {
+        let mut vars = Vec::new();
+        ty.collect_dyn_vars(&mut vars);
+        let mut bad = false;
+        for d in vars {
+            let local = body.names[outer..].iter().any(|(n, _)| n == &d);
+            let in_outer = body.names[..outer].iter().any(|(n, _)| n == &d);
+            if local || !in_outer {
+                self.errors.push(
+                    Error::new(
+                        pos,
+                        format!(
+                            "runtime array dimension `{d}` is bound inside this block and cannot escape it"
+                        ),
+                    )
+                    .with_fix(format!(
+                        "bind `{d}` before the block so it stays in scope where the array is used"
+                    )),
+                );
+                bad = true;
+            }
+        }
+        bad
+    }
+
     fn arm<'e>(
         &mut self,
         body: &mut Body<'a>,
+        outer: usize,
         arm: &'e Arm,
         want: &Want,
         (first, later, ends): (&mut Option<Ty>, &mut Vec<&'e Expr>, &mut Vec<(usize, Int)>),
@@ -12795,8 +12876,16 @@ impl<'a> Checker<'a> {
                 self.dropped(body, value, gives);
             }
         } else {
-            let gives = self.arm_gives(body, arm, end, want, first, what);
+            let tail_pos = match &end {
+                End::Value(_, value) => value.pos(),
+                End::Binding(pos) => *pos,
+                End::Empty => arm.end,
+            };
+            let mut gives = self.arm_gives(body, arm, end, want, first, what);
             if !proof::ends_in_exit(&arm.body) {
+                if !gives.unknown() && self.check_dyn_dims_escape(body, outer, &gives, tail_pos) {
+                    gives = Ty::Unknown;
+                }
                 first.get_or_insert(gives);
             }
         }
@@ -12865,6 +12954,7 @@ impl<'a> Checker<'a> {
             }
             self.arm(
                 body,
+                outer,
                 arm,
                 want,
                 (&mut first, &mut later, &mut ends),

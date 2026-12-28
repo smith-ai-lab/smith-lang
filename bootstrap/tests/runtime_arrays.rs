@@ -4,7 +4,7 @@
 //! refusal of `mut` dimensions and mismatched shapes, and zero-overhead static
 //! layout preserved for compile-time constant dimensions.
 
-use smith::{check, compile, lower, scalar};
+use smith::{check, compile, lower, lower_project, scalar};
 
 use crate::Test;
 use crate::generate::{self, Gen};
@@ -23,6 +23,22 @@ pub const ONCE: &[Test] = &[
     (
         "runtime_arrays_mut_dimension_variable_is_refused",
         mut_dimension_variable_is_refused,
+    ),
+    (
+        "runtime_arrays_invalid_call_dim_args_are_refused",
+        invalid_call_dim_args_are_refused,
+    ),
+    (
+        "runtime_arrays_local_dim_cannot_escape_block",
+        local_dim_cannot_escape_block,
+    ),
+    (
+        "runtime_arrays_gpu_refuses_runtime_dimensions",
+        gpu_refuses_runtime_dimensions,
+    ),
+    (
+        "runtime_arrays_no_dyn_name_leak_and_cross_module_generic",
+        no_dyn_name_leak_and_cross_module_generic,
     ),
     (
         "runtime_arrays_ops_mutation_subarrays_and_empty",
@@ -255,6 +271,182 @@ fn mut_dimension_variable_is_refused() {
             .any(|e| e.message.contains("`n`") && e.message.contains("mut")),
         "{errs:?}\nfor\n{mut_param}"
     );
+}
+
+/// Passing a `mut` binding or a non-constant runtime expression for a callee's
+/// dimension parameter is refused at compile time and never leaks the callee's
+/// parameter name into the caller's scope or panics in lowering.
+fn invalid_call_dim_args_are_refused() {
+    // 1. Passing `mut m` where callee has `n: Nat -> [n]f32` must not collide
+    //    with the caller's own `n: Nat`.
+    let mut_arg = with_header(
+        "fn make(n: Nat) -> [n]f32 { zeros() }\n\
+         fn bad(n: Nat) -> f32 {\n\
+         \x20 mut m: Nat = 2\n\
+         \x20 m = 2\n\
+         \x20 xs: [n]f32 = make(m)\n\
+         \x20 if 9 < n { xs[9] } else { 0.0 }\n\
+         }\n\
+         fn main() <Console, Alloc> { print(\"{bad(10)}\") }\n"
+            .to_string(),
+    );
+    let errs = check(mut_arg.as_bytes()).expect_err("must refuse mut arg as dimension");
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("`m`") && e.message.contains("mut")),
+        "{errs:?}\nfor\n{mut_arg}"
+    );
+
+    // 2. Passing a non-constant runtime expression (`k + 1`) must be refused at
+    //    compile time rather than panicking in lowering.
+    let expr_arg = with_header(
+        "fn make(n: Nat) -> [n]f32 { zeros() }\n\
+         fn bad(k: Nat) -> f32 {\n\
+         \x20 xs = make(k + 1)\n\
+         \x20 sum(xs)\n\
+         }\n\
+         fn main() <Console, Alloc> { print(\"{bad(3)}\") }\n"
+            .to_string(),
+    );
+    let errs = lower(expr_arg.as_bytes()).expect_err("must refuse runtime expr as dimension");
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("dimension `n`") && e.message.contains("immutable")),
+        "{errs:?}\nfor\n{expr_arg}"
+    );
+}
+
+/// A runtime-dimensioned array type cannot escape the block scope of any
+/// binding named in its dimensions (`if` branches or `match` arms).
+fn local_dim_cannot_escape_block() {
+    let if_escape = with_header(
+        "fn bad(flag: bool) -> f32 {\n\
+         \x20 xs = if flag {\n\
+         \x20   n: Nat = 2\n\
+         \x20   a: [n]f32 = zeros()\n\
+         \x20   a\n\
+         \x20 } else {\n\
+         \x20   n: Nat = 5\n\
+         \x20   b: [n]f32 = zeros()\n\
+         \x20   b\n\
+         \x20 }\n\
+         \x20 sum(xs)\n\
+         }\n\
+         fn main() <Console, Alloc> { print(\"{bad(true)}\") }\n"
+            .to_string(),
+    );
+    let errs = lower(if_escape.as_bytes()).expect_err("must refuse local dim escaping if");
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("dimension `n`") && e.message.contains("escape")),
+        "{errs:?}\nfor\n{if_escape}"
+    );
+
+    let match_escape = with_header(
+        "fn bad(x: Int) -> f32 {\n\
+         \x20 xs = match x {\n\
+         \x20   0 {\n\
+         \x20     n: Nat = 2\n\
+         \x20     a: [n]f32 = zeros()\n\
+         \x20     a\n\
+         \x20   }\n\
+         \x20   other {\n\
+         \x20     n: Nat = 3\n\
+         \x20     b: [n]f32 = zeros()\n\
+         \x20     b\n\
+         \x20   }\n\
+         \x20 }\n\
+         \x20 sum(xs)\n\
+         }\n\
+         fn main() <Console, Alloc> { print(\"{bad(0)}\") }\n"
+            .to_string(),
+    );
+    let errs = lower(match_escape.as_bytes()).expect_err("must refuse local dim escaping match");
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("dimension `n`") && e.message.contains("escape")),
+        "{errs:?}\nfor\n{match_escape}"
+    );
+}
+
+/// `with device(gpu)` refuses runtime-dimensioned arrays as non-fixed-size data.
+fn gpu_refuses_runtime_dimensions() {
+    let source = with_header(
+        "fn on_gpu(n: Pos) -> f32 <Gpu> {\n\
+         \x20 with device(gpu)\n\
+         \x20 xs: [n]f32 = for i { float(i) }\n\
+         \x20 sum(xs)\n\
+         }\n\
+         fn main() <Console, Gpu> { print(\"{on_gpu(4)}\") }\n"
+            .to_string(),
+    );
+    let errs = check(source.as_bytes()).expect_err("must refuse runtime arrays on gpu");
+    assert!(
+        errs.iter().any(|e| e.message.contains("dynamic size")),
+        "{errs:?}\nfor\n{source}"
+    );
+}
+
+/// Internal `#dyn` copy names never leak in diagnostics, and generic functions
+/// with `[h: Pos, w: Pos]` imported from another module instantiate cleanly for
+/// runtime-dimensioned arrays.
+fn no_dyn_name_leak_and_cross_module_generic() {
+    // 1. Failed `requires` on a dynamic generic instantiation must not leak `#dyn`.
+    let failed_req = with_header(
+        "fn combine[k: Nat](a: [k]f32) -> f32\n\
+         \x20 requires k > 1\n\
+         {\n\
+         \x20 sum(a)\n\
+         }\n\
+         fn bad(n: Nat) -> f32 {\n\
+         \x20 xs: [n]f32 = zeros()\n\
+         \x20 combine(xs)\n\
+         }\n\
+         fn main() <Console, Alloc> { print(\"{bad(1)}\") }\n"
+            .to_string(),
+    );
+    let errs = check(failed_req.as_bytes()).expect_err("must refuse unproven requires k > 1");
+    assert!(
+        errs.iter().any(|e| e.message.contains("`combine`")),
+        "{errs:?}\nfor\n{failed_req}"
+    );
+    for e in &errs {
+        assert!(
+            !e.message.contains("#dyn")
+                && !e.fix.as_deref().unwrap_or("").contains("#dyn")
+                && !e.goal.as_deref().unwrap_or("").contains("#dyn"),
+            "leaked #dyn in {e:?}\nfor\n{failed_req}"
+        );
+    }
+
+    // 2. Cross-module `use other (blend)` with runtime-dimensioned arrays.
+    let other_src = with_header(
+        "pub fn blend[h: Pos, w: Pos](a: [h, w, 3]f32, b: [h, w, 3]f32) -> [h, w, 3]f32 {\n\
+         \x20 for i, j, c { a[i, j, c] + b[i, j, c] }\n\
+         }\n"
+        .to_string(),
+    );
+    let main_src = with_header(
+        "use other (blend)\n\n\
+         fn run_cross(h: Pos, w: Pos) -> f32 {\n\
+         \x20 a: [h, w, 3]f32 = for i, j, c { float(i + j + c) }\n\
+         \x20 b: [h, w, 3]f32 = for i, j, c { 1.0 }\n\
+         \x20 sum(blend(a, b))\n\
+         }\n\n\
+         fn main() <Console, Alloc> {\n\
+         \x20 h: Pos = 2\n\
+         \x20 w: Pos = 3\n\
+         \x20 print(\"{run_cross(h, w)}\")\n\
+         }\n"
+        .to_string(),
+    );
+    let program = lower_project(main_src.as_bytes(), &[("other", other_src.as_str())])
+        .unwrap_or_else(|e| panic!("{e:?}\nmain:\n{main_src}\nother:\n{other_src}"));
+    let out = scalar::run(&program);
+    assert_eq!(out.status, 0);
+    // sum_{i=0..2, j=0..3, c=0..3} (i + j + c + 1)
+    // = 18 * (0.5 + 1.0 + 1.0 + 1.0) = 18 * 3.5 = 63.0
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "63.0\n");
 }
 
 /// Runtime arrays support element-wise arithmetic, `map`, `mean` (for `Pos`),

@@ -2778,6 +2778,7 @@ fn dynamic_type_reason(defs: &Defs, ty: &Ty) -> Option<&'static str> {
             Ty::List(_) => Some("`List` has a dynamic size"),
             Ty::Slice(_) => Some("`Slice` has a dynamic size"),
             Ty::Text => Some("`str` has a dynamic size"),
+            Ty::DynArray(..) => Some("an array with a runtime dimension has a dynamic size"),
             Ty::Int(_)
             | Ty::Float(_)
             | Ty::Nothing
@@ -2787,7 +2788,7 @@ fn dynamic_type_reason(defs: &Defs, ty: &Ty) -> Option<&'static str> {
             | Ty::Named(_)
             | Ty::Flex(_)
             | Ty::Unknown => None,
-            Ty::Array(args, _) | Ty::Matrix(args, _) | Ty::DynArray(args, _) | Ty::Tuple(args) => {
+            Ty::Array(args, _) | Ty::Matrix(args, _) | Ty::Tuple(args) => {
                 args.iter().find_map(|t| check(defs, t, seen))
             }
             Ty::Struct(s, args) => {
