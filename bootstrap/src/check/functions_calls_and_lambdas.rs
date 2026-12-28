@@ -270,6 +270,12 @@ impl<'a> Checker<'a> {
     /// Checks parameters, each named once in `f`, and the types of the
     /// parameters and the result, among the type parameters of `scope`.
     pub(super) fn params(&mut self, f: &Function, scope: &Scope) {
+        let prev_bounds = self.defs.bound_params.replace(
+            f.params
+                .iter()
+                .map(|p| (p.name.clone(), p.ty.clone(), p.mutable))
+                .collect(),
+        );
         for (i, p) in f.params.iter().enumerate() {
             if f.params[..i].iter().any(|q| q.name == p.name) {
                 self.errors.push(Error::new(
@@ -320,6 +326,7 @@ impl<'a> Checker<'a> {
             }
             None => {}
         }
+        self.defs.bound_params.replace(prev_bounds);
     }
 
     /// The error for a function whose result is a function, or holds one, that is
@@ -633,7 +640,7 @@ impl<'a> Checker<'a> {
         let written = l.types.iter().chain(std::iter::once(&l.result));
         for (slot, t) in wanted.iter_mut().zip(written) {
             let Some(t) = t else { continue };
-            let ty = self.ty(t, body.scope);
+            let ty = self.ty_in_body(body, t);
             if ty == Ty::Unknown {
                 continue;
             }
@@ -1927,6 +1934,23 @@ impl<'a> Checker<'a> {
                 _ => None,
             };
             let is_print = defs.provided(f).is_some_and(|p| p.through.is_none());
+            let subst_sig_owned;
+            let sig = if sig_has_dyn_array(sig) {
+                let dim_subst = self.call_dim_subst(body, call, sig);
+                if !dim_subst.is_empty() {
+                    let mut s = sig.clone();
+                    for (_, pt) in &mut s.params {
+                        *pt = pt.subst_dims(&dim_subst);
+                    }
+                    s.gives = s.gives.subst_dims(&dim_subst);
+                    subst_sig_owned = s;
+                    &subst_sig_owned
+                } else {
+                    sig
+                }
+            } else {
+                sig
+            };
             let saved_splice = self.in_splice_call;
             self.in_splice_call = is_splice_call;
             let mut sol = self.arguments_defer_alloc(body, call, sig, is_print, None, placed);
@@ -3639,6 +3663,72 @@ pub(super) fn list_stride_changes(defs: &Defs, from: &Ty, to: &Ty) -> bool {
                     .any(|(x, y)| list_stride_changes(defs, x, y))
         }
         (Ty::Array(a, n), Ty::Array(b, m)) => n == m && list_stride_changes(defs, &a[0], &b[0]),
+        (Ty::DynArray(a, da), Ty::DynArray(b, db)) => da == db && bits_differ(&a[0], &b[0]),
         _ => false,
+    }
+}
+
+fn ty_has_dyn_array(ty: &Ty) -> bool {
+    matches!(ty, Ty::DynArray(..)) || ty.args().iter().any(ty_has_dyn_array)
+}
+
+fn sig_has_dyn_array(sig: &Signature) -> bool {
+    ty_has_dyn_array(&sig.gives) || sig.params.iter().any(|(_, t)| ty_has_dyn_array(t))
+}
+
+impl<'a> Checker<'a> {
+    /// Builds a mapping from a callee's `Nat`/`Pos` parameter names to the
+    /// caller's immutable binding names or compile-time constants so that
+    /// `Ty::DynArray` parameter and return types are checked in the caller's
+    /// scope.
+    fn call_dim_subst(
+        &self,
+        body: &Body<'a>,
+        call: &Call,
+        sig: &Signature,
+    ) -> Vec<(String, DynDim)> {
+        let mut out = Vec::new();
+        let by_position = sig.by_position();
+        for (idx, arg) in call.args.iter().enumerate() {
+            let param_idx = match &arg.name {
+                Some((name, _)) => sig.params.iter().position(|(p, _)| p == name),
+                None if idx < by_position => Some(idx),
+                None => None,
+            };
+            let Some(pi) = param_idx else {
+                continue;
+            };
+            let (p_name, p_ty) = &sig.params[pi];
+            if !matches!(p_ty, Ty::Int(_)) {
+                continue;
+            }
+            if let Expr::Name { name, .. } = &arg.value
+                && !body.vars.contains(name)
+            {
+                if let Some((_, Ty::Int(int))) = body.names.iter().rfind(|(n, _)| n == name) {
+                    if int.min() == int.max() && int.min() >= 0 {
+                        out.push((p_name.clone(), DynDim::Const(int.min() as u64)));
+                    } else {
+                        out.push((p_name.clone(), DynDim::Var(name.clone())));
+                    }
+                }
+            } else if let Some(v) = for_arrays::eval_const_nat(
+                &arg.value,
+                &|e| match e {
+                    Expr::Name { name, .. } => body
+                        .names
+                        .iter()
+                        .rfind(|(n, _)| n == name)
+                        .map(|(_, t)| t.clone()),
+                    _ => None,
+                },
+                &|n| body.lookup_const_int(n),
+            ) && v >= 0
+                && let Ok(u) = u64::try_from(v)
+            {
+                out.push((p_name.clone(), DynDim::Const(u)));
+            }
+        }
+        out
     }
 }

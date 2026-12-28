@@ -614,7 +614,7 @@ fn validate_vector_struct(
         let fname = &defs.file.structs[s].fields[fi].name;
         let field_float = match field_ty {
             Ty::Float(f) => Some(*f),
-            Ty::Array(of, _) | Ty::Matrix(of, _) => match of.first() {
+            Ty::Array(of, _) | Ty::Matrix(of, _) | Ty::DynArray(of, _) => match of.first() {
                 Some(Ty::Float(f)) => Some(*f),
                 _ => {
                     let ft = defs.text(field_ty, scope);
@@ -928,6 +928,7 @@ fn collect_params(ty: &Ty, out: &mut [bool]) {
         | Ty::Slice(args)
         | Ty::Array(args, _)
         | Ty::Matrix(args, _)
+        | Ty::DynArray(args, _)
         | Ty::Fn(args) => {
             for a in args {
                 collect_params(a, out);
@@ -948,6 +949,7 @@ fn all_params_known(ty: &Ty, known: &[bool]) -> bool {
         | Ty::Slice(args)
         | Ty::Array(args, _)
         | Ty::Matrix(args, _)
+        | Ty::DynArray(args, _)
         | Ty::Fn(args) => args.iter().all(|a| all_params_known(a, known)),
         _ => true,
     }
@@ -983,7 +985,8 @@ fn mentions_positive(ty: &Ty, param: usize, positive: bool) -> bool {
         | Ty::List(args)
         | Ty::Slice(args)
         | Ty::Array(args, _)
-        | Ty::Matrix(args, _) => args.iter().any(|a| mentions_positive(a, param, positive)),
+        | Ty::Matrix(args, _)
+        | Ty::DynArray(args, _) => args.iter().any(|a| mentions_positive(a, param, positive)),
         _ => false,
     }
 }
@@ -1438,6 +1441,7 @@ impl<'a> Defs<'a> {
             | Ty::Slice(args)
             | Ty::Array(args, _)
             | Ty::Matrix(args, _)
+            | Ty::DynArray(args, _)
             | Ty::Fn(args) => {
                 for (wa, ea) in written.args.iter().zip(args) {
                     self.bind_implicit(wa, ea, scope);

@@ -48,6 +48,9 @@ impl<'a> Lowering<'a> {
         env: &[Ty],
     ) -> (Ty, Vec<form::Value>) {
         let ty = self.typed.type_of(expr, env);
+        if let Ty::DynArray(of, dims) = &ty {
+            return self.lower_dyn_for(out, f, &ty, &of[0], dims, env);
+        }
         let (element, size) = ty.elements().expect("checked");
         // An array of no elements is made by no round.
         if size == 0 {
@@ -1396,6 +1399,12 @@ impl<'a> Lowering<'a> {
         } else {
             ReductionKind::Sum
         };
+        if matches!(
+            self.typed.type_of(&call.args[0].value, env),
+            Ty::DynArray(..)
+        ) {
+            return self.lower_dyn_reduction(out, &call.args[0].value, kind, env);
+        }
         if (self.in_gpu_kernel || self.in_device == 0)
             && let Some(res) = self.reduction_loop(out, &call.args[0].value, kind, env)
         {
@@ -4866,6 +4875,10 @@ impl<'a> Lowering<'a> {
             ArithOp::Div => form::FloatBinary::Div,
             _ => unreachable!("checked"),
         };
+        if let Ty::DynArray(of, dims) = &ty {
+            return self
+                .lower_dyn_array_op(out, &ty, &of[0], dims, unary, float_bin, left, right, env);
+        }
 
         // Evaluate operands once on the host/device so nested expressions like
         // `a + 0.5 * b` never double-evaluate in GPU/CPU fallback paths.
@@ -5056,6 +5069,9 @@ impl<'a> Lowering<'a> {
         env: &[Ty],
     ) -> (Ty, Vec<form::Value>) {
         let ty = self.typed.type_of(expr, env);
+        if let Ty::DynArray(of, dims) = &ty {
+            return self.lower_dyn_map(out, call, &ty, &of[0], dims, env);
+        }
         let (_, size) = ty.elements().expect("checked");
         if size == 0 {
             return (ty.clone(), Vec::new());
@@ -6027,6 +6043,9 @@ impl<'a> Lowering<'a> {
         env: &[Ty],
     ) -> (Ty, Vec<form::Value>) {
         let ty = self.typed.type_of(expr, env);
+        if let Ty::DynArray(of, dims) = &ty {
+            return self.lower_dyn_zeros(out, &ty, &of[0], dims);
+        }
         let (elem, size) = ty.elements().expect("checked");
         if size == 0 {
             return (ty, Vec::new());
@@ -9035,6 +9054,563 @@ impl<'a> Lowering<'a> {
         } else {
             out.load_array(home)
         }
+    }
+
+    /// Lowers `for i0, i1, ... { body }` of a runtime-dimensioned `Ty::DynArray`
+    /// into nested CPU loops over `0..d0`, `0..d1`, ... writing row-major into
+    /// a region-allocated buffer.
+    fn lower_dyn_for(
+        &mut self,
+        out: &mut Out<'a>,
+        f: &'a For,
+        ty: &Ty,
+        elem: &Ty,
+        dims: &[DynDim],
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let (ptr, _total_elems, scalars, stride) = self.alloc_dyn_array(out, elem, dims);
+        let dim_vals: Vec<form::Value> = dims.iter().map(|d| self.dyn_dim_value(out, d)).collect();
+        let idx_tys: Vec<Ty> = dims
+            .iter()
+            .map(|d| match d {
+                DynDim::Const(n) => {
+                    Int::between(0, *n as i128 - 1).map_or(Ty::Int(Int::U64), Ty::Int)
+                }
+                DynDim::Var(dim_name) => {
+                    let upper = out
+                        .find(dim_name)
+                        .and_then(|at| match &out.names()[at].ty {
+                            Ty::Int(int) => Some(int.max()),
+                            _ => None,
+                        })
+                        .unwrap_or(u64::MAX as i128);
+                    Int::between(0, (upper - 1).max(0)).map_or(Ty::Int(Int::U64), Ty::Int)
+                }
+            })
+            .collect();
+        let zero = out.int(form::Bits::B64, 0);
+        let mut bound_indices: Vec<form::Value> = Vec::with_capacity(dims.len());
+        let _ = self.lower_dyn_for_axis(
+            out,
+            f,
+            (ptr, &scalars, stride, elem),
+            (&dim_vals, &idx_tys),
+            0,
+            zero,
+            &mut bound_indices,
+            env,
+        );
+        (ty.clone(), vec![ptr])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_dyn_for_axis(
+        &mut self,
+        out: &mut Out<'a>,
+        f: &'a For,
+        target: (form::Value, &[(form::Type, u64)], u64, &Ty),
+        axes: (&[form::Value], &[Ty]),
+        axis: usize,
+        flat_in: form::Value,
+        bound_indices: &mut Vec<form::Value>,
+        env: &[Ty],
+    ) -> form::Value {
+        let (ptr, scalars, stride, elem) = target;
+        let (dim_vals, idx_tys) = axes;
+        if axis == dim_vals.len() {
+            let saved_names = out.names().len();
+            for ((name, _), (&idx_b64, idx_ty)) in f
+                .indices
+                .iter()
+                .zip(bound_indices.iter().zip(idx_tys.iter()))
+            {
+                let val = match idx_ty {
+                    Ty::Int(t) if t.bits() < 64 => {
+                        let bits = match t.bits() {
+                            8 => form::Bits::B8,
+                            16 => form::Bits::B16,
+                            32 => form::Bits::B32,
+                            _ => form::Bits::B64,
+                        };
+                        out.emit(form::Op::Narrow(idx_b64), vec![form::Type::Int(bits)])[0]
+                    }
+                    _ => idx_b64,
+                };
+                out.define(name, idx_ty.clone(), vec![val]);
+            }
+            let body_vals = self.block(out, &f.round.body, env);
+            let body_vals = if let Some(Stmt::Expr(last_expr)) = f.round.body.last() {
+                let given = self.typed.type_of(last_expr, env);
+                self.held_as(out, &given, elem, body_vals)
+            } else {
+                body_vals
+            };
+            out.names_mut().truncate(saved_names);
+
+            let stride_val = out.int(form::Bits::B64, i128::from(stride));
+            let byte_off = out.binary(form::Binary::Mul, flat_in, stride_val);
+            let dst_addr = out.binary(form::Binary::Add, ptr, byte_off);
+            for (&v, &(sty, place)) in body_vals.iter().zip(scalars) {
+                let to = out.moved(dst_addr, place);
+                out.emit(
+                    form::Op::Store {
+                        ty: sty,
+                        address: to,
+                        value: v,
+                    },
+                    Vec::new(),
+                );
+            }
+            let one = out.int(form::Bits::B64, 1);
+            return out.binary(form::Binary::Add, flat_in, one);
+        }
+
+        let zero = out.int(form::Bits::B64, 0);
+        let head = out.new_block();
+        let idx = out.fresh(form::Type::Int(form::Bits::B64));
+        let flat = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[head].params = vec![idx, flat];
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![zero, flat_in],
+        });
+
+        out.current = head;
+        let cond = out.compare(form::Compare::LessU, idx, dim_vals[axis]);
+        let body_blk = out.new_block();
+        let exit_blk = out.new_block();
+        let exit_flat = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[exit_blk].params = vec![exit_flat];
+        out.blocks[head].end = form::End::Switch {
+            on: cond,
+            jumps: vec![
+                form::Jump {
+                    block: exit_blk,
+                    args: vec![flat],
+                },
+                form::Jump {
+                    block: body_blk,
+                    args: Vec::new(),
+                },
+            ],
+        };
+
+        out.current = body_blk;
+        bound_indices.push(idx);
+        let next_flat =
+            self.lower_dyn_for_axis(out, f, target, axes, axis + 1, flat, bound_indices, env);
+        bound_indices.pop();
+        let one = out.int(form::Bits::B64, 1);
+        let next_idx = out.binary(form::Binary::Add, idx, one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![next_idx, next_flat],
+        });
+
+        out.current = exit_blk;
+        exit_flat
+    }
+
+    /// Lowers `zeros()` for a runtime-dimensioned `Ty::DynArray`.
+    fn lower_dyn_zeros(
+        &mut self,
+        out: &mut Out<'a>,
+        ty: &Ty,
+        elem: &Ty,
+        dims: &[DynDim],
+    ) -> (Ty, Vec<form::Value>) {
+        let kinds = self.scalars(elem);
+        let zero_elem: Vec<form::Value> = kinds
+            .iter()
+            .map(|&t| out.constant(top_values::zero(t), t))
+            .collect();
+        let (ptr, total_elems, scalars, stride) = self.alloc_dyn_array(out, elem, dims);
+        let start = out.int(form::Bits::B64, 0);
+        let head = out.new_block();
+        let idx = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[head].params = vec![idx];
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![start],
+        });
+
+        out.current = head;
+        let cond = out.compare(form::Compare::LessU, idx, total_elems);
+        let body_blk = out.new_block();
+        let exit_blk = out.new_block();
+        out.blocks[head].end = form::End::Switch {
+            on: cond,
+            jumps: vec![
+                form::Jump {
+                    block: exit_blk,
+                    args: Vec::new(),
+                },
+                form::Jump {
+                    block: body_blk,
+                    args: Vec::new(),
+                },
+            ],
+        };
+
+        out.current = body_blk;
+        let stride_val = out.int(form::Bits::B64, i128::from(stride));
+        let byte_off = out.binary(form::Binary::Mul, idx, stride_val);
+        let dst_addr = out.binary(form::Binary::Add, ptr, byte_off);
+        for (&v, &(sty, place)) in zero_elem.iter().zip(&scalars) {
+            let to = out.moved(dst_addr, place);
+            out.emit(
+                form::Op::Store {
+                    ty: sty,
+                    address: to,
+                    value: v,
+                },
+                Vec::new(),
+            );
+        }
+        let one = out.int(form::Bits::B64, 1);
+        let next_idx = out.binary(form::Binary::Add, idx, one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![next_idx],
+        });
+
+        out.current = exit_blk;
+        (ty.clone(), vec![ptr])
+    }
+
+    /// Lowers element-wise arithmetic (`+`, `-`, `-x`, `* s`, `s *`, `/ s`) on
+    /// runtime-dimensioned float arrays.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_dyn_array_op(
+        &mut self,
+        out: &mut Out<'a>,
+        ty: &Ty,
+        elem: &Ty,
+        dims: &[DynDim],
+        unary: bool,
+        float_bin: form::FloatBinary,
+        left: &'a Expr,
+        right: &'a Expr,
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let Ty::Float(fsize) = *elem else {
+            unreachable!("checked float array op");
+        };
+        let fbits = float_bits(fsize);
+        let fty = form::Type::Float(fbits);
+        let (lhs_arr, lhs_val, rhs_arr, rhs_val) = if unary {
+            let (_, rv) = self.expr(out, right, env);
+            (false, rv[0], true, rv[0])
+        } else {
+            let (lt, lv) = self.expr(out, left, env);
+            let (rt, rv) = self.expr(out, right, env);
+            (
+                matches!(lt, Ty::DynArray(..)),
+                lv[0],
+                matches!(rt, Ty::DynArray(..)),
+                rv[0],
+            )
+        };
+        let (dst, total_elems, _scalars, stride) = self.alloc_dyn_array(out, elem, dims);
+        let start = out.int(form::Bits::B64, 0);
+        let head = out.new_block();
+        let idx = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[head].params = vec![idx];
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![start],
+        });
+
+        out.current = head;
+        let cond = out.compare(form::Compare::LessU, idx, total_elems);
+        let body_blk = out.new_block();
+        let exit_blk = out.new_block();
+        out.blocks[head].end = form::End::Switch {
+            on: cond,
+            jumps: vec![
+                form::Jump {
+                    block: exit_blk,
+                    args: Vec::new(),
+                },
+                form::Jump {
+                    block: body_blk,
+                    args: Vec::new(),
+                },
+            ],
+        };
+
+        out.current = body_blk;
+        let stride_val = out.int(form::Bits::B64, i128::from(stride));
+        let byte_off = out.binary(form::Binary::Mul, idx, stride_val);
+        let res = if unary {
+            let r_addr = out.binary(form::Binary::Add, rhs_val, byte_off);
+            let r_elem = out.emit(
+                form::Op::Load {
+                    ty: fty,
+                    address: r_addr,
+                },
+                vec![fty],
+            )[0];
+            out.emit(form::Op::FloatNegate(r_elem), vec![fty])[0]
+        } else {
+            let a = if lhs_arr {
+                let l_addr = out.binary(form::Binary::Add, lhs_val, byte_off);
+                out.emit(
+                    form::Op::Load {
+                        ty: fty,
+                        address: l_addr,
+                    },
+                    vec![fty],
+                )[0]
+            } else {
+                lhs_val
+            };
+            let b = if rhs_arr {
+                let r_addr = out.binary(form::Binary::Add, rhs_val, byte_off);
+                out.emit(
+                    form::Op::Load {
+                        ty: fty,
+                        address: r_addr,
+                    },
+                    vec![fty],
+                )[0]
+            } else {
+                rhs_val
+            };
+            out.emit(
+                form::Op::FloatBinary {
+                    op: float_bin,
+                    a,
+                    b,
+                },
+                vec![fty],
+            )[0]
+        };
+        let dst_addr = out.binary(form::Binary::Add, dst, byte_off);
+        out.emit(
+            form::Op::Store {
+                ty: fty,
+                address: dst_addr,
+                value: res,
+            },
+            Vec::new(),
+        );
+        let one = out.int(form::Bits::B64, 1);
+        let next_idx = out.binary(form::Binary::Add, idx, one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![next_idx],
+        });
+
+        out.current = exit_blk;
+        (ty.clone(), vec![dst])
+    }
+
+    /// Lowers `sum(xs)` or `mean(xs)` on a runtime-dimensioned float array.
+    fn lower_dyn_reduction(
+        &mut self,
+        out: &mut Out<'a>,
+        arg_expr: &'a Expr,
+        kind: ReductionKind,
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let (arg_ty, vals) = self.expr(out, arg_expr, env);
+        let Ty::DynArray(of, dims) = &arg_ty else {
+            unreachable!("checked dyn reduction");
+        };
+        let elem = &of[0];
+        let Ty::Float(fsize) = *elem else {
+            unreachable!("checked float reduction");
+        };
+        let fbits = float_bits(fsize);
+        let fty = form::Type::Float(fbits);
+        let stride: u64 = match fbits {
+            form::FloatBits::F32 => 4,
+            form::FloatBits::F64 => 8,
+        };
+        let ptr = vals[0];
+        let total_elems = self.dyn_total_elems(out, dims);
+        let start = out.int(form::Bits::B64, 0);
+        let zero_f = out.constant(top_values::zero(fty), fty);
+        let head = out.new_block();
+        let idx = out.fresh(form::Type::Int(form::Bits::B64));
+        let acc = out.fresh(fty);
+        out.blocks[head].params = vec![idx, acc];
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![start, zero_f],
+        });
+
+        out.current = head;
+        let cond = out.compare(form::Compare::LessU, idx, total_elems);
+        let body_blk = out.new_block();
+        let exit_blk = out.new_block();
+        let final_acc = out.fresh(fty);
+        out.blocks[exit_blk].params = vec![final_acc];
+        out.blocks[head].end = form::End::Switch {
+            on: cond,
+            jumps: vec![
+                form::Jump {
+                    block: exit_blk,
+                    args: vec![acc],
+                },
+                form::Jump {
+                    block: body_blk,
+                    args: Vec::new(),
+                },
+            ],
+        };
+
+        out.current = body_blk;
+        let stride_val = out.int(form::Bits::B64, i128::from(stride));
+        let byte_off = out.binary(form::Binary::Mul, idx, stride_val);
+        let addr = out.binary(form::Binary::Add, ptr, byte_off);
+        let v = out.emit(
+            form::Op::Load {
+                ty: fty,
+                address: addr,
+            },
+            vec![fty],
+        )[0];
+        let next_acc = out.emit(
+            form::Op::FloatBinary {
+                op: form::FloatBinary::Add,
+                a: acc,
+                b: v,
+            },
+            vec![fty],
+        )[0];
+        let one = out.int(form::Bits::B64, 1);
+        let next_idx = out.binary(form::Binary::Add, idx, one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![next_idx, next_acc],
+        });
+
+        out.current = exit_blk;
+        let res = match kind {
+            ReductionKind::Mean => {
+                let denom = out.emit(
+                    form::Op::FloatFromInt {
+                        value: total_elems,
+                        signed: false,
+                    },
+                    vec![fty],
+                )[0];
+                out.emit(
+                    form::Op::FloatBinary {
+                        op: form::FloatBinary::Div,
+                        a: final_acc,
+                        b: denom,
+                    },
+                    vec![fty],
+                )[0]
+            }
+            _ => final_acc,
+        };
+        (elem.clone(), vec![res])
+    }
+
+    /// Lowers `map(f, xs)` on a runtime-dimensioned array.
+    fn lower_dyn_map(
+        &mut self,
+        out: &mut Out<'a>,
+        call: &'a crate::parser::Call,
+        ty: &Ty,
+        out_elem: &Ty,
+        dims: &[DynDim],
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let fn_arg = &call.args[0].value;
+        let arr_arg = &call.args[1].value;
+        let (arr_ty, arr_vals) = self.expr(out, arr_arg, env);
+        let Ty::DynArray(in_of, _) = &arr_ty else {
+            unreachable!("checked dyn map");
+        };
+        let in_elem = &in_of[0];
+        let src_ptr = arr_vals[0];
+        let in_kinds = self.scalars(in_elem);
+        let (in_places, src_stride) = form::element(&in_kinds);
+        let src_scalars: Vec<(form::Type, u64)> = in_kinds.into_iter().zip(in_places).collect();
+        let callee = self.resolve_map_callee(out, call, fn_arg, env);
+
+        let (dst, total_elems, out_scalars, dst_stride) = self.alloc_dyn_array(out, out_elem, dims);
+        let start = out.int(form::Bits::B64, 0);
+        let head = out.new_block();
+        let idx = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[head].params = vec![idx];
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![start],
+        });
+
+        out.current = head;
+        let cond = out.compare(form::Compare::LessU, idx, total_elems);
+        let body_blk = out.new_block();
+        let exit_blk = out.new_block();
+        out.blocks[head].end = form::End::Switch {
+            on: cond,
+            jumps: vec![
+                form::Jump {
+                    block: exit_blk,
+                    args: Vec::new(),
+                },
+                form::Jump {
+                    block: body_blk,
+                    args: Vec::new(),
+                },
+            ],
+        };
+
+        out.current = body_blk;
+        let s_stride = out.int(form::Bits::B64, i128::from(src_stride));
+        let s_off = out.binary(form::Binary::Mul, idx, s_stride);
+        let s_addr = out.binary(form::Binary::Add, src_ptr, s_off);
+        let elem_vals = self.load(out, s_addr, &src_scalars);
+
+        let res_vals = match &callee {
+            Func::Named(instance) => {
+                let prepared = self.copy_for(out, instance);
+                self.finish_call(out, prepared, elem_vals, out_elem)
+            }
+            Func::Lambda(lambda, _, lenv) => {
+                let saved_len = out.names().len();
+                out.define(&lambda.params[0].0, in_elem.clone(), elem_vals);
+                let gives = self.block(out, &lambda.body, lenv);
+                out.names_mut().truncate(saved_len);
+                if let Some(Stmt::Expr(last_expr)) = lambda.body.last() {
+                    let given = self.typed.type_of(last_expr, lenv);
+                    self.held_as(out, &given, out_elem, gives)
+                } else {
+                    gives
+                }
+            }
+            Func::Each(..) => unreachable!("checked map callee"),
+        };
+
+        let d_stride = out.int(form::Bits::B64, i128::from(dst_stride));
+        let d_off = out.binary(form::Binary::Mul, idx, d_stride);
+        let d_addr = out.binary(form::Binary::Add, dst, d_off);
+        for (&v, &(sty, place)) in res_vals.iter().zip(&out_scalars) {
+            let to = out.moved(d_addr, place);
+            out.emit(
+                form::Op::Store {
+                    ty: sty,
+                    address: to,
+                    value: v,
+                },
+                Vec::new(),
+            );
+        }
+        let one = out.int(form::Bits::B64, 1);
+        let next_idx = out.binary(form::Binary::Add, idx, one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![next_idx],
+        });
+
+        out.current = exit_blk;
+        (ty.clone(), vec![dst])
     }
 }
 

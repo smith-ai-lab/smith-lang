@@ -11,9 +11,9 @@ use std::sync::Arc;
 use crate::diag::Pos;
 use crate::parser::outline::{Kind as PieceKind, Piece};
 use crate::parser::{
-    Arg, ArithOp, Arm, Bound, Call, Derive, EffectDef, Enum, Expr, Field, File, For, Form,
-    Function, Generic, Impl, Lambda, Listed, Loop, Match, Over, Param, Part, Pattern, Qualified,
-    Range, Stmt, Struct, Trait, Type, Use, Without,
+    Arg, ArithOp, Arm, ArraySize, Bound, Call, Derive, EffectDef, Enum, Expr, Field, File, For,
+    Form, Function, Generic, Impl, Lambda, Listed, Loop, Match, Over, Param, Part, Pattern,
+    Qualified, Range, Stmt, Struct, Trait, Type, Use, Without,
 };
 
 use super::codec::{Decoder, Encoder};
@@ -654,7 +654,16 @@ fn encode_type(w: &mut Encoder, t: &Type) {
         encode_bound(w, b);
     });
     w.opt(&t.statement, |w, e| encode_expr(w, e));
-    w.slice(&t.sizes, |w, &n| w.u64(n));
+    w.slice(&t.sizes, |w, s| match s {
+        ArraySize::Const(n) => {
+            w.u8(0);
+            w.u64(*n);
+        }
+        ArraySize::Var(name) => {
+            w.u8(1);
+            w.str(name);
+        }
+    });
     w.slice(&t.param_names, |w, n| w.opt(n, |w, s| w.str(s)));
 }
 
@@ -665,7 +674,11 @@ fn decode_type(r: &mut Decoder<'_>) -> Option<Type> {
     let function = r.bool()?;
     let range = r.opt(|r| Some((decode_bound(r)?, decode_bound(r)?)))?;
     let statement = r.opt(|r| Some(Box::new(decode_expr(r)?)))?;
-    let sizes = r.vec(Decoder::u64)?;
+    let sizes = r.vec(|r| match r.u8()? {
+        0 => Some(ArraySize::Const(r.u64()?)),
+        1 => Some(ArraySize::Var(r.string()?)),
+        _ => None,
+    })?;
     let param_names = r.vec(|r| r.opt(Decoder::string))?;
     Some(Type {
         name,

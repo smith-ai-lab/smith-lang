@@ -61,21 +61,6 @@ const UNBUILT: &[Unbuilt] = &[
         parsed: true,
     },
     Unbuilt {
-        declares: "fn u{i}(a: @[m, 3]Int) -> Int { 1 }\n",
-        call: "u{i}([1, 2, 3])",
-        parsed: true,
-    },
-    Unbuilt {
-        declares: "fn u{i}() -> @[2, m]Int { [1, 2, 3] }\n",
-        call: "u{i}()",
-        parsed: true,
-    },
-    Unbuilt {
-        declares: "fn u{i}(n: Nat, a: @[n]Int) -> Int { 1 }\n",
-        call: "u{i}(2, [1, 2])",
-        parsed: true,
-    },
-    Unbuilt {
         declares: "fn u{i}(n: Int) -> Int {\n  mut y = n\n  y @+= 1\n  wrapping_add(y, 1)\n}\n",
         call: "u{i}(1)",
         parsed: true,
@@ -363,7 +348,7 @@ fn a_value_that_is_not_built_is_said_nothing_of_where_it_is_used() {
 /// without that function.
 fn a_signature_that_is_not_built_does_not_change_how_a_later_error_names_a_type() {
     let head = "use std.console (Console, print)\nuse std.int (wrapping_mul)\n\nfn u0(n: Nat, a: ";
-    let main = "[n]Int) -> Int { 1 }\n\nfn main() <Console, Alloc> {\n  one: u64 = 1\n  two: i8 = 2\n  print(\"{wrapping_mul(one, ";
+    let main = "[n + 1]Int) -> Int { 1 }\n\nfn main() <Console, Alloc> {\n  one: u64 = 1\n  two: i8 = 2\n  print(\"{wrapping_mul(one, ";
     let source = format!("{head}{main}two)}}\")\n}}\n");
     let mistake = Expected {
         at: pos_after(&format!("{head}{main}")),

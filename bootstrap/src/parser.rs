@@ -276,14 +276,32 @@ pub struct Type {
     /// The statement a proof's type is, written as a boolean expression, whose
     /// name is `STATEMENT`.
     pub statement: Option<Box<Expr>>,
-    /// The sizes of an array type, written `[3]f32`, or of a matrix, written
-    /// `[2, 3]f32`, whose name is `ARRAY` and whose one `args` is the type of
-    /// its elements. It is empty for any other type.
-    pub sizes: Vec<u64>,
+    /// The sizes of an array type, written `[3]f32` or `[n]f32`, or of a
+    /// matrix, written `[2, 3]f32` or `[h, w, 3]f32`, whose name is `ARRAY`
+    /// and whose one `args` is the type of its elements. It is empty for any
+    /// other type.
+    pub sizes: Vec<ArraySize>,
     /// The optional parameter names of a function type, written
     /// `fn(i: Nat, p: i < n) -> ...`, in parameter order. Empty when none
     /// of the parameters is named or when this is not a function type.
     pub param_names: Vec<Option<String>>,
+}
+
+/// A dimension of an array or matrix type: a compile-time constant or an
+/// immutable runtime `Nat`/`Pos` binding name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ArraySize {
+    Const(u64),
+    Var(String),
+}
+
+impl ArraySize {
+    pub fn written(&self) -> String {
+        match self {
+            ArraySize::Const(n) => n.to_string(),
+            ArraySize::Var(name) => name.clone(),
+        }
+    }
 }
 
 /// A bound of a range type: a whole number written out, the name of a
@@ -355,7 +373,7 @@ impl Type {
         if let Some((first, end)) = &self.range {
             format!("{}..{}", first.written(), end.written())
         } else if !self.sizes.is_empty() {
-            let sizes: Vec<String> = self.sizes.iter().map(u64::to_string).collect();
+            let sizes: Vec<String> = self.sizes.iter().map(ArraySize::written).collect();
             format!("[{}]{}", sizes.join(", "), args.join(", "))
         } else if self.function {
             let (gives, params) = args.split_last().expect("a result");
@@ -1895,12 +1913,23 @@ impl Parser<'_> {
 
     /// The sizes of an array type whose `[` is the token at hand, one for an
     /// array and one for each axis of a matrix, separated by commas, when each
-    /// is whole numbers and `+`, `-`, `*` and brackets alone, with how many
-    /// tokens the sizes and their `[` and `]` take.
-    fn array_sizes(&self, pos: Pos) -> Result<Option<(Vec<u64>, usize)>, Error> {
+    /// is either a single binding name or whole numbers and `+`, `-`, `*`, `/`,
+    /// `%` and brackets alone, with how many tokens the sizes and their `[`
+    /// and `]` take.
+    fn array_sizes(&self, pos: Pos) -> Result<Option<(Vec<ArraySize>, usize)>, Error> {
         let mut read = 1;
         let mut sizes = Vec::new();
         loop {
+            if let Tok::Ident(name) = self.peek(read)
+                && let Tok::Punct(end @ ("]" | ",")) = self.peek(read + 1)
+            {
+                sizes.push(ArraySize::Var(name.clone()));
+                read += 2;
+                if *end == "]" {
+                    return Ok(Some((sizes, read)));
+                }
+                continue;
+            }
             let mut parts: Vec<&Tok> = Vec::new();
             let mut depth = 0usize;
             let end = loop {
@@ -1917,7 +1946,7 @@ impl Parser<'_> {
             let Some(size) = Self::array_size(&parts, pos)? else {
                 return Ok(None);
             };
-            sizes.push(size);
+            sizes.push(ArraySize::Const(size));
             read += parts.len() + 1;
             if end == "]" {
                 return Ok(Some((sizes, read)));

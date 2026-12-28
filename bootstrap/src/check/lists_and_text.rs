@@ -718,6 +718,9 @@ impl<'a> Checker<'a> {
         if let Ty::Matrix(element, sizes) = &list {
             return self.matrix_index(body, of, index, (&element[0], sizes), pos);
         }
+        if let Ty::DynArray(element, dims) = &list {
+            return self.dyn_array_index(body, of, index, (&element[0], dims), pos);
+        }
         if let Ty::Struct(s, args) = &list
             && self.defs.secret == Some(*s)
         {
@@ -725,14 +728,14 @@ impl<'a> Checker<'a> {
                 Some(Ty::Array(element, n)) => {
                     let at = self.index_type(body, index);
                     if !at.unknown() {
-                        self.in_range(body, of, Some(*n), index, pos);
+                        self.in_range(body, of, proof::ArrayBound::Const(*n), index, pos);
                     }
                     return Ty::Struct(*s, vec![element[0].clone()]);
                 }
                 Some(Ty::Slice(element)) => {
                     let at = self.index_type(body, index);
                     if !at.unknown() {
-                        self.in_range(body, of, None, index, pos);
+                        self.in_range(body, of, proof::ArrayBound::List, index, pos);
                     }
                     return Ty::Struct(*s, vec![element[0].clone()]);
                 }
@@ -752,15 +755,15 @@ impl<'a> Checker<'a> {
                 element[0].clone()
             }
             Ty::List(element) | Ty::Slice(element) => {
-                self.in_range(body, of, None, index, pos);
+                self.in_range(body, of, proof::ArrayBound::List, index, pos);
                 element[0].clone()
             }
             Ty::Array(element, n) => {
-                self.in_range(body, of, Some(n), index, pos);
+                self.in_range(body, of, proof::ArrayBound::Const(n), index, pos);
                 element[0].clone()
             }
             Ty::Text => {
-                self.in_range(body, of, None, index, pos);
+                self.in_range(body, of, proof::ArrayBound::List, index, pos);
                 Ty::Int(Int::U8)
             }
             _ => Ty::Unknown,
