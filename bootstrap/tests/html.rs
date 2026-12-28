@@ -83,6 +83,30 @@ pub const ONCE: &[Test] = &[
         "div_renders_with_attributes_children_and_beside_division",
         div_renders_with_attributes_children_and_beside_division,
     ),
+    (
+        "attr_and_bool_attr_render_escaped_values_and_flags",
+        attr_and_bool_attr_render_escaped_values_and_flags,
+    ),
+    (
+        "invalid_and_unsafe_attr_names_are_refused_at_compile_time",
+        invalid_and_unsafe_attr_names_are_refused_at_compile_time,
+    ),
+    (
+        "check_attr_and_check_bool_attr_validate_runtime_names",
+        check_attr_and_check_bool_attr_validate_runtime_names,
+    ),
+    (
+        "semantic_html_elements_render_without_alloc",
+        semantic_html_elements_render_without_alloc,
+    ),
+    (
+        "inline_svg_elements_render_valid_html5_and_without_alloc",
+        inline_svg_elements_render_valid_html5_and_without_alloc,
+    ),
+    (
+        "el_and_void_el_render_valid_tags_and_refuse_invalid_or_unsafe_tags",
+        el_and_void_el_render_valid_tags_and_refuse_invalid_or_unsafe_tags,
+    ),
 ];
 
 /// What the page says a text becomes: `<`, `>`, `&`, `"`, and `'` are
@@ -529,7 +553,7 @@ fn main() <Alloc> {
 }
 
 /// The operations of `markup`, which only `std.html` calls and handles.
-const OPERATIONS: [&str; 6] = ["start", "attribute", "emit", "include", "void", "end"];
+const OPERATIONS: [&str; 7] = ["start", "attribute", "flag", "emit", "include", "void", "end"];
 
 /// The messages a program is refused with.
 fn refused(source: &str) -> Vec<String> {
@@ -554,7 +578,7 @@ fn an_operation_of_markup_is_refused_outside_std_html_to_import_and_markup_is_re
     let handler = "use std.html (Markup)
 
 fn main() {
-  with Markup(start: fn(tag) { }, attribute: fn(name, value) { }, emit: fn(text) { }, include: fn(page) { }, void: { }, end: fn(tag) { })
+  with Markup(start: fn(tag) { }, attribute: fn(name, value) { }, flag: fn(name) { }, emit: fn(text) { }, include: fn(page) { }, void: { }, end: fn(tag) { })
 }
 ";
     let said = refused(handler);
@@ -856,6 +880,348 @@ fn main() <Console, Alloc> {
             "<div class=\"card\"><p>Hi</p></div>",
         ]
     );
+}
+
+fn attr_and_bool_attr_render_escaped_values_and_flags() {
+    let source = "\
+use std.console (Console, print)
+use std.html (attr, bool_attr, button, dialog, div, input, link, link_attr, render, text)
+
+fn main() <Console, Alloc> {
+  p1 = render() {
+    button(
+      type: \"submit\",
+      class: \"btn\",
+      attrs: [
+        attr(\"data-hx-post\", \"/items?a=1&b=\\\"2\\\"\"),
+        attr(\"aria-label\", \"Add <item>\"),
+        attr(\"role\", \"button\"),
+        attr(\"tabindex\", \"0\"),
+        bool_attr(\"disabled\"),
+      ],
+    ) {
+      text(\"Save\")
+    }
+  }
+  print(\"{p1}\")
+
+  p2 = render() {
+    dialog(attrs: [bool_attr(\"open\"), attr(\"aria-labelledby\", \"dlg-title\")]) {
+      div(attrs: [attr(\"data-empty\", \"\")]) { text(\"Body\") }
+    }
+  }
+  print(\"{p2}\")
+
+  p3 = render() {
+    input(
+      type: \"checkbox\",
+      name: \"done\",
+      attrs: [bool_attr(\"checked\"), bool_attr(\"required\"), bool_attr(\"hidden\")],
+    )
+    button(attrs: [link_attr(\"formaction\", link(\"/submit?x=1&y=2\"))]) { text(\"Go\") }
+  }
+  print(\"{p3}\")
+}
+";
+    let lowered = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for {source}"));
+    let outcome = scalar::run(&lowered);
+    assert_eq!(outcome.status, 0, "for {source}");
+    let printed = String::from_utf8(outcome.stdout).unwrap();
+    let lines: Vec<&str> = printed.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "<button type=\"submit\" class=\"btn\" data-hx-post=\"/items?a=1&amp;b=&quot;2&quot;\" aria-label=\"Add &lt;item&gt;\" role=\"button\" tabindex=\"0\" disabled>Save</button>",
+            "<dialog open aria-labelledby=\"dlg-title\"><div data-empty=\"\">Body</div></dialog>",
+            "<input name=\"done\" type=\"checkbox\" checked required hidden><button formaction=\"/submit?x=1&amp;y=2\">Go</button>",
+        ]
+    );
+}
+
+fn invalid_and_unsafe_attr_names_are_refused_at_compile_time() {
+    let bad_names = [
+        "",
+        "1data",
+        "-data",
+        "data id",
+        "data=id",
+        "data>id",
+        "data/id",
+        "data\"id",
+        "data'id",
+    ];
+    for name in bad_names {
+        let source = format!(
+            "use std.html (attr, div, render)\n\nfn main() <Alloc> {{\n  page = render() {{\n    div(attrs: [attr({}, \"x\")]) {{ }}\n  }}\n  same = page\n}}\n",
+            literal(name)
+        );
+        let said = messages(&source);
+        assert!(
+            said.iter().any(|m| m.contains("valid_attr_name")),
+            "expected valid_attr_name refusal for {name:?}: {said:?}"
+        );
+    }
+
+    let unsafe_names = [
+        "onclick",
+        "ONCLICK",
+        "onLoad",
+        "onmouseover",
+        "on",
+        "srcdoc",
+        "SRCDOC",
+        "href",
+        "HREF",
+        "src",
+        "action",
+        "formaction",
+        "xlink:href",
+    ];
+    for name in unsafe_names {
+        let source = format!(
+            "use std.html (attr, div, render)\n\nfn main() <Alloc> {{\n  page = render() {{\n    div(attrs: [attr({}, \"x\")]) {{ }}\n  }}\n  same = page\n}}\n",
+            literal(name)
+        );
+        let said = messages(&source);
+        assert!(
+            said.iter().any(|m| m.contains("safe_attr_name")),
+            "expected safe_attr_name refusal for {name:?}: {said:?}"
+        );
+    }
+
+    // `bool_attr` also refuses event handlers and invalid names.
+    let bad_bool = "use std.html (bool_attr, div, render)\n\nfn main() <Alloc> {\n  page = render() {\n    div(attrs: [bool_attr(\"onclick\")]) { }\n  }\n  same = page\n}\n";
+    let said = messages(bad_bool);
+    assert!(said.iter().any(|m| m.contains("safe_attr_name")), "{said:?}");
+
+    // `link_attr` refuses event handlers and `srcdoc`, and enforces `Link` safety.
+    let bad_link_attr = "use std.html (div, link, link_attr, render)\n\nfn main() <Alloc> {\n  page = render() {\n    div(attrs: [link_attr(\"onclick\", link(\"/ok\"))]) { }\n  }\n  same = page\n}\n";
+    let said = messages(bad_link_attr);
+    assert!(said.iter().any(|m| m.contains("safe_link_attr_name")), "{said:?}");
+}
+
+fn check_attr_and_check_bool_attr_validate_runtime_names() {
+    let source = "\
+use std.console (Console, print)
+use std.html (AttrError, check_attr, check_bool_attr, div, render, text)
+
+fn label_err(e: AttrError) -> str {
+  match e {
+    .invalid_name(_) { \"invalid\" }
+    .unsafe_name(_) { \"unsafe\" }
+  }
+}
+
+fn main() <Console, Alloc> {
+  match check_attr(\"data-hx-swap\", \"outerHTML\") {
+    .ok(a) {
+      page = render() { div(attrs: [a]) { text(\"ok\") } }
+      print(\"{page}\")
+    }
+    .err(e) { print(label_err(e)) }
+  }
+  match check_attr(\"bad name\", \"1\") {
+    .ok(_) { print(\"ok\") }
+    .err(e) { print(label_err(e)) }
+  }
+  match check_attr(\"onClick\", \"alert(1)\") {
+    .ok(_) { print(\"ok\") }
+    .err(e) { print(label_err(e)) }
+  }
+  match check_bool_attr(\"disabled\") {
+    .ok(a) {
+      page = render() { div(attrs: [a]) { text(\"off\") } }
+      print(\"{page}\")
+    }
+    .err(e) { print(label_err(e)) }
+  }
+  match check_bool_attr(\"href\") {
+    .ok(_) { print(\"ok\") }
+    .err(e) { print(label_err(e)) }
+  }
+}
+";
+    let lowered = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for {source}"));
+    let outcome = scalar::run(&lowered);
+    assert_eq!(outcome.status, 0, "for {source}");
+    let printed = String::from_utf8(outcome.stdout).unwrap();
+    let lines: Vec<&str> = printed.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "<div data-hx-swap=\"outerHTML\">ok</div>",
+            "invalid",
+            "unsafe",
+            "<div disabled>off</div>",
+            "unsafe",
+        ]
+    );
+}
+
+fn semantic_html_elements_render_without_alloc() {
+    let source = "\
+use std.console (Console, print)
+use std.html (
+  Markup, aside, button, details, dialog, footer, form, h3, h4, header, label,
+  link, main as html_main, nav, option, render, section, select, small, strong,
+  summary, table, tbody, td, text, textarea, th, thead, time, tr
+)
+
+fn page_body() <Markup> {
+  header { nav { h3 { text(\"Nav\") } } }
+  html_main {
+    section {
+      h4 { text(\"Sub\") }
+      strong { text(\"Bold\") }
+      small { text(\"Note\") }
+      time(datetime: \"2026-12-28\") { text(\"Today\") }
+    }
+    aside {
+      details {
+        summary { text(\"More\") }
+        dialog { text(\"Hi\") }
+      }
+    }
+    form(action: .some(link(\"/save\")), method: \"post\") {
+      label(for_id: \"n\") { text(\"Name\") }
+      textarea(name: \"bio\", placeholder: \"Bio\") { text(\"A\") }
+      select(name: \"role\") {
+        option(value: \"dev\") { text(\"Dev\") }
+      }
+      button(type: \"submit\", name: \"go\", value: \"1\") { text(\"Send\") }
+    }
+    form {
+      button { text(\"NoAction\") }
+    }
+    table {
+      thead { tr { th { text(\"K\") } } }
+      tbody { tr { td { text(\"V\") } } }
+    }
+  }
+  footer { text(\"End\") }
+}
+
+fn main() <Console, Alloc> {
+  p = render() { page_body() }
+  print(\"{p}\")
+}
+";
+    let lowered = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for {source}"));
+    let outcome = scalar::run(&lowered);
+    assert_eq!(outcome.status, 0, "for {source}");
+    let printed = String::from_utf8(outcome.stdout).unwrap();
+    assert_eq!(
+        printed.trim_end(),
+        "<header><nav><h3>Nav</h3></nav></header>\
+         <main>\
+         <section><h4>Sub</h4><strong>Bold</strong><small>Note</small><time datetime=\"2026-12-28\">Today</time></section>\
+         <aside><details><summary>More</summary><dialog>Hi</dialog></details></aside>\
+         <form action=\"/save\" method=\"post\"><label for=\"n\">Name</label><textarea name=\"bio\" placeholder=\"Bio\">A</textarea><select name=\"role\"><option value=\"dev\">Dev</option></select><button type=\"submit\" name=\"go\" value=\"1\">Send</button></form>\
+         <form><button>NoAction</button></form>\
+         <table><thead><tr><th>K</th></tr></thead><tbody><tr><td>V</td></tr></tbody></table>\
+         </main>\
+         <footer>End</footer>"
+    );
+}
+
+fn inline_svg_elements_render_valid_html5_and_without_alloc() {
+    let source = "\
+use std.console (Console, print)
+use std.html (Markup, circle, g, line, path, polygon, polyline, rect, render, svg)
+
+fn icon() <Markup> {
+  svg(view_box: \"0 0 24 24\", width: \"24\", height: \"24\", class: \"ico\") {
+    g(class: \"shapes\") {
+      path(d: \"M0 0L24 24\", fill: \"none\", stroke: \"currentColor\")
+      rect(x: \"1\", y: \"2\", width: \"10\", height: \"8\", rx: \"2\", fill: \"red\")
+      circle(cx: \"12\", cy: \"12\", r: \"5\", stroke: \"blue\")
+      line(x1: \"0\", y1: \"0\", x2: \"24\", y2: \"24\", stroke: \"black\")
+      polyline(points: \"0,0 10,10\", fill: \"none\", stroke: \"green\")
+      polygon(points: \"0,0 10,0 5,10\", fill: \"gold\")
+    }
+  }
+}
+
+fn main() <Console, Alloc> {
+  p = render() { icon() }
+  print(\"{p}\")
+}
+";
+    let lowered = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for {source}"));
+    let outcome = scalar::run(&lowered);
+    assert_eq!(outcome.status, 0, "for {source}");
+    let printed = String::from_utf8(outcome.stdout).unwrap();
+    assert_eq!(
+        printed.trim_end(),
+        "<svg viewBox=\"0 0 24 24\" width=\"24\" height=\"24\" class=\"ico\">\
+         <g class=\"shapes\">\
+         <path d=\"M0 0L24 24\" fill=\"none\" stroke=\"currentColor\"></path>\
+         <rect x=\"1\" y=\"2\" width=\"10\" height=\"8\" rx=\"2\" fill=\"red\"></rect>\
+         <circle cx=\"12\" cy=\"12\" r=\"5\" stroke=\"blue\"></circle>\
+         <line x1=\"0\" y1=\"0\" x2=\"24\" y2=\"24\" stroke=\"black\"></line>\
+         <polyline points=\"0,0 10,10\" fill=\"none\" stroke=\"green\"></polyline>\
+         <polygon points=\"0,0 10,0 5,10\" fill=\"gold\"></polygon>\
+         </g>\
+         </svg>"
+    );
+}
+
+fn el_and_void_el_render_valid_tags_and_refuse_invalid_or_unsafe_tags() {
+    let source = "\
+use std.console (Console, print)
+use std.html (attr, el, render, text, void_el)
+
+fn main() <Console, Alloc> {
+  page = render() {
+    el(\"custom-card\", class: \"c\", attrs: [attr(\"data-v\", \"1\")]) {
+      text(\"Hello\")
+      void_el(\"hr\", class: \"sep\")
+    }
+  }
+  print(\"{page}\")
+}
+";
+    let lowered = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for {source}"));
+    let outcome = scalar::run(&lowered);
+    assert_eq!(outcome.status, 0, "for {source}");
+    let printed = String::from_utf8(outcome.stdout).unwrap();
+    assert_eq!(
+        printed.trim_end(),
+        "<custom-card class=\"c\" data-v=\"1\">Hello<hr class=\"sep\"></custom-card>"
+    );
+
+    for bad_tag in ["", "1div", "-div", "div class", "div>x", "div/x"] {
+        let s = format!(
+            "use std.html (el, render)\n\nfn main() <Alloc> {{\n  p = render() {{ el({}) {{ }} }}\n  same = p\n}}\n",
+            literal(bad_tag)
+        );
+        let said = messages(&s);
+        assert!(
+            said.iter().any(|m| m.contains("valid_tag_name")),
+            "expected valid_tag_name refusal for {bad_tag:?}: {said:?}"
+        );
+    }
+
+    for unsafe_tag in ["script", "SCRIPT", "style", "Style"] {
+        let s1 = format!(
+            "use std.html (el, render)\n\nfn main() <Alloc> {{\n  p = render() {{ el({}) {{ }} }}\n  same = p\n}}\n",
+            literal(unsafe_tag)
+        );
+        let said1 = messages(&s1);
+        assert!(
+            said1.iter().any(|m| m.contains("safe_tag_name")),
+            "expected safe_tag_name refusal for el({unsafe_tag:?}): {said1:?}"
+        );
+        let s2 = format!(
+            "use std.html (render, void_el)\n\nfn main() <Alloc> {{\n  p = render() {{ void_el({}) }}\n  same = p\n}}\n",
+            literal(unsafe_tag)
+        );
+        let said2 = messages(&s2);
+        assert!(
+            said2.iter().any(|m| m.contains("safe_tag_name")),
+            "expected safe_tag_name refusal for void_el({unsafe_tag:?}): {said2:?}"
+        );
+    }
 }
 
 
