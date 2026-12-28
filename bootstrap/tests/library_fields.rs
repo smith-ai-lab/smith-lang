@@ -288,6 +288,13 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
 }
 ",
         ),
+        (_, "Attr") => (
+            "Attr, attr",
+            "fn main() {
+  f(attr(\"data-x\", \"a\"))
+}
+",
+        ),
         (_, "Instant") => (
             "Instant, instant",
             "fn main() {
