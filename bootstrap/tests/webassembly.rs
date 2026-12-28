@@ -1877,9 +1877,9 @@ fn main() <Console, Alloc> {
         assert!(out_log.status.success(), "{}", stderr(&out_log));
         let path_log = dir_log.join(target.executable_name("telemetry_host_log"));
 
-        let (dir_cap, out_cap) = built(target, "telemetry_capture_wasm", without_host);
+        let (dir_cap, out_cap) = built(target, "telemetry_capture_module", without_host);
         assert!(out_cap.status.success(), "{}", stderr(&out_cap));
-        let path_cap = dir_cap.join(target.executable_name("telemetry_capture_wasm"));
+        let path_cap = dir_cap.join(target.executable_name("telemetry_capture_module"));
 
         let inspected = inspect(&[path_log, path_cap]);
         let (_, imports_log) = inspected[0].split_once(' ').unwrap();
