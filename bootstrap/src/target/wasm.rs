@@ -373,6 +373,7 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
         gpu_state: image.gpu_state,
         first,
         component_imports: &[],
+        is_component: false,
     };
     for f in &functions {
         let (signature, body) = lower(f, &context);
@@ -543,6 +544,8 @@ struct Context<'a> {
     /// Core function indices of Component Model import bridges, indexed by
     /// `System::ComponentImport(idx)`.
     component_imports: &'a [u32],
+    /// Whether this core module is being built for `--target wasm_component`.
+    is_component: bool,
 }
 
 /// Core Wasm module state prepared for wrapping in a WebAssembly Component.
@@ -556,8 +559,6 @@ pub(super) struct CoreForComponent {
     pub allocate_fn: u32,
     /// Core function index of `<start>` (invoking `program.main`).
     pub start_fn: u32,
-    /// Core function index of `<status>`.
-    pub status_fn: u32,
     /// Static 8-byte-aligned return area address in linear memory (`ret_area_bytes` long).
     pub ret_area: u32,
     /// Number of helper functions appended after `program.functions` (`high_unsigned`, `high_signed`).
@@ -727,6 +728,7 @@ pub(super) fn build_core_for_component(
         gpu_state: img.gpu_state,
         first,
         component_imports: &bridge_indices,
+        is_component: true,
     };
     for f in &functions {
         let (signature, body) = lower(f, &context);
@@ -737,7 +739,7 @@ pub(super) fn build_core_for_component(
             params: vec![Kind::I64],
             results: vec![Kind::I32],
         },
-        allocate(),
+        allocate_aligned(),
     );
     module.function(
         Signature {
@@ -753,7 +755,7 @@ pub(super) fn build_core_for_component(
         },
         start(program, &img, first + program.main as u32),
     );
-    let status_fn = module.function(
+    module.function(
         Signature {
             params: vec![],
             results: vec![Kind::I32],
@@ -784,15 +786,91 @@ pub(super) fn build_core_for_component(
         component_core_imports,
         allocate_fn,
         start_fn,
-        status_fn,
         ret_area,
         helper_count,
     }
 }
 
+/// Component-mode `allocate(bytes: i64) -> i32` that always returns an 8-byte
+/// aligned pointer and keeps `HEAP` 8-byte aligned so zero-copy Canonical ABI
+/// primitive lists (up to 8-byte `i64`/`f64`), compound lists, and spill buffers
+/// remain properly aligned even after odd-sized allocations.
+fn allocate_aligned() -> Body {
+    let mut code = Code::default();
+    // A request of 2^32 bytes or more cannot be met.
+    code.local_get(0);
+    code.i64_const(32);
+    code.op(I64_SHR_U);
+    code.op(I64_EQZ);
+    code.op(I32_EQZ);
+    code.open(IF);
+    fail(&mut code);
+    code.op(END);
+    // aligned_start = (i64(u32(HEAP)) + 7) & !7
+    code.global_get(HEAP);
+    code.op(I64_EXTEND_I32_U);
+    code.i64_const(7);
+    code.op(I64_ADD);
+    code.i64_const(-8);
+    code.op(I64_AND);
+    code.local_set(3);
+    // new_heap = (aligned_start + size + 7) & !7
+    code.local_get(3);
+    code.local_get(0);
+    code.op(I64_ADD);
+    code.i64_const(7);
+    code.op(I64_ADD);
+    code.i64_const(-8);
+    code.op(I64_AND);
+    code.local_set(1);
+    // Reject if new_heap > 0xFFFF_FFFF before wrapping.
+    code.local_get(1);
+    code.i64_const(0xFFFF_FFFF);
+    code.op(I64_GT_U);
+    code.open(IF);
+    fail(&mut code);
+    code.op(END);
+    code.memory_size();
+    code.op(I64_EXTEND_I32_U);
+    code.i64_const(16);
+    code.op(I64_SHL);
+    code.local_set(2);
+    code.local_get(1);
+    code.local_get(2);
+    code.op(I64_GT_U);
+    code.open(IF);
+    code.local_get(1);
+    code.local_get(2);
+    code.op(I64_SUB);
+    code.i64_const(PAGE - 1);
+    code.op(I64_ADD);
+    code.i64_const(16);
+    code.op(I64_SHR_U);
+    code.op(I32_WRAP_I64);
+    code.memory_grow();
+    code.i32_const(-1);
+    code.op(I32_EQ);
+    code.open(IF);
+    fail(&mut code);
+    code.op(END);
+    code.op(END);
+    code.local_get(1);
+    code.op(I32_WRAP_I64);
+    code.global_set(HEAP);
+    code.local_get(3);
+    code.op(I32_WRAP_I64);
+    code.op(END);
+    Body {
+        locals: vec![(3, Kind::I64)],
+        code: code.bytes,
+        places: Vec::new(),
+    }
+}
+
 /// Emits `cabi_realloc(old_ptr: i32, old_size: i32, align: i32, new_size: i32) -> i32`
-/// backed by Smith's linear memory `HEAP` allocator (with alignment, `memory.grow`,
-/// and copy-on-realloc when `old_ptr != 0 && old_size != 0`).
+/// backed by Smith's linear memory `HEAP` allocator (with 64-bit overflow-safe
+/// alignment arithmetic, 8-byte `HEAP` alignment preservation, `memory.grow`, and
+/// copy-on-realloc when `old_ptr != 0 && old_size != 0`).
 pub(super) fn cabi_realloc_body() -> Body {
     let mut code = Code::default();
     // Params:
@@ -806,6 +884,8 @@ pub(super) fn cabi_realloc_body() -> Body {
     //   6: i (i32)
     //   7: new_end (i64)
     //   8: mem_end (i64)
+    //   9: aligned_ptr64 (i64)
+    //  10: align_mask64 (i64)
 
     // Ensure align >= 1: if align == 0, align = 1.
     code.local_get(2);
@@ -823,27 +903,45 @@ pub(super) fn cabi_realloc_body() -> Body {
     code.op(RETURN);
     code.op(END);
 
-    // aligned_ptr = (HEAP + (align - 1)) & !(align - 1)
-    code.global_get(HEAP);
+    // Compute aligned_ptr64 and new_end in 64-bit unsigned arithmetic to avoid
+    // 32-bit wrap-around overflow when HEAP + (align - 1) >= 2^32.
+    // align_mask64 = i64(u32(align)) - 1
     code.local_get(2);
-    code.i32_const(1);
-    code.op(I32_SUB);
-    code.op(I32_ADD);
-    code.local_get(2);
-    code.i32_const(1);
-    code.op(I32_SUB);
-    code.i32_const(-1);
-    code.op(I32_XOR);
-    code.op(I32_AND);
-    code.local_set(4);
-
-    // new_end = i64(aligned_ptr) + i64(new_size)
-    code.local_get(4);
     code.op(I64_EXTEND_I32_U);
+    code.i64_const(1);
+    code.op(I64_SUB);
+    code.local_set(10);
+
+    // aligned_ptr64 = (i64(u32(HEAP)) + align_mask64) & !align_mask64
+    code.global_get(HEAP);
+    code.op(I64_EXTEND_I32_U);
+    code.local_get(10);
+    code.op(I64_ADD);
+    code.local_get(10);
+    code.i64_const(-1);
+    code.op(I64_XOR);
+    code.op(I64_AND);
+    code.local_set(9);
+
+    // new_end = (aligned_ptr64 + i64(u32(new_size)) + 7) & !7
+    // Keeping HEAP 8-byte aligned guarantees subsequent Smith allocations remain aligned.
+    code.local_get(9);
     code.local_get(3);
     code.op(I64_EXTEND_I32_U);
     code.op(I64_ADD);
+    code.i64_const(7);
+    code.op(I64_ADD);
+    code.i64_const(-8);
+    code.op(I64_AND);
     code.local_set(7);
+
+    // Reject if new_end > 0xFFFF_FFFF before wrapping aligned_ptr64 to i32.
+    code.local_get(7);
+    code.i64_const(0xFFFF_FFFF);
+    code.op(I64_GT_U);
+    code.open(IF);
+    fail(&mut code);
+    code.op(END);
 
     // mem_end = i64(memory.size) << 16
     code.memory_size();
@@ -857,12 +955,6 @@ pub(super) fn cabi_realloc_body() -> Body {
     code.local_get(8);
     code.op(I64_GT_U);
     code.open(IF);
-    code.local_get(7);
-    code.i64_const(0xFFFF_FFFF);
-    code.op(I64_GT_U);
-    code.open(IF);
-    fail(&mut code);
-    code.op(END);
     code.local_get(7);
     code.local_get(8);
     code.op(I64_SUB);
@@ -879,7 +971,11 @@ pub(super) fn cabi_realloc_body() -> Body {
     code.op(END);
     code.op(END);
 
-    // HEAP = i32(new_end)
+    // Safe to wrap aligned_ptr64 and new_end to i32 now.
+    code.local_get(9);
+    code.op(I32_WRAP_I64);
+    code.local_set(4);
+
     code.local_get(7);
     code.op(I32_WRAP_I64);
     code.global_set(HEAP);
@@ -929,7 +1025,7 @@ pub(super) fn cabi_realloc_body() -> Body {
     code.local_get(4);
     code.op(END);
     Body {
-        locals: vec![(3, Kind::I32), (2, Kind::I64)],
+        locals: vec![(3, Kind::I32), (4, Kind::I64)],
         code: code.bytes,
         places: Vec::new(),
     }
@@ -2339,20 +2435,46 @@ impl Lowering<'_> {
             System::Raw(_) => {
                 unreachable!("a module that asks the kernel is refused before it is built")
             }
-            System::ArenaOpen
-            | System::ArenaClose
-            | System::TaskMark
+            System::ArenaOpen => {
+                if self.context.is_component {
+                    self.code.i32_const(0);
+                    self.set(results[0]);
+                } else {
+                    unreachable!("an arena is gone once the stacks of `alloc` are passed")
+                }
+            }
+            System::ArenaClose | System::OwnedFree | System::RegionKeep => {
+                if !self.context.is_component {
+                    unreachable!("an arena is gone once the stacks of `alloc` are passed")
+                }
+            }
+            System::OwnedAlloc => {
+                if self.context.is_component {
+                    self.get(args[0]);
+                    self.code.call(self.context.allocate);
+                    self.set(results[0]);
+                    self.get(args[0]);
+                    self.set(results[1]);
+                } else {
+                    unreachable!("an arena is gone once the stacks of `alloc` are passed")
+                }
+            }
+            System::OwnedFreeze => {
+                if self.context.is_component {
+                    self.get(args[0]);
+                    self.set(results[0]);
+                } else {
+                    unreachable!("an arena is gone once the stacks of `alloc` are passed")
+                }
+            }
+            System::TaskMark
             | System::TaskRelease
             | System::TaskFrame
             | System::TaskFree
             | System::TaskMove
             | System::RegionNew
             | System::RegionFree
-            | System::RegionMove
-            | System::RegionKeep
-            | System::OwnedAlloc
-            | System::OwnedFree
-            | System::OwnedFreeze => {
+            | System::RegionMove => {
                 unreachable!("an arena is gone once the stacks of `alloc` are passed")
             }
             // Nothing goes up the frames of a module, so no landing is entered.

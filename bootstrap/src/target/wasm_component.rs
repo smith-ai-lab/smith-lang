@@ -937,8 +937,8 @@ impl AbiEmitter {
             WitType::Bool => {
                 let dst = self.alloc_local(Kind::I32);
                 self.code.local_get(cabi[0]);
-                self.code.i32_const(1);
-                self.code.op(I32_AND);
+                self.code.i32_const(0);
+                self.code.op(I32_NE);
                 self.code.local_set(dst);
                 vec![dst]
             }
@@ -1351,8 +1351,8 @@ impl AbiEmitter {
                 let l = self.alloc_local(Kind::I32);
                 self.code.local_get(base_ptr);
                 self.code.load_store(I32_LOAD8_U, 0, offset);
-                self.code.i32_const(1);
-                self.code.op(I32_AND);
+                self.code.i32_const(0);
+                self.code.op(I32_NE);
                 self.code.local_set(l);
                 vec![l]
             }
@@ -1948,7 +1948,6 @@ pub fn emit_with_spec_parts(
         component_core_imports,
         allocate_fn,
         start_fn,
-        status_fn,
         ret_area,
         helper_count,
     } = wasm::build_core_for_component(program, &extra_imports, max_ret_area);
@@ -1962,7 +1961,6 @@ pub fn emit_with_spec_parts(
         cabi_realloc_body(),
     );
     module.export("cabi_realloc", Export::Function(cabi_realloc_fn));
-    module.export("status", Export::Function(status_fn));
 
     // Emit import bridge functions at `ends + 5 .. ends + 5 + flat_imports.len()`.
     for (i, (_, f)) in flat_imports.iter().enumerate() {
