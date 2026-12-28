@@ -96,6 +96,7 @@ Every value is HTML-escaped. Attribute names are validated so that they start wi
 - **`attr(name, value)`** and **`bool_attr(name)`** check `valid_attr_name(name)` and `safe_attr_name(name)` via `requires`, refusing invalid or unsafe literal names at compile time.
 - **`link_attr(name, to: Link)`** writes a link-valued attribute (such as `formaction`, `src`, `data`, or `poster`) with `Link` safety preserved.
 - **`check_attr(name, value)`** and **`check_bool_attr(name)`** validate attribute names known only at runtime, returning `Result[Attr, AttrError]`.
+- **`put_attr(a: Attr)`** writes a validated `Attr` onto the currently open element inside a block (carrying `<Markup>` without `<Alloc>`), and has no effect if the opening tag has already been closed by a child or text.
 
 Generic elements **`el(tag, block; class, id, attrs)`** and **`void_el(tag; class, id, attrs)`** validate `tag` with `valid_tag_name(tag)` and `safe_tag_name(tag)`, refusing invalid tag names and unsafe tags (`script`, `style`, and `plaintext`). Inline SVG leaf elements (`path`, `rect`, `circle`, `line`, `polyline`, `polygon`) emit explicit closing tags so they close cleanly in HTML5 foreign content mode.
 
