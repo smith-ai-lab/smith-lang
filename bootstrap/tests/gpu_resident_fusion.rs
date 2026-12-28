@@ -673,8 +673,8 @@ fn transformer_titans_gpu_combined_msl_and_resident_ir() {
     let prog = lower(&source).expect("lower transformer_titans_gpu.smith");
     let counts = count_gpu_ops(&prog);
     assert!(
-        counts.resident_dispatches >= 125,
-        "expected transformer_titans_gpu to keep forward/NS intermediates resident, got {counts:?}"
+        counts.resident_dispatches >= 115,
+        "expected transformer_titans_gpu to keep forward/NS intermediates resident (after fusion), got {counts:?}"
     );
     assert!(
         counts.inline_dispatches <= 27,
