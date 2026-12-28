@@ -270,7 +270,17 @@ fn each_name_the_compiler_supplies_is_in_the_module_the_library_pages_name() {
 /// A file that lists every name of a module, once each, is not refused.
 fn every_name_of_a_module_can_be_imported_at_once() {
     for module in library() {
-        let names: Vec<&str> = module.names.iter().map(|(n, _)| n.as_str()).collect();
+        let names: Vec<String> = module
+            .names
+            .iter()
+            .map(|(n, _)| {
+                if n == "main" {
+                    "main as imported_main".to_string()
+                } else {
+                    n.clone()
+                }
+            })
+            .collect();
         let source = numbers::with_header(format!(
             "use std.{} ({})\n\n{MAIN}",
             module.name,
@@ -311,9 +321,12 @@ fn names_of(source: &str) -> (HashSet<String>, HashSet<String>) {
     let mut defined = labels;
     for line in source.lines() {
         let line = line.trim_start();
-        for word in ["fn ", "struct ", "enum ", "trait "] {
-            if let Some(rest) = line.strip_prefix(word) {
+        for word in ["fn", "struct", "enum", "trait"] {
+            if let Some(rest) = line.strip_prefix(word)
+                && rest.starts_with(char::is_whitespace)
+            {
                 let name: String = rest
+                    .trim_start()
                     .chars()
                     .take_while(|c| c.is_alphanumeric() || *c == '_')
                     .collect();
@@ -453,7 +466,12 @@ fn a_name_that_is_imported_and_not_used_is_a_warning_at_its_name_and_changes_not
                 HELLO
             };
             let head = format!("use std.{} (", module.name);
-            let source = numbers::with_header(format!("{head}{name})\n\n{bare}"));
+            let item = if name == "main" {
+                "main as imported_main"
+            } else {
+                name.as_str()
+            };
+            let source = numbers::with_header(format!("{head}{item})\n\n{bare}"));
             let warnings = check(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for {source}"));
             let places: Vec<Pos> = warnings.iter().map(|w| w.pos).collect();
             // The `use` lines are in the order of the modules, so the line is
@@ -461,10 +479,13 @@ fn a_name_that_is_imported_and_not_used_is_a_warning_at_its_name_and_changes_not
             let line = source.lines().position(|l| l.starts_with(&head)).unwrap() + 1;
             let at = Pos {
                 line,
-                col: head.chars().count() + 1,
+                col: head.chars().count()
+                    + if name == "main" { "main as ".len() } else { 0 }
+                    + 1,
             };
             assert_eq!(places, [at], "{warnings:?} for {source}");
-            assert!(warnings[0].message.contains(name.as_str()), "{warnings:?}");
+            let expected_name = if name == "main" { "imported_main" } else { name.as_str() };
+            assert!(warnings[0].message.contains(expected_name), "{warnings:?}");
             let without = built
                 .entry(bare)
                 .or_insert_with(|| compile(bare.as_bytes(), any()));

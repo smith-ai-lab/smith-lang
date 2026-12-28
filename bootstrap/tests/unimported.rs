@@ -240,8 +240,9 @@ fn first_use(program: &str) -> Pos {
 fn each_name_of_the_library_used_with_no_import_is_one_error_at_its_first_use_naming_its_module(part: usize) {
     for (name, module) in names().iter().skip(part).step_by(2) {
         // Built-in array forms (`sum`, `mean`, `map`) are available without a
-        // `use`, so they are never flagged as unimported library names.
-        if matches!(name.as_str(), "sum" | "mean" | "map") {
+        // `use`, and `main` is defined by every test program itself, so they
+        // are never flagged as unimported library names.
+        if matches!(name.as_str(), "sum" | "mean" | "map" | "main") {
             continue;
         }
         for shape in SHAPES {

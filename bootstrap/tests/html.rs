@@ -92,8 +92,8 @@ pub const ONCE: &[Test] = &[
         semantic_form_and_svg_elements_render_escaped_and_carry_markup_without_alloc,
     ),
     (
-        "attr_and_new_elements_run_under_wasm",
-        attr_and_new_elements_run_under_wasm,
+        "attr_and_new_elements_run_under_module_targets",
+        attr_and_new_elements_run_under_module_targets,
     ),
 ];
 
@@ -1143,7 +1143,7 @@ fn main() <Console, Alloc> {
     (source, expected)
 }
 
-fn attr_and_new_elements_run_under_wasm() {
+fn attr_and_new_elements_run_under_module_targets() {
     let (source, expected) = htmx_attr_and_elements_program();
     let program = scalar::passes(&lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}")));
     let said = scalar::run(&program);
