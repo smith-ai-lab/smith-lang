@@ -217,13 +217,13 @@ struct Shape {
 
 const SHAPES: &[Shape] = &[
     Shape {
-        program: "fn main() {\n  x = NAME(1)\n  y = NAME(2)\n}\n",
+        program: "fn probe() {\n  x = NAME(1)\n  y = NAME(2)\n}\n",
     },
     Shape {
-        program: "fn f(first: NAME, second: NAME) { }\n\nfn main() { }\n",
+        program: "fn f(first: NAME, second: NAME) { }\n\nfn probe() { }\n",
     },
     Shape {
-        program: "fn main() <Alloc> {\n  s = \"{NAME(1)} and {NAME(2)}\"\n}\n",
+        program: "fn probe() <Alloc> {\n  s = \"{NAME(1)} and {NAME(2)}\"\n}\n",
     },
 ];
 
@@ -311,7 +311,7 @@ fn each_name_of_the_library_that_the_file_imports_is_not_refused(part: usize) {
     }
     for (module, held) in mine {
         let uses = format!("use std.{module} ({})\n\n", held.join(", "));
-        let mut program = String::from("fn main() {\n");
+        let mut program = String::from("fn probe() {\n");
         for (i, name) in held.iter().enumerate() {
             program += &format!("  x{i} = {name}(1)\n  y{i} = {name}(2)\n");
         }
