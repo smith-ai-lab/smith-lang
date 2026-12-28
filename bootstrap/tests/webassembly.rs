@@ -1210,8 +1210,8 @@ fn a_module_of_a_call_that_gives_its_arguments_and_takes_its_results_as_if_all_w
 /// A program that calls `Console.input` builds for WebAssembly with the
 /// `console.read` import, reads UTF-8 JSON input, transforms it with
 /// `std.text` and `std.html`, handles empty input cleanly, and runs under both
-/// the generated Node.js host and a custom in-memory host (such as `wasmtime`
-/// or a browser host).
+/// the generated Node.js host and a custom in-memory host (such as a standalone
+/// WebAssembly runtime or a browser host).
 fn a_program_that_reads_standard_input_imports_console_read_and_runs_under_node_and_custom_hosts() {
     if !node() {
         return;
@@ -1255,8 +1255,8 @@ fn main() <Console, Alloc> {
 
     let custom_host = r#"
 const fs = require("fs");
-const [wasmPath, payload] = process.argv.slice(1);
-const bytes = fs.readFileSync(wasmPath);
+const [modulePath, payload] = process.argv.slice(1);
+const bytes = fs.readFileSync(modulePath);
 const input = Buffer.from(payload, "utf8");
 let cursor = 0;
 const chunks = [];
@@ -1284,8 +1284,8 @@ process.stdout.write(Buffer.concat(chunks));
     for target in modules() {
         let (dir, output) = built(target, "card_render", source.as_bytes());
         assert!(output.status.success(), "{}", stderr(&output));
-        let wasm_path = dir.join(target.executable_name("card_render"));
-        let inspected = inspect(std::slice::from_ref(&wasm_path));
+        let module_path = dir.join(target.executable_name("card_render"));
+        let inspected = inspect(std::slice::from_ref(&module_path));
         let (_, imports) = inspected[0].split_once(' ').unwrap();
         assert_eq!(imports, "console.print:function,console.read:function");
 
@@ -1314,7 +1314,7 @@ process.stdout.write(Buffer.concat(chunks));
             Command::new("node")
                 .arg("-e")
                 .arg(custom_host)
-                .arg(&wasm_path)
+                .arg(&module_path)
                 .arg(json_input),
             true,
         )
@@ -1330,8 +1330,8 @@ process.stdout.write(Buffer.concat(chunks));
         // 5. External host returning -1 on I/O error traps and exits cleanly with status 1.
         let failing_host = r#"
 const fs = require("fs");
-const [wasmPath] = process.argv.slice(1);
-const bytes = fs.readFileSync(wasmPath);
+const [modulePath] = process.argv.slice(1);
+const bytes = fs.readFileSync(modulePath);
 const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
   console: {
     print() {},
@@ -1351,7 +1351,7 @@ try {
             Command::new("node")
                 .arg("-e")
                 .arg(failing_host)
-                .arg(&wasm_path),
+                .arg(&module_path),
             true,
         )
         .unwrap();
@@ -1393,8 +1393,8 @@ fn main() <Console, Entropy, Alloc> {
     for target in modules() {
         let (dir, output) = built(target, "input_and_entropy", source.as_bytes());
         assert!(output.status.success(), "{}", stderr(&output));
-        let wasm_path = dir.join(target.executable_name("input_and_entropy"));
-        let inspected = inspect(std::slice::from_ref(&wasm_path));
+        let module_path = dir.join(target.executable_name("input_and_entropy"));
+        let inspected = inspect(std::slice::from_ref(&module_path));
         let (_, imports) = inspected[0].split_once(' ').unwrap();
         assert_eq!(
             imports,
