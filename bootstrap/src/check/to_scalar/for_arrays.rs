@@ -7645,21 +7645,8 @@ impl<'a> Lowering<'a> {
         // dependencies) is mutated, shadowed, or passed `mut` in `rest[..cons_idx]`.
         for mid_stmt in &rest[..cons_idx] {
             for s in statements(std::slice::from_ref(mid_stmt)) {
-                match s {
-                    Stmt::Assign { name: m, .. } | Stmt::Define { name: m, .. } => {
-                        if prod_free.contains(m) {
-                            return None;
-                        }
-                    }
-                    Stmt::Destructure { pattern, .. } => {
-                        if pattern_names(pattern)
-                            .iter()
-                            .any(|(n, _)| prod_free.contains(*n))
-                        {
-                            return None;
-                        }
-                    }
-                    Stmt::Expr(_) => {}
+                if Self::stmt_mutates_any(s, &prod_free) {
+                    return None;
                 }
             }
             for e in exprs(values(std::slice::from_ref(mid_stmt))) {
@@ -7674,6 +7661,16 @@ impl<'a> Lowering<'a> {
             ty: prod_ty,
             env: env.to_vec(),
         })
+    }
+
+    fn stmt_mutates_any(stmt: &Stmt, vars: &HashSet<String>) -> bool {
+        match stmt {
+            Stmt::Assign { name: m, .. } | Stmt::Define { name: m, .. } => vars.contains(m),
+            Stmt::Destructure { pattern, .. } => pattern_names(pattern)
+                .iter()
+                .any(|(n, _)| vars.contains(*n)),
+            Stmt::Expr(_) => false,
+        }
     }
 
     fn expr_mutates_any(expr: &Expr, vars: &HashSet<String>) -> bool {
@@ -7700,9 +7697,7 @@ impl<'a> Lowering<'a> {
                 Expr::Match(m) => {
                     for arm in &m.arms {
                         for s in statements(&arm.body) {
-                            if let Stmt::Assign { name: m, .. } = s
-                                && vars.contains(m)
-                            {
+                            if Self::stmt_mutates_any(s, vars) {
                                 return true;
                             }
                         }
@@ -7710,9 +7705,7 @@ impl<'a> Lowering<'a> {
                 }
                 Expr::Loop(l) => {
                     for s in statements(&l.body) {
-                        if let Stmt::Assign { name: m, .. } = s
-                            && vars.contains(m)
-                        {
+                        if Self::stmt_mutates_any(s, vars) {
                             return true;
                         }
                     }
