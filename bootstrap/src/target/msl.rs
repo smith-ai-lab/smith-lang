@@ -90,7 +90,7 @@ impl CompiledMslKernel {
                 let groups = self.spec.total_elements.max(1).div_ceil(lx);
                 (groups, 1, 1)
             }
-            ReductionKind::Sum | ReductionKind::Mean => (1, 1, 1),
+            ReductionKind::Sum | ReductionKind::Mean => (self.spec.output.len.max(1), 1, 1),
         }
     }
 
@@ -1286,6 +1286,7 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledMslKernel, String> {
     let acc_elem_msl = elem_msl_type(acc_elem)?;
     let _ = elem_msl_type(out_elem)?;
     let is_reduction = spec.reduction != ReductionKind::None;
+    let is_multi_reduction = spec.is_multi_output_reduction();
 
     let mut all_buffers: Vec<&BufferBinding> = spec.inputs.iter().collect();
     all_buffers.push(&spec.output);
@@ -1317,7 +1318,10 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledMslKernel, String> {
             buf_names[i], buf.binding
         );
     }
-    if is_reduction {
+    if is_multi_reduction {
+        src.push_str("    uint tid [[thread_position_in_threadgroup]],\n");
+        src.push_str("    uint wg_id [[threadgroup_position_in_grid]]\n");
+    } else if is_reduction {
         src.push_str("    uint tid [[thread_position_in_threadgroup]]\n");
     } else {
         src.push_str("    uint gid [[thread_position_in_grid]]\n");
@@ -1356,16 +1360,29 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledMslKernel, String> {
         );
         let _ = writeln!(src, "        {acc_elem_msl} elem_val;");
         src.push_str("        {\n");
-        emit_scalar_body(
-            &mut src,
-            &spec.body,
-            "idx",
-            &all_buffers,
-            &buf_names,
-            acc_elem,
-            "elem_val",
-            3,
-        )?;
+        if is_multi_reduction {
+            emit_scalar_body_with_indices(
+                &mut src,
+                &spec.body,
+                &["wg_id", "idx"],
+                &all_buffers,
+                &buf_names,
+                acc_elem,
+                "elem_val",
+                3,
+            )?;
+        } else {
+            emit_scalar_body(
+                &mut src,
+                &spec.body,
+                "idx",
+                &all_buffers,
+                &buf_names,
+                acc_elem,
+                "elem_val",
+                3,
+            )?;
+        }
         src.push_str("        }\n");
         match acc_elem {
             ElementType::I32 => {
@@ -1400,6 +1417,7 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledMslKernel, String> {
         src.push_str("        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
         src.push_str("    }\n");
         src.push_str("    if (tid == 0u) {\n");
+        let out_idx_expr = if is_multi_reduction { "wg_id" } else { "0" };
         if spec.reduction == ReductionKind::Mean && spec.total_elements > 0 {
             let denom = match acc_elem {
                 ElementType::F16 | ElementType::F32 => format!(
@@ -1413,14 +1431,23 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledMslKernel, String> {
                 ElementType::F64 => unreachable!(),
             };
             if out_elem == ElementType::F16 {
-                let _ = writeln!(src, "        out_buf[0] = half(shared_acc[0] / {denom});");
+                let _ = writeln!(
+                    src,
+                    "        out_buf[{out_idx_expr}] = half(shared_acc[0] / {denom});"
+                );
             } else {
-                let _ = writeln!(src, "        out_buf[0] = shared_acc[0] / {denom};");
+                let _ = writeln!(
+                    src,
+                    "        out_buf[{out_idx_expr}] = shared_acc[0] / {denom};"
+                );
             }
         } else if out_elem == ElementType::F16 {
-            src.push_str("        out_buf[0] = half(shared_acc[0]);\n");
+            let _ = writeln!(
+                src,
+                "        out_buf[{out_idx_expr}] = half(shared_acc[0]);"
+            );
         } else {
-            src.push_str("        out_buf[0] = shared_acc[0];\n");
+            let _ = writeln!(src, "        out_buf[{out_idx_expr}] = shared_acc[0];");
         }
         src.push_str("    }\n");
     }
@@ -1714,16 +1741,41 @@ fn emit_scalar_body(
     out_var: &str,
     indent: usize,
 ) -> Result<(), String> {
+    emit_scalar_body_with_indices(
+        out,
+        func,
+        &[gid_expr],
+        all_buffers,
+        buf_names,
+        out_elem,
+        out_var,
+        indent,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_scalar_body_with_indices(
+    out: &mut String,
+    func: &Function,
+    idx_exprs: &[&str],
+    all_buffers: &[&BufferBinding],
+    buf_names: &[String],
+    out_elem: ElementType,
+    out_var: &str,
+    indent: usize,
+) -> Result<(), String> {
     if func.blocks.is_empty() {
         return Err("kernel body has no blocks".to_string());
     }
     let entry_params = &func.blocks[0].params;
-    if entry_params.is_empty() {
+    if entry_params.len() < idx_exprs.len() {
         return Err("kernel body missing invocation index parameter".to_string());
     }
     let mut init_params = Vec::with_capacity(entry_params.len());
-    init_params.push(MslVal::Ssa(gid_expr.to_string(), MslTy::U32));
-    for idx in 0..entry_params.len().saturating_sub(1) {
+    for &expr in idx_exprs {
+        init_params.push(MslVal::Ssa(expr.to_string(), MslTy::U32));
+    }
+    for idx in 0..entry_params.len().saturating_sub(idx_exprs.len()) {
         init_params.push(MslVal::BufferBase(idx));
     }
     emit_scalar_body_multi(
