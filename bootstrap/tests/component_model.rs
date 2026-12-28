@@ -34,6 +34,14 @@ pub const ONCE: &[Test] = &[
         "cli_build_writes_component_binary_and_beside_wit_file",
         cli_build_writes_component_binary_and_beside_wit_file,
     ),
+    (
+        "aligned_list_returns_after_odd_sized_string_allocation_and_bool_normalization_in_node",
+        aligned_list_returns_after_odd_sized_string_allocation_and_bool_normalization_in_node,
+    ),
+    (
+        "component_exporting_pub_fn_status_does_not_collide_with_internal_status",
+        component_exporting_pub_fn_status_does_not_collide_with_internal_status,
+    ),
 ];
 
 fn component_target() -> Target {
@@ -512,4 +520,104 @@ pub fn run(name: str) <Greeter> {
     assert_eq!(validated.exports, vec!["run"]);
     assert!(wit_text.contains("interface greeter {"));
     assert!(wit_text.contains("export run: func(name: string);"));
+}
+
+fn aligned_list_returns_after_odd_sized_string_allocation_and_bool_normalization_in_node() {
+    let source = br#"
+pub fn make_strings() -> List[str] <Alloc> {
+  ["one", "two"]
+}
+
+pub fn make_i64s() -> List[i64] <Alloc> {
+  [100, 200]
+}
+
+pub fn bool_to_i32(flag: bool) -> i32 {
+  if flag {
+    1
+  } else {
+    0
+  }
+}
+"#;
+    let compiled = compile_component(source).unwrap_or_else(|e| panic!("{e:?}"));
+    let validated = validate_component(&compiled.bytes).expect("valid component binary");
+    assert_eq!(validated.exports.len(), 3);
+
+    if node() {
+        let dir = folder("component_align_and_bool");
+        std::fs::write(dir.join("core.bin"), &compiled.core_bytes).unwrap();
+        let out = run_node_script(
+            &dir,
+            r#"
+const fs = require("fs");
+const mod = new WebAssembly.Module(fs.readFileSync("core.bin"));
+const inst = new WebAssembly.Instance(mod, {});
+const { cabi_realloc, memory } = inst.exports;
+const dec = new TextDecoder("utf-8");
+
+// Allocate a 3-byte string with align=1 first to stress HEAP alignment.
+const odd = cabi_realloc(0, 0, 1, 3);
+new Uint8Array(memory.buffer, odd, 3).set([97, 98, 99]);
+
+// Returning List[str] must have 4-byte aligned pointer.
+const strRet = inst.exports["make-strings"]();
+const dv0 = new DataView(memory.buffer);
+const strPtr = dv0.getUint32(strRet, true);
+const strLen = dv0.getUint32(strRet + 4, true);
+if (strPtr % 4 !== 0) throw new Error("list<string> ptr not 4-byte aligned: " + strPtr);
+if (strLen !== 2) throw new Error("list<string> len expected 2, got " + strLen);
+const s0 = dec.decode(new Uint8Array(memory.buffer, dv0.getUint32(strPtr, true), dv0.getUint32(strPtr + 4, true)));
+const s1 = dec.decode(new Uint8Array(memory.buffer, dv0.getUint32(strPtr + 8, true), dv0.getUint32(strPtr + 12, true)));
+if (s0 !== "one" || s1 !== "two") throw new Error(`list<string> mismatch: ${s0}, ${s1}`);
+
+// Allocate another 3-byte string before returning List[i64].
+cabi_realloc(0, 0, 1, 3);
+const i64Ret = inst.exports["make-i64s"]();
+const dv1 = new DataView(memory.buffer);
+const i64Ptr = dv1.getUint32(i64Ret, true);
+const i64Len = dv1.getUint32(i64Ret + 4, true);
+if (i64Ptr % 8 !== 0) throw new Error("list<s64> ptr not 8-byte aligned: " + i64Ptr);
+if (i64Len !== 2) throw new Error("list<s64> len expected 2, got " + i64Len);
+const v0 = dv1.getBigInt64(i64Ptr, true);
+const v1 = dv1.getBigInt64(i64Ptr + 8, true);
+if (v0 !== 100n || v1 !== 200n) throw new Error(`list<s64> mismatch: ${v0}, ${v1}`);
+
+// Canonical ABI bool normalization: any non-zero value is true.
+if (inst.exports["bool-to-i32"](0) !== 0) throw new Error("bool(0) failed");
+if (inst.exports["bool-to-i32"](1) !== 1) throw new Error("bool(1) failed");
+if (inst.exports["bool-to-i32"](2) !== 1) throw new Error("bool(2) failed");
+if (inst.exports["bool-to-i32"](42) !== 1) throw new Error("bool(42) failed");
+
+console.log("ok");
+"#,
+        );
+        assert_eq!(out.trim(), "ok");
+    }
+}
+
+fn component_exporting_pub_fn_status_does_not_collide_with_internal_status() {
+    let source = b"pub fn status() -> i32 { 200 }\n";
+    let compiled = compile_component(source).unwrap_or_else(|e| panic!("{e:?}"));
+    let validated = validate_component(&compiled.bytes).expect("valid component binary");
+    assert_eq!(validated.exports, vec!["status"]);
+    assert!(compiled.wit.contains("export status: func() -> s32;"));
+
+    if node() {
+        let dir = folder("component_pub_status");
+        std::fs::write(dir.join("core.bin"), &compiled.core_bytes).unwrap();
+        let out = run_node_script(
+            &dir,
+            r#"
+const fs = require("fs");
+// V8 rejects any core module with duplicate export names.
+const mod = new WebAssembly.Module(fs.readFileSync("core.bin"));
+const inst = new WebAssembly.Instance(mod, {});
+const code = inst.exports.status();
+if (code !== 200) throw new Error("expected status() === 200, got " + code);
+console.log("ok");
+"#,
+        );
+        assert_eq!(out.trim(), "ok");
+    }
 }
