@@ -1423,6 +1423,59 @@ impl<'a> Lowering<'a> {
                         None
                     }
                 }
+            } else if let Expr::Name { name, .. } = arg_expr
+                && let Some(prod) = out.fused_producers.get(name).cloned()
+            {
+                let res = match prod.kind {
+                    FusedProducerKind::For(prod_for) => {
+                        self.extract_for_kernel(out, &prod.ty, prod_for, kind, &prod.env)
+                    }
+                    FusedProducerKind::Map {
+                        call: map_c,
+                        fn_arg,
+                        arr_arg,
+                    } => self.extract_fused_map_kernel(
+                        out, &prod.ty, map_c, fn_arg, arr_arg, kind, &prod.env,
+                    ),
+                };
+                match res {
+                    Ok(spec) => Some(spec),
+                    Err(reason) => {
+                        self.errors.push(Error::new(
+                            call.pos,
+                            format!(
+                                "cannot compile `{}` reduction to GPU kernel: {reason}",
+                                call.callee
+                            ),
+                        ));
+                        None
+                    }
+                }
+            } else if let Expr::Call(map_c) = arg_expr
+                && crate::check::for_arrays::is_map_call(self.typed.defs, map_c)
+                && self.is_pure_map_producer(out, map_c, env)
+            {
+                match self.extract_fused_map_kernel(
+                    out,
+                    &arg_ty,
+                    map_c,
+                    &map_c.args[0].value,
+                    &map_c.args[1].value,
+                    kind,
+                    env,
+                ) {
+                    Ok(spec) => Some(spec),
+                    Err(reason) => {
+                        self.errors.push(Error::new(
+                            call.pos,
+                            format!(
+                                "cannot compile `{}` reduction to GPU kernel: {reason}",
+                                call.callee
+                            ),
+                        ));
+                        None
+                    }
+                }
             } else {
                 let direct_name = match arg_expr {
                     Expr::Name { name, .. } => name.as_str(),
@@ -1758,32 +1811,46 @@ impl<'a> Lowering<'a> {
             return Some((elem_ty.clone(), vec![zero]));
         }
 
-        // Determine the source: either a `for` comprehension, a homed name, or
-        // any expression evaluating to a boxed array pointer.
-        let direct_ptr_and_stride: Option<(form::Value, u64)> = if matches!(arg_expr, Expr::For(_))
-        {
-            None
-        } else if let Expr::Name { name, .. } = arg_expr
-            && (self.in_gpu_kernel || !out.gpu_handles.contains_key(name))
-            && let Some(home) = out.frames[out.at]
-                .iter()
-                .rev()
-                .find(|b| b.name == *name)
-                .and_then(|b| b.home.clone())
-        {
-            Some((home.frame, home.stride))
-        } else if self.in_gpu_kernel
-            && let Some(path) = field_access_path(arg_expr)
-            && let Some(home) = out.field_homes.get(&path)
-        {
-            Some((home.frame, home.stride))
-        } else if self.is_boxed_array(&arg_ty) {
-            let (_, vals) = self.expr(out, arg_expr, env);
-            let (_, stride) = form::element(&self.scalars(elem_ty));
-            Some((vals[0], stride))
+        // Determine the source: a `for` comprehension, a fused producer name,
+        // a pure `map(...)` call, a homed name, or a boxed array pointer.
+        let fused_prod: Option<FusedProducer<'a>> = if let Expr::Name { name, .. } = arg_expr {
+            out.fused_producers.get(name).cloned()
         } else {
-            return None;
+            None
         };
+        let inline_map: Option<&'a Call> = if fused_prod.is_none()
+            && let Expr::Call(map_c) = arg_expr
+            && crate::check::for_arrays::is_map_call(self.typed.defs, map_c)
+            && self.is_pure_map_producer(out, map_c, env)
+        {
+            Some(map_c)
+        } else {
+            None
+        };
+        let direct_ptr_and_stride: Option<(form::Value, u64)> =
+            if matches!(arg_expr, Expr::For(_)) || fused_prod.is_some() || inline_map.is_some() {
+                None
+            } else if let Expr::Name { name, .. } = arg_expr
+                && (self.in_gpu_kernel || !out.gpu_handles.contains_key(name))
+                && let Some(home) = out.frames[out.at]
+                    .iter()
+                    .rev()
+                    .find(|b| b.name == *name)
+                    .and_then(|b| b.home.clone())
+            {
+                Some((home.frame, home.stride))
+            } else if self.in_gpu_kernel
+                && let Some(path) = field_access_path(arg_expr)
+                && let Some(home) = out.field_homes.get(&path)
+            {
+                Some((home.frame, home.stride))
+            } else if self.is_boxed_array(&arg_ty) {
+                let (_, vals) = self.expr(out, arg_expr, env);
+                let (_, stride) = form::element(&self.scalars(elem_ty));
+                Some((vals[0], stride))
+            } else {
+                return None;
+            };
 
         let (idx_bits, idx_int) = if self.in_gpu_kernel {
             (form::Bits::B32, Int::U32)
@@ -1854,6 +1921,21 @@ impl<'a> Lowering<'a> {
             let given = self.typed.type_of(last_expr, env);
             let held = self.held_as(out, &given, elem_ty, gives);
             *held.first()?
+        } else if let Some(ref prod) = fused_prod {
+            let vals = self.eval_single_fused_producer_at_linear(out, prod, (k_param, idx_int))?;
+            *vals.first()?
+        } else if let Some(map_c) = inline_map {
+            let prod = FusedProducer {
+                kind: FusedProducerKind::Map {
+                    call: map_c,
+                    fn_arg: &map_c.args[0].value,
+                    arr_arg: &map_c.args[1].value,
+                },
+                ty: arg_ty.clone(),
+                env: env.to_vec(),
+            };
+            let vals = self.eval_single_fused_producer_at_linear(out, &prod, (k_param, idx_int))?;
+            *vals.first()?
         } else {
             let (base_ptr, stride_bytes) = direct_ptr_and_stride.expect("checked");
             let stride = out.int(idx_bits, i128::from(stride_bytes));
@@ -2020,15 +2102,13 @@ impl<'a> Lowering<'a> {
         collect_field_uses(&f.round.body, &mut used_paths, &mut bare_names);
 
         for (_, prod) in &fused_order {
-            let mut prod_refs: HashSet<String> = used_names(&prod.for_expr.round.body)
-                .into_iter()
-                .map(str::to_string)
-                .collect();
-            for (idx_name, _) in &prod.for_expr.indices {
-                prod_refs.remove(idx_name);
-            }
-            referenced.extend(prod_refs);
-            collect_field_uses(&prod.for_expr.round.body, &mut used_paths, &mut bare_names);
+            Self::collect_producer_refs(
+                out,
+                prod,
+                &mut referenced,
+                &mut used_paths,
+                &mut bare_names,
+            );
         }
         for &fn_name in &fused_names {
             referenced.remove(fn_name);
@@ -2207,7 +2287,7 @@ impl<'a> Lowering<'a> {
             self.in_gpu_kernel = true;
             if !outer_fused.is_empty()
                 && let Err(reason) =
-                    self.eval_fused_producers_into_kernel(&mut kout, &outer_fused, &indices)
+                    self.eval_fused_producers_into_kernel(out, &mut kout, &outer_fused, &indices)
             {
                 self.in_gpu_kernel = prev_in_gpu_kernel;
                 self.gpu_kernels = saved_kernels;
@@ -2218,8 +2298,12 @@ impl<'a> Lowering<'a> {
             }
             self.define_indices(&mut kout, &inner_indices, (red_idx, Int::U32));
             if !inner_fused.is_empty()
-                && let Err(reason) =
-                    self.eval_fused_producers_into_kernel(&mut kout, &inner_fused, &inner_indices)
+                && let Err(reason) = self.eval_fused_producers_into_kernel(
+                    out,
+                    &mut kout,
+                    &inner_fused,
+                    &inner_indices,
+                )
             {
                 self.in_gpu_kernel = prev_in_gpu_kernel;
                 self.gpu_kernels = saved_kernels;
@@ -2241,7 +2325,7 @@ impl<'a> Lowering<'a> {
             self.in_gpu_kernel = true;
             if !fused_order.is_empty()
                 && let Err(reason) =
-                    self.eval_fused_producers_into_kernel(&mut kout, &fused_order, &indices)
+                    self.eval_fused_producers_into_kernel(out, &mut kout, &fused_order, &indices)
             {
                 self.in_gpu_kernel = prev_in_gpu_kernel;
                 self.gpu_kernels = saved_kernels;
@@ -4978,6 +5062,62 @@ impl<'a> Lowering<'a> {
         }
         let fn_arg = &call.args[0].value;
         let arr_arg = &call.args[1].value;
+
+        let arr_is_fused = match arr_arg {
+            Expr::Name { name, .. } => out.fused_producers.contains_key(name),
+            Expr::For(f) => {
+                !f.indices.is_empty()
+                    && self.is_pure_elementwise_for_body(&f.round.body, env)
+                    && self
+                        .resolve_pure_map_callee(out, call, fn_arg, env)
+                        .is_some()
+            }
+            _ => false,
+        };
+        if arr_is_fused {
+            let saved_names_len = out.names().len();
+            let extracted_spec = if self.in_device > 0
+                && !self.in_comptime
+                && !self.in_gpu_kernel
+                && self.skip_for_addr != Some(addr(expr))
+            {
+                match self.extract_fused_map_kernel(
+                    out,
+                    &ty,
+                    call,
+                    fn_arg,
+                    arr_arg,
+                    ReductionKind::None,
+                    env,
+                ) {
+                    Ok(spec) => Some(spec),
+                    Err(reason) => {
+                        self.errors.push(Error::new(
+                            expr.pos(),
+                            format!("cannot compile `map` to GPU kernel: {reason}"),
+                        ));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(ref spec) = extracted_spec {
+                if let Some(kernels) = self.gpu_kernels.as_mut() {
+                    kernels.push((spec.clone(), expr.pos()));
+                }
+                let result =
+                    self.dispatch_ew_gpu_or_cpu(out, expr, &ty, spec, |this, out, home| {
+                        this.lower_fused_map_cpu(out, &ty, Some(home), call, fn_arg, arr_arg, env);
+                    });
+                out.names_mut().truncate(saved_names_len);
+                return result;
+            }
+            out.names_mut().truncate(saved_names_len);
+            let vals = self.lower_fused_map_cpu(out, &ty, None, call, fn_arg, arr_arg, env);
+            return (ty, vals);
+        }
+
         let callee = self.resolve_map_callee(out, call, fn_arg, env);
         let arr_op = self.eval_ew_operand(out, arr_arg, env);
 
@@ -7257,11 +7397,109 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    fn is_fusable_elem(&self, elem: &Ty) -> bool {
+        if self.in_device > 0 {
+            self.gpu_element_type(elem).is_some()
+        } else {
+            elem.elements().is_none() && self.size(elem) > 0
+        }
+    }
+
+    fn resolve_pure_map_callee(
+        &self,
+        out: &Out<'a>,
+        call: &'a Call,
+        fn_arg: &'a Expr,
+        env: &[Ty],
+    ) -> Option<Func<'a>> {
+        if let Some(&f_idx) = self.typed.fn_values.get(&addr(fn_arg)) {
+            if !self.typed.defs.signatures[f_idx].effects.is_empty() {
+                return None;
+            }
+            let args: Vec<Ty> = self
+                .typed
+                .type_args
+                .get(&addr(call))
+                .map(|a| a.iter().map(|t| t.subst(env)).collect())
+                .unwrap_or_default();
+            return Some(Func::Named(Instance {
+                template: Template::Free(f_idx),
+                args,
+            }));
+        }
+        match fn_arg {
+            Expr::Lambda(l) => {
+                if l.params.len() == 1 && self.is_pure_elementwise_for_body(&l.body, env) {
+                    Some(Func::Lambda(l, out.at, env.to_vec()))
+                } else {
+                    None
+                }
+            }
+            Expr::Name { name, .. } => {
+                let at = out.find(name)?;
+                if let Some(func) = out.names()[at].func.clone() {
+                    match &func {
+                        Func::Named(inst) => match inst.template {
+                            Template::Free(f)
+                                if self.typed.defs.signatures[f].effects.is_empty() =>
+                            {
+                                return Some(func);
+                            }
+                            _ => return None,
+                        },
+                        Func::Lambda(l, _, lenv) => {
+                            if l.params.len() == 1
+                                && self.is_pure_elementwise_for_body(&l.body, lenv)
+                            {
+                                return Some(func);
+                            }
+                            return None;
+                        }
+                        Func::Each(..) => return None,
+                    }
+                }
+                if let Ty::Named(g) = out.names()[at].ty
+                    && self.typed.defs.signatures[g].effects.is_empty()
+                {
+                    return Some(Func::Named(Instance {
+                        template: Template::Free(g),
+                        args: Vec::new(),
+                    }));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn is_pure_map_producer(&self, out: &Out<'a>, call: &'a Call, env: &[Ty]) -> bool {
+        if call.args.len() != 2 || call.args[0].given_back || call.args[1].given_back {
+            return false;
+        }
+        let fn_arg = &call.args[0].value;
+        let arr_arg = &call.args[1].value;
+        if self
+            .resolve_pure_map_callee(out, call, fn_arg, env)
+            .is_none()
+        {
+            return false;
+        }
+        match arr_arg {
+            Expr::Name { name, .. } => {
+                out.fused_producers.contains_key(name) || out.find(name).is_some()
+            }
+            Expr::For(f) => {
+                !f.indices.is_empty() && self.is_pure_elementwise_for_body(&f.round.body, env)
+            }
+            _ => false,
+        }
+    }
+
     /// Checks whether `name = rhs` (where `rhs` is a pure elementwise `for`
-    /// comprehension) can be fused directly into a single downstream same-shape
-    /// elementwise `for` (or `sum`/`mean` of a `for`) in `rest` with zero
-    /// intermediate GPU buffer allocation or dispatch.
-    pub(super) fn can_fuse_gpu_producer(
+    /// comprehension or `map` call) can be fused directly into a single
+    /// downstream consumer (`for`, `map`, `sum`, or `mean`) in `rest` with
+    /// zero intermediate buffer allocation on CPU or `device(gpu)`.
+    pub(super) fn can_fuse_producer(
         &self,
         out: &Out<'a>,
         name: &str,
@@ -7272,24 +7510,36 @@ impl<'a> Lowering<'a> {
         if name == "_" || rest.is_empty() || out.fused_producers.contains_key(name) {
             return None;
         }
-        let Expr::For(prod_for) = rhs else {
-            return None;
+        let kind = match rhs {
+            Expr::For(prod_for) => {
+                if prod_for.indices.is_empty()
+                    || !self.is_pure_elementwise_for_body(&prod_for.round.body, env)
+                {
+                    return None;
+                }
+                FusedProducerKind::For(prod_for)
+            }
+            Expr::Call(prod_call)
+                if crate::check::for_arrays::is_map_call(self.typed.defs, prod_call)
+                    && self.is_pure_map_producer(out, prod_call, env) =>
+            {
+                FusedProducerKind::Map {
+                    call: prod_call,
+                    fn_arg: &prod_call.args[0].value,
+                    arr_arg: &prod_call.args[1].value,
+                }
+            }
+            _ => return None,
         };
-        if prod_for.indices.is_empty() {
-            return None;
-        }
         let prod_ty = self.typed.type_of(rhs, env);
         let (prod_elem, prod_total) = prod_ty.elements()?;
-        if prod_total == 0 || self.gpu_element_type(prod_elem).is_none() {
+        if prod_total == 0 || !self.is_fusable_elem(prod_elem) {
             return None;
         }
         let prod_shape: Vec<u64> = match &prod_ty {
             Ty::Matrix(_, s) => s.clone(),
             _ => vec![prod_total],
         };
-        if !self.is_pure_elementwise_for_body(&prod_for.round.body, env) {
-            return None;
-        }
 
         // Find all statements in `rest` (before `name` is shadowed) that use `name`.
         let mut consumer_idx: Option<usize> = None;
@@ -7314,52 +7564,85 @@ impl<'a> Lowering<'a> {
         }
         let cons_idx = consumer_idx?;
 
-        // Extract the consumer `for` comprehension (direct `for`, `sum`/`mean` of
-        // `for`, or a scalar arithmetic expression wrapping `sum`/`mean` of `for`).
+        // Collect all free variables captured by this producer and its
+        // transitive fused dependencies.
+        let mut prod_free: HashSet<String> = HashSet::new();
+        Self::collect_free_vars_of_kind(out, &kind, &mut prod_free);
+
+        // Extract the consumer (`for`, `sum`/`mean`, or `map`).
         let cons_expr: &'a Expr = match &rest[cons_idx] {
             Stmt::Define { value, .. } => value,
             Stmt::Expr(e) => e,
+            Stmt::Assign {
+                name: dst,
+                at: None,
+                value,
+                ..
+            } if dst != name => value,
             _ => return None,
         };
-        let (cons_for, cons_for_expr) = Self::extract_fusion_consumer_for(cons_expr, name)?;
+        let consumer = self.extract_fusion_consumer(cons_expr, name, &prod_free)?;
 
-        // Shapes and index ranks must match identically.
-        let cons_ty = self.typed.type_of(cons_for_expr, env);
-        let (cons_elem, cons_total) = cons_ty.elements()?;
-        if cons_total == 0 || self.gpu_element_type(cons_elem).is_none() {
-            return None;
-        }
-        let cons_shape: Vec<u64> = match &cons_ty {
-            Ty::Matrix(_, s) => s.clone(),
-            _ => vec![cons_total],
-        };
-        if prod_shape != cons_shape || prod_for.indices.len() != cons_for.indices.len() {
-            return None;
+        match consumer {
+            FusionConsumer::For(cons_for, cons_for_expr) => {
+                // Shapes and index ranks must match identically.
+                let cons_ty = self.typed.type_of(cons_for_expr, env);
+                let (cons_elem, cons_total) = cons_ty.elements()?;
+                if cons_total == 0 || !self.is_fusable_elem(cons_elem) {
+                    return None;
+                }
+                let cons_shape: Vec<u64> = match &cons_ty {
+                    Ty::Matrix(_, s) => s.clone(),
+                    _ => vec![cons_total],
+                };
+                if prod_shape != cons_shape || prod_shape.len() != cons_for.indices.len() {
+                    return None;
+                }
+                // Do not fuse into a contraction/GEMM (`for` containing a nested `for`).
+                if exprs(values(&cons_for.round.body))
+                    .into_iter()
+                    .any(|e| matches!(e, Expr::For(_)))
+                {
+                    return None;
+                }
+                // Every use of `name` in `cons_for` must be `name[i0, i1, ...]`
+                // with the exact consumer index variables in exact order.
+                let cons_idx_names: Vec<&str> =
+                    cons_for.indices.iter().map(|(n, _)| n.as_str()).collect();
+                if !Self::only_elementwise_indexed_uses(&cons_for.round.body, name, &cons_idx_names)
+                {
+                    return None;
+                }
+                if cons_idx_names.iter().any(|idx| prod_free.contains(*idx)) {
+                    return None;
+                }
+            }
+            FusionConsumer::Reduction => {
+                if !matches!(prod_elem, Ty::Float(_)) {
+                    return None;
+                }
+            }
+            FusionConsumer::Map(map_call) => {
+                if map_call.args.len() != 2
+                    || map_call.args[0].given_back
+                    || map_call.args[1].given_back
+                    || self
+                        .resolve_pure_map_callee(out, map_call, &map_call.args[0].value, env)
+                        .is_none()
+                {
+                    return None;
+                }
+                let map_ty = self.typed.type_of(cons_expr, env);
+                if let Some((cons_elem, cons_total)) = map_ty.elements()
+                    && (cons_total == 0 || !self.is_fusable_elem(cons_elem))
+                {
+                    return None;
+                }
+            }
         }
 
-        // Do not fuse into a contraction/GEMM (`for` containing a nested `for`).
-        if exprs(values(&cons_for.round.body))
-            .into_iter()
-            .any(|e| matches!(e, Expr::For(_)))
-        {
-            return None;
-        }
-
-        // Every use of `name` in `cons_for` must be `name[i0, i1, ...]` with the
-        // exact consumer index variables in exact order.
-        let cons_idx_names: Vec<&str> = cons_for.indices.iter().map(|(n, _)| n.as_str()).collect();
-        if !Self::only_elementwise_indexed_uses(&cons_for.round.body, name, &cons_idx_names) {
-            return None;
-        }
-
-        // Ensure no free variable captured by `prod_for` (or its transitive fused
-        // dependencies) is shadowed by the consumer's loop indices, or mutated,
-        // shadowed, or passed `mut` in `rest[..cons_idx]`.
-        let mut prod_free: HashSet<String> = HashSet::new();
-        Self::collect_free_vars_with_fused(out, prod_for, &mut prod_free);
-        if cons_idx_names.iter().any(|idx| prod_free.contains(*idx)) {
-            return None;
-        }
+        // Ensure no free variable captured by `prod` (or its transitive fused
+        // dependencies) is mutated, shadowed, or passed `mut` in `rest[..cons_idx]`.
         for mid_stmt in &rest[..cons_idx] {
             for s in statements(std::slice::from_ref(mid_stmt)) {
                 match s {
@@ -7380,7 +7663,23 @@ impl<'a> Lowering<'a> {
                 }
             }
             for e in exprs(values(std::slice::from_ref(mid_stmt))) {
-                if let Expr::Call(c) = e {
+                if Self::expr_mutates_any(e, &prod_free) {
+                    return None;
+                }
+            }
+        }
+
+        Some(FusedProducer {
+            kind,
+            ty: prod_ty,
+            env: env.to_vec(),
+        })
+    }
+
+    fn expr_mutates_any(expr: &Expr, vars: &HashSet<String>) -> bool {
+        for e in exprs(std::iter::once(expr)) {
+            match e {
+                Expr::Call(c) => {
                     for arg in &c.args {
                         if arg.given_back {
                             let mut root = &arg.value;
@@ -7391,35 +7690,70 @@ impl<'a> Lowering<'a> {
                                 root = of;
                             }
                             if let Expr::Name { name: m, .. } = root
-                                && prod_free.contains(m)
+                                && vars.contains(m)
                             {
-                                return None;
+                                return true;
                             }
                         }
                     }
                 }
+                Expr::Match(m) => {
+                    for arm in &m.arms {
+                        for s in statements(&arm.body) {
+                            if let Stmt::Assign { name: m, .. } = s
+                                && vars.contains(m)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                Expr::Loop(l) => {
+                    for s in statements(&l.body) {
+                        if let Stmt::Assign { name: m, .. } = s
+                            && vars.contains(m)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-
-        Some(FusedProducer {
-            for_expr: prod_for,
-            ty: prod_ty,
-            env: env.to_vec(),
-        })
+        false
     }
 
-    fn extract_fusion_consumer_for(expr: &'a Expr, prod_name: &str) -> Option<(&'a For, &'a Expr)> {
+    fn extract_fusion_consumer(
+        &self,
+        expr: &'a Expr,
+        prod_name: &str,
+        prod_free: &HashSet<String>,
+    ) -> Option<FusionConsumer<'a>> {
         match expr {
-            Expr::For(f) => Some((f, expr)),
-            Expr::Call(c)
-                if c.qualifier.is_none()
-                    && matches!(c.callee.as_str(), "sum" | "mean")
-                    && c.args.len() == 1 =>
-            {
-                if let Expr::For(f) = &c.args[0].value {
-                    Some((f, &c.args[0].value))
-                } else {
-                    None
+            Expr::For(f) => Some(FusionConsumer::For(f, expr)),
+            Expr::Call(c) if crate::check::for_arrays::is_reduction_call(self.typed.defs, c) => {
+                match &c.args[0].value {
+                    Expr::For(f) => Some(FusionConsumer::For(f, &c.args[0].value)),
+                    Expr::Name { name, .. } if name == prod_name => Some(FusionConsumer::Reduction),
+                    Expr::Call(inner_c)
+                        if crate::check::for_arrays::is_map_call(self.typed.defs, inner_c) =>
+                    {
+                        self.extract_fusion_consumer(&c.args[0].value, prod_name, prod_free)
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Call(c) if crate::check::for_arrays::is_map_call(self.typed.defs, c) => {
+                let fn_uses_prod = exprs(std::iter::once(&c.args[0].value))
+                    .into_iter()
+                    .any(|e| matches!(e, Expr::Name { name, .. } if name == prod_name));
+                if fn_uses_prod || Self::expr_mutates_any(&c.args[0].value, prod_free) {
+                    return None;
+                }
+                match &c.args[1].value {
+                    Expr::For(f) => Some(FusionConsumer::For(f, &c.args[1].value)),
+                    Expr::Name { name, .. } if name == prod_name => Some(FusionConsumer::Map(c)),
+                    _ => None,
                 }
             }
             Expr::Arith { left, right, .. } => {
@@ -7430,8 +7764,12 @@ impl<'a> Lowering<'a> {
                     .into_iter()
                     .any(|e| matches!(e, Expr::Name { name, .. } if name == prod_name));
                 match (left_uses, right_uses) {
-                    (true, false) => Self::extract_fusion_consumer_for(left, prod_name),
-                    (false, true) => Self::extract_fusion_consumer_for(right, prod_name),
+                    (true, false) if !Self::expr_mutates_any(right, prod_free) => {
+                        self.extract_fusion_consumer(left, prod_name, prod_free)
+                    }
+                    (false, true) if !Self::expr_mutates_any(left, prod_free) => {
+                        self.extract_fusion_consumer(right, prod_name, prod_free)
+                    }
                     _ => None,
                 }
             }
@@ -7702,17 +8040,166 @@ impl<'a> Lowering<'a> {
         check_stmts(stmts, prod_name, cons_indices, &mut shadowed)
     }
 
-    fn collect_free_vars_with_fused(out: &Out<'a>, f: &'a For, into: &mut HashSet<String>) {
-        let idx_set: HashSet<&str> = f.indices.iter().map(|(n, _)| n.as_str()).collect();
-        for name in used_names(&f.round.body) {
-            if idx_set.contains(name) {
-                continue;
+    fn collect_free_vars_of_kind(
+        out: &Out<'a>,
+        kind: &FusedProducerKind<'a>,
+        into: &mut HashSet<String>,
+    ) {
+        match kind {
+            FusedProducerKind::For(f) => {
+                let idx_set: HashSet<&str> = f.indices.iter().map(|(n, _)| n.as_str()).collect();
+                for name in used_names(&f.round.body) {
+                    if idx_set.contains(name) {
+                        continue;
+                    }
+                    into.insert(name.to_string());
+                    if let Some(prod) = out.fused_producers.get(name) {
+                        Self::collect_free_vars_of_kind(out, &prod.kind, into);
+                    }
+                }
             }
-            into.insert(name.to_string());
-            if let Some(prod) = out.fused_producers.get(name) {
-                Self::collect_free_vars_with_fused(out, prod.for_expr, into);
+            FusedProducerKind::Map {
+                fn_arg, arr_arg, ..
+            } => {
+                if let Expr::Lambda(l) = fn_arg {
+                    let p_name = l.params[0].0.as_str();
+                    for name in used_names(&l.body) {
+                        if name != p_name {
+                            into.insert(name.to_string());
+                        }
+                    }
+                } else if let Expr::Name { name, .. } = fn_arg {
+                    into.insert(name.clone());
+                    if let Some(at) = out.find(name)
+                        && let Some(Func::Lambda(l, _, _)) = &out.names()[at].func
+                    {
+                        let p_name = l.params[0].0.as_str();
+                        for cap in used_names(&l.body) {
+                            if cap != p_name {
+                                into.insert(cap.to_string());
+                            }
+                        }
+                    }
+                }
+                match arr_arg {
+                    Expr::Name { name, .. } => {
+                        into.insert(name.clone());
+                        if let Some(prod) = out.fused_producers.get(name) {
+                            Self::collect_free_vars_of_kind(out, &prod.kind, into);
+                        }
+                    }
+                    Expr::For(f) => {
+                        Self::collect_free_vars_of_kind(out, &FusedProducerKind::For(f), into);
+                    }
+                    _ => {}
+                }
             }
         }
+    }
+
+    fn collect_producer_refs(
+        out: &Out<'a>,
+        prod: &FusedProducer<'a>,
+        referenced: &mut HashSet<String>,
+        used_paths: &mut HashSet<(String, Vec<String>)>,
+        bare_names: &mut HashSet<String>,
+    ) {
+        match prod.kind {
+            FusedProducerKind::For(f) => {
+                let mut prod_refs: HashSet<String> = used_names(&f.round.body)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+                for (idx_name, _) in &f.indices {
+                    prod_refs.remove(idx_name);
+                }
+                referenced.extend(prod_refs);
+                collect_field_uses(&f.round.body, used_paths, bare_names);
+            }
+            FusedProducerKind::Map {
+                fn_arg, arr_arg, ..
+            } => {
+                if let Expr::Lambda(l) = fn_arg {
+                    let p_name = l.params[0].0.as_str();
+                    for n in used_names(&l.body) {
+                        if n != p_name {
+                            referenced.insert(n.to_string());
+                        }
+                    }
+                    collect_field_uses(&l.body, used_paths, bare_names);
+                } else if let Expr::Name { name, .. } = fn_arg
+                    && let Some(at) = out.find(name)
+                    && let Some(Func::Lambda(l, _, _)) = &out.names()[at].func
+                {
+                    let p_name = l.params[0].0.as_str();
+                    for n in used_names(&l.body) {
+                        if n != p_name {
+                            referenced.insert(n.to_string());
+                        }
+                    }
+                    collect_field_uses(&l.body, used_paths, bare_names);
+                }
+                match arr_arg {
+                    Expr::Name { name, .. } => {
+                        referenced.insert(name.clone());
+                        bare_names.insert(name.clone());
+                    }
+                    Expr::For(f) => {
+                        let mut prod_refs: HashSet<String> = used_names(&f.round.body)
+                            .into_iter()
+                            .map(str::to_string)
+                            .collect();
+                        for (idx_name, _) in &f.indices {
+                            prod_refs.remove(idx_name);
+                        }
+                        referenced.extend(prod_refs);
+                        collect_field_uses(&f.round.body, used_paths, bare_names);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn visit_fused_producer(
+        out: &Out<'a>,
+        name: &str,
+        visited: &mut HashSet<String>,
+        order: &mut Vec<(String, FusedProducer<'a>)>,
+    ) {
+        if visited.contains(name) {
+            return;
+        }
+        let Some(prod) = out.fused_producers.get(name) else {
+            return;
+        };
+        visited.insert(name.to_string());
+        match prod.kind {
+            FusedProducerKind::For(f) => {
+                let idx_set: HashSet<&str> = f.indices.iter().map(|(n, _)| n.as_str()).collect();
+                for dep in used_names(&f.round.body) {
+                    if !idx_set.contains(dep) {
+                        Self::visit_fused_producer(out, dep, visited, order);
+                    }
+                }
+            }
+            FusedProducerKind::Map { arr_arg, .. } => match arr_arg {
+                Expr::Name { name: dep, .. } => {
+                    Self::visit_fused_producer(out, dep, visited, order);
+                }
+                Expr::For(f) => {
+                    let idx_set: HashSet<&str> =
+                        f.indices.iter().map(|(n, _)| n.as_str()).collect();
+                    for dep in used_names(&f.round.body) {
+                        if !idx_set.contains(dep) {
+                            Self::visit_fused_producer(out, dep, visited, order);
+                        }
+                    }
+                }
+                _ => {}
+            },
+        }
+        order.push((name.to_string(), prod.clone()));
     }
 
     /// Collects all `out.fused_producers` transitively referenced by `body` in
@@ -7724,38 +8211,369 @@ impl<'a> Lowering<'a> {
         if out.fused_producers.is_empty() {
             return Vec::new();
         }
-        fn visit<'a>(
-            out: &Out<'a>,
-            name: &str,
-            visited: &mut HashSet<String>,
-            order: &mut Vec<(String, FusedProducer<'a>)>,
-        ) {
-            if visited.contains(name) {
-                return;
-            }
-            let Some(prod) = out.fused_producers.get(name) else {
-                return;
-            };
-            visited.insert(name.to_string());
-            let idx_set: HashSet<&str> = prod
-                .for_expr
-                .indices
-                .iter()
-                .map(|(n, _)| n.as_str())
-                .collect();
-            for dep in used_names(&prod.for_expr.round.body) {
-                if !idx_set.contains(dep) {
-                    visit(out, dep, visited, order);
-                }
-            }
-            order.push((name.to_string(), prod.clone()));
-        }
         let mut visited = HashSet::new();
         let mut order = Vec::new();
         for name in used_names(body) {
-            visit(out, name, &mut visited, &mut order);
+            Self::visit_fused_producer(out, name, &mut visited, &mut order);
         }
         order
+    }
+
+    fn collect_fused_producers_order_for_expr(
+        out: &Out<'a>,
+        expr: &'a Expr,
+    ) -> Vec<(String, FusedProducer<'a>)> {
+        if out.fused_producers.is_empty() {
+            return Vec::new();
+        }
+        let mut visited = HashSet::new();
+        let mut order = Vec::new();
+        match expr {
+            Expr::Name { name, .. } => {
+                Self::visit_fused_producer(out, name, &mut visited, &mut order);
+            }
+            Expr::For(f) => {
+                let idx_set: HashSet<&str> = f.indices.iter().map(|(n, _)| n.as_str()).collect();
+                for name in used_names(&f.round.body) {
+                    if !idx_set.contains(name) {
+                        Self::visit_fused_producer(out, name, &mut visited, &mut order);
+                    }
+                }
+            }
+            _ => {}
+        }
+        order
+    }
+
+    fn linear_index_from_vals(
+        out: &mut Out<'a>,
+        sizes: &[u64],
+        idx_vals: &[(Ty, Vec<form::Value>)],
+        bits: form::Bits,
+    ) -> form::Value {
+        let mut flat = out.resize(false, idx_vals[0].1[0], bits);
+        for (&dim, (_, ivals)) in sizes[1..].iter().zip(&idx_vals[1..]) {
+            let d = out.int(bits, i128::from(dim));
+            let scaled = out.binary(form::Binary::Mul, flat, d);
+            let cur = out.resize(false, ivals[0], bits);
+            flat = out.binary(form::Binary::Add, scaled, cur);
+        }
+        flat
+    }
+
+    fn load_array_at_linear_cpu(
+        &mut self,
+        out: &mut Out<'a>,
+        name: &str,
+        flat: form::Value,
+    ) -> Option<(Ty, Vec<form::Value>)> {
+        let at = out.find(name)?;
+        let bound = out.names()[at].clone();
+        let (elem_ty, total) = bound.ty.elements()?;
+        let elem_ty = elem_ty.clone();
+        if let Some(home) = bound.home {
+            let stride = out.int(form::Bits::B64, i128::from(home.stride));
+            let off = out.binary(form::Binary::Mul, flat, stride);
+            let addr = out.binary(form::Binary::Add, home.frame, off);
+            let vals = self.load(out, addr, &home.scalars);
+            return Some((elem_ty, vals));
+        }
+        if self.is_boxed_array(&bound.ty) && bound.values.len() == 1 {
+            let kinds = self.scalars(&elem_ty);
+            let (places, stride) = form::element(&kinds);
+            let scalars: Vec<(form::Type, u64)> = kinds.into_iter().zip(places).collect();
+            let stride_v = out.int(form::Bits::B64, i128::from(stride));
+            let off = out.binary(form::Binary::Mul, flat, stride_v);
+            let addr = out.binary(form::Binary::Add, bound.values[0], off);
+            let vals = self.load(out, addr, &scalars);
+            return Some((elem_ty, vals));
+        }
+        // Small unboxed array held directly in SSA values: select by linear index
+        // without allocating a frame inside the loop.
+        let elem_size = self.size(&elem_ty);
+        if elem_size == 0 {
+            return Some((elem_ty, Vec::new()));
+        }
+        let mut chosen = bound.values[..elem_size].to_vec();
+        for i in 1..total as usize {
+            let idx_c = out.int(form::Bits::B64, i as i128);
+            let eq = out.compare(form::Compare::Equal, flat, idx_c);
+            for (s, slot) in chosen.iter_mut().enumerate() {
+                *slot = out.choose(eq, bound.values[i * elem_size + s], *slot);
+            }
+        }
+        Some((elem_ty, chosen))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_map_callee(
+        &mut self,
+        target_out: &mut Out<'a>,
+        callee: &Func<'a>,
+        in_elem: &Ty,
+        out_elem: &Ty,
+        elem_vals: Vec<form::Value>,
+    ) -> Vec<form::Value> {
+        match callee {
+            Func::Named(instance) => {
+                let prepared = self.copy_for(target_out, instance);
+                self.finish_call(target_out, prepared, elem_vals, out_elem)
+            }
+            Func::Lambda(lambda, _, lenv) => {
+                let saved_len = target_out.names().len();
+                target_out.define(&lambda.params[0].0, in_elem.clone(), elem_vals);
+                let gives = self.block(target_out, &lambda.body, lenv);
+                target_out.names_mut().truncate(saved_len);
+                if let Some(Stmt::Expr(last_expr)) = lambda.body.last() {
+                    let given = self.typed.type_of(last_expr, lenv);
+                    self.held_as(target_out, &given, out_elem, gives)
+                } else {
+                    gives
+                }
+            }
+            Func::Each(..) => unreachable!("checked map callee"),
+        }
+    }
+
+    fn eval_fused_producer_cpu(
+        &mut self,
+        out: &mut Out<'a>,
+        prod: &FusedProducer<'a>,
+        cons_idx_vals: &[(Ty, Vec<form::Value>)],
+        sizes: &[u64],
+    ) -> Option<(Ty, Vec<form::Value>)> {
+        let (prod_elem, _) = prod.ty.elements()?;
+        match prod.kind {
+            FusedProducerKind::For(prod_for) => {
+                let saved_names_len = out.names().len();
+                for ((prod_idx_name, _), (ity, ivals)) in prod_for.indices.iter().zip(cons_idx_vals)
+                {
+                    if prod_idx_name != "_" {
+                        out.define(prod_idx_name, ity.clone(), ivals.clone());
+                    }
+                }
+                let Some(Stmt::Expr(last_expr)) = prod_for.round.body.last() else {
+                    out.names_mut().truncate(saved_names_len);
+                    return None;
+                };
+                let gives = self.block(out, &prod_for.round.body, &prod.env);
+                let given = self.typed.type_of(last_expr, &prod.env);
+                let held = self.held_as(out, &given, prod_elem, gives);
+                out.names_mut().truncate(saved_names_len);
+                Some((prod_elem.clone(), held))
+            }
+            FusedProducerKind::Map {
+                call,
+                fn_arg,
+                arr_arg,
+            } => {
+                let callee = self.resolve_pure_map_callee(out, call, fn_arg, &prod.env)?;
+                let (in_elem, elem_vals) = match arr_arg {
+                    Expr::Name { name, .. } => {
+                        if let Some(pair) = out.fused_scalars.get(name).cloned() {
+                            pair
+                        } else {
+                            let flat = Self::linear_index_from_vals(
+                                out,
+                                sizes,
+                                cons_idx_vals,
+                                form::Bits::B64,
+                            );
+                            self.load_array_at_linear_cpu(out, name, flat)?
+                        }
+                    }
+                    Expr::For(inner_f) => {
+                        let inner_ty = self.typed.type_of(arr_arg, &prod.env);
+                        let inner_prod = FusedProducer {
+                            kind: FusedProducerKind::For(inner_f),
+                            ty: inner_ty,
+                            env: prod.env.clone(),
+                        };
+                        self.eval_fused_producer_cpu(out, &inner_prod, cons_idx_vals, sizes)?
+                    }
+                    _ => return None,
+                };
+                let res = self.apply_map_callee(out, &callee, &in_elem, prod_elem, elem_vals);
+                Some((prod_elem.clone(), res))
+            }
+        }
+    }
+
+    fn eval_single_fused_producer_at_linear(
+        &mut self,
+        out: &mut Out<'a>,
+        prod: &FusedProducer<'a>,
+        counter: (form::Value, Int),
+    ) -> Option<Vec<form::Value>> {
+        let (_, total) = prod.ty.elements()?;
+        let sizes: Vec<u64> = match &prod.ty {
+            Ty::Matrix(_, s) => s.clone(),
+            _ => vec![total],
+        };
+        let idx_names: Vec<String> = match prod.kind {
+            FusedProducerKind::For(f) => f.indices.iter().map(|(n, _)| n.clone()).collect(),
+            FusedProducerKind::Map { .. } => {
+                (0..sizes.len()).map(|k| format!("__fused_i{k}")).collect()
+            }
+        };
+        let indices: Vec<(&str, u64)> = idx_names
+            .iter()
+            .zip(&sizes)
+            .map(|(n, &d)| (n.as_str(), d))
+            .collect();
+        let saved_len = out.names().len();
+        let saved_fused_scalars = if !out.fused_producers.is_empty() {
+            Some(out.fused_scalars.clone())
+        } else {
+            None
+        };
+        self.define_indices(out, &indices, counter);
+        let cons_idx_vals: Vec<(Ty, Vec<form::Value>)> = indices
+            .iter()
+            .map(|&(name, _)| {
+                let at = out.find(name).expect("index defined");
+                (out.names()[at].ty.clone(), out.read(at))
+            })
+            .collect();
+
+        // Evaluate transitive fused dependencies in topological order.
+        let deps = match prod.kind {
+            FusedProducerKind::For(f) => Self::collect_fused_producers_order(out, &f.round.body),
+            FusedProducerKind::Map { arr_arg, .. } => {
+                Self::collect_fused_producers_order_for_expr(out, arr_arg)
+            }
+        };
+        let saved_in_device = self.in_device;
+        let saved_in_f16 = self.in_f16_device;
+        self.in_device = 0;
+        self.in_f16_device = 0;
+        for (dep_name, dep_prod) in &deps {
+            if let Some(pair) = self.eval_fused_producer_cpu(out, dep_prod, &cons_idx_vals, &sizes)
+            {
+                out.fused_scalars.insert(dep_name.clone(), pair);
+            }
+        }
+        let result = self
+            .eval_fused_producer_cpu(out, prod, &cons_idx_vals, &sizes)
+            .map(|(_, vals)| vals);
+        self.in_device = saved_in_device;
+        self.in_f16_device = saved_in_f16;
+        if let Some(prev) = saved_fused_scalars {
+            out.fused_scalars = prev;
+        }
+        out.names_mut().truncate(saved_len);
+        result
+    }
+
+    fn eval_fused_producer_into_kernel(
+        &mut self,
+        outer_out: &Out<'a>,
+        kout: &mut Out<'a>,
+        prod_name: &str,
+        prod: &FusedProducer<'a>,
+        cons_idx_vals: &[(Ty, Vec<form::Value>)],
+        sizes: &[u64],
+    ) -> Result<(Ty, form::Value), String> {
+        let (prod_elem, _) = prod
+            .ty
+            .elements()
+            .ok_or_else(|| "fused producer must have array or matrix type".to_string())?;
+        let held = match prod.kind {
+            FusedProducerKind::For(prod_for) => {
+                let saved_names_len = kout.names().len();
+                for ((prod_idx_name, _), (ity, ivals)) in prod_for.indices.iter().zip(cons_idx_vals)
+                {
+                    if prod_idx_name != "_" {
+                        kout.define(prod_idx_name, ity.clone(), ivals.clone());
+                    }
+                }
+                let Some(Stmt::Expr(last_expr)) = prod_for.round.body.last() else {
+                    kout.names_mut().truncate(saved_names_len);
+                    return Err("fused producer body must end with a value expression".to_string());
+                };
+                let gives = self.block(kout, &prod_for.round.body, &prod.env);
+                let given = self.typed.type_of(last_expr, &prod.env);
+                let held = self.held_as(kout, &given, prod_elem, gives);
+                kout.names_mut().truncate(saved_names_len);
+                held
+            }
+            FusedProducerKind::Map {
+                call,
+                fn_arg,
+                arr_arg,
+            } => {
+                let callee = self
+                    .resolve_pure_map_callee(outer_out, call, fn_arg, &prod.env)
+                    .ok_or_else(|| format!("fused GPU `map` `{prod_name}` callee is not pure"))?;
+                let (in_elem, elem_val) = match arr_arg {
+                    Expr::Name { name, .. } => {
+                        if let Some((et, vals)) = kout.fused_scalars.get(name).cloned() {
+                            (et, vals[0])
+                        } else {
+                            let at = kout.find(name).ok_or_else(|| {
+                                format!("fused GPU `map` input `{name}` not bound in kernel")
+                            })?;
+                            let bound = kout.names()[at].clone();
+                            let (in_elem, _) = bound
+                                .ty
+                                .elements()
+                                .ok_or_else(|| "map input must be an array".to_string())?;
+                            let in_elem = in_elem.clone();
+                            let home = bound.home.ok_or_else(|| {
+                                format!("fused GPU `map` input `{name}` missing buffer home")
+                            })?;
+                            let flat = Self::linear_index_from_vals(
+                                kout,
+                                sizes,
+                                cons_idx_vals,
+                                form::Bits::B64,
+                            );
+                            let stride = kout.int(form::Bits::B64, i128::from(home.stride));
+                            let off = kout.binary(form::Binary::Mul, flat, stride);
+                            let addr = kout.binary(form::Binary::Add, home.frame, off);
+                            let loaded = kout.emit(
+                                form::Op::Load {
+                                    ty: home.scalars[0].0,
+                                    address: addr,
+                                },
+                                vec![home.scalars[0].0],
+                            )[0];
+                            let narrowed = self.narrow_gpu_loaded_scalar(kout, &in_elem, loaded);
+                            (in_elem, narrowed)
+                        }
+                    }
+                    Expr::For(inner_f) => {
+                        let inner_ty = self.typed.type_of(arr_arg, &prod.env);
+                        let inner_prod = FusedProducer {
+                            kind: FusedProducerKind::For(inner_f),
+                            ty: inner_ty,
+                            env: prod.env.clone(),
+                        };
+                        self.eval_fused_producer_into_kernel(
+                            outer_out,
+                            kout,
+                            prod_name,
+                            &inner_prod,
+                            cons_idx_vals,
+                            sizes,
+                        )?
+                    }
+                    _ => {
+                        return Err(format!(
+                            "unsupported fused GPU `map` input in `{prod_name}`"
+                        ));
+                    }
+                };
+                self.apply_map_callee(kout, &callee, &in_elem, prod_elem, vec![elem_val])
+            }
+        };
+        if held.len() != 1 {
+            return Err(format!(
+                "fused GPU producer `{prod_name}` must produce 1 scalar, got {}",
+                held.len()
+            ));
+        }
+        Ok((prod_elem.clone(), held[0]))
     }
 
     /// Evaluates fused elementwise producers in topological order inside an
@@ -7763,6 +8581,7 @@ impl<'a> Lowering<'a> {
     /// in `kout.fused_scalars`.
     fn eval_fused_producers_into_kernel(
         &mut self,
+        outer_out: &Out<'a>,
         kout: &mut Out<'a>,
         fused_order: &[(String, FusedProducer<'a>)],
         indices: &[(&str, u64)],
@@ -7774,42 +8593,25 @@ impl<'a> Lowering<'a> {
                 (kout.names()[at].ty.clone(), kout.read(at))
             })
             .collect();
+        let sizes: Vec<u64> = indices.iter().map(|&(_, s)| s).collect();
         for (prod_name, prod) in fused_order {
-            let saved_names_len = kout.names().len();
-            for ((prod_idx_name, _), (ity, ivals)) in
-                prod.for_expr.indices.iter().zip(&cons_idx_vals)
-            {
-                if prod_idx_name != "_" {
-                    kout.define(prod_idx_name, ity.clone(), ivals.clone());
-                }
-            }
-            let Some(Stmt::Expr(last_expr)) = prod.for_expr.round.body.last() else {
-                kout.names_mut().truncate(saved_names_len);
-                return Err("fused producer body must end with a value expression".to_string());
-            };
-            let (prod_elem, _) = prod
-                .ty
-                .elements()
-                .ok_or_else(|| "fused producer must have array or matrix type".to_string())?;
-            let gives = self.block(kout, &prod.for_expr.round.body, &prod.env);
-            let given = self.typed.type_of(last_expr, &prod.env);
-            let held = self.held_as(kout, &given, prod_elem, gives);
-            kout.names_mut().truncate(saved_names_len);
-            if held.len() != 1 {
-                return Err(format!(
-                    "fused GPU producer `{prod_name}` must produce 1 scalar, got {}",
-                    held.len()
-                ));
-            }
+            let (elem_ty, val) = self.eval_fused_producer_into_kernel(
+                outer_out,
+                kout,
+                prod_name,
+                prod,
+                &cons_idx_vals,
+                &sizes,
+            )?;
             kout.fused_scalars
-                .insert(prod_name.clone(), (prod_elem.clone(), held[0]));
+                .insert(prod_name.clone(), (elem_ty, vec![val]));
         }
         Ok(())
     }
 
     /// Evaluates fused elementwise producers in topological order inside a CPU
-    /// fallback `for` loop (`round` or `reduction_loop`), storing their
-    /// per-element scalar values in `out.fused_scalars`.
+    /// `for` loop (`round` or `reduction_loop`), storing their per-element
+    /// values in `out.fused_scalars`.
     pub(super) fn eval_fused_producers_at_indices(
         &mut self,
         out: &mut Out<'a>,
@@ -7827,37 +8629,424 @@ impl<'a> Lowering<'a> {
                 (out.names()[at].ty.clone(), out.read(at))
             })
             .collect();
+        let sizes: Vec<u64> = indices.iter().map(|&(_, s)| s).collect();
         let saved_in_device = self.in_device;
         let saved_in_f16 = self.in_f16_device;
         self.in_device = 0;
         self.in_f16_device = 0;
         for (prod_name, prod) in &fused_order {
-            let saved_names_len = out.names().len();
-            for ((prod_idx_name, _), (ity, ivals)) in
-                prod.for_expr.indices.iter().zip(&cons_idx_vals)
-            {
-                if prod_idx_name != "_" {
-                    out.define(prod_idx_name, ity.clone(), ivals.clone());
-                }
-            }
-            let Some(Stmt::Expr(last_expr)) = prod.for_expr.round.body.last() else {
-                out.names_mut().truncate(saved_names_len);
-                continue;
-            };
-            let Some((prod_elem, _)) = prod.ty.elements() else {
-                out.names_mut().truncate(saved_names_len);
-                continue;
-            };
-            let gives = self.block(out, &prod.for_expr.round.body, &prod.env);
-            let given = self.typed.type_of(last_expr, &prod.env);
-            let held = self.held_as(out, &given, prod_elem, gives);
-            out.names_mut().truncate(saved_names_len);
-            if let Some(&val) = held.first() {
-                out.fused_scalars
-                    .insert(prod_name.clone(), (prod_elem.clone(), val));
+            if let Some(pair) = self.eval_fused_producer_cpu(out, prod, &cons_idx_vals, &sizes) {
+                out.fused_scalars.insert(prod_name.clone(), pair);
             }
         }
         self.in_device = saved_in_device;
         self.in_f16_device = saved_in_f16;
     }
+
+    /// Extracts a single fused GPU compute [`KernelSpec`] for `map(f, arr)`
+    /// (with optional `sum`/`mean` reduction) when `arr` is a fused producer
+    /// name or inline `for` comprehension.
+    #[allow(clippy::too_many_arguments)]
+    fn extract_fused_map_kernel(
+        &mut self,
+        out: &Out<'a>,
+        ty: &Ty,
+        call: &'a Call,
+        fn_arg: &'a Expr,
+        arr_arg: &'a Expr,
+        reduction: ReductionKind,
+        env: &[Ty],
+    ) -> Result<KernelSpec, String> {
+        let Some((element, total)) = ty.elements() else {
+            return Err("expected array or matrix type for `map`".to_string());
+        };
+        if total == 0 {
+            return Err("empty array cannot be dispatched to GPU".to_string());
+        }
+        let Some(out_et) = self.gpu_element_type(element) else {
+            let desc = self.typed.defs.describe(element, &Scope::default());
+            return Err(format!("unsupported GPU element type `{desc}`"));
+        };
+        let sizes: Vec<u64> = match ty {
+            Ty::Matrix(_, s) => s.clone(),
+            _ => vec![total],
+        };
+        let shape: Vec<u32> = sizes.iter().map(|&n| n as u32).collect();
+        let idx_names: Vec<String> = (0..sizes.len()).map(|k| format!("__map_i{k}")).collect();
+        let indices: Vec<(&str, u64)> = idx_names
+            .iter()
+            .zip(&sizes)
+            .map(|(n, &d)| (n.as_str(), d))
+            .collect();
+
+        let fused_order = Self::collect_fused_producers_order_for_expr(out, arr_arg);
+        let fused_names: HashSet<&str> = fused_order.iter().map(|(n, _)| n.as_str()).collect();
+
+        let map_prod = FusedProducer {
+            kind: FusedProducerKind::Map {
+                call,
+                fn_arg,
+                arr_arg,
+            },
+            ty: ty.clone(),
+            env: env.to_vec(),
+        };
+        let mut referenced: HashSet<String> = HashSet::new();
+        let mut used_paths: HashSet<(String, Vec<String>)> = HashSet::new();
+        let mut bare_names: HashSet<String> = HashSet::new();
+        Self::collect_producer_refs(
+            out,
+            &map_prod,
+            &mut referenced,
+            &mut used_paths,
+            &mut bare_names,
+        );
+        for (_, prod) in &fused_order {
+            Self::collect_producer_refs(
+                out,
+                prod,
+                &mut referenced,
+                &mut used_paths,
+                &mut bare_names,
+            );
+        }
+        for &fn_name in &fused_names {
+            referenced.remove(fn_name);
+        }
+
+        let mut kout = Out::new();
+        kout.place = out.place;
+        kout.written = out.written;
+        let gid = add_kernel_param(&mut kout, form::Type::Int(form::Bits::B32));
+
+        let mut inputs = Vec::new();
+        let mut seen_names = HashSet::new();
+        let mut captured: Vec<&Bound<'a>> = Vec::new();
+        for b in out.frames[out.at].iter().rev() {
+            if referenced.contains(&b.name) && seen_names.insert(b.name.clone()) {
+                captured.push(b);
+            }
+        }
+        captured.reverse();
+
+        for b in captured {
+            if let Some((in_elem, in_size)) = b.ty.elements()
+                && in_size > 0
+                && let Some(mut in_et) = self.gpu_element_type(in_elem)
+            {
+                if in_et == ElementType::F32 && out.gpu_f16_handles.contains(&b.name) {
+                    in_et = ElementType::F16;
+                }
+                let in_shape = match &b.ty {
+                    Ty::Matrix(_, s) => s.iter().map(|&n| n as u32).collect(),
+                    _ => vec![in_size as u32],
+                };
+                let binding = inputs.len() as u32;
+                inputs.push(BufferBinding {
+                    binding,
+                    name: b.name.clone(),
+                    element: in_et,
+                    len: in_size as u32,
+                    shape: in_shape,
+                    writable: false,
+                });
+                let buf_addr = add_kernel_param(&mut kout, form::Type::Address);
+                let home = Home {
+                    frame: buf_addr,
+                    scalars: vec![(in_et.scalar_type(), 0)],
+                    stride: u64::from(in_et.byte_stride()),
+                    size: in_size,
+                };
+                kout.names_mut().push(Bound {
+                    name: b.name.clone(),
+                    ty: b.ty.clone(),
+                    values: if self.is_boxed_array(&b.ty) {
+                        vec![buf_addr]
+                    } else {
+                        Vec::new()
+                    },
+                    func: None,
+                    home: Some(home),
+                    comptime: None,
+                });
+            } else if let Some(in_et) = self.gpu_element_type(&b.ty) {
+                let binding = inputs.len() as u32;
+                inputs.push(BufferBinding {
+                    binding,
+                    name: b.name.clone(),
+                    element: in_et,
+                    len: 1,
+                    shape: vec![1],
+                    writable: false,
+                });
+                let buf_addr = add_kernel_param(&mut kout, form::Type::Address);
+                let loaded = kout.emit(
+                    form::Op::Load {
+                        ty: in_et.scalar_type(),
+                        address: buf_addr,
+                    },
+                    vec![in_et.scalar_type()],
+                )[0];
+                let val = self.narrow_gpu_loaded_scalar(&mut kout, &b.ty, loaded);
+                kout.names_mut().push(Bound {
+                    name: b.name.clone(),
+                    ty: b.ty.clone(),
+                    values: vec![val],
+                    func: None,
+                    home: None,
+                    comptime: None,
+                });
+            } else if matches!(b.ty, Ty::Struct(..) | Ty::Tuple(..)) {
+                let bind_all = bare_names.contains(&b.name);
+                let mut path = Vec::new();
+                let vals = self.bind_gpu_capture_ty(
+                    &mut kout,
+                    &mut inputs,
+                    &b.name,
+                    &mut path,
+                    &b.ty,
+                    &used_paths,
+                    bind_all,
+                )?;
+                kout.names_mut().push(Bound {
+                    name: b.name.clone(),
+                    ty: b.ty.clone(),
+                    values: vals,
+                    func: None,
+                    home: None,
+                    comptime: None,
+                });
+            } else if self.size(&b.ty) == 0 {
+                kout.names_mut().push(Bound {
+                    name: b.name.clone(),
+                    ty: b.ty.clone(),
+                    values: Vec::new(),
+                    func: None,
+                    home: None,
+                    comptime: None,
+                });
+            } else {
+                let desc = self.typed.defs.describe(&b.ty, &Scope::default());
+                return Err(format!(
+                    "captured variable `{}` has unsupported GPU type `{desc}`",
+                    b.name
+                ));
+            }
+        }
+
+        let out_binding = inputs.len() as u32;
+        let (out_len, out_shape) = match reduction {
+            ReductionKind::None => (total as u32, shape.clone()),
+            ReductionKind::Sum | ReductionKind::Mean => (1, vec![1]),
+        };
+        let output = BufferBinding {
+            binding: out_binding,
+            name: "out".to_string(),
+            element: out_et,
+            len: out_len,
+            shape: out_shape,
+            writable: true,
+        };
+
+        let saved_kernels = self.gpu_kernels.take();
+        let prev_in_gpu_kernel = self.in_gpu_kernel;
+        self.define_indices(&mut kout, &indices, (gid, Int::U32));
+        self.in_gpu_kernel = true;
+        if !fused_order.is_empty()
+            && let Err(reason) =
+                self.eval_fused_producers_into_kernel(out, &mut kout, &fused_order, &indices)
+        {
+            self.in_gpu_kernel = prev_in_gpu_kernel;
+            self.gpu_kernels = saved_kernels;
+            return Err(reason);
+        }
+        let cons_idx_vals: Vec<(Ty, Vec<form::Value>)> = indices
+            .iter()
+            .map(|&(name, _)| {
+                let at = kout.find(name).expect("index defined");
+                (kout.names()[at].ty.clone(), kout.read(at))
+            })
+            .collect();
+        let res = self.eval_fused_producer_into_kernel(
+            out,
+            &mut kout,
+            "map",
+            &map_prod,
+            &cons_idx_vals,
+            &sizes,
+        );
+        self.in_gpu_kernel = prev_in_gpu_kernel;
+        self.gpu_kernels = saved_kernels;
+        let (_, mut res_val) = res?;
+
+        let want_ty = out_et.scalar_type();
+        if kout.types[res_val.0] != want_ty
+            && let (form::Type::Int(src_bits), form::Type::Int(dst_bits)) =
+                (kout.types[res_val.0], want_ty)
+            && src_bits.count() < dst_bits.count()
+        {
+            let signed = matches!(out_et, ElementType::I32 | ElementType::I64);
+            res_val = kout.emit(
+                form::Op::Widen {
+                    signed,
+                    value: res_val,
+                },
+                vec![want_ty],
+            )[0];
+        }
+        kout.blocks[kout.current].end = form::End::Return(vec![res_val]);
+
+        let kind_tag = match reduction {
+            ReductionKind::None => "map",
+            ReductionKind::Sum => "sum",
+            ReductionKind::Mean => "mean",
+        };
+        let kernel_index = self.gpu_kernels.as_ref().map_or(0, Vec::len);
+        let name = format!("gpu_{kind_tag}_{kernel_index}");
+        let body_fn = form::Function {
+            types: kout.types,
+            results: vec![want_ty],
+            blocks: kout.blocks,
+            cold: false,
+            name: name.clone(),
+        };
+        Ok(KernelSpec {
+            name,
+            shape,
+            total_elements: total as u32,
+            local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
+            inputs,
+            output,
+            reduction,
+            gemm: None,
+            body: body_fn,
+        })
+    }
+
+    /// Lowers `map(f, arr)` on CPU when `arr` is a fused producer name or
+    /// inline `for` comprehension, allocating only the final output buffer.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_fused_map_cpu(
+        &mut self,
+        out: &mut Out<'a>,
+        ty: &Ty,
+        target_home: Option<&Home>,
+        call: &'a Call,
+        fn_arg: &'a Expr,
+        arr_arg: &'a Expr,
+        env: &[Ty],
+    ) -> Vec<form::Value> {
+        let (out_elem, size) = ty.elements().expect("checked");
+        let boxed = self.is_boxed_array(ty);
+
+        let owned_home;
+        let home = match target_home {
+            Some(h) => h,
+            None => {
+                if boxed {
+                    let (frame, scalars, stride) = self.alloc_boxed_array(out, out_elem, size);
+                    owned_home = Home {
+                        frame,
+                        scalars,
+                        stride,
+                        size,
+                    };
+                } else {
+                    let kinds = self.scalars(out_elem);
+                    let (places, stride) = form::element(&kinds);
+                    let frame = out.emit(
+                        form::Op::Frame {
+                            bytes: size * stride,
+                        },
+                        vec![form::Type::Address],
+                    )[0];
+                    owned_home = Home {
+                        frame,
+                        scalars: kinds.into_iter().zip(places).collect(),
+                        stride,
+                        size,
+                    };
+                }
+                &owned_home
+            }
+        };
+
+        let map_prod = FusedProducer {
+            kind: FusedProducerKind::Map {
+                call,
+                fn_arg,
+                arr_arg,
+            },
+            ty: ty.clone(),
+            env: env.to_vec(),
+        };
+
+        let start = out.int(form::Bits::B64, 0);
+        let limit = out.int(form::Bits::B64, i128::from(size));
+        let head = out.new_block();
+        let idx = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[head].params = vec![idx];
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![start],
+        });
+
+        out.current = head;
+        let cond = out.compare(form::Compare::LessU, idx, limit);
+        let body_blk = out.new_block();
+        let exit_blk = out.new_block();
+        out.blocks[head].end = form::End::Switch {
+            on: cond,
+            jumps: vec![
+                form::Jump {
+                    block: exit_blk,
+                    args: Vec::new(),
+                },
+                form::Jump {
+                    block: body_blk,
+                    args: Vec::new(),
+                },
+            ],
+        };
+
+        out.current = body_blk;
+        let res_vals = self
+            .eval_single_fused_producer_at_linear(out, &map_prod, (idx, Int::U64))
+            .expect("fused map element");
+        let dst_stride = out.int(form::Bits::B64, i128::from(home.stride));
+        let dst_off = out.binary(form::Binary::Mul, idx, dst_stride);
+        let dst_addr = out.binary(form::Binary::Add, home.frame, dst_off);
+        for (&v, &(sty, place)) in res_vals.iter().zip(&home.scalars) {
+            let to = out.moved(dst_addr, place);
+            out.emit(
+                form::Op::Store {
+                    ty: sty,
+                    address: to,
+                    value: v,
+                },
+                Vec::new(),
+            );
+        }
+        let one = out.int(form::Bits::B64, 1);
+        let next_idx = out.binary(form::Binary::Add, idx, one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![next_idx],
+        });
+
+        out.current = exit_blk;
+        if target_home.is_some() {
+            Vec::new()
+        } else if boxed {
+            vec![home.frame]
+        } else {
+            out.load_array(home)
+        }
+    }
+}
+
+enum FusionConsumer<'a> {
+    For(&'a For, &'a Expr),
+    Reduction,
+    Map(&'a Call),
 }

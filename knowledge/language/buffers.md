@@ -2,7 +2,11 @@
 type: specification
 title: Array buffers
 description: When an array has a buffer and when it fuses into the code that reads it, by one fixed rule about how each array is read.
-status: planned
+status: partial
+built:
+  - "single-consumer elementwise `for` and `map` chains (`for` -> `for`, `for` -> `map`, `map` -> `for`, `map` -> `map`, and `for`/`map` -> `sum`/`mean`) in 1D, 2D, and 3D fuse into a single loop or GPU kernel with zero intermediate buffer allocation on CPU and `device(gpu)` (MSL and SPIR-V)"
+  - "arrays read repeatedly per element (such as contractions, transposes, stencils, or loop indexing) or used by more than one downstream consumer are materialized in a buffer so producers are not recomputed"
+  - "not cross-function array fusion across non-inlined calls"
 ---
 
 # Array buffers

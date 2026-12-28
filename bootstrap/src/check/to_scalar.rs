@@ -757,12 +757,13 @@ struct Out<'a> {
     /// Stack of resident GPU buffer handles allocated in each active block
     /// scope inside `with device(gpu)` to be freed on block exit, `break`, or `return`.
     gpu_handle_scopes: Vec<Vec<form::Value>>,
-    /// Pure elementwise `for` producers skipped at their definition site inside
-    /// `with device(gpu)` and fused directly into their single consumer `for`.
+    /// Pure elementwise `for` and `map` producers skipped at their definition
+    /// site and fused directly into their single consumer (`for`, `map`, `sum`,
+    /// or `mean`) on both CPU and `device(gpu)`.
     fused_producers: HashMap<String, FusedProducer<'a>>,
-    /// Scalar values computed for fused elementwise producers at the current
-    /// element index inside a consumer `for` (both GPU kernel and CPU fallback).
-    fused_scalars: HashMap<String, (Ty, form::Value)>,
+    /// Values computed for fused elementwise producers at the current element
+    /// index inside a consumer loop or GPU kernel.
+    fused_scalars: HashMap<String, (Ty, Vec<form::Value>)>,
     /// Direct buffer homes for captured struct/tuple field arrays inside GPU kernels.
     field_homes: HashMap<(String, Vec<String>), Home>,
     /// Deferred temporary drops scoped to each enclosing statement, so a
@@ -771,11 +772,23 @@ struct Out<'a> {
     temp_drops: Vec<Vec<(Ty, Vec<form::Value>)>>,
 }
 
-/// A pure elementwise `for` binding deferred so its body is fused directly
-/// into its single same-shape consumer `for` kernel.
+/// The kind of pure elementwise array producer deferred for fusion.
+#[derive(Clone)]
+enum FusedProducerKind<'a> {
+    For(&'a crate::parser::For),
+    Map {
+        call: &'a crate::parser::Call,
+        fn_arg: &'a crate::parser::Expr,
+        arr_arg: &'a crate::parser::Expr,
+    },
+}
+
+/// A pure elementwise `for` or `map` binding deferred so its computation is
+/// fused directly into its single consumer (`for`, `map`, `sum`, or `mean`)
+/// with zero intermediate buffer allocation.
 #[derive(Clone)]
 struct FusedProducer<'a> {
-    for_expr: &'a crate::parser::For,
+    kind: FusedProducerKind<'a>,
     ty: Ty,
     env: Vec<Ty>,
 }
@@ -2820,20 +2833,23 @@ impl<'a> Lowering<'a> {
             && self.in_f16_device == 0
             && !self.in_gpu_kernel
             && !self.in_comptime;
+        let track_fusion_scope = self.in_gpu_run == 0
+            && self.in_f16_device == 0
+            && !self.in_gpu_kernel
+            && !self.in_comptime;
+        let saved_fused = if track_fusion_scope && !out.fused_producers.is_empty() {
+            Some(out.fused_producers.clone())
+        } else {
+            None
+        };
+        let mut inserted_fused = false;
         let saved_gpu_scope = if track_gpu_scope {
             let saved_handles = out.gpu_handles.clone();
             let saved_f16 = out.gpu_f16_handles.clone();
             let saved_owners = out.gpu_handle_owners.clone();
             let saved_aliases = out.loop_gpu_aliases.clone();
-            let saved_fused = out.fused_producers.clone();
             out.gpu_handle_scopes.push(Vec::new());
-            Some((
-                saved_handles,
-                saved_f16,
-                saved_owners,
-                saved_aliases,
-                saved_fused,
-            ))
+            Some((saved_handles, saved_f16, saved_owners, saved_aliases))
         } else {
             None
         };
@@ -2879,19 +2895,21 @@ impl<'a> Lowering<'a> {
                     value,
                     ..
                 } => {
-                    // Elementwise GPU kernel fusion: when an immutable `for`
-                    // binding inside `with device(gpu)` has a single same-shape
-                    // elementwise consumer `for` later in this block, defer its
-                    // evaluation and inline it directly into the consumer kernel.
+                    // Elementwise array fusion (buffers.md): when an immutable
+                    // `for` or `map` binding has a single elementwise consumer
+                    // (`for`, `map`, `sum`, or `mean`) later in this block,
+                    // defer its evaluation and fuse it directly into the
+                    // consumer with zero intermediate buffer allocation.
                     let rest = &stmts[stmt_idx + 1..];
                     let key = super::ownership::discard_slot(name, *pos, *var);
                     let existing = out.find(&key);
-                    if track_gpu_scope
+                    if track_fusion_scope
                         && !*var
                         && existing.is_none()
                         && self.resident_for_addr.is_none()
-                        && let Some(prod) = self.can_fuse_gpu_producer(out, name, value, rest, env)
+                        && let Some(prod) = self.can_fuse_producer(out, name, value, rest, env)
                     {
+                        inserted_fused = true;
                         out.fused_producers.insert(name.clone(), prod);
                         out.gpu_handles.remove(name.as_str());
                         out.gpu_f16_handles.remove(name.as_str());
@@ -3474,15 +3492,17 @@ impl<'a> Lowering<'a> {
         if track_gpu_scope {
             self.resident_for_addr = block_ret_resident;
         }
-        if let Some((saved_handles, saved_f16, saved_owners, saved_aliases, saved_fused)) =
-            saved_gpu_scope
-        {
+        if let Some(prev) = saved_fused {
+            out.fused_producers = prev;
+        } else if inserted_fused {
+            out.fused_producers.clear();
+        }
+        if let Some((saved_handles, saved_f16, saved_owners, saved_aliases)) = saved_gpu_scope {
             let handles = out.gpu_handle_scopes.pop().unwrap_or_default();
             out.gpu_handles = saved_handles;
             out.gpu_f16_handles = saved_f16;
             out.gpu_handle_owners = saved_owners;
             out.loop_gpu_aliases = saved_aliases;
-            out.fused_producers = saved_fused;
             let keep_owner = if !self.last_gpu_handle_borrowed {
                 self.last_gpu_handle_owner.or(self.last_gpu_handle)
             } else {
