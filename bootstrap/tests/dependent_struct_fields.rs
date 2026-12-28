@@ -533,7 +533,7 @@ fn cli_run_test_build() {
         Command::new(smith_bin)
             .current_dir(&dir)
             .arg("test")
-            .arg(&test_file),
+            .arg("image_test.smith"),
         true,
     )
     .unwrap();
@@ -551,7 +551,7 @@ fn cli_run_test_build() {
         Command::new(smith_bin)
             .current_dir(&dir)
             .arg("build")
-            .arg(&main_file),
+            .arg("image.smith"),
         true,
     )
     .unwrap();
