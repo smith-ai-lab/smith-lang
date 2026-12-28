@@ -311,6 +311,48 @@ fn mutation_barriers(xs: [4]f32) -> (f32, f32) {
   (r1, r2)
 }
 
+fn mutate_in_arith_if_inline(xs: [4]f32) -> f32 {
+  mut k: f32 = 2.0
+  ys = for i { xs[i] * k }
+  one: f32 = 1.0
+  zero: f32 = 0.0
+  (if true {
+    k = 10.0
+    one
+  } else {
+    zero
+  }) + sum(ys)
+}
+
+fn mutate_in_arith_destructure(xs: [4]f32) -> f32 {
+  mut k: f32 = 2.0
+  ys = for i { xs[i] * k }
+  one: f32 = 1.0
+  zero: f32 = 0.0
+  ten: f32 = 10.0
+  (if true {
+    (k, _) = (ten, zero)
+    one
+  } else {
+    zero
+  }) + sum(ys)
+}
+
+fn mutate_in_arith_loop(xs: [4]f32) -> f32 {
+  mut k: f32 = 2.0
+  ys = for i { xs[i] * k }
+  one: f32 = 1.0
+  zero: f32 = 0.0
+  (if true {
+    loop _ in 0..1 {
+      k = 10.0
+    }
+    one
+  } else {
+    zero
+  }) + sum(ys)
+}
+
 fn gpu_diamond(xs: [4]f32) -> f32 <Gpu> {
   with device(gpu)
   a = for i { xs[i] * 2.0 }
@@ -323,6 +365,7 @@ fn main() <Console, Alloc> {
   w1: [4, 4]f32 = for r, c { if r == c { 1.0 } else { 0.0 } }
   w2: [2, 4]f32 = for r, c { 1.0 }
   x4: [4]f32 = [-2.0, 3.0, -1.0, 4.0]
+  x_pos: [4]f32 = [1.0, 2.0, 3.0, 4.0]
   out_mlp = mlp_forward(w1, w2, x4)
 
   x128: [128]f32 = for i { 1.0 }
@@ -331,6 +374,9 @@ fn main() <Console, Alloc> {
   c4 = repeated_read_contraction(w4, x128)
   t8 = transpose_read(m8)
   (mb1, mb2) = mutation_barriers(x4)
+  mi1 = mutate_in_arith_if_inline(x_pos)
+  mi2 = mutate_in_arith_destructure(x_pos)
+  mi3 = mutate_in_arith_loop(x_pos)
 
   with gpu.cpu()
   gd = gpu_diamond(x4)
@@ -340,6 +386,7 @@ fn main() <Console, Alloc> {
   print("{c4[0]} {c4[3]}")
   print("{t8[0, 3]} {t8[3, 0]}")
   print("{mb1} {mb2}")
+  print("{mi1} {mi2} {mi3}")
   print("{gd}")
 }
 "#;
@@ -381,10 +428,11 @@ fn main() <Console, Alloc> {
     // repeated_read_contraction: 128 * 2.0 = 256.0
     // transpose_read: t8[0, 3] = (m8[3, 0] + 1) * 2 = (3 + 1) * 2 = 8.0; t8[3, 0] = (0 + 1) * 2 = 2.0
     // mutation_barriers: x4 sum = 4.0; r1 = sum(x4*2 + 10) = 8 + 40 = 48.0; r2 = sum(x4*2) = 8.0
+    // mutate_in_arith_*: 1.0 + sum([1, 2, 3, 4] * 2.0) = 21.0 (not 101.0)
     // gpu_diamond: sum((2x+1)+(2x+3)) = sum(4x+4) = 4*4 + 16 = 32.0
     assert_eq!(
         eval_stdout(src),
-        "7.0 7.0\n1024.0\n256.0 256.0\n8.0 2.0\n48.0 8.0\n32.0\n"
+        "7.0 7.0\n1024.0\n256.0 256.0\n8.0 2.0\n48.0 8.0\n21.0 21.0 21.0\n32.0\n"
     );
 }
 
