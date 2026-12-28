@@ -156,8 +156,8 @@ pub fn capture[T](body: fn() -> T <Log, Trace>) -> Captured[T] <Alloc> {
   value = Trace(
     enter: fn(name, attrs) {
       id = next_id
-      if next_id < 18446744073709551615 {
-        next_id = next_id + 1
+      if id < 18446744073709551615 {
+        next_id = id + 1
       }
       parent = active_span(stack)
       push(mut stack, id)
@@ -325,8 +325,8 @@ pub fn json[T](body: fn() -> T <Log, Trace>; to: Stream = .stderr) -> T <Console
   Trace(
     enter: fn(name, attrs) {
       id = next_id
-      if next_id < 18446744073709551615 {
-        next_id = next_id + 1
+      if id < 18446744073709551615 {
+        next_id = id + 1
       }
       parent = active_span(stack)
       push(mut stack, id)
