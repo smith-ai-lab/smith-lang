@@ -5023,7 +5023,7 @@ fn finish_check_file(
     };
     let (program, component) = if holes.is_empty() {
         if want_component {
-            let (prog, spec) = to_scalar::lower_component(&typed, &comp_entries)?;
+            let (prog, spec) = to_scalar::lower_component(&typed, comp_entries)?;
             (prog, Some(spec))
         } else {
             (to_scalar::lower(&typed, start)?, None)
