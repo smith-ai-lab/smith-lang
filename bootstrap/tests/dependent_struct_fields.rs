@@ -417,6 +417,83 @@ fn mut_and_bounds_safety() {
         errs.iter().any(|e| e.message.contains("escape")),
         "{errs:?}\nfor\n{escape_block}"
     );
+
+    // 6. `..base` update from a `mut` binding overriding dimensions while
+    // copying a dependent array field must be refused.
+    let mut_base_override_dims = with_header(
+        "struct Image {\n\
+         \x20 h: Pos\n\
+         \x20 w: Pos\n\
+         \x20 pixels: [h, w, 3]f32\n\
+         }\n\
+         fn bad(img: Image) -> Image {\n\
+         \x20 mut m = img\n\
+         \x20 Image(..m, h: 100, w: 100)\n\
+         }\n\
+         fn main() <Console, Alloc> {\n\
+         \x20 img = Image(h: 2, w: 2, pixels: zeros())\n\
+         \x20 print(\"{bad(img).h}\")\n\
+         }\n"
+            .to_string(),
+    );
+    let errs = check(mut_base_override_dims.as_bytes())
+        .expect_err("must refuse Image(..m, h: 100, w: 100) on mut base");
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("`pixels`") && e.message.contains("`[100, 100, 3]f32`")),
+        "{errs:?}\nfor\n{mut_base_override_dims}"
+    );
+
+    // 7. `..base` update from a temporary value overriding dimensions while
+    // copying a dependent array field must be refused.
+    let temp_base_override_dims = with_header(
+        "struct Image {\n\
+         \x20 h: Pos\n\
+         \x20 w: Pos\n\
+         \x20 pixels: [h, w, 3]f32\n\
+         }\n\
+         fn mk(h: Pos, w: Pos) -> Image { Image(h: h, w: w, pixels: zeros()) }\n\
+         fn bad() -> Image {\n\
+         \x20 Image(..mk(2, 2), h: 100, w: 100)\n\
+         }\n\
+         fn main() <Console, Alloc> { print(\"{bad().h}\") }\n"
+            .to_string(),
+    );
+    let errs = check(temp_base_override_dims.as_bytes())
+        .expect_err("must refuse Image(..mk(2, 2), h: 100, w: 100) on temporary base");
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("`pixels`") && e.message.contains("`[100, 100, 3]f32`")),
+        "{errs:?}\nfor\n{temp_base_override_dims}"
+    );
+
+    // 8. Static-to-dyn array coercion works in function calls, local bindings,
+    // and return values (not just struct construction) without panicking.
+    let static_to_dyn = with_header(
+        "fn total(n: Pos, x: [n]f32) -> f32 { sum(x) }\n\
+         fn ret_dyn(n: Pos) -> [n]f32\n\
+         \x20 requires n == 2\n\
+         {\n\
+         \x20 a: [2]f32 = [1.0, 2.0]\n\
+         \x20 a\n\
+         }\n\
+         fn run_cases(n: Pos) -> (f32, f32, f32) {\n\
+         \x20 a: [2]f32 = [1.0, 2.0]\n\
+         \x20 c1 = total(2, a)\n\
+         \x20 c2 = if n == 2 {\n\
+         \x20   x: [n]f32 = a\n\
+         \x20   sum(x)\n\
+         \x20 } else { 0.0 }\n\
+         \x20 c3 = if n == 2 { sum(ret_dyn(n)) } else { 0.0 }\n\
+         \x20 (c1, c2, c3)\n\
+         }\n\
+         fn main() <Console, Alloc> {\n\
+         \x20 (c1, c2, c3) = run_cases(2)\n\
+         \x20 print(\"{c1} {c2} {c3}\")\n\
+         }\n"
+            .to_string(),
+    );
+    assert_eq!(stdout(&static_to_dyn), "3.0 3.0 3.0\n");
 }
 
 /// Property on every native target this machine can run: standalone executables

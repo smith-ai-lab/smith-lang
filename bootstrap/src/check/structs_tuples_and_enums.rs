@@ -1237,6 +1237,22 @@ impl<'a> Checker<'a> {
                     .scrub_dyn_vars(&bad_dims)
                     .subst_dims(&dim_subst);
                 let Some(ref base_map) = base_dim_map else {
+                    if fvars.iter().all(|v| !bad_dims.contains(v)) {
+                        let need = defs.describe(&needed_ty, body.scope);
+                        self.errors.push(
+                            Error::new(
+                                base.value.pos(),
+                                format!(
+                                    "cannot copy dependent field `{}` from `..` of a `mut` or temporary value where {need} is needed",
+                                    f.name
+                                ),
+                            )
+                            .with_fix(format!(
+                                "provide `{}: ` explicitly, or bind the base to an immutable name first",
+                                f.name
+                            )),
+                        );
+                    }
                     continue;
                 };
                 let base_ty = defs.fields[s][i].subst_dims(base_map);

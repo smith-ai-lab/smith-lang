@@ -4824,6 +4824,7 @@ fn finish_check_file(
         drops: checker.drops,
         widened: checker.widened,
         wrapped: checker.wrapped,
+        dyn_coerced: checker.dyn_coerced,
         value_calls: checker.value_calls,
         call_trait_calls: checker.call_trait_calls,
         alias_constructs: checker.alias_constructs,
@@ -5288,6 +5289,7 @@ struct CachedBody {
     drops: ownership::Drops,
     widened: HashMap<usize, Int>,
     wrapped: HashMap<usize, (Ty, usize)>,
+    dyn_coerced: HashMap<usize, Ty>,
     value_calls: Set<usize>,
     call_trait_calls: Map<usize, Ty>,
     alias_constructs: HashSet<usize>,
@@ -5320,6 +5322,7 @@ impl CachedBody {
             drops: std::mem::take(&mut checker.drops),
             widened: std::mem::take(&mut checker.widened),
             wrapped: std::mem::take(&mut checker.wrapped),
+            dyn_coerced: std::mem::take(&mut checker.dyn_coerced),
             value_calls: std::mem::take(&mut checker.value_calls),
             call_trait_calls: std::mem::take(&mut checker.call_trait_calls),
             alias_constructs: std::mem::take(&mut checker.alias_constructs),
@@ -5370,6 +5373,7 @@ impl CachedBody {
             .extend(self.drops.consumed_matches);
         checker.widened.extend(self.widened);
         checker.wrapped.extend(self.wrapped);
+        checker.dyn_coerced.extend(self.dyn_coerced);
         checker.value_calls.extend(self.value_calls);
         checker.call_trait_calls.extend(self.call_trait_calls);
         checker.alias_constructs.extend(self.alias_constructs);
@@ -9839,6 +9843,9 @@ struct Typed<'a> {
     /// The expressions implicitly wrapped into a unique matching case of an
     /// expected enum, by their addresses, with the enum type and case index.
     wrapped: HashMap<usize, (Ty, usize)>,
+    /// Static arrays/matrices coerced to a matching `Ty::DynArray` target, by
+    /// their addresses.
+    dyn_coerced: HashMap<usize, Ty>,
     /// The calls of a name that holds a function, by their addresses.
     value_calls: Set<usize>,
     /// The calls of a callable value that desugar to `Call.call`, by their
@@ -10589,6 +10596,7 @@ impl<'a> Checker<'a> {
             drops: ownership::Drops::default(),
             widened: HashMap::new(),
             wrapped: HashMap::new(),
+            dyn_coerced: HashMap::new(),
             negated: Set::default(),
             infer_on: false,
             solve: None,
@@ -10704,6 +10712,9 @@ struct Checker<'a> {
     /// The expressions implicitly wrapped into a unique matching case of an
     /// expected enum, by their addresses, with the enum type and case index.
     wrapped: HashMap<usize, (Ty, usize)>,
+    /// Static arrays/matrices coerced to a matching `Ty::DynArray` target, by
+    /// their addresses.
+    dyn_coerced: HashMap<usize, Ty>,
     /// The `==` calls that a `!=` negates, by their addresses, which the
     /// `!=` reports and not the call.
     negated: Set<usize>,
@@ -11481,7 +11492,13 @@ impl<'a> Checker<'a> {
             (given, Ty::DynArray(ne, nd))
                 if let Some((ge, gd)) = for_arrays::any_array_shape(given)
                     && ge == &ne[0]
-                    && self.dyn_shapes_equal(body, &gd, nd) => {}
+                    && self.dyn_shapes_equal(body, &gd, nd) =>
+            {
+                if !matches!(given, Ty::DynArray(..)) {
+                    self.dyn_coerced
+                        .insert(addr(value), Ty::DynArray(vec![ge.clone()], nd.clone()));
+                }
+            }
             (given, needed) if given != needed => {
                 let message = self.mismatch(
                     body,
@@ -11671,6 +11688,9 @@ impl<'a> Checker<'a> {
                     let message =
                         self.mismatch(body, value, defs.describe(given, body.scope), needed);
                     self.errors.push(Error::new(value.pos(), message));
+                } else if !matches!(given, Ty::DynArray(..)) {
+                    self.dyn_coerced
+                        .insert(addr(value), Ty::DynArray(vec![ge.clone()], nd.clone()));
                 }
             }
             (given, pattern) => {
@@ -11817,6 +11837,7 @@ impl<'a> Checker<'a> {
         let (errors, refusals, no_impl) = (self.errors.len(), self.refusals, self.no_impl);
         let widened = self.widened.clone();
         let wrapped = self.wrapped.clone();
+        let dyn_coerced = self.dyn_coerced.clone();
         let mut before: HashMap<Pos, Int> = HashMap::new();
         let mut before_elems: HashMap<Pos, Ty> = HashMap::new();
         let mut put: HashMap<Pos, Vec<(Pos, String)>> = HashMap::new();
@@ -11895,6 +11916,7 @@ impl<'a> Checker<'a> {
         };
         self.widened = widened;
         self.wrapped = wrapped;
+        self.dyn_coerced = dyn_coerced;
         self.solved.elems = last.merged_elems();
         self.solved.ranges = last.totals;
         self.solved.given = last.given;
