@@ -439,7 +439,7 @@ fn a_text_given_to_an_element_or_an_attribute_is_escaped_as_the_reference_escape
 /// The examples of the page, written with `render` as the page writes them,
 /// and `main` reaching each, so that every target builds them.
 fn the_examples_of_the_page_build_for_every_target() {
-    let source = "use std.html (Html, Markup, a, article, b, body, br, check_link, h1, h2, head, html, input, insert, li, link, p, render, span, text, title, ul)
+    let source = "use std.html (Html, Markup, a, article, attr, b, body, bool_attr, br, button, check_link, h1, h2, head, html, input, insert, li, link, link_attr, p, path, render, section, span, svg, text, title, ul)
 
 struct Note {
   title: str
@@ -536,6 +536,26 @@ fn profile(site: str) -> Html <Alloc> {
   }
 }
 
+fn interactive_widget() -> Html <Alloc> {
+  render() {
+    section(attrs: [attr(\"aria-label\", \"Actions\")]) {
+      button(
+        type: \"submit\",
+        attrs: [
+          attr(\"data-hx-post\", \"/items\"),
+          bool_attr(\"disabled\"),
+          link_attr(\"formaction\", link(\"/items\")),
+        ],
+      ) {
+        svg(view_box: \"0 0 24 24\") {
+          path(d: \"M0 0L24 24\", stroke: \"currentColor\")
+        }
+        text(\"Add\")
+      }
+    }
+  }
+}
+
 fn main() <Alloc> {
   one = hello(\"Ana\")
   two = links()
@@ -543,6 +563,7 @@ fn main() <Alloc> {
   four = frame(about())
   five = home()
   six = profile(\"javascript:alert(1)\")
+  seven = interactive_widget()
 }
 ";
     for target in Target::ALL {
@@ -970,12 +991,18 @@ fn invalid_and_unsafe_attr_names_are_refused_at_compile_time() {
         "on",
         "srcdoc",
         "SRCDOC",
+        "style",
+        "STYLE",
         "href",
         "HREF",
         "src",
         "action",
         "formaction",
         "xlink:href",
+        "data",
+        "DATA",
+        "poster",
+        "POSTER",
     ];
     for name in unsafe_names {
         let source = format!(
@@ -994,10 +1021,18 @@ fn invalid_and_unsafe_attr_names_are_refused_at_compile_time() {
     let said = messages(bad_bool);
     assert!(said.iter().any(|m| m.contains("safe_attr_name")), "{said:?}");
 
-    // `link_attr` refuses event handlers and `srcdoc`, and enforces `Link` safety.
-    let bad_link_attr = "use std.html (div, link, link_attr, render)\n\nfn main() <Alloc> {\n  page = render() {\n    div(attrs: [link_attr(\"onclick\", link(\"/ok\"))]) { }\n  }\n  same = page\n}\n";
-    let said = messages(bad_link_attr);
-    assert!(said.iter().any(|m| m.contains("safe_link_attr_name")), "{said:?}");
+    // `link_attr` refuses event handlers, `srcdoc`, and `style`, and enforces `Link` safety.
+    for bad_link_name in ["onclick", "srcdoc", "style"] {
+        let bad_link_attr = format!(
+            "use std.html (div, link, link_attr, render)\n\nfn main() <Alloc> {{\n  page = render() {{\n    div(attrs: [link_attr({}, link(\"/ok\"))]) {{ }}\n  }}\n  same = page\n}}\n",
+            literal(bad_link_name)
+        );
+        let said = messages(&bad_link_attr);
+        assert!(
+            said.iter().any(|m| m.contains("safe_link_attr_name")),
+            "expected safe_link_attr_name refusal for {bad_link_name:?}: {said:?}"
+        );
+    }
 }
 
 fn check_attr_and_check_bool_attr_validate_runtime_names() {
@@ -1169,7 +1204,7 @@ fn main() <Console, Alloc> {
 fn el_and_void_el_render_valid_tags_and_refuse_invalid_or_unsafe_tags() {
     let source = "\
 use std.console (Console, print)
-use std.html (attr, el, render, text, void_el)
+use std.html (attr, el, link, link_attr, render, text, void_el)
 
 fn main() <Console, Alloc> {
   page = render() {
@@ -1177,6 +1212,7 @@ fn main() <Console, Alloc> {
       text(\"Hello\")
       void_el(\"hr\", class: \"sep\")
     }
+    el(\"object\", attrs: [link_attr(\"data\", link(\"/doc.pdf\"))]) { }
   }
   print(\"{page}\")
 }
@@ -1187,7 +1223,7 @@ fn main() <Console, Alloc> {
     let printed = String::from_utf8(outcome.stdout).unwrap();
     assert_eq!(
         printed.trim_end(),
-        "<custom-card class=\"c\" data-v=\"1\">Hello<hr class=\"sep\"></custom-card>"
+        "<custom-card class=\"c\" data-v=\"1\">Hello<hr class=\"sep\"></custom-card><object data=\"/doc.pdf\"></object>"
     );
 
     for bad_tag in ["", "1div", "-div", "div class", "div>x", "div/x"] {
@@ -1202,7 +1238,7 @@ fn main() <Console, Alloc> {
         );
     }
 
-    for unsafe_tag in ["script", "SCRIPT", "style", "Style"] {
+    for unsafe_tag in ["script", "SCRIPT", "style", "Style", "plaintext", "PLAINTEXT"] {
         let s1 = format!(
             "use std.html (el, render)\n\nfn main() <Alloc> {{\n  p = render() {{ el({}) {{ }} }}\n  same = p\n}}\n",
             literal(unsafe_tag)

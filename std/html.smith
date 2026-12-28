@@ -192,16 +192,17 @@ pub fn is_event_handler(name: str) -> bool {
 }
 
 // Whether an attribute name is safe for a plain string value: not an inline
-// event handler (`on*`), not `srcdoc`, and not a link attribute (`href`,
-// `src`, `action`, `formaction`, `xlink:href`), which require a `Link`.
+// event handler (`on*`), not `srcdoc` or `style`, and not a link attribute
+// (`href`, `src`, `action`, `formaction`, `xlink:href`, `data`, `poster`),
+// which require a `Link`.
 pub fn safe_attr_name(name: str) -> bool {
-  not is_event_handler(name) and not eq_ascii_ci(name, "srcdoc") and not eq_ascii_ci(name, "href") and not eq_ascii_ci(name, "src") and not eq_ascii_ci(name, "action") and not eq_ascii_ci(name, "formaction") and not eq_ascii_ci(name, "xlink:href")
+  not is_event_handler(name) and not eq_ascii_ci(name, "srcdoc") and not eq_ascii_ci(name, "style") and not eq_ascii_ci(name, "href") and not eq_ascii_ci(name, "src") and not eq_ascii_ci(name, "action") and not eq_ascii_ci(name, "formaction") and not eq_ascii_ci(name, "xlink:href") and not eq_ascii_ci(name, "data") and not eq_ascii_ci(name, "poster")
 }
 
 // Whether an attribute name is safe for a `Link` value: not an inline event
-// handler (`on*`) and not `srcdoc`.
+// handler (`on*`), not `srcdoc`, and not `style`.
 pub fn safe_link_attr_name(name: str) -> bool {
-  not is_event_handler(name) and not eq_ascii_ci(name, "srcdoc")
+  not is_event_handler(name) and not eq_ascii_ci(name, "srcdoc") and not eq_ascii_ci(name, "style")
 }
 
 // Whether a text is a valid HTML/SVG tag name: non-empty, starting with an
@@ -225,10 +226,11 @@ pub fn valid_tag_name(tag: str) -> bool {
   }
 }
 
-// Whether a tag name is safe for `el` and `void_el`: not `script` or `style`,
-// which are raw-text elements that run code or bypass HTML entity escaping.
+// Whether a tag name is safe for `el` and `void_el`: not `script`, `style`,
+// or `plaintext`, which run code, bypass HTML entity escaping, or switch the
+// HTML5 parser into permanent PLAINTEXT mode.
 pub fn safe_tag_name(tag: str) -> bool {
-  not eq_ascii_ci(tag, "script") and not eq_ascii_ci(tag, "style")
+  not eq_ascii_ci(tag, "script") and not eq_ascii_ci(tag, "style") and not eq_ascii_ci(tag, "plaintext")
 }
 
 // An attribute that an element may carry, with a validated name and an escaped
