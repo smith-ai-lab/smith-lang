@@ -601,7 +601,10 @@ fn test_parallel_reduction_parity() -> Result[(), Failed] <Gpu> {
     std::fs::write(&test_file, test_src).expect("write parity_test.smith");
     let smith_bin = env!("CARGO_BIN_EXE_smith");
     let mut test_cmd = std::process::Command::new(smith_bin);
-    test_cmd.current_dir(&dir).arg("test").arg(&test_file);
+    test_cmd
+        .current_dir(&dir)
+        .arg("test")
+        .arg("parity_test.smith");
     let test_out = crate::clock::output_within(&mut test_cmd, true).expect("smith test");
     assert!(
         test_out.status.success(),
