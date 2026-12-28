@@ -346,6 +346,7 @@ fn main() <Gpu> {
         name: "sext_math".to_string(),
         shape: vec![4],
         total_elements: 4,
+        dynamic_total_binding: None,
         local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
         inputs: vec![BufferBinding {
             binding: 0,
@@ -467,6 +468,7 @@ fn msl_validator_and_error_paths() {
         name: "cyclic_msl".to_string(),
         shape: vec![4],
         total_elements: 4,
+        dynamic_total_binding: None,
         local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
         inputs: vec![BufferBinding {
             binding: 0,
@@ -564,6 +566,7 @@ fn msl_switch_same_target_different_phi_args_and_narrow_mask() {
         name: "same_target_diff_args".to_string(),
         shape: vec![4],
         total_elements: 4,
+        dynamic_total_binding: None,
         local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
         inputs: vec![BufferBinding {
             binding: 0,
@@ -671,6 +674,7 @@ fn msl_switch_same_target_different_phi_args_and_narrow_mask() {
         name: "narrow_mask_and_ul".to_string(),
         shape: vec![4],
         total_elements: 4,
+        dynamic_total_binding: None,
         local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
         inputs: vec![BufferBinding {
             binding: 0,

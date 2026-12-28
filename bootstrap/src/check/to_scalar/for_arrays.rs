@@ -49,7 +49,7 @@ impl<'a> Lowering<'a> {
     ) -> (Ty, Vec<form::Value>) {
         let ty = self.typed.type_of(expr, env);
         if let Ty::DynArray(of, dims) = &ty {
-            return self.lower_dyn_for(out, f, &ty, &of[0], dims, env);
+            return self.lower_dyn_for(out, expr, f, &ty, &of[0], dims, env);
         }
         let (element, size) = ty.elements().expect("checked");
         // An array of no elements is made by no round.
@@ -120,7 +120,7 @@ impl<'a> Lowering<'a> {
         if let Some(ref spec) = extracted_spec
             && (is_resident || !spec.inputs.is_empty() || !is_const_fill)
         {
-            let bindings_res = self.build_gpu_bindings(out, spec);
+            let bindings_res = self.build_gpu_bindings(out, spec, None);
             let (bindings_ptr, binding_count) = match bindings_res {
                 Ok(b) => b,
                 Err(reason) => {
@@ -174,6 +174,7 @@ impl<'a> Lowering<'a> {
             let bcount = out.int(form::Bits::B64, i128::from(binding_count));
             let omode = out.int(form::Bits::B32, i128::from(out_mode));
             let obytes = out.int(form::Bits::B64, i128::from(out_bytes));
+            let static_gx = out.int(form::Bits::B32, 0);
             let res = self.call_runtime(
                 out,
                 Runtime::GpuDispatch,
@@ -182,6 +183,7 @@ impl<'a> Lowering<'a> {
                     blob_addr,
                     bindings_ptr,
                     bcount,
+                    static_gx,
                     omode,
                     recv_frame,
                     obytes,
@@ -1403,7 +1405,7 @@ impl<'a> Lowering<'a> {
             self.typed.type_of(&call.args[0].value, env),
             Ty::DynArray(..)
         ) {
-            return self.lower_dyn_reduction(out, &call.args[0].value, kind, env);
+            return self.lower_dyn_reduction(out, call, &call.args[0].value, kind, env);
         }
         if (self.in_gpu_kernel || self.in_device == 0)
             && let Some(res) = self.reduction_loop(out, &call.args[0].value, kind, env)
@@ -1520,7 +1522,7 @@ impl<'a> Lowering<'a> {
         }
 
         if let Some(ref spec) = extracted_spec {
-            let bindings_res = self.build_gpu_bindings(out, spec);
+            let bindings_res = self.build_gpu_bindings(out, spec, None);
             if let Some((saved_len, _, _)) = &temp_red_bound {
                 out.names_mut().truncate(*saved_len);
             }
@@ -1569,6 +1571,7 @@ impl<'a> Lowering<'a> {
             let bcount = out.int(form::Bits::B64, i128::from(binding_count));
             let omode = out.int(form::Bits::B32, i128::from(out_mode));
             let obytes = out.int(form::Bits::B64, i128::from(out_bytes));
+            let static_gx = out.int(form::Bits::B32, 0);
             let res = self.call_runtime(
                 out,
                 Runtime::GpuDispatch,
@@ -1577,6 +1580,7 @@ impl<'a> Lowering<'a> {
                     blob_addr,
                     bindings_ptr,
                     bcount,
+                    static_gx,
                     omode,
                     out_slot,
                     obytes,
@@ -2129,6 +2133,17 @@ impl<'a> Lowering<'a> {
 
         let gid = add_kernel_param(&mut kout, form::Type::Int(form::Bits::B32));
 
+        // Include runtime dimension roots referenced by any captured DynArray types.
+        let mut extra_dim_roots = Vec::new();
+        for b in out.frames[out.at].iter().rev() {
+            if referenced.contains(&b.name) {
+                Self::collect_ty_dyn_dim_roots(&b.ty, &mut extra_dim_roots);
+            }
+        }
+        for root in extra_dim_roots {
+            referenced.insert(root);
+        }
+
         // Bind captured outer arrays/matrices, scalars, structs, and tuples as storage buffer inputs.
         let mut inputs = Vec::new();
         let mut seen_names = HashSet::new();
@@ -2143,7 +2158,28 @@ impl<'a> Lowering<'a> {
         captured.reverse();
 
         for b in captured {
-            if let Some((in_elem, in_size)) = b.ty.elements()
+            if let Ty::DynArray(of, _) = &b.ty
+                && let Some(in_et) = self.gpu_element_type(&of[0])
+            {
+                let binding = inputs.len() as u32;
+                inputs.push(BufferBinding {
+                    binding,
+                    name: b.name.clone(),
+                    element: in_et,
+                    len: 0,
+                    shape: Vec::new(),
+                    writable: false,
+                });
+                let buf_addr = add_kernel_param(&mut kout, form::Type::Address);
+                kout.names_mut().push(Bound {
+                    name: b.name.clone(),
+                    ty: b.ty.clone(),
+                    values: vec![buf_addr],
+                    func: None,
+                    home: None,
+                    comptime: None,
+                });
+            } else if let Some((in_elem, in_size)) = b.ty.elements()
                 && in_size > 0
                 && let Some(mut in_et) = self.gpu_element_type(in_elem)
             {
@@ -2423,6 +2459,7 @@ impl<'a> Lowering<'a> {
             name,
             shape: spec_shape,
             total_elements: spec_total_elements,
+            dynamic_total_binding: None,
             local_size,
             inputs,
             output,
@@ -2464,6 +2501,27 @@ impl<'a> Lowering<'a> {
                 zeros.push(z);
             }
             return Ok(zeros);
+        }
+
+        if let Ty::DynArray(of, _) = ty
+            && let Some(in_et) = self.gpu_element_type(&of[0])
+        {
+            let full_name = if path.is_empty() {
+                root_name.to_string()
+            } else {
+                format!("{root_name}.{}", path.join("."))
+            };
+            let binding = inputs.len() as u32;
+            inputs.push(BufferBinding {
+                binding,
+                name: full_name,
+                element: in_et,
+                len: 0,
+                shape: Vec::new(),
+                writable: false,
+            });
+            let buf_addr = add_kernel_param(kout, form::Type::Address);
+            return Ok(vec![buf_addr]);
         }
 
         if let Some((in_elem, in_size)) = ty.elements()
@@ -2980,6 +3038,7 @@ impl<'a> Lowering<'a> {
             name,
             shape: shape.clone(),
             total_elements: total as u32,
+            dynamic_total_binding: None,
             local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
             inputs: vec![BufferBinding {
                 binding: 0,
@@ -3523,6 +3582,24 @@ impl<'a> Lowering<'a> {
                 }
                 Ok(Self::store_gpu_values_to_frame(out, &vals, inp.element).0)
             }
+        } else if let Ty::DynArray(of, dims) = bound_ty
+            && bound_values.len() == 1
+        {
+            let elem_scalars = self.scalars(&of[0]);
+            let (_, native_stride) = form::element(&elem_scalars);
+            if native_stride == elem_stride {
+                Ok(bound_values[0])
+            } else {
+                let total = self.dyn_total_elems(out, dims);
+                Ok(Self::copy_dyn_to_gpu_buf(
+                    out,
+                    bound_values[0],
+                    total,
+                    elem_scalars[0],
+                    native_stride,
+                    inp.element,
+                ))
+            }
         } else if self.is_boxed_array(bound_ty) && bound_values.len() == 1 {
             let (in_elem, _) = bound_ty.elements().expect("boxed array");
             let elem_scalars = self.scalars(in_elem);
@@ -3590,6 +3667,7 @@ impl<'a> Lowering<'a> {
         &mut self,
         out: &mut Out<'a>,
         spec: &KernelSpec,
+        dyn_total: Option<form::Value>,
     ) -> Result<(form::Value, u64), String> {
         let count = spec.inputs.len();
         let table = out.emit(
@@ -3599,14 +3677,72 @@ impl<'a> Lowering<'a> {
             vec![form::Type::Address],
         )[0];
         for (idx, inp) in spec.inputs.iter().enumerate() {
-            let (bound_ty, bound_values, bound_home) =
-                self.resolve_gpu_input_binding(out, &inp.name)?;
-            let elem_stride = u64::from(inp.element.byte_stride());
-            let byte_len = u64::from(inp.len) * elem_stride;
             let entry = out.moved(table, (idx as u64) * 24);
             let off8 = out.moved(entry, 8);
             let off16 = out.moved(entry, 16);
-            let len_val = out.int(form::Bits::B64, i128::from(byte_len));
+            if spec.dynamic_total_binding == Some(idx as u32) {
+                let total_u32 = dyn_total.ok_or_else(|| {
+                    "missing runtime total_elements for dynamic GPU kernel".to_string()
+                })?;
+                let slot = out.emit(form::Op::Frame { bytes: 8 }, vec![form::Type::Address])[0];
+                out.emit(
+                    form::Op::Store {
+                        ty: form::Type::Int(form::Bits::B32),
+                        address: slot,
+                        value: total_u32,
+                    },
+                    Vec::new(),
+                );
+                let k_inl = out.int(form::Bits::B32, i128::from(BINDING_INLINE));
+                let len4 = out.int(form::Bits::B64, 4);
+                out.emit(
+                    form::Op::Store {
+                        ty: form::Type::Int(form::Bits::B32),
+                        address: entry,
+                        value: k_inl,
+                    },
+                    Vec::new(),
+                );
+                out.emit(
+                    form::Op::Store {
+                        ty: form::Type::Address,
+                        address: off8,
+                        value: slot,
+                    },
+                    Vec::new(),
+                );
+                out.emit(
+                    form::Op::Store {
+                        ty: form::Type::Int(form::Bits::B64),
+                        address: off16,
+                        value: len4,
+                    },
+                    Vec::new(),
+                );
+                continue;
+            }
+            let (bound_ty, bound_values, bound_home) =
+                self.resolve_gpu_input_binding(out, &inp.name)?;
+            let elem_stride = u64::from(inp.element.byte_stride());
+            let len_val = if let Ty::DynArray(_, dims) = &bound_ty {
+                let total = self.dyn_total_elems(out, dims);
+                let sv = out.int(form::Bits::B64, i128::from(elem_stride));
+                let raw = out.binary(form::Binary::Mul, total, sv);
+                let zero64 = out.int(form::Bits::B64, 0);
+                let is_zero = out.compare(form::Compare::Equal, raw, zero64);
+                out.emit(
+                    form::Op::Choose {
+                        on: is_zero,
+                        then: sv,
+                        otherwise: raw,
+                        secret: false,
+                    },
+                    vec![form::Type::Int(form::Bits::B64)],
+                )[0]
+            } else {
+                let byte_len = u64::from(inp.len) * elem_stride;
+                out.int(form::Bits::B64, i128::from(byte_len))
+            };
             out.emit(
                 form::Op::Store {
                     ty: form::Type::Int(form::Bits::B64),
@@ -4876,8 +5012,9 @@ impl<'a> Lowering<'a> {
             _ => unreachable!("checked"),
         };
         if let Ty::DynArray(of, dims) = &ty {
-            return self
-                .lower_dyn_array_op(out, &ty, &of[0], dims, unary, float_bin, left, right, env);
+            return self.lower_dyn_array_op(
+                out, expr, &ty, &of[0], dims, unary, float_bin, left, right, env,
+            );
         }
 
         // Evaluate operands once on the host/device so nested expressions like
@@ -5070,7 +5207,7 @@ impl<'a> Lowering<'a> {
     ) -> (Ty, Vec<form::Value>) {
         let ty = self.typed.type_of(expr, env);
         if let Ty::DynArray(of, dims) = &ty {
-            return self.lower_dyn_map(out, call, &ty, &of[0], dims, env);
+            return self.lower_dyn_map(out, expr, call, &ty, &of[0], dims, env);
         }
         let (_, size) = ty.elements().expect("checked");
         if size == 0 {
@@ -5379,6 +5516,7 @@ impl<'a> Lowering<'a> {
             name,
             shape,
             total_elements: total as u32,
+            dynamic_total_binding: None,
             local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
             inputs,
             output,
@@ -5529,6 +5667,7 @@ impl<'a> Lowering<'a> {
             name,
             shape,
             total_elements: total as u32,
+            dynamic_total_binding: None,
             local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
             inputs,
             output,
@@ -5576,7 +5715,7 @@ impl<'a> Lowering<'a> {
             }
         };
 
-        let bindings_res = self.build_gpu_bindings(out, spec);
+        let bindings_res = self.build_gpu_bindings(out, spec, None);
         let (bindings_ptr, binding_count) = match bindings_res {
             Ok(b) => b,
             Err(reason) => {
@@ -5625,6 +5764,7 @@ impl<'a> Lowering<'a> {
         let bcount = out.int(form::Bits::B64, i128::from(binding_count));
         let omode = out.int(form::Bits::B32, i128::from(OUT_INLINE));
         let obytes = out.int(form::Bits::B64, i128::from(out_bytes));
+        let static_gx = out.int(form::Bits::B32, 0);
         let res = self.call_runtime(
             out,
             Runtime::GpuDispatch,
@@ -5633,6 +5773,7 @@ impl<'a> Lowering<'a> {
                 blob_addr,
                 bindings_ptr,
                 bcount,
+                static_gx,
                 omode,
                 recv_frame,
                 obytes,
@@ -8926,6 +9067,7 @@ impl<'a> Lowering<'a> {
             name,
             shape,
             total_elements: total as u32,
+            dynamic_total_binding: None,
             local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
             inputs,
             output,
@@ -9056,32 +9198,42 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// Lowers `for i0, i1, ... { body }` of a runtime-dimensioned `Ty::DynArray`
-    /// into nested CPU loops over `0..d0`, `0..d1`, ... writing row-major into
-    /// a region-allocated buffer.
-    fn lower_dyn_for(
-        &mut self,
-        out: &mut Out<'a>,
-        f: &'a For,
-        ty: &Ty,
-        elem: &Ty,
-        dims: &[DynDim],
-        env: &[Ty],
-    ) -> (Ty, Vec<form::Value>) {
-        let (ptr, _total_elems, scalars, stride) = self.alloc_dyn_array(out, elem, dims);
-        let dim_vals: Vec<form::Value> = dims.iter().map(|d| self.dyn_dim_value(out, d)).collect();
-        let idx_tys: Vec<Ty> = dims
+    /// Collects root variable names referenced by any `DynDim::Var` inside `ty`.
+    fn collect_ty_dyn_dim_roots(ty: &Ty, out_roots: &mut Vec<String>) {
+        match ty {
+            Ty::DynArray(args, dims) => {
+                for d in dims {
+                    if let DynDim::Var(name) = d {
+                        let root = name.split('.').next().unwrap_or(name);
+                        out_roots.push(root.to_string());
+                    }
+                }
+                for a in args {
+                    Self::collect_ty_dyn_dim_roots(a, out_roots);
+                }
+            }
+            Ty::Array(args, _) | Ty::Matrix(args, _) | Ty::Tuple(args) | Ty::Struct(_, args) => {
+                for a in args {
+                    Self::collect_ty_dyn_dim_roots(a, out_roots);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Computes the element index types for each dimension of a `Ty::DynArray`.
+    fn dyn_index_types(&self, out: &Out<'a>, dims: &[DynDim]) -> Vec<Ty> {
+        let names: Vec<(String, Ty)> = out
+            .names()
             .iter()
+            .map(|l| (l.name.clone(), l.ty.clone()))
+            .collect();
+        dims.iter()
             .map(|d| match d {
                 DynDim::Const(n) => {
                     Int::between(0, *n as i128 - 1).map_or(Ty::Int(Int::U64), Ty::Int)
                 }
                 DynDim::Var(dim_name) => {
-                    let names: Vec<(String, Ty)> = out
-                        .names()
-                        .iter()
-                        .map(|l| (l.name.clone(), l.ty.clone()))
-                        .collect();
                     let upper = super::super::dyn_dim_ty(self.typed.defs, &names, dim_name)
                         .and_then(|t| match t {
                             Ty::Int(int) => Some(int.max()),
@@ -9091,20 +9243,762 @@ impl<'a> Lowering<'a> {
                     Int::between(0, (upper - 1).max(0)).map_or(Ty::Int(Int::U64), Ty::Int)
                 }
             })
+            .collect()
+    }
+
+    /// Widens a runtime-length packed `DynArray` into a GPU storage buffer when
+    /// the host element stride differs from the GPU element stride (e.g. `u8`/`i16`).
+    fn copy_dyn_to_gpu_buf(
+        out: &mut Out<'a>,
+        src_ptr: form::Value,
+        total_elems: form::Value,
+        src_ty: form::Type,
+        src_stride: u64,
+        dst_elem: ElementType,
+    ) -> form::Value {
+        let dst_ty = dst_elem.scalar_type();
+        let dst_stride = u64::from(dst_elem.byte_stride());
+        let signed = matches!(dst_elem, ElementType::I32 | ElementType::I64);
+        let dst_stride_v = out.int(form::Bits::B64, i128::from(dst_stride));
+        let raw_bytes = out.binary(form::Binary::Mul, total_elems, dst_stride_v);
+        let pad = out.int(form::Bits::B64, 8);
+        let alloc_bytes = out.binary(form::Binary::Add, raw_bytes, pad);
+        let dst_ptr = out.emit(
+            form::Op::System {
+                call: form::System::Allocate,
+                args: vec![alloc_bytes],
+            },
+            vec![form::Type::Address],
+        )[0];
+
+        let start = out.int(form::Bits::B64, 0);
+        let head = out.new_block();
+        let idx = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[head].params = vec![idx];
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![start],
+        });
+
+        out.current = head;
+        let cond = out.compare(form::Compare::LessU, idx, total_elems);
+        let body_blk = out.new_block();
+        let exit_blk = out.new_block();
+        out.switch_to(cond, vec![exit_blk, body_blk]);
+
+        out.current = body_blk;
+        let s_stride = out.int(form::Bits::B64, i128::from(src_stride));
+        let s_off = out.binary(form::Binary::Mul, idx, s_stride);
+        let s_addr = out.binary(form::Binary::Add, src_ptr, s_off);
+        let raw_v = out.emit(
+            form::Op::Load {
+                ty: src_ty,
+                address: s_addr,
+            },
+            vec![src_ty],
+        )[0];
+        let widened = if src_ty == dst_ty {
+            raw_v
+        } else {
+            out.emit(
+                form::Op::Widen {
+                    value: raw_v,
+                    signed,
+                },
+                vec![dst_ty],
+            )[0]
+        };
+        let d_off = out.binary(form::Binary::Mul, idx, dst_stride_v);
+        let d_addr = out.binary(form::Binary::Add, dst_ptr, d_off);
+        out.emit(
+            form::Op::Store {
+                ty: dst_ty,
+                address: d_addr,
+                value: widened,
+            },
+            Vec::new(),
+        );
+        let one = out.int(form::Bits::B64, 1);
+        let next_idx = out.binary(form::Binary::Add, idx, one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![next_idx],
+        });
+
+        out.current = exit_blk;
+        dst_ptr
+    }
+
+    /// Narrows a GPU output buffer back into a runtime-length host `DynArray`
+    /// when GPU and host element strides differ.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_dyn_gpu_narrow_loop(
+        out: &mut Out<'a>,
+        src_ptr: form::Value,
+        dst_ptr: form::Value,
+        total_elems: form::Value,
+        src_stride: u64,
+        src_ty: form::Type,
+        dst_ty: form::Type,
+        dst_stride: u64,
+        dst_place: u64,
+    ) {
+        let start = out.int(form::Bits::B64, 0);
+        let head = out.new_block();
+        let idx = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[head].params = vec![idx];
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![start],
+        });
+
+        out.current = head;
+        let cond = out.compare(form::Compare::LessU, idx, total_elems);
+        let body_blk = out.new_block();
+        let exit_blk = out.new_block();
+        out.switch_to(cond, vec![exit_blk, body_blk]);
+
+        out.current = body_blk;
+        let s_stride = out.int(form::Bits::B64, i128::from(src_stride));
+        let s_off = out.binary(form::Binary::Mul, idx, s_stride);
+        let s_addr = out.binary(form::Binary::Add, src_ptr, s_off);
+        let raw_v = out.emit(
+            form::Op::Load {
+                ty: src_ty,
+                address: s_addr,
+            },
+            vec![src_ty],
+        )[0];
+        let narrowed = if src_ty == dst_ty {
+            raw_v
+        } else {
+            out.emit(form::Op::Narrow(raw_v), vec![dst_ty])[0]
+        };
+        let d_stride = out.int(form::Bits::B64, i128::from(dst_stride));
+        let d_off = out.binary(form::Binary::Mul, idx, d_stride);
+        let d_base = out.binary(form::Binary::Add, dst_ptr, d_off);
+        let d_addr = out.moved(d_base, dst_place);
+        out.emit(
+            form::Op::Store {
+                ty: dst_ty,
+                address: d_addr,
+                value: narrowed,
+            },
+            Vec::new(),
+        );
+        let one = out.int(form::Bits::B64, 1);
+        let next_idx = out.binary(form::Binary::Add, idx, one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![next_idx],
+        });
+
+        out.current = exit_blk;
+    }
+
+    /// Extracts a parameterized GPU compute [`KernelSpec`] for a runtime-dimensioned
+    /// `for` comprehension (or fused `sum`/`mean` over a `for`) inside `with device(gpu)`.
+    #[allow(clippy::too_many_arguments)]
+    fn extract_dyn_for_kernel(
+        &mut self,
+        out: &Out<'a>,
+        elem: &Ty,
+        dims: &[DynDim],
+        f: &'a For,
+        reduction: ReductionKind,
+        env: &[Ty],
+    ) -> Result<KernelSpec, String> {
+        let Some(out_et) = self.gpu_element_type(elem) else {
+            let desc = self.typed.defs.describe(elem, &Scope::default());
+            return Err(format!(
+                "unsupported GPU kernel element type `{desc}` (expected scalar numeric or enum)"
+            ));
+        };
+
+        let mut referenced: HashSet<String> = used_names(&f.round.body)
+            .into_iter()
+            .map(str::to_string)
             .collect();
+        for (idx_name, _) in &f.indices {
+            referenced.remove(idx_name);
+        }
+        // Always capture runtime dimension roots of the output shape.
+        for d in dims {
+            if let DynDim::Var(name) = d {
+                let root = name.split('.').next().unwrap_or(name);
+                referenced.insert(root.to_string());
+            }
+        }
+        let mut used_paths: HashSet<(String, Vec<String>)> = HashSet::new();
+        let mut bare_names: HashSet<String> = HashSet::new();
+        collect_field_uses(&f.round.body, &mut used_paths, &mut bare_names);
+        // Also record struct-field dimension paths (e.g. `img.h`, `img.w`).
+        for d in dims {
+            if let DynDim::Var(name) = d {
+                let mut parts = name.split('.');
+                let root = parts.next().unwrap_or(name).to_string();
+                let fields: Vec<String> = parts.map(str::to_string).collect();
+                if fields.is_empty() {
+                    bare_names.insert(root);
+                } else {
+                    used_paths.insert((root, fields));
+                }
+            }
+        }
+        // Include dimension roots of any captured DynArray variables.
+        let mut extra_dim_roots = Vec::new();
+        for b in out.frames[out.at].iter().rev() {
+            if referenced.contains(&b.name) {
+                Self::collect_ty_dyn_dim_roots(&b.ty, &mut extra_dim_roots);
+            }
+        }
+        for root in extra_dim_roots {
+            referenced.insert(root);
+        }
+
+        let mut kout = Out::new();
+        kout.place = out.place;
+        kout.written = out.written;
+        let gid = add_kernel_param(&mut kout, form::Type::Int(form::Bits::B32));
+
+        let mut inputs = Vec::new();
+        let mut seen_names = HashSet::new();
+        let mut captured: Vec<&Bound<'a>> = Vec::new();
+        for b in out.frames[out.at].iter().rev() {
+            if referenced.contains(&b.name) && seen_names.insert(b.name.clone()) {
+                captured.push(b);
+            }
+        }
+        captured.reverse();
+
+        for b in captured {
+            if let Ty::DynArray(of, _) = &b.ty
+                && let Some(in_et) = self.gpu_element_type(&of[0])
+            {
+                let binding = inputs.len() as u32;
+                inputs.push(BufferBinding {
+                    binding,
+                    name: b.name.clone(),
+                    element: in_et,
+                    len: 0,
+                    shape: Vec::new(),
+                    writable: false,
+                });
+                let buf_addr = add_kernel_param(&mut kout, form::Type::Address);
+                kout.names_mut().push(Bound {
+                    name: b.name.clone(),
+                    ty: b.ty.clone(),
+                    values: vec![buf_addr],
+                    func: None,
+                    home: None,
+                    comptime: None,
+                });
+            } else if let Some((in_elem, in_size)) = b.ty.elements()
+                && in_size > 0
+                && let Some(in_et) = self.gpu_element_type(in_elem)
+            {
+                let in_shape = match &b.ty {
+                    Ty::Matrix(_, s) => s.iter().map(|&n| n as u32).collect(),
+                    _ => vec![in_size as u32],
+                };
+                let binding = inputs.len() as u32;
+                inputs.push(BufferBinding {
+                    binding,
+                    name: b.name.clone(),
+                    element: in_et,
+                    len: in_size as u32,
+                    shape: in_shape,
+                    writable: false,
+                });
+                let buf_addr = add_kernel_param(&mut kout, form::Type::Address);
+                let home = Home {
+                    frame: buf_addr,
+                    scalars: vec![(in_et.scalar_type(), 0)],
+                    stride: u64::from(in_et.byte_stride()),
+                    size: in_size,
+                };
+                kout.names_mut().push(Bound {
+                    name: b.name.clone(),
+                    ty: b.ty.clone(),
+                    values: if self.is_boxed_array(&b.ty) {
+                        vec![buf_addr]
+                    } else {
+                        Vec::new()
+                    },
+                    func: None,
+                    home: Some(home),
+                    comptime: None,
+                });
+            } else if let Some(in_et) = self.gpu_element_type(&b.ty) {
+                let binding = inputs.len() as u32;
+                inputs.push(BufferBinding {
+                    binding,
+                    name: b.name.clone(),
+                    element: in_et,
+                    len: 1,
+                    shape: vec![1],
+                    writable: false,
+                });
+                let buf_addr = add_kernel_param(&mut kout, form::Type::Address);
+                let loaded = kout.emit(
+                    form::Op::Load {
+                        ty: in_et.scalar_type(),
+                        address: buf_addr,
+                    },
+                    vec![in_et.scalar_type()],
+                )[0];
+                let val = self.narrow_gpu_loaded_scalar(&mut kout, &b.ty, loaded);
+                kout.names_mut().push(Bound {
+                    name: b.name.clone(),
+                    ty: b.ty.clone(),
+                    values: vec![val],
+                    func: None,
+                    home: None,
+                    comptime: None,
+                });
+            } else if matches!(b.ty, Ty::Struct(..) | Ty::Tuple(..)) {
+                let bind_all = bare_names.contains(&b.name);
+                let mut path = Vec::new();
+                let vals = self.bind_gpu_capture_ty(
+                    &mut kout,
+                    &mut inputs,
+                    &b.name,
+                    &mut path,
+                    &b.ty,
+                    &used_paths,
+                    bind_all,
+                )?;
+                kout.names_mut().push(Bound {
+                    name: b.name.clone(),
+                    ty: b.ty.clone(),
+                    values: vals,
+                    func: None,
+                    home: None,
+                    comptime: None,
+                });
+            } else if self.size(&b.ty) == 0 {
+                kout.names_mut().push(Bound {
+                    name: b.name.clone(),
+                    ty: b.ty.clone(),
+                    values: Vec::new(),
+                    func: None,
+                    home: None,
+                    comptime: None,
+                });
+            } else {
+                let desc = self.typed.defs.describe(&b.ty, &Scope::default());
+                return Err(format!(
+                    "captured variable `{}` has unsupported GPU type `{desc}`",
+                    b.name
+                ));
+            }
+        }
+
+        // Append the runtime `total_elements` (`u32`) parameter buffer.
+        let dyn_total_bind = inputs.len() as u32;
+        inputs.push(BufferBinding {
+            binding: dyn_total_bind,
+            name: "__gpu_total_elements".to_string(),
+            element: ElementType::U32,
+            len: 1,
+            shape: vec![1],
+            writable: false,
+        });
+        let _total_addr = add_kernel_param(&mut kout, form::Type::Address);
+
+        let out_binding = inputs.len() as u32;
+        let output = BufferBinding {
+            binding: out_binding,
+            name: "out".to_string(),
+            element: out_et,
+            len: match reduction {
+                ReductionKind::None => 0,
+                ReductionKind::Sum | ReductionKind::Mean => 1,
+            },
+            shape: match reduction {
+                ReductionKind::None => Vec::new(),
+                ReductionKind::Sum | ReductionKind::Mean => vec![1],
+            },
+            writable: true,
+        };
+
+        // Decompose linear `gid` (`u32`) into row-major indices `(i0, i1, ...)`.
+        let idx_tys = self.dyn_index_types(out, dims);
+        let mut rem = kout.emit(
+            form::Op::Widen {
+                value: gid,
+                signed: false,
+            },
+            vec![form::Type::Int(form::Bits::B64)],
+        )[0];
+        let mut idx_vals = vec![rem; dims.len()];
+        for a in (0..dims.len()).rev() {
+            if a == 0 {
+                idx_vals[0] = rem;
+            } else {
+                let d_val = self.dyn_dim_value(&mut kout, &dims[a]);
+                idx_vals[a] = kout.binary(form::Binary::RemU, rem, d_val);
+                rem = kout.binary(form::Binary::DivU, rem, d_val);
+            }
+        }
+        for ((name, _), (&idx_b64, idx_ty)) in
+            f.indices.iter().zip(idx_vals.iter().zip(idx_tys.iter()))
+        {
+            let val = match idx_ty {
+                Ty::Int(t) if t.bits() < 64 => {
+                    let bits = match t.bits() {
+                        8 => form::Bits::B8,
+                        16 => form::Bits::B16,
+                        32 => form::Bits::B32,
+                        _ => form::Bits::B64,
+                    };
+                    kout.emit(form::Op::Narrow(idx_b64), vec![form::Type::Int(bits)])[0]
+                }
+                _ => idx_b64,
+            };
+            kout.define(name, idx_ty.clone(), vec![val]);
+        }
+
+        let Some(Stmt::Expr(last_expr)) = f.round.body.last() else {
+            return Err("`for` comprehension body must end with a value expression".to_string());
+        };
+        let saved_kernels = self.gpu_kernels.take();
+        let prev_in_gpu_kernel = self.in_gpu_kernel;
+        self.in_gpu_kernel = true;
+        let gives = self.block(&mut kout, &f.round.body, env);
+        let given = self.typed.type_of(last_expr, env);
+        let held = self.held_as(&mut kout, &given, elem, gives);
+        self.in_gpu_kernel = prev_in_gpu_kernel;
+        self.gpu_kernels = saved_kernels;
+
+        if held.len() != 1 {
+            return Err(format!(
+                "GPU kernel body must produce a single scalar value, got {}",
+                held.len()
+            ));
+        }
+        kout.blocks[kout.current].end = form::End::Return(held);
+
+        let kind_tag = match reduction {
+            ReductionKind::None => "dyn_for",
+            ReductionKind::Sum => "dyn_sum",
+            ReductionKind::Mean => "dyn_mean",
+        };
+        let kernel_index = self.gpu_kernels.as_ref().map_or(0, Vec::len);
+        let name = format!("gpu_{kind_tag}_{kernel_index}");
+
+        let body_fn = form::Function {
+            types: kout.types,
+            results: vec![out_et.scalar_type()],
+            blocks: kout.blocks,
+            cold: false,
+            name: name.clone(),
+        };
+
+        Ok(KernelSpec {
+            name,
+            shape: Vec::new(),
+            total_elements: 0,
+            dynamic_total_binding: Some(dyn_total_bind),
+            local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
+            inputs,
+            output,
+            reduction,
+            gemm: None,
+            body: body_fn,
+        })
+    }
+
+    /// Extracts a parameterized direct reduction GPU [`KernelSpec`] for
+    /// `sum(xs)` or `mean(xs)` on a runtime-dimensioned `Ty::DynArray`.
+    fn extract_dyn_direct_reduction_kernel(
+        &self,
+        elem: &Ty,
+        reduction: ReductionKind,
+        direct_name: &str,
+    ) -> Result<KernelSpec, String> {
+        let Some(et) = self.gpu_element_type(elem) else {
+            let desc = self.typed.defs.describe(elem, &Scope::default());
+            return Err(format!("unsupported GPU reduction element type `{desc}`"));
+        };
+        let mut kout = Out::new();
+        let gid = add_kernel_param(&mut kout, form::Type::Int(form::Bits::B32));
+        let buf_addr = add_kernel_param(&mut kout, form::Type::Address);
+        let _total_addr = add_kernel_param(&mut kout, form::Type::Address);
+        let stride = kout.int(form::Bits::B32, i128::from(et.byte_stride()));
+        let byte_off = kout.binary(form::Binary::Mul, gid, stride);
+        let addr = kout.binary(form::Binary::Add, buf_addr, byte_off);
+        let val = kout.emit(
+            form::Op::Load {
+                ty: et.scalar_type(),
+                address: addr,
+            },
+            vec![et.scalar_type()],
+        )[0];
+        kout.blocks[kout.current].end = form::End::Return(vec![val]);
+
+        let kind_tag = match reduction {
+            ReductionKind::Sum => "dyn_sum",
+            ReductionKind::Mean => "dyn_mean",
+            ReductionKind::None => "dyn_for",
+        };
+        let kernel_index = self.gpu_kernels.as_ref().map_or(0, Vec::len);
+        let name = format!("gpu_{kind_tag}_{kernel_index}");
+        let body_fn = form::Function {
+            types: kout.types,
+            results: vec![et.scalar_type()],
+            blocks: kout.blocks,
+            cold: false,
+            name: name.clone(),
+        };
+
+        Ok(KernelSpec {
+            name,
+            shape: Vec::new(),
+            total_elements: 0,
+            dynamic_total_binding: Some(1),
+            local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
+            inputs: vec![
+                BufferBinding {
+                    binding: 0,
+                    name: direct_name.to_string(),
+                    element: et,
+                    len: 0,
+                    shape: Vec::new(),
+                    writable: false,
+                },
+                BufferBinding {
+                    binding: 1,
+                    name: "__gpu_total_elements".to_string(),
+                    element: ElementType::U32,
+                    len: 1,
+                    shape: vec![1],
+                    writable: false,
+                },
+            ],
+            output: BufferBinding {
+                binding: 2,
+                name: "out".to_string(),
+                element: et,
+                len: 1,
+                shape: vec![1],
+                writable: true,
+            },
+            reduction,
+            gemm: None,
+            body: body_fn,
+        })
+    }
+
+    /// Dispatches a runtime-dimensioned elementwise GPU kernel with runtime grid
+    /// size `ceil(total_elems / DEFAULT_LOCAL_SIZE)` and CPU fallback for
+    /// `with gpu.cpu()`.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_dyn_elementwise_gpu_or_cpu<F>(
+        &mut self,
+        out: &mut Out<'a>,
+        pos: Pos,
+        ty: &Ty,
+        elem: &Ty,
+        dims: &[DynDim],
+        spec: &KernelSpec,
+        lower_cpu: F,
+    ) -> (Ty, Vec<form::Value>)
+    where
+        F: FnOnce(&mut Self, &mut Out<'a>, form::Value, form::Value, &[(form::Type, u64)], u64),
+    {
+        if let Some(kernels) = self.gpu_kernels.as_mut() {
+            kernels.push((spec.clone(), pos));
+        }
+        let (ptr, total_elems, scalars, stride) = self.alloc_dyn_array(out, elem, dims);
+        let zero64 = out.int(form::Bits::B64, 0);
+        let non_empty = out.compare(form::Compare::LessU, zero64, total_elems);
+        let run_blk = out.new_block();
+        let done_blk = out.new_block();
+        out.switch_to(non_empty, vec![done_blk, run_blk]);
+
+        out.current = run_blk;
+        let total_u32 = out.emit(
+            form::Op::Narrow(total_elems),
+            vec![form::Type::Int(form::Bits::B32)],
+        )[0];
+        let bindings_res = self.build_gpu_bindings(out, spec, Some(total_u32));
+        let (bindings_ptr, binding_count) = match bindings_res {
+            Ok(b) => b,
+            Err(reason) => {
+                self.errors.push(Error::new(
+                    pos,
+                    format!("cannot bind GPU kernel inputs: {reason}"),
+                ));
+                lower_cpu(self, out, ptr, total_elems, &scalars, stride);
+                out.blocks[out.current].end = form::End::Jump(form::Jump {
+                    block: done_blk,
+                    args: Vec::new(),
+                });
+                out.current = done_blk;
+                return (ty.clone(), vec![ptr]);
+            }
+        };
+        let (kernel_id, datum_idx) = self.embed_gpu_kernel_blob(spec, pos);
+        let elem_stride = u64::from(spec.output.element.byte_stride());
+        let elem_stride_v = out.int(form::Bits::B64, i128::from(elem_stride));
+        let out_bytes = out.binary(form::Binary::Mul, total_elems, elem_stride_v);
+        let needs_narrow = stride != elem_stride;
+        let recv_frame = if needs_narrow {
+            let pad = out.int(form::Bits::B64, 8);
+            let alloc_bytes = out.binary(form::Binary::Add, out_bytes, pad);
+            out.emit(
+                form::Op::System {
+                    call: form::System::Allocate,
+                    args: vec![alloc_bytes],
+                },
+                vec![form::Type::Address],
+            )[0]
+        } else {
+            ptr
+        };
+        let lx_m1 = out.int(form::Bits::B64, i128::from(DEFAULT_LOCAL_SIZE - 1));
+        let lx = out.int(form::Bits::B64, i128::from(DEFAULT_LOCAL_SIZE));
+        let grid_num = out.binary(form::Binary::Add, total_elems, lx_m1);
+        let grid_x64 = out.binary(form::Binary::DivU, grid_num, lx);
+        let grid_x = out.emit(
+            form::Op::Narrow(grid_x64),
+            vec![form::Type::Int(form::Bits::B32)],
+        )[0];
+        let kid = out.int(form::Bits::B32, i128::from(kernel_id));
+        let blob_addr = out.constant(form::Constant::Data(datum_idx), form::Type::Address);
+        let bcount = out.int(form::Bits::B64, i128::from(binding_count));
+        let omode = out.int(form::Bits::B32, i128::from(OUT_INLINE));
+        let res = self.call_runtime(
+            out,
+            Runtime::GpuDispatch,
+            vec![
+                kid,
+                blob_addr,
+                bindings_ptr,
+                bcount,
+                grid_x,
+                omode,
+                recv_frame,
+                out_bytes,
+            ],
+            vec![
+                form::Type::Int(form::Bits::B8),
+                form::Type::Int(form::Bits::B64),
+            ],
+        );
+        let ok = res[0];
+        let cpu_blk = out.new_block();
+        if needs_narrow {
+            let gpu_blk = out.new_block();
+            out.switch_to(ok, vec![cpu_blk, gpu_blk]);
+
+            out.current = gpu_blk;
+            let want_ty = spec.output.element.scalar_type();
+            if let Some(&(dst_ty, dst_place)) = scalars.first() {
+                Self::copy_dyn_gpu_narrow_loop(
+                    out,
+                    recv_frame,
+                    ptr,
+                    total_elems,
+                    elem_stride,
+                    want_ty,
+                    dst_ty,
+                    stride,
+                    dst_place,
+                );
+            }
+            out.blocks[out.current].end = form::End::Jump(form::Jump {
+                block: done_blk,
+                args: Vec::new(),
+            });
+        } else {
+            out.switch_to(ok, vec![cpu_blk, done_blk]);
+        }
+
+        out.current = cpu_blk;
+        lower_cpu(self, out, ptr, total_elems, &scalars, stride);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: done_blk,
+            args: Vec::new(),
+        });
+
+        out.current = done_blk;
+        (ty.clone(), vec![ptr])
+    }
+
+    /// Lowers `for i0, i1, ... { body }` of a runtime-dimensioned `Ty::DynArray`
+    /// onto GPU (when inside `with device(gpu)`) or nested CPU loops writing
+    /// row-major into a region-allocated buffer.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_dyn_for(
+        &mut self,
+        out: &mut Out<'a>,
+        expr: &'a Expr,
+        f: &'a For,
+        ty: &Ty,
+        elem: &Ty,
+        dims: &[DynDim],
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        if self.in_device > 0
+            && !self.in_comptime
+            && !self.in_gpu_kernel
+            && self.skip_for_addr != Some(addr(expr))
+        {
+            match self.extract_dyn_for_kernel(out, elem, dims, f, ReductionKind::None, env) {
+                Ok(spec) => {
+                    return self.dispatch_dyn_elementwise_gpu_or_cpu(
+                        out,
+                        expr.pos(),
+                        ty,
+                        elem,
+                        dims,
+                        &spec,
+                        |this, out, ptr, _total, scalars, stride| {
+                            this.lower_dyn_for_into(out, f, ptr, elem, scalars, stride, dims, env);
+                        },
+                    );
+                }
+                Err(reason) => {
+                    self.errors.push(Error::new(
+                        expr.pos(),
+                        format!("cannot compile `for` comprehension to GPU kernel: {reason}"),
+                    ));
+                }
+            }
+        }
+        let (ptr, _total_elems, scalars, stride) = self.alloc_dyn_array(out, elem, dims);
+        self.lower_dyn_for_into(out, f, ptr, elem, &scalars, stride, dims, env);
+        (ty.clone(), vec![ptr])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_dyn_for_into(
+        &mut self,
+        out: &mut Out<'a>,
+        f: &'a For,
+        ptr: form::Value,
+        elem: &Ty,
+        scalars: &[(form::Type, u64)],
+        stride: u64,
+        dims: &[DynDim],
+        env: &[Ty],
+    ) {
+        let dim_vals: Vec<form::Value> = dims.iter().map(|d| self.dyn_dim_value(out, d)).collect();
+        let idx_tys = self.dyn_index_types(out, dims);
         let zero = out.int(form::Bits::B64, 0);
         let mut bound_indices: Vec<form::Value> = Vec::with_capacity(dims.len());
         let _ = self.lower_dyn_for_axis(
             out,
             f,
-            (ptr, &scalars, stride, elem),
+            (ptr, scalars, stride, elem),
             (&dim_vals, &idx_tys),
             0,
             zero,
             &mut bound_indices,
             env,
         );
-        (ty.clone(), vec![ptr])
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9283,11 +10177,12 @@ impl<'a> Lowering<'a> {
     }
 
     /// Lowers element-wise arithmetic (`+`, `-`, `-x`, `* s`, `s *`, `/ s`) on
-    /// runtime-dimensioned float arrays.
+    /// runtime-dimensioned float arrays (on GPU when inside `with device(gpu)`).
     #[allow(clippy::too_many_arguments)]
     fn lower_dyn_array_op(
         &mut self,
         out: &mut Out<'a>,
+        expr: &'a Expr,
         ty: &Ty,
         elem: &Ty,
         dims: &[DynDim],
@@ -9302,20 +10197,205 @@ impl<'a> Lowering<'a> {
         };
         let fbits = float_bits(fsize);
         let fty = form::Type::Float(fbits);
-        let (lhs_arr, lhs_val, rhs_arr, rhs_val) = if unary {
-            let (_, rv) = self.expr(out, right, env);
-            (false, rv[0], true, rv[0])
+        let (lhs_arr, lhs_ty, lhs_val, rhs_arr, rhs_ty, rhs_val) = if unary {
+            let (rt, rv) = self.expr(out, right, env);
+            (false, rt.clone(), rv[0], true, rt, rv[0])
         } else {
             let (lt, lv) = self.expr(out, left, env);
             let (rt, rv) = self.expr(out, right, env);
             (
                 matches!(lt, Ty::DynArray(..)),
+                lt,
                 lv[0],
                 matches!(rt, Ty::DynArray(..)),
+                rt,
                 rv[0],
             )
         };
+
+        if self.in_device > 0 && !self.in_comptime && !self.in_gpu_kernel {
+            if let Some(out_et) = self.gpu_element_type(elem) {
+                let saved_len = out.names().len();
+                let mut kout = Out::new();
+                let gid = add_kernel_param(&mut kout, form::Type::Int(form::Bits::B32));
+                let mut inputs = Vec::new();
+                let stride_c = kout.int(form::Bits::B32, i128::from(out_et.byte_stride()));
+                let byte_off = kout.binary(form::Binary::Mul, gid, stride_c);
+
+                let res_val = if unary {
+                    out.define("__gpu_dyn_rhs", rhs_ty.clone(), vec![rhs_val]);
+                    inputs.push(BufferBinding {
+                        binding: 0,
+                        name: "__gpu_dyn_rhs".to_string(),
+                        element: out_et,
+                        len: 0,
+                        shape: Vec::new(),
+                        writable: false,
+                    });
+                    let r_base = add_kernel_param(&mut kout, form::Type::Address);
+                    let r_addr = kout.binary(form::Binary::Add, r_base, byte_off);
+                    let r_v = kout.emit(
+                        form::Op::Load {
+                            ty: fty,
+                            address: r_addr,
+                        },
+                        vec![fty],
+                    )[0];
+                    kout.emit(form::Op::FloatNegate(r_v), vec![fty])[0]
+                } else {
+                    out.define("__gpu_dyn_lhs", lhs_ty.clone(), vec![lhs_val]);
+                    out.define("__gpu_dyn_rhs", rhs_ty.clone(), vec![rhs_val]);
+                    inputs.push(BufferBinding {
+                        binding: 0,
+                        name: "__gpu_dyn_lhs".to_string(),
+                        element: out_et,
+                        len: if lhs_arr { 0 } else { 1 },
+                        shape: if lhs_arr { Vec::new() } else { vec![1] },
+                        writable: false,
+                    });
+                    let l_base = add_kernel_param(&mut kout, form::Type::Address);
+                    inputs.push(BufferBinding {
+                        binding: 1,
+                        name: "__gpu_dyn_rhs".to_string(),
+                        element: out_et,
+                        len: if rhs_arr { 0 } else { 1 },
+                        shape: if rhs_arr { Vec::new() } else { vec![1] },
+                        writable: false,
+                    });
+                    let r_base = add_kernel_param(&mut kout, form::Type::Address);
+                    let l_addr = if lhs_arr {
+                        kout.binary(form::Binary::Add, l_base, byte_off)
+                    } else {
+                        l_base
+                    };
+                    let a = kout.emit(
+                        form::Op::Load {
+                            ty: fty,
+                            address: l_addr,
+                        },
+                        vec![fty],
+                    )[0];
+                    let r_addr = if rhs_arr {
+                        kout.binary(form::Binary::Add, r_base, byte_off)
+                    } else {
+                        r_base
+                    };
+                    let b = kout.emit(
+                        form::Op::Load {
+                            ty: fty,
+                            address: r_addr,
+                        },
+                        vec![fty],
+                    )[0];
+                    kout.emit(
+                        form::Op::FloatBinary {
+                            op: float_bin,
+                            a,
+                            b,
+                        },
+                        vec![fty],
+                    )[0]
+                };
+                kout.blocks[kout.current].end = form::End::Return(vec![res_val]);
+
+                let dyn_total_bind = inputs.len() as u32;
+                inputs.push(BufferBinding {
+                    binding: dyn_total_bind,
+                    name: "__gpu_total_elements".to_string(),
+                    element: ElementType::U32,
+                    len: 1,
+                    shape: vec![1],
+                    writable: false,
+                });
+                let _total_addr = add_kernel_param(&mut kout, form::Type::Address);
+                let out_binding = inputs.len() as u32;
+                let kernel_index = self.gpu_kernels.as_ref().map_or(0, Vec::len);
+                let name = format!("gpu_dyn_ew_{kernel_index}");
+                let spec = KernelSpec {
+                    name: name.clone(),
+                    shape: Vec::new(),
+                    total_elements: 0,
+                    dynamic_total_binding: Some(dyn_total_bind),
+                    local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
+                    inputs,
+                    output: BufferBinding {
+                        binding: out_binding,
+                        name: "out".to_string(),
+                        element: out_et,
+                        len: 0,
+                        shape: Vec::new(),
+                        writable: true,
+                    },
+                    reduction: ReductionKind::None,
+                    gemm: None,
+                    body: form::Function {
+                        types: kout.types,
+                        results: vec![fty],
+                        blocks: kout.blocks,
+                        cold: false,
+                        name,
+                    },
+                };
+                let res = self.dispatch_dyn_elementwise_gpu_or_cpu(
+                    out,
+                    expr.pos(),
+                    ty,
+                    elem,
+                    dims,
+                    &spec,
+                    |_, out, dst, total_elems, _, stride| {
+                        Self::lower_dyn_array_op_cpu(
+                            out,
+                            dst,
+                            total_elems,
+                            stride,
+                            fty,
+                            unary,
+                            float_bin,
+                            (lhs_arr, lhs_val),
+                            (rhs_arr, rhs_val),
+                        );
+                    },
+                );
+                out.names_mut().truncate(saved_len);
+                return res;
+            }
+            let desc = self.typed.defs.describe(elem, &Scope::default());
+            self.errors.push(Error::new(
+                expr.pos(),
+                format!("cannot compile array operation to GPU kernel: unsupported element type `{desc}`"),
+            ));
+        }
+
         let (dst, total_elems, _scalars, stride) = self.alloc_dyn_array(out, elem, dims);
+        Self::lower_dyn_array_op_cpu(
+            out,
+            dst,
+            total_elems,
+            stride,
+            fty,
+            unary,
+            float_bin,
+            (lhs_arr, lhs_val),
+            (rhs_arr, rhs_val),
+        );
+        (ty.clone(), vec![dst])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_dyn_array_op_cpu(
+        out: &mut Out<'a>,
+        dst: form::Value,
+        total_elems: form::Value,
+        stride: u64,
+        fty: form::Type,
+        unary: bool,
+        float_bin: form::FloatBinary,
+        lhs: (bool, form::Value),
+        rhs: (bool, form::Value),
+    ) {
+        let (lhs_arr, lhs_val) = lhs;
+        let (rhs_arr, rhs_val) = rhs;
         let start = out.int(form::Bits::B64, 0);
         let head = out.new_block();
         let idx = out.fresh(form::Type::Int(form::Bits::B64));
@@ -9407,18 +10487,20 @@ impl<'a> Lowering<'a> {
         });
 
         out.current = exit_blk;
-        (ty.clone(), vec![dst])
     }
 
-    /// Lowers `sum(xs)` or `mean(xs)` on a runtime-dimensioned float array.
+    /// Lowers `sum(xs)` or `mean(xs)` on a runtime-dimensioned float array,
+    /// emitting a parameterized GPU tree-reduction kernel inside `with device(gpu)`
+    /// or an allocation-free inline loop when nested inside a GPU kernel body.
     fn lower_dyn_reduction(
         &mut self,
         out: &mut Out<'a>,
+        call: &'a Call,
         arg_expr: &'a Expr,
         kind: ReductionKind,
         env: &[Ty],
     ) -> (Ty, Vec<form::Value>) {
-        let (arg_ty, vals) = self.expr(out, arg_expr, env);
+        let arg_ty = self.typed.type_of(arg_expr, env);
         let Ty::DynArray(of, dims) = &arg_ty else {
             unreachable!("checked dyn reduction");
         };
@@ -9432,8 +10514,205 @@ impl<'a> Lowering<'a> {
             form::FloatBits::F32 => 4,
             form::FloatBits::F64 => 8,
         };
+
+        // Inside a GPU kernel body, lower `sum(for ...)` / `mean(for ...)` as an
+        // inline nested loop with zero heap allocation.
+        if self.in_gpu_kernel
+            && let Expr::For(inner_f) = arg_expr
+        {
+            return self.lower_dyn_for_reduction_inline(out, inner_f, elem, dims, kind, fty, env);
+        }
+
+        if self.in_device > 0 && !self.in_comptime && !self.in_gpu_kernel {
+            let mut temp_red_bound: Option<(usize, form::Value)> = None;
+            let extracted_spec = if let Expr::For(inner_f) = arg_expr {
+                match self.extract_dyn_for_kernel(out, elem, dims, inner_f, kind, env) {
+                    Ok(spec) => Some((spec, true)),
+                    Err(reason) => {
+                        self.errors.push(Error::new(
+                            call.pos,
+                            format!(
+                                "cannot compile `{}` reduction to GPU kernel: {reason}",
+                                call.callee
+                            ),
+                        ));
+                        None
+                    }
+                }
+            } else {
+                let (direct_name, ptr) = match arg_expr {
+                    Expr::Name { name, .. } => {
+                        let (_, vals) = self.expr(out, arg_expr, env);
+                        (name.as_str(), vals[0])
+                    }
+                    _ => {
+                        let saved_len = out.names().len();
+                        let (eval_ty, eval_vals) = self.expr(out, arg_expr, env);
+                        let p = eval_vals[0];
+                        out.define("__gpu_red_in", eval_ty, eval_vals);
+                        temp_red_bound = Some((saved_len, p));
+                        ("__gpu_red_in", p)
+                    }
+                };
+                match self.extract_dyn_direct_reduction_kernel(elem, kind, direct_name) {
+                    Ok(spec) => {
+                        if temp_red_bound.is_none() {
+                            temp_red_bound = Some((out.names().len(), ptr));
+                        }
+                        Some((spec, false))
+                    }
+                    Err(reason) => {
+                        if let Some((saved_len, _)) = temp_red_bound {
+                            out.names_mut().truncate(saved_len);
+                        }
+                        self.errors.push(Error::new(
+                            call.pos,
+                            format!(
+                                "cannot compile `{}` reduction to GPU kernel: {reason}",
+                                call.callee
+                            ),
+                        ));
+                        None
+                    }
+                }
+            };
+
+            if let Some((spec, is_for)) = extracted_spec {
+                if let Some(kernels) = self.gpu_kernels.as_mut() {
+                    kernels.push((spec.clone(), call.pos));
+                }
+                let total_elems = self.dyn_total_elems(out, dims);
+                let zero64 = out.int(form::Bits::B64, 0);
+                let zero_f = out.constant(top_values::zero(fty), fty);
+                let non_empty = out.compare(form::Compare::LessU, zero64, total_elems);
+                let run_blk = out.new_block();
+                let done_blk = out.new_block();
+                let done_param = out.fresh(fty);
+                out.blocks[done_blk].params = vec![done_param];
+                out.blocks[out.current].end = form::End::Switch {
+                    on: non_empty,
+                    jumps: vec![
+                        form::Jump {
+                            block: done_blk,
+                            args: vec![zero_f],
+                        },
+                        form::Jump {
+                            block: run_blk,
+                            args: Vec::new(),
+                        },
+                    ],
+                };
+
+                out.current = run_blk;
+                let total_u32 = out.emit(
+                    form::Op::Narrow(total_elems),
+                    vec![form::Type::Int(form::Bits::B32)],
+                )[0];
+                let bindings_res = self.build_gpu_bindings(out, &spec, Some(total_u32));
+                if let Some((saved_len, _)) = temp_red_bound {
+                    out.names_mut().truncate(saved_len);
+                }
+                let (bindings_ptr, binding_count) = match bindings_res {
+                    Ok(b) => b,
+                    Err(reason) => {
+                        self.errors.push(Error::new(
+                            call.pos,
+                            format!("cannot bind GPU reduction inputs: {reason}"),
+                        ));
+                        out.blocks[out.current].end = form::End::Jump(form::Jump {
+                            block: done_blk,
+                            args: vec![zero_f],
+                        });
+                        out.current = done_blk;
+                        return (elem.clone(), vec![done_param]);
+                    }
+                };
+                let (kernel_id, datum_idx) = self.embed_gpu_kernel_blob(&spec, call.pos);
+                let out_bytes = u64::from(spec.output.element.byte_stride());
+                let out_slot = out.emit(
+                    form::Op::Frame {
+                        bytes: out_bytes.max(8),
+                    },
+                    vec![form::Type::Address],
+                )[0];
+                let kid = out.int(form::Bits::B32, i128::from(kernel_id));
+                let blob_addr = out.constant(form::Constant::Data(datum_idx), form::Type::Address);
+                let bcount = out.int(form::Bits::B64, i128::from(binding_count));
+                let omode = out.int(form::Bits::B32, i128::from(OUT_INLINE));
+                let obytes = out.int(form::Bits::B64, i128::from(out_bytes));
+                let grid_x = out.int(form::Bits::B32, 1);
+                let res = self.call_runtime(
+                    out,
+                    Runtime::GpuDispatch,
+                    vec![
+                        kid,
+                        blob_addr,
+                        bindings_ptr,
+                        bcount,
+                        grid_x,
+                        omode,
+                        out_slot,
+                        obytes,
+                    ],
+                    vec![
+                        form::Type::Int(form::Bits::B8),
+                        form::Type::Int(form::Bits::B64),
+                    ],
+                );
+                let ok = res[0];
+                let cpu_blk = out.new_block();
+                let gpu_blk = out.new_block();
+                out.switch_to(ok, vec![cpu_blk, gpu_blk]);
+
+                out.current = gpu_blk;
+                let gpu_val = out.emit(
+                    form::Op::Load {
+                        ty: fty,
+                        address: out_slot,
+                    },
+                    vec![fty],
+                )[0];
+                out.blocks[out.current].end = form::End::Jump(form::Jump {
+                    block: done_blk,
+                    args: vec![gpu_val],
+                });
+
+                out.current = cpu_blk;
+                let cpu_val = if is_for {
+                    let Expr::For(inner_f) = arg_expr else {
+                        unreachable!()
+                    };
+                    self.lower_dyn_for_reduction_inline(out, inner_f, elem, dims, kind, fty, env)
+                        .1[0]
+                } else {
+                    let ptr = temp_red_bound.expect("bound ptr").1;
+                    Self::lower_dyn_reduction_from_ptr(out, ptr, total_elems, stride, fty, kind)
+                };
+                out.blocks[out.current].end = form::End::Jump(form::Jump {
+                    block: done_blk,
+                    args: vec![cpu_val],
+                });
+
+                out.current = done_blk;
+                return (elem.clone(), vec![done_param]);
+            }
+        }
+
+        let (_, vals) = self.expr(out, arg_expr, env);
         let ptr = vals[0];
         let total_elems = self.dyn_total_elems(out, dims);
+        let res = Self::lower_dyn_reduction_from_ptr(out, ptr, total_elems, stride, fty, kind);
+        (elem.clone(), vec![res])
+    }
+
+    fn lower_dyn_reduction_from_ptr(
+        out: &mut Out<'a>,
+        ptr: form::Value,
+        total_elems: form::Value,
+        stride: u64,
+        fty: form::Type,
+        kind: ReductionKind,
+    ) -> form::Value {
         let start = out.int(form::Bits::B64, 0);
         let zero_f = out.constant(top_values::zero(fty), fty);
         let head = out.new_block();
@@ -9492,8 +10771,60 @@ impl<'a> Lowering<'a> {
         });
 
         out.current = exit_blk;
+        match kind {
+            ReductionKind::Mean => {
+                let denom = out.emit(
+                    form::Op::FloatFromInt {
+                        value: total_elems,
+                        signed: false,
+                    },
+                    vec![fty],
+                )[0];
+                out.emit(
+                    form::Op::FloatBinary {
+                        op: form::FloatBinary::Div,
+                        a: final_acc,
+                        b: denom,
+                    },
+                    vec![fty],
+                )[0]
+            }
+            _ => final_acc,
+        }
+    }
+
+    /// Lowers `sum(for ...)` / `mean(for ...)` over a `Ty::DynArray` directly
+    /// as nested scalar loops with zero heap allocation (used both inside GPU
+    /// kernel bodies and for CPU fallback).
+    #[allow(clippy::too_many_arguments)]
+    fn lower_dyn_for_reduction_inline(
+        &mut self,
+        out: &mut Out<'a>,
+        f: &'a For,
+        elem: &Ty,
+        dims: &[DynDim],
+        kind: ReductionKind,
+        fty: form::Type,
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let dim_vals: Vec<form::Value> = dims.iter().map(|d| self.dyn_dim_value(out, d)).collect();
+        let idx_tys = self.dyn_index_types(out, dims);
+        let zero_f = out.constant(top_values::zero(fty), fty);
+        let mut bound_indices = Vec::with_capacity(dims.len());
+        let final_acc = self.lower_dyn_for_reduction_axis(
+            out,
+            f,
+            elem,
+            fty,
+            (&dim_vals, &idx_tys),
+            0,
+            zero_f,
+            &mut bound_indices,
+            env,
+        );
         let res = match kind {
             ReductionKind::Mean => {
+                let total_elems = self.dyn_total_elems(out, dims);
                 let denom = out.emit(
                     form::Op::FloatFromInt {
                         value: total_elems,
@@ -9515,10 +10846,121 @@ impl<'a> Lowering<'a> {
         (elem.clone(), vec![res])
     }
 
-    /// Lowers `map(f, xs)` on a runtime-dimensioned array.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_dyn_for_reduction_axis(
+        &mut self,
+        out: &mut Out<'a>,
+        f: &'a For,
+        elem: &Ty,
+        fty: form::Type,
+        axes: (&[form::Value], &[Ty]),
+        axis: usize,
+        acc_in: form::Value,
+        bound_indices: &mut Vec<form::Value>,
+        env: &[Ty],
+    ) -> form::Value {
+        let (dim_vals, idx_tys) = axes;
+        if axis == dim_vals.len() {
+            let saved_names = out.names().len();
+            for ((name, _), (&idx_b64, idx_ty)) in f
+                .indices
+                .iter()
+                .zip(bound_indices.iter().zip(idx_tys.iter()))
+            {
+                let val = match idx_ty {
+                    Ty::Int(t) if t.bits() < 64 => {
+                        let bits = match t.bits() {
+                            8 => form::Bits::B8,
+                            16 => form::Bits::B16,
+                            32 => form::Bits::B32,
+                            _ => form::Bits::B64,
+                        };
+                        out.emit(form::Op::Narrow(idx_b64), vec![form::Type::Int(bits)])[0]
+                    }
+                    _ => idx_b64,
+                };
+                out.define(name, idx_ty.clone(), vec![val]);
+            }
+            let body_vals = self.block(out, &f.round.body, env);
+            let body_vals = if let Some(Stmt::Expr(last_expr)) = f.round.body.last() {
+                let given = self.typed.type_of(last_expr, env);
+                self.held_as(out, &given, elem, body_vals)
+            } else {
+                body_vals
+            };
+            out.names_mut().truncate(saved_names);
+            return out.emit(
+                form::Op::FloatBinary {
+                    op: form::FloatBinary::Add,
+                    a: acc_in,
+                    b: body_vals[0],
+                },
+                vec![fty],
+            )[0];
+        }
+
+        let zero = out.int(form::Bits::B64, 0);
+        let head = out.new_block();
+        let idx = out.fresh(form::Type::Int(form::Bits::B64));
+        let acc = out.fresh(fty);
+        out.blocks[head].params = vec![idx, acc];
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![zero, acc_in],
+        });
+
+        out.current = head;
+        let cond = out.compare(form::Compare::LessU, idx, dim_vals[axis]);
+        let body_blk = out.new_block();
+        let exit_blk = out.new_block();
+        let exit_acc = out.fresh(fty);
+        out.blocks[exit_blk].params = vec![exit_acc];
+        out.blocks[head].end = form::End::Switch {
+            on: cond,
+            jumps: vec![
+                form::Jump {
+                    block: exit_blk,
+                    args: vec![acc],
+                },
+                form::Jump {
+                    block: body_blk,
+                    args: Vec::new(),
+                },
+            ],
+        };
+
+        out.current = body_blk;
+        bound_indices.push(idx);
+        let next_acc = self.lower_dyn_for_reduction_axis(
+            out,
+            f,
+            elem,
+            fty,
+            axes,
+            axis + 1,
+            acc,
+            bound_indices,
+            env,
+        );
+        bound_indices.pop();
+        let one = out.int(form::Bits::B64, 1);
+        let next_idx = out.binary(form::Binary::Add, idx, one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![next_idx, next_acc],
+        });
+
+        out.current = exit_blk;
+        exit_acc
+    }
+
+    /// Lowers `map(f, xs)` on a runtime-dimensioned array (on GPU when inside
+    /// `with device(gpu)`).
+    #[allow(clippy::too_many_arguments)]
     fn lower_dyn_map(
         &mut self,
         out: &mut Out<'a>,
+        expr: &'a Expr,
         call: &'a crate::parser::Call,
         ty: &Ty,
         out_elem: &Ty,
@@ -9538,7 +10980,171 @@ impl<'a> Lowering<'a> {
         let src_scalars: Vec<(form::Type, u64)> = in_kinds.into_iter().zip(in_places).collect();
         let callee = self.resolve_map_callee(out, call, fn_arg, env);
 
+        if self.in_device > 0 && !self.in_comptime && !self.in_gpu_kernel {
+            if let (Some(in_et), Some(out_et)) = (
+                self.gpu_element_type(in_elem),
+                self.gpu_element_type(out_elem),
+            ) {
+                let saved_len = out.names().len();
+                out.define("__gpu_dyn_map_in", arr_ty.clone(), vec![src_ptr]);
+                let mut kout = Out::new();
+                kout.place = out.place;
+                kout.written = out.written;
+                let gid = add_kernel_param(&mut kout, form::Type::Int(form::Bits::B32));
+                let in_base = add_kernel_param(&mut kout, form::Type::Address);
+                let _total_addr = add_kernel_param(&mut kout, form::Type::Address);
+                let stride_c = kout.int(form::Bits::B32, i128::from(in_et.byte_stride()));
+                let byte_off = kout.binary(form::Binary::Mul, gid, stride_c);
+                let in_addr = kout.binary(form::Binary::Add, in_base, byte_off);
+                let loaded = kout.emit(
+                    form::Op::Load {
+                        ty: in_et.scalar_type(),
+                        address: in_addr,
+                    },
+                    vec![in_et.scalar_type()],
+                )[0];
+                let in_val = self.narrow_gpu_loaded_scalar(&mut kout, in_elem, loaded);
+
+                let saved_kernels = self.gpu_kernels.take();
+                let prev_in_gpu_kernel = self.in_gpu_kernel;
+                self.in_gpu_kernel = true;
+                let res_vals = match &callee {
+                    Func::Named(instance) => {
+                        let prepared = self.copy_for(&mut kout, instance);
+                        self.finish_call(&mut kout, prepared, vec![in_val], out_elem)
+                    }
+                    Func::Lambda(lambda, _, lenv) => {
+                        let ls = kout.names().len();
+                        kout.define(&lambda.params[0].0, in_elem.clone(), vec![in_val]);
+                        let gives = self.block(&mut kout, &lambda.body, lenv);
+                        kout.names_mut().truncate(ls);
+                        if let Some(Stmt::Expr(last_expr)) = lambda.body.last() {
+                            let given = self.typed.type_of(last_expr, lenv);
+                            self.held_as(&mut kout, &given, out_elem, gives)
+                        } else {
+                            gives
+                        }
+                    }
+                    Func::Each(..) => unreachable!("checked map callee"),
+                };
+                self.in_gpu_kernel = prev_in_gpu_kernel;
+                self.gpu_kernels = saved_kernels;
+
+                if res_vals.len() == 1 {
+                    let want_ty = out_et.scalar_type();
+                    let out_v = if kout.types[res_vals[0].0] == want_ty {
+                        res_vals[0]
+                    } else {
+                        let signed = matches!(out_et, ElementType::I32 | ElementType::I64);
+                        kout.emit(
+                            form::Op::Widen {
+                                value: res_vals[0],
+                                signed,
+                            },
+                            vec![want_ty],
+                        )[0]
+                    };
+                    kout.blocks[kout.current].end = form::End::Return(vec![out_v]);
+                    let kernel_index = self.gpu_kernels.as_ref().map_or(0, Vec::len);
+                    let name = format!("gpu_dyn_map_{kernel_index}");
+                    let spec = KernelSpec {
+                        name: name.clone(),
+                        shape: Vec::new(),
+                        total_elements: 0,
+                        dynamic_total_binding: Some(1),
+                        local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
+                        inputs: vec![
+                            BufferBinding {
+                                binding: 0,
+                                name: "__gpu_dyn_map_in".to_string(),
+                                element: in_et,
+                                len: 0,
+                                shape: Vec::new(),
+                                writable: false,
+                            },
+                            BufferBinding {
+                                binding: 1,
+                                name: "__gpu_total_elements".to_string(),
+                                element: ElementType::U32,
+                                len: 1,
+                                shape: vec![1],
+                                writable: false,
+                            },
+                        ],
+                        output: BufferBinding {
+                            binding: 2,
+                            name: "out".to_string(),
+                            element: out_et,
+                            len: 0,
+                            shape: Vec::new(),
+                            writable: true,
+                        },
+                        reduction: ReductionKind::None,
+                        gemm: None,
+                        body: form::Function {
+                            types: kout.types,
+                            results: vec![want_ty],
+                            blocks: kout.blocks,
+                            cold: false,
+                            name,
+                        },
+                    };
+                    let res = self.dispatch_dyn_elementwise_gpu_or_cpu(
+                        out,
+                        expr.pos(),
+                        ty,
+                        out_elem,
+                        dims,
+                        &spec,
+                        |this, out, dst, total_elems, out_scalars, dst_stride| {
+                            this.lower_dyn_map_cpu(
+                                out,
+                                src_ptr,
+                                dst,
+                                total_elems,
+                                (in_elem, &src_scalars, src_stride),
+                                (out_elem, out_scalars, dst_stride),
+                                &callee,
+                            );
+                        },
+                    );
+                    out.names_mut().truncate(saved_len);
+                    return res;
+                }
+                out.names_mut().truncate(saved_len);
+            }
+            self.errors.push(Error::new(
+                expr.pos(),
+                "cannot compile `map` over runtime-dimensioned array to GPU kernel".to_string(),
+            ));
+        }
+
         let (dst, total_elems, out_scalars, dst_stride) = self.alloc_dyn_array(out, out_elem, dims);
+        self.lower_dyn_map_cpu(
+            out,
+            src_ptr,
+            dst,
+            total_elems,
+            (in_elem, &src_scalars, src_stride),
+            (out_elem, &out_scalars, dst_stride),
+            &callee,
+        );
+        (ty.clone(), vec![dst])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_dyn_map_cpu(
+        &mut self,
+        out: &mut Out<'a>,
+        src_ptr: form::Value,
+        dst: form::Value,
+        total_elems: form::Value,
+        src_info: (&Ty, &[(form::Type, u64)], u64),
+        dst_info: (&Ty, &[(form::Type, u64)], u64),
+        callee: &Func<'a>,
+    ) {
+        let (in_elem, src_scalars, src_stride) = src_info;
+        let (out_elem, out_scalars, dst_stride) = dst_info;
         let start = out.int(form::Bits::B64, 0);
         let head = out.new_block();
         let idx = out.fresh(form::Type::Int(form::Bits::B64));
@@ -9570,9 +11176,9 @@ impl<'a> Lowering<'a> {
         let s_stride = out.int(form::Bits::B64, i128::from(src_stride));
         let s_off = out.binary(form::Binary::Mul, idx, s_stride);
         let s_addr = out.binary(form::Binary::Add, src_ptr, s_off);
-        let elem_vals = self.load(out, s_addr, &src_scalars);
+        let elem_vals = self.load(out, s_addr, src_scalars);
 
-        let res_vals = match &callee {
+        let res_vals = match callee {
             Func::Named(instance) => {
                 let prepared = self.copy_for(out, instance);
                 self.finish_call(out, prepared, elem_vals, out_elem)
@@ -9595,7 +11201,7 @@ impl<'a> Lowering<'a> {
         let d_stride = out.int(form::Bits::B64, i128::from(dst_stride));
         let d_off = out.binary(form::Binary::Mul, idx, d_stride);
         let d_addr = out.binary(form::Binary::Add, dst, d_off);
-        for (&v, &(sty, place)) in res_vals.iter().zip(&out_scalars) {
+        for (&v, &(sty, place)) in res_vals.iter().zip(out_scalars) {
             let to = out.moved(d_addr, place);
             out.emit(
                 form::Op::Store {
@@ -9614,7 +11220,6 @@ impl<'a> Lowering<'a> {
         });
 
         out.current = exit_blk;
-        (ty.clone(), vec![dst])
     }
 }
 

@@ -116,6 +116,7 @@ fn make_f16_gemm_spec(m: u32, n: u32, k: u32, b_trans: bool) -> KernelSpec {
         name: "f16_gemm".to_string(),
         shape: vec![m, n],
         total_elements: m * n,
+        dynamic_total_binding: None,
         local_size: [GEMM_TILE, GEMM_TILE, 1],
         inputs: vec![
             BufferBinding {

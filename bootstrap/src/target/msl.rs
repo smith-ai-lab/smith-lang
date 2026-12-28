@@ -1328,8 +1328,26 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledMslKernel, String> {
     }
     src.push_str(") {\n");
 
+    let total_expr = if let Some(dyn_bind) = spec.dynamic_total_binding {
+        let bind_idx = dyn_bind as usize;
+        if bind_idx >= spec.inputs.len() {
+            return Err(format!(
+                "dynamic_total_binding {dyn_bind} out of range ({} inputs)",
+                spec.inputs.len()
+            ));
+        }
+        let _ = writeln!(
+            src,
+            "    const uint total_elements = {}[0];",
+            buf_names[bind_idx]
+        );
+        "total_elements".to_string()
+    } else {
+        format!("{}u", spec.total_elements)
+    };
+
     if !is_reduction {
-        let _ = writeln!(src, "    if (gid >= {}u) {{", spec.total_elements);
+        let _ = writeln!(src, "    if (gid >= {total_expr}) {{");
         src.push_str("        return;\n");
         src.push_str("    }\n");
         let _ = writeln!(src, "    {acc_elem_msl} result_val;");
@@ -1355,8 +1373,7 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledMslKernel, String> {
         let _ = writeln!(src, "    {acc_elem_msl} acc = {zero};");
         let _ = writeln!(
             src,
-            "    for (uint idx = tid; idx < {}u; idx += {local_x}u) {{",
-            spec.total_elements
+            "    for (uint idx = tid; idx < {total_expr}; idx += {local_x}u) {{"
         );
         let _ = writeln!(src, "        {acc_elem_msl} elem_val;");
         src.push_str("        {\n");
@@ -1418,17 +1435,30 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledMslKernel, String> {
         src.push_str("    }\n");
         src.push_str("    if (tid == 0u) {\n");
         let out_idx_expr = if is_multi_reduction { "wg_id" } else { "0" };
-        if spec.reduction == ReductionKind::Mean && spec.total_elements > 0 {
-            let denom = match acc_elem {
-                ElementType::F16 | ElementType::F32 => format!(
-                    "as_type<float>(0x{:08x}u)",
-                    (spec.total_elements as f32).to_bits()
-                ),
-                ElementType::I32 => format!("{}", spec.total_elements as i32),
-                ElementType::U32 => format!("{}u", spec.total_elements),
-                ElementType::I64 => format!("{}l", spec.total_elements as i64),
-                ElementType::U64 => format!("{}ul", spec.total_elements),
-                ElementType::F64 => unreachable!(),
+        if spec.reduction == ReductionKind::Mean
+            && (spec.dynamic_total_binding.is_some() || spec.total_elements > 0)
+        {
+            let denom = if spec.dynamic_total_binding.is_some() {
+                match acc_elem {
+                    ElementType::F16 | ElementType::F32 => "float(total_elements)".to_string(),
+                    ElementType::I32 => "int(total_elements)".to_string(),
+                    ElementType::U32 => "total_elements".to_string(),
+                    ElementType::I64 => "long(total_elements)".to_string(),
+                    ElementType::U64 => "ulong(total_elements)".to_string(),
+                    ElementType::F64 => unreachable!(),
+                }
+            } else {
+                match acc_elem {
+                    ElementType::F16 | ElementType::F32 => format!(
+                        "as_type<float>(0x{:08x}u)",
+                        (spec.total_elements as f32).to_bits()
+                    ),
+                    ElementType::I32 => format!("{}", spec.total_elements as i32),
+                    ElementType::U32 => format!("{}u", spec.total_elements),
+                    ElementType::I64 => format!("{}l", spec.total_elements as i64),
+                    ElementType::U64 => format!("{}ul", spec.total_elements),
+                    ElementType::F64 => unreachable!(),
+                }
             };
             if out_elem == ElementType::F16 {
                 let _ = writeln!(
