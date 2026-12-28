@@ -28,6 +28,17 @@ const MIN_GEMM_ROWS_PER_THREAD: u64 = 32;
 /// Minimum `f32` elements per worker thread for parallel elementwise CPU loops.
 const MIN_ELEM_F32_PER_THREAD: u64 = 65_536;
 
+/// Detected multi-output GPU reduction inside an outer `for` comprehension:
+/// `for outer... { [prelude...] sum/mean(for inner... { ... }) }`.
+struct MultiOutputReduction<'a> {
+    kind: ReductionKind,
+    prelude: &'a [Stmt],
+    inner_for: &'a For,
+    inner_sizes: Vec<u64>,
+    inner_total: u64,
+    inner_last_expr: &'a Expr,
+}
+
 impl<'a> Lowering<'a> {
     pub(super) fn for_expr(
         &mut self,
@@ -1881,6 +1892,58 @@ impl<'a> Lowering<'a> {
         Some((elem_ty.clone(), vec![final_acc]))
     }
 
+    /// Detects a multi-output reduction pattern inside an outer `for`
+    /// comprehension: `for outer... { [prelude...] sum/mean(for inner... { ... }) }`.
+    fn detect_multi_output_reduction(
+        &self,
+        f: &'a For,
+        outer_total: u64,
+        out_et: ElementType,
+        env: &[Ty],
+    ) -> Option<MultiOutputReduction<'a>> {
+        // One workgroup per output element must fit within Vulkan's guaranteed
+        // `maxComputeWorkGroupCount.x` minimum (65535).
+        if outer_total == 0 || outer_total > 65535 {
+            return None;
+        }
+        let (last_stmt, prelude) = f.round.body.split_last()?;
+        let Stmt::Expr(Expr::Call(call)) = last_stmt else {
+            return None;
+        };
+        if call.qualifier.is_some() || call.through.is_some() || call.args.len() != 1 {
+            return None;
+        }
+        let kind = match call.callee.as_str() {
+            "sum" => ReductionKind::Sum,
+            "mean" => ReductionKind::Mean,
+            _ => return None,
+        };
+        let arg_expr = &call.args[0].value;
+        let Expr::For(inner_for) = arg_expr else {
+            return None;
+        };
+        let inner_ty = self.typed.type_of(arg_expr, env);
+        let (inner_elem, inner_total) = inner_ty.elements()?;
+        if inner_total == 0 || self.gpu_element_type(inner_elem) != Some(out_et) {
+            return None;
+        }
+        let Some(Stmt::Expr(inner_last_expr)) = inner_for.round.body.last() else {
+            return None;
+        };
+        let inner_sizes = match &inner_ty {
+            Ty::Matrix(_, s) => s.clone(),
+            _ => vec![inner_total],
+        };
+        Some(MultiOutputReduction {
+            kind,
+            prelude,
+            inner_for,
+            inner_sizes,
+            inner_total,
+            inner_last_expr,
+        })
+    }
+
     /// Extracts a standalone GPU compute [`KernelSpec`] for `for` comprehension `f`.
     fn extract_for_kernel(
         &mut self,
@@ -1916,6 +1979,12 @@ impl<'a> Lowering<'a> {
             .map(|((name, _), &n)| (name.as_str(), n))
             .collect();
 
+        let multi_red_candidate = if reduction == ReductionKind::None {
+            self.detect_multi_output_reduction(f, total, out_et, env)
+        } else {
+            None
+        };
+
         // Collect any fused elementwise `for` producers referenced by this
         // kernel (transitively, in topological order).
         let fused_order = Self::collect_fused_producers_order(out, &f.round.body);
@@ -1929,6 +1998,18 @@ impl<'a> Lowering<'a> {
             .collect();
         for &(idx_name, _) in &indices {
             referenced.remove(idx_name);
+        }
+        if let Some(mr) = &multi_red_candidate {
+            let prelude_refs: HashSet<&str> = if mr.prelude.is_empty() {
+                HashSet::new()
+            } else {
+                used_names(mr.prelude).into_iter().collect()
+            };
+            for (inner_idx, _) in &mr.inner_for.indices {
+                if !prelude_refs.contains(inner_idx.as_str()) {
+                    referenced.remove(inner_idx.as_str());
+                }
+            }
         }
         let mut used_paths: HashSet<(String, Vec<String>)> = HashSet::new();
         let mut bare_names: HashSet<String> = HashSet::new();
@@ -2073,39 +2154,6 @@ impl<'a> Lowering<'a> {
             }
         }
 
-        // Define the `for` loop indices from the linear invocation ID.
-        self.define_indices(&mut kout, &indices, (gid, Int::U32));
-
-        // Temporarily pause nested kernel recording while lowering this kernel's body.
-        let saved_kernels = self.gpu_kernels.take();
-        let prev_in_gpu_kernel = self.in_gpu_kernel;
-        let Some(Stmt::Expr(last_expr)) = f.round.body.last() else {
-            self.gpu_kernels = saved_kernels;
-            return Err("`for` comprehension body must end with a value expression".to_string());
-        };
-        self.in_gpu_kernel = true;
-        if !fused_order.is_empty()
-            && let Err(reason) =
-                self.eval_fused_producers_into_kernel(&mut kout, &fused_order, &indices)
-        {
-            self.in_gpu_kernel = prev_in_gpu_kernel;
-            self.gpu_kernels = saved_kernels;
-            return Err(reason);
-        }
-        let gives = self.block(&mut kout, &f.round.body, env);
-        let given = self.typed.type_of(last_expr, env);
-        let held = self.held_as(&mut kout, &given, element, gives);
-        self.in_gpu_kernel = prev_in_gpu_kernel;
-        self.gpu_kernels = saved_kernels;
-
-        if held.len() != 1 {
-            return Err(format!(
-                "GPU kernel body must produce a single scalar value, got {}",
-                held.len()
-            ));
-        }
-        kout.blocks[kout.current].end = form::End::Return(held);
-
         let out_binding = inputs.len() as u32;
         let (out_len, out_shape) = match reduction {
             ReductionKind::None => (total as u32, shape.clone()),
@@ -2119,7 +2167,110 @@ impl<'a> Lowering<'a> {
             shape: out_shape,
             writable: true,
         };
-        let kind_tag = match reduction {
+        let gemm = if reduction == ReductionKind::None {
+            self.detect_gemm_spec(f, &indices, &inputs, &output, env)
+        } else {
+            None
+        };
+        let multi_red = if gemm.is_none() {
+            multi_red_candidate
+        } else {
+            None
+        };
+
+        // Temporarily pause nested kernel recording while lowering this kernel's body.
+        let saved_kernels = self.gpu_kernels.take();
+        let prev_in_gpu_kernel = self.in_gpu_kernel;
+        let held = if let Some(ref mr) = multi_red {
+            let red_idx = kout.fresh(form::Type::Int(form::Bits::B32));
+            kout.blocks[0].params.insert(1, red_idx);
+            self.define_indices(&mut kout, &indices, (gid, Int::U32));
+            let inner_indices: Vec<(&str, u64)> = mr
+                .inner_for
+                .indices
+                .iter()
+                .zip(&mr.inner_sizes)
+                .map(|((name, _), &n)| (name.as_str(), n))
+                .collect();
+            let (outer_fused, inner_fused): (Vec<_>, Vec<_>) =
+                fused_order.into_iter().partition(|(_, prod)| {
+                    let p_sizes = match &prod.ty {
+                        Ty::Matrix(_, s) => s.clone(),
+                        _ => prod.ty.elements().map(|(_, n)| vec![n]).unwrap_or_default(),
+                    };
+                    p_sizes == sizes
+                });
+            self.in_gpu_kernel = true;
+            if !outer_fused.is_empty()
+                && let Err(reason) =
+                    self.eval_fused_producers_into_kernel(&mut kout, &outer_fused, &indices)
+            {
+                self.in_gpu_kernel = prev_in_gpu_kernel;
+                self.gpu_kernels = saved_kernels;
+                return Err(reason);
+            }
+            if !mr.prelude.is_empty() {
+                let _ = self.block(&mut kout, mr.prelude, env);
+            }
+            self.define_indices(&mut kout, &inner_indices, (red_idx, Int::U32));
+            if !inner_fused.is_empty()
+                && let Err(reason) =
+                    self.eval_fused_producers_into_kernel(&mut kout, &inner_fused, &inner_indices)
+            {
+                self.in_gpu_kernel = prev_in_gpu_kernel;
+                self.gpu_kernels = saved_kernels;
+                return Err(reason);
+            }
+            let gives = self.block(&mut kout, &mr.inner_for.round.body, env);
+            let given = self.typed.type_of(mr.inner_last_expr, env);
+            let held = self.held_as(&mut kout, &given, element, gives);
+            self.in_gpu_kernel = prev_in_gpu_kernel;
+            self.gpu_kernels = saved_kernels;
+            held
+        } else {
+            // Define the `for` loop indices from the linear invocation ID.
+            self.define_indices(&mut kout, &indices, (gid, Int::U32));
+            let Some(Stmt::Expr(last_expr)) = f.round.body.last() else {
+                self.gpu_kernels = saved_kernels;
+                return Err("`for` comprehension body must end with a value expression".to_string());
+            };
+            self.in_gpu_kernel = true;
+            if !fused_order.is_empty()
+                && let Err(reason) =
+                    self.eval_fused_producers_into_kernel(&mut kout, &fused_order, &indices)
+            {
+                self.in_gpu_kernel = prev_in_gpu_kernel;
+                self.gpu_kernels = saved_kernels;
+                return Err(reason);
+            }
+            let gives = self.block(&mut kout, &f.round.body, env);
+            let given = self.typed.type_of(last_expr, env);
+            let held = self.held_as(&mut kout, &given, element, gives);
+            self.in_gpu_kernel = prev_in_gpu_kernel;
+            self.gpu_kernels = saved_kernels;
+            held
+        };
+
+        if held.len() != 1 {
+            return Err(format!(
+                "GPU kernel body must produce a single scalar value, got {}",
+                held.len()
+            ));
+        }
+        kout.blocks[kout.current].end = form::End::Return(held);
+
+        let (effective_reduction, spec_shape, spec_total_elements) = if let Some(ref mr) = multi_red
+        {
+            (
+                mr.kind,
+                mr.inner_sizes.iter().map(|&n| n as u32).collect(),
+                mr.inner_total as u32,
+            )
+        } else {
+            (reduction, shape, total as u32)
+        };
+
+        let kind_tag = match effective_reduction {
             ReductionKind::None => "for",
             ReductionKind::Sum => "sum",
             ReductionKind::Mean => "mean",
@@ -2135,11 +2286,6 @@ impl<'a> Lowering<'a> {
             name: name.clone(),
         };
 
-        let gemm = if reduction == ReductionKind::None {
-            self.detect_gemm_spec(f, &indices, &inputs, &output, env)
-        } else {
-            None
-        };
         // Inside `std.gpu.run_f16`, upgrade tiled f32 GEMM contractions (and
         // non-reduction f32 array kernels) to half-precision (`f16`) storage
         // buffers with `f32` accumulation so intermediates and updated
@@ -2178,12 +2324,12 @@ impl<'a> Lowering<'a> {
 
         Ok(KernelSpec {
             name,
-            shape,
-            total_elements: total as u32,
+            shape: spec_shape,
+            total_elements: spec_total_elements,
             local_size,
             inputs,
             output,
-            reduction,
+            reduction: effective_reduction,
             gemm,
             body: body_fn,
         })

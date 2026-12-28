@@ -11,6 +11,7 @@ built:
   - "MSL compute (elementwise, `threadgroup` reduction, matmul/contraction, and 16x16 tiled `simdgroup_float8x8` / `simdgroup_matrix` GEMM with `threadgroup` shared tiles and `half` storage with `float` accumulation) and vertex/fragment shader emission (`smith::emit_gpu_msl_kernels`, `smith::emit_gpu_msl_graphics_pipelines` / `bootstrap/src/target/msl.rs`), Metal compute and offscreen runtime (`MetalContext`, `MetalBuffer` in `bootstrap/src/target/metal.rs`), and standalone `smith build` native in-process Metal compute dispatch on macOS (`Metal.framework` and `libobjc.A.dylib`) with `MTLResourceStorageModeShared` unified memory and persistent `Buffer[T]` residency"
   - "`gpu.cpu()` explicit CPU handler discharging `<Gpu>` (in `smith build`, `smith run`, and `smith test`), `gpu.available() -> bool` hardware capability query, and loud runtime failure (non-zero exit + stderr message) when an unhandled `<Gpu>` binary runs without a GPU device"
   - "`Texture[h: Pos, w: Pos]` (`without Copy`), `texture_rgb`, `update_texture_rgb`, and `draw_texture` for persistent 2D RGB GPU textures backed by native `MTLTexture`/`VkImage` textured quads and deterministic software sampling in `gpu.offscreen` and `gpu.cpu()`"
+  - "Multi-output 1D/2D/3D parallel GPU tree reductions (`for outer... { sum/mean(for inner... { ... }) }`) emitting one workgroup/threadgroup per output element in both MSL (`threadgroup` + `threadgroup_barrier`) and SPIR-V (`Workgroup` + `OpControlBarrier`)"
 ---
 
 # GPU

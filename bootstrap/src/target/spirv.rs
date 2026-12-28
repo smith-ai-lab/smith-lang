@@ -288,6 +288,21 @@ pub struct KernelSpec {
     pub body: Function,
 }
 
+impl KernelSpec {
+    /// Whether this kernel is a multi-output parallel tree reduction
+    /// (`for outer... { sum/mean(for inner... { ... }) }`), where each
+    /// workgroup/threadgroup computes one output element `wg_id in 0..output.len`
+    /// and `body` takes `(out_idx: u32, red_idx: u32, in0: Address, ...)`.
+    pub fn is_multi_output_reduction(&self) -> bool {
+        self.reduction != ReductionKind::None
+            && self
+                .body
+                .blocks
+                .first()
+                .is_some_and(|b| b.params.len() == self.inputs.len() + 2)
+    }
+}
+
 /// A compiled SPIR-V 1.3 compute shader binary paired with its kernel metadata.
 #[derive(Clone, Debug)]
 pub struct CompiledKernel {
@@ -320,7 +335,7 @@ impl CompiledKernel {
                 let groups = self.spec.total_elements.max(1).div_ceil(lx);
                 (groups, 1, 1)
             }
-            ReductionKind::Sum | ReductionKind::Mean => (1, 1, 1),
+            ReductionKind::Sum | ReductionKind::Mean => (self.spec.output.len.max(1), 1, 1),
         }
     }
 
@@ -1700,6 +1715,7 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledKernel, String> {
     e.name(main_id, "main");
 
     let is_reduction = spec.reduction != ReductionKind::None;
+    let is_multi_reduction = spec.is_multi_output_reduction();
     let builtin_id = e.fresh();
     let ptr_in_uvec3 = e.ty(SpirvTy::PtrInputUVec3);
     Emitter::emit_inst(
@@ -1718,10 +1734,30 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledKernel, String> {
         &[builtin_id, DEC_BUILT_IN, builtin_enum],
     );
 
+    let wg_id_var = if is_multi_reduction {
+        let id = e.fresh();
+        Emitter::emit_inst(
+            &mut e.types_consts_globals,
+            OP_VARIABLE,
+            &[ptr_in_uvec3, id, STORAGE_INPUT],
+        );
+        Emitter::emit_inst(
+            &mut e.annotations,
+            OP_DECORATE,
+            &[id, DEC_BUILT_IN, BUILTIN_WORKGROUP_ID],
+        );
+        Some(id)
+    } else {
+        None
+    };
+
     // Entry point (SPIR-V 1.3: only Input/Output interface variables).
     let mut ep_words = vec![EXEC_MODEL_GL_COMPUTE, main_id];
     ep_words.extend(Emitter::encode_string("main"));
     ep_words.push(builtin_id);
+    if let Some(wg_var) = wg_id_var {
+        ep_words.push(wg_var);
+    }
     Emitter::emit_inst(&mut e.entry_points, OP_ENTRY_POINT, &ep_words);
 
     // LocalSize execution mode.
@@ -1827,6 +1863,20 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledKernel, String> {
     let inv_x = e.fresh();
     Emitter::emit_inst(&mut fn_body, OP_LOAD, &[u32_ty, inv_x, id_ptr]);
 
+    let wg_x = if let Some(wg_var) = wg_id_var {
+        let wg_ptr = e.fresh();
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_ACCESS_CHAIN,
+            &[ptr_in_u32, wg_ptr, wg_var, c0],
+        );
+        let id = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_LOAD, &[u32_ty, id, wg_ptr]);
+        Some(id)
+    } else {
+        None
+    };
+
     let out_buf_var = *buffer_vars.last().expect("output buffer");
     let out_elem_ty = e.ty(elem_spirv_ty(acc_elem));
     let ptr_out_elem = e.ty(SpirvTy::PtrStorageElem(out_elem));
@@ -1930,15 +1980,27 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledKernel, String> {
         );
 
         Emitter::emit_inst(&mut fn_body, OP_LABEL, &[loop_body]);
-        let elem_val = emit_scalar_body(
-            &mut e,
-            &mut fn_body,
-            &spec.body,
-            phi_idx,
-            &all_buffers,
-            &buffer_vars,
-            acc_elem,
-        )?;
+        let elem_val = if let Some(out_idx_id) = wg_x {
+            emit_scalar_body_with_indices(
+                &mut e,
+                &mut fn_body,
+                &spec.body,
+                &[out_idx_id, phi_idx],
+                &all_buffers,
+                &buffer_vars,
+                acc_elem,
+            )?
+        } else {
+            emit_scalar_body(
+                &mut e,
+                &mut fn_body,
+                &spec.body,
+                phi_idx,
+                &all_buffers,
+                &buffer_vars,
+                acc_elem,
+            )?
+        };
         let add_op = if acc_elem.is_float() {
             OP_F_ADD
         } else {
@@ -2121,11 +2183,12 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledKernel, String> {
         } else {
             final_val
         };
+        let out_idx_val = wg_x.unwrap_or(c0);
         let out_ptr = e.fresh();
         Emitter::emit_inst(
             &mut fn_body,
             OP_ACCESS_CHAIN,
-            &[ptr_out_elem, out_ptr, out_buf_var, c0, c0],
+            &[ptr_out_elem, out_ptr, out_buf_var, c0, out_idx_val],
         );
         Emitter::emit_inst(&mut fn_body, OP_STORE, &[out_ptr, store_val]);
         Emitter::emit_inst(&mut fn_body, OP_BRANCH, &[done_label]);
@@ -2635,16 +2698,30 @@ fn emit_scalar_body(
     buffer_vars: &[u32],
     out_elem: ElementType,
 ) -> Result<u32, String> {
+    emit_scalar_body_with_indices(e, out, func, &[gid_id], all_buffers, buffer_vars, out_elem)
+}
+
+fn emit_scalar_body_with_indices(
+    e: &mut Emitter,
+    out: &mut Vec<u32>,
+    func: &Function,
+    idx_ids: &[u32],
+    all_buffers: &[&BufferBinding],
+    buffer_vars: &[u32],
+    out_elem: ElementType,
+) -> Result<u32, String> {
     if func.blocks.is_empty() {
         return Err("kernel body has no blocks".to_string());
     }
     let entry_params = &func.blocks[0].params;
-    if entry_params.is_empty() {
+    if entry_params.len() < idx_ids.len() {
         return Err("kernel body missing invocation index parameter".to_string());
     }
     let mut init_params = Vec::with_capacity(entry_params.len());
-    init_params.push(MappedVal::Ssa(gid_id, SpirvTy::U32));
-    for idx in 0..entry_params.len().saturating_sub(1) {
+    for &id in idx_ids {
+        init_params.push(MappedVal::Ssa(id, SpirvTy::U32));
+    }
+    for idx in 0..entry_params.len().saturating_sub(idx_ids.len()) {
         init_params.push(MappedVal::BufferBase(idx));
     }
     let rets = emit_scalar_body_multi(e, out, func, &init_params, all_buffers, buffer_vars)?;
