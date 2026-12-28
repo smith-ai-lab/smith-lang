@@ -83,7 +83,24 @@ pub const ONCE: &[Test] = &[
         "div_renders_with_attributes_children_and_beside_division",
         div_renders_with_attributes_children_and_beside_division,
     ),
+    (
+        "attr_emits_escaped_attributes_for_valid_names_and_refuses_invalid_or_dynamic_names",
+        attr_emits_escaped_attributes_for_valid_names_and_refuses_invalid_or_dynamic_names,
+    ),
+    (
+        "semantic_form_and_svg_elements_render_escaped_and_carry_markup_without_alloc",
+        semantic_form_and_svg_elements_render_escaped_and_carry_markup_without_alloc,
+    ),
+    (
+        "attr_and_new_elements_run_under_wasm",
+        attr_and_new_elements_run_under_wasm,
+    ),
 ];
+
+pub const MACHINE: &[Test] = &[(
+    "attr_and_new_elements_run_on_native_targets",
+    attr_and_new_elements_run_on_native_targets,
+)];
 
 /// What the page says a text becomes: `<`, `>`, `&`, `"`, and `'` are
 /// written as the entities HTML writes them as, and every other character as
@@ -856,6 +873,296 @@ fn main() <Console, Alloc> {
             "<div class=\"card\"><p>Hi</p></div>",
         ]
     );
+}
+
+/// A valid HTML attribute name: one of the common custom prefixes (`data-*`,
+/// `aria-*`, `hx-*`) or a generated sequence of ASCII letters, digits, `-`,
+/// `_`, `:`, and `.`.
+fn any_valid_attr_name(g: &mut Gen) -> String {
+    const COMMON: &[&str] = &[
+        "data-id",
+        "aria-label",
+        "hx-post",
+        "hx-swap",
+        "hx-target",
+        "xlink:href",
+        "data_v1.0",
+        "role",
+    ];
+    if g.below(2) == 0 {
+        return (*g.pick(COMMON)).to_string();
+    }
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_:.";
+    let len = 1 + g.below(10);
+    (0..len).map(|_| *g.pick(CHARS) as char).collect()
+}
+
+/// An invalid HTML attribute name: empty, containing spaces, `=`, quotes,
+/// angle brackets, slashes, control characters, or non-ASCII bytes.
+fn any_invalid_attr_name(g: &mut Gen) -> String {
+    const BAD: &[&str] = &[
+        "",
+        "data id",
+        "on=x",
+        "a\"b",
+        "a'b",
+        "a<b",
+        "a>b",
+        "a/b",
+        "x\ty",
+        "x\ny",
+        "é",
+        "hx-post=\"/x\"",
+        " leading",
+        "trailing ",
+    ];
+    (*g.pick(BAD)).to_string()
+}
+
+fn attr_emits_escaped_attributes_for_valid_names_and_refuses_invalid_or_dynamic_names() {
+    // Valid attribute names with arbitrary values (including `<`, `>`, `&`, `"`, `'`, `""`)
+    // emit properly escaped HTML, and `attr` carries `Markup` without `Alloc`.
+    generate::check(
+        8311,
+        5,
+        |g| (0..5).map(|_| (any_valid_attr_name(g), any_text(g))).collect::<Vec<_>>(),
+        |pairs| {
+            let mut body = String::new();
+            let mut expected = Vec::new();
+            for (i, (name, val)) in pairs.iter().enumerate() {
+                let nlit = literal(name);
+                let vlit = literal(val);
+                let esc = reference_escape(val);
+                body += &format!(
+                    "  v{i} = {vlit}\n  p{i} = render() {{\n    div {{\n      attr({nlit}, v{i})\n      text(\"ok\")\n    }}\n  }}\n  print(\"{{p{i}}}\")\n"
+                );
+                expected.push(format!("<div {name}=\"{esc}\">ok</div>"));
+            }
+            let source = format!(
+                "use std.console (Console, print)\nuse std.html (Markup, attr, div, render, text)\n\nfn tag(v: str) <Markup> {{\n  div(class: \"c\") {{\n    attr(\"hx-post\", \"/save\")\n    attr(\"data-x\", v)\n    text(\"ok\")\n  }}\n}}\n\nfn main() <Console, Alloc> {{\n{body}  extra = render() {{ tag(\"a<b&c\") }}\n  print(\"{{extra}}\")\n}}\n"
+            );
+            expected.push("<div class=\"c\" hx-post=\"/save\" data-x=\"a&lt;b&amp;c\">ok</div>".to_string());
+            let lowered = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for {source}"));
+            let outcome = scalar::run(&lowered);
+            assert_eq!(outcome.status, 0, "for {source}");
+            let printed = String::from_utf8(outcome.stdout).unwrap();
+            let lines: Vec<String> = printed.lines().map(str::to_string).collect();
+            assert_eq!(lines, expected, "for {source}");
+        },
+    );
+
+    // Invalid attribute names are refused at compile time.
+    generate::check(
+        8312,
+        8,
+        any_invalid_attr_name,
+        |bad| {
+            let source = format!(
+                "use std.html (attr, div, render, text)\n\nfn main() <Alloc> {{\n  page = render() {{\n    div {{\n      attr({}, \"1\")\n      text(\"ok\")\n    }}\n  }}\n  _ = page\n}}\n",
+                literal(bad)
+            );
+            let said = messages(&source);
+            assert!(
+                said.iter().any(|m| m.contains("attribute name")),
+                "expected invalid attribute name error for {bad:?}, got {said:?}"
+            );
+        },
+    );
+
+    // Non-literal attribute names (variable, interpolation, function call) are refused.
+    for (desc, call) in [
+        ("variable", "key = \"data-id\"\n    div { attr(key, \"1\") }"),
+        ("interpolation", "k = \"id\"\n    div { attr(\"data-{k}\", \"1\") }"),
+        ("call", "div { attr(make_name(), \"1\") }"),
+    ] {
+        let source = format!(
+            "use std.html (attr, div, render)\n\nfn make_name() -> str {{ \"data-id\" }}\n\nfn main() <Alloc> {{\n  page = render() {{\n    {call}\n  }}\n  _ = page\n}}\n"
+        );
+        let said = messages(&source);
+        assert!(
+            said.iter().any(|m| m.contains("attr")),
+            "expected non-literal error for {desc}, got {said:?}"
+        );
+    }
+
+    // Calling `attr` without `Markup` effect is refused.
+    let no_markup = "use std.html (attr)\n\nfn bad() {\n  attr(\"data-x\", \"1\")\n}\n\nfn main() {\n  bad()\n}\n";
+    let said = messages(no_markup);
+    assert!(
+        said.iter().any(|m| m.contains("Markup")),
+        "expected Markup effect error, got {said:?}"
+    );
+}
+
+const NEW_ELEMENTS: &[&str] = &[
+    "main", "section", "nav", "header", "footer", "form", "button", "label", "h3", "svg",
+];
+
+fn semantic_form_and_svg_elements_render_escaped_and_carry_markup_without_alloc() {
+    let component = "use std.console (Console, print)
+use std.html (Markup, button, footer, form, h3, header, label, main as html_main, nav, render, section, svg, text)
+
+fn all_new(t: str, a: str) <Markup> {
+  header(class: a) {
+    nav(id: a) {
+      h3 { text(t) }
+    }
+  }
+  html_main(class: a, id: a) {
+    section(class: a) {
+      form(method: a, class: a) {
+        label(class: a) { text(t) }
+        button(type: a, name: a, value: t, class: a, id: a) { text(t) }
+      }
+      svg(width: a, height: a, class: a) { text(t) }
+    }
+  }
+  footer(id: a) { text(t) }
+}
+";
+    generate::check(
+        8313,
+        5,
+        |g| (any_text(g), any_text(g)),
+        |(t, a)| {
+            let et = reference_escape(t);
+            let ea = reference_escape(a);
+            let opt = |name: &str, val: &str, esc: &str| {
+                if val.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {name}=\"{esc}\"")
+                }
+            };
+            let class = opt("class", a, &ea);
+            let id = opt("id", a, &ea);
+            let method = opt("method", a, &ea);
+            let ty = opt("type", a, &ea);
+            let name = opt("name", a, &ea);
+            let value = opt("value", t, &et);
+            let width = opt("width", a, &ea);
+            let height = opt("height", a, &ea);
+            let expected = format!(
+                "<header{class}><nav{id}><h3>{et}</h3></nav></header>\
+                 <main{class}{id}><section{class}>\
+                 <form{method}{class}><label{class}>{et}</label>\
+                 <button{ty}{name}{value}{class}{id}>{et}</button></form>\
+                 <svg{width}{height}{class}>{et}</svg>\
+                 </section></main><footer{id}>{et}</footer>"
+            );
+            let source = format!(
+                "{component}\nfn main() <Console, Alloc> {{\n  p = render() {{ all_new({}, {}) }}\n  print(\"{{p}}\")\n}}\n",
+                literal(t),
+                literal(a),
+            );
+            let lowered = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for {source}"));
+            let outcome = scalar::run(&lowered);
+            assert_eq!(outcome.status, 0, "for {source}");
+            let printed = String::from_utf8(outcome.stdout).unwrap();
+            assert_eq!(printed.trim_end_matches('\n'), expected, "for {source}");
+        },
+    );
+
+    // Every new element refuses positional text and refuses missing block.
+    for element in NEW_ELEMENTS {
+        let (import, call_name) = if *element == "main" {
+            ("main as html_main", "html_main")
+        } else {
+            (*element, *element)
+        };
+        let pos_text = format!(
+            "use std.html ({import}, render)\n\nfn main() <Alloc> {{\n  page = render() {{\n    {call_name}(\"Hi\") {{ }}\n  }}\n  _ = page\n}}\n"
+        );
+        let said = messages(&pos_text);
+        assert!(
+            said.iter().any(|m| m.contains("is given by name")),
+            "{element}: {said:?}"
+        );
+        let no_block = format!(
+            "use std.html ({import}, render)\n\nfn main() <Alloc> {{\n  page = render() {{\n    {call_name}()\n  }}\n  _ = page\n}}\n"
+        );
+        let said = messages(&no_block);
+        assert!(
+            said.iter().any(|m| m.contains("`block`")),
+            "{element}: {said:?}"
+        );
+    }
+}
+
+/// A realistic HTMX + semantic HTML + SVG program exercising `attr` (with
+/// `<`, `>`, `&`, `"`, `'` in values) and all 10 new elements.
+fn htmx_attr_and_elements_program() -> (&'static str, &'static str) {
+    let source = r##"use std.console (Console, print)
+use std.html (attr, button, div, footer, form, h3, header, label, main as html_main, nav, render, section, svg, text)
+
+fn main() <Console, Alloc> {
+  v = "a<b&c\"d'e>"
+  page = render() {
+    header(class: "top") {
+      nav {
+        attr("aria-label", "Primary & Main")
+        h3 { text("App") }
+      }
+    }
+    html_main {
+      section(id: "s1") {
+        div {
+          attr("data-id", "42")
+          attr("data-x", v)
+          text("ok")
+        }
+        form(method: "post") {
+          attr("hx-post", "/items?a=1&b=2")
+          attr("hx-target", "#list")
+          attr("hx-swap", "outerHTML")
+          label {
+            attr("for", "name")
+            text("Name")
+          }
+          button(type: "submit") { text("Save") }
+        }
+        svg(width: "16", height: "16") {
+          attr("viewBox", "0 0 16 16")
+        }
+      }
+    }
+    footer { text("Done") }
+  }
+  print("{page}")
+}
+"##;
+    let expected = concat!(
+        "<header class=\"top\"><nav aria-label=\"Primary &amp; Main\"><h3>App</h3></nav></header>",
+        "<main><section id=\"s1\">",
+        "<div data-id=\"42\" data-x=\"a&lt;b&amp;c&quot;d&#39;e&gt;\">ok</div>",
+        "<form method=\"post\" hx-post=\"/items?a=1&amp;b=2\" hx-target=\"#list\" hx-swap=\"outerHTML\">",
+        "<label for=\"name\">Name</label><button type=\"submit\">Save</button></form>",
+        "<svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\"></svg>",
+        "</section></main><footer>Done</footer>\n",
+    );
+    (source, expected)
+}
+
+fn attr_and_new_elements_run_under_wasm() {
+    let (source, expected) = htmx_attr_and_elements_program();
+    let program = scalar::passes(&lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}")));
+    let said = scalar::run(&program);
+    assert_eq!(said.status, 0);
+    assert_eq!(String::from_utf8(said.stdout).unwrap(), expected);
+    if crate::webassembly::node() {
+        crate::webassembly::agree(&program);
+    }
+}
+
+fn attr_and_new_elements_run_on_native_targets() {
+    let (source, expected) = htmx_attr_and_elements_program();
+    let said = scalar::Outcome {
+        stdout: expected.as_bytes().to_vec(),
+        status: 0,
+    };
+    for target in crate::targets::runnable() {
+        crate::targets::runs_as(source.as_bytes(), target, &said);
+    }
 }
 
 

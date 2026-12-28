@@ -8,9 +8,9 @@ built:
   - "`render`, the handler of `Markup`, which keeps the page in a `Text` its operations append to, escaping text nodes and attribute values directly into it, and gives it as an `Html`, whose field is private to `std.html`, and which has `Fmt`, so `print(\"{page}\")` writes the page as its text"
   - "the operations of `Markup` are private to `std.html`: a program that imports one, or handles `Markup`, is refused, so `render` is the only handler and no function writes a text as HTML"
   - "a tag stays open until something that is not an attribute is written, so an attribute follows the tag it belongs to, and a handler answers `markup` with the operations `start`, `attribute`, `emit`, `include`, `void`, and `end`"
-  - "the elements `html`, `head`, `title`, `body`, `h1`, `h2`, `p`, `b`, `span`, `div`, `ul`, `li`, `article`, and `a`, each one function that takes its attributes by name, after the `;` of its parameters, and a block as its one parameter by position, as `h1 { text(\"Hi\") }`, with text written only by `text`, and `br` and `input`, which hold nothing and take no block, with attributes by name, each written only when it is given and not empty; `text` and every element carry `Markup` alone, while `render` carries `Alloc`"
+  - "the elements `html`, `head`, `title`, `body`, `h1`, `h2`, `h3`, `p`, `b`, `span`, `div`, `ul`, `li`, `article`, `main`, `section`, `nav`, `header`, `footer`, `form`, `button`, `label`, `svg`, and `a`, each one function that takes its attributes by name, after the `;` of its parameters, and a block as its one parameter by position, as `h1 { text(\"Hi\") }`, with text written only by `text`, and `br` and `input`, which hold nothing and take no block, with attributes by name, each written only when it is given and not empty; `text` and every element carry `Markup` alone, while `render` carries `Alloc`"
   - "`Link`, which `a` takes as its `href`, made by `link` from a link written out, which is refused where it is written when it holds a space or a control character or has a scheme but `http`, `https`, or `mailto`, and by `check_link` from a text known when the program runs, as a `Result` with a `LinkError`; no element has `src` yet"
-  - "not `attr`, whose name is a text written in the source and checked when the program is built, which waits on functions over code"
+  - "`attr(name: Code[str], value: Code[str]) -> Code[()]`, a function over code whose name is a non-empty plain string literal checked when the program is built (only ASCII letters, digits, `-`, `_`, `:`, and `.`; spaces, `=`, quotes, and non-literal names are refused) and whose value is escaped like any other attribute; calling `attr` carries `Markup` alone"
 ---
 
 # HTML
@@ -53,7 +53,7 @@ p {
 
 This writes `<p>Hello, <b>Ana</b>!</p>` for the name `Ana`. There is one name for each element and one way to write what it holds, so a model has no choice to make between a form for a text and a form for a block, and a text that stands among elements is written as it is anywhere else. `h1("Hi") { text("Hi") }` is refused: "`class` of `h1` is given by name", as the one argument of an element that is given by position is its block, and `h1("Hi")` and `h1()` are refused, as `h1` needs its block.
 
-A block is statements and gives no value, so what an element holds is never the value of its block. An element that holds nothing, as `br` and `input`, takes no block, and `br { }` is refused.
+A block is statements and gives no value, so what an element holds is never the value of its block. The block elements are `html`, `head`, `title`, `body`, `h1`, `h2`, `h3`, `p`, `b`, `span`, `div`, `ul`, `li`, `article`, `main`, `section`, `nav`, `header`, `footer`, `form`, `button`, `label`, `svg`, and `a`. An element that holds nothing, as `br` and `input`, takes no block, and `br { }` is refused.
 
 ## Attributes
 
@@ -62,6 +62,9 @@ An attribute is a parameter after the `;`, so it is given by name, and the name 
 ```
 fn p(block: fn() <Markup>; class: str = "", id: str = "") <Markup>
 fn a(block: fn() <Markup>; href: Link, class: str = "", id: str = "") <Markup>
+fn form(block: fn() <Markup>; method: str = "", class: str = "", id: str = "") <Markup>
+fn button(block: fn() <Markup>; type: str = "", name: str = "", value: str = "", class: str = "", id: str = "") <Markup>
+fn svg(block: fn() <Markup>; width: str = "", height: str = "", class: str = "", id: str = "") <Markup>
 fn input(; name: str = "", placeholder: str = "", type: str = "", value: str = "", class: str = "", id: str = "") <Markup>
 ```
 
@@ -73,7 +76,7 @@ input(name: "title", placeholder: "Title")
 
 These write `<a href="/notes/7" class="button">Open</a>` and `<input name="title" placeholder="Title">`. Every element has the attributes every element may have, as `class` and `id`, and its own, as `href` on `a`. Each but `href` has a default that writes nothing, so only what is given is written. `a(hreff: link("/")) { text("Open") }` is refused, as `a` has no parameter `hreff`. The compiler does not build `std.html`, so no words are quoted.
 
-An attribute the library has no parameter for, as one that begins `data-`, is written by `attr`, on the first lines of the element's block.
+An attribute the library has no parameter for, such as `data-*`, `aria-*`, or `hx-*`, is written by `attr`, on the first lines of the element's block.
 
 ```
 li {
@@ -84,7 +87,7 @@ li {
 
 This writes `<li data-id="7">First</li>`.
 
-The value is escaped, as every text is. The name cannot be escaped, since a name that holds a space or a `=` is more markup and no name. So the name is a text written in the source, and it is checked when the program is built: letters, digits, `-`, `_`, `:`, and `.`, and nothing else. `attr("data id", "7")` is refused, and so is a name that is not written out, as `attr(key, "7")`. `attr` is a [function over code](../language/code.md), which is how it reads the name where the call is written. No page is built that holds a name the library did not check.
+The value is escaped, as every text is. The name cannot be escaped, since a name that holds a space or a `=` is more markup and no name. So the name is a non-empty plain string literal written in the source, and it is checked when the program is built: ASCII letters, digits, `-`, `_`, `:`, and `.`, and nothing else. `attr("data id", "7")`, `attr("on=x", "1")`, `attr("x\"y", "1")`, and a name that is not a plain literal, as `attr(key, "7")`, are refused. `attr` is a [function over code](../language/code.md) (`fn attr(name: Code[str], value: Code[str]) -> Code[()]`), which is how it reads the name where the call is written and splices a call that carries `Markup`. No page is built that holds a name the library did not check.
 
 ## A link
 

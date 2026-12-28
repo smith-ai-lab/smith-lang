@@ -2,7 +2,7 @@ use std.text (Text, append, finish, new as new_text)
 
 // The bytes of `s` from `from` up to `end`, which are whole characters, as
 // they are, with nothing read again.
-fn run(to: mut Text, s: str, from: Nat, end: Nat) <Alloc>
+fn append_run(to: mut Text, s: str, from: Nat, end: Nat) <Alloc>
   requires from <= end and end <= s.size
   requires boundary(s, from) and boundary(s, end)
 {
@@ -161,12 +161,12 @@ fn escape_into(to: mut Text, s: str) <Alloc> {
     // Only a byte below 128 is escaped, and such a byte is a character of
     // its own, so a run ends before it and the next begins after it.
     if b < 128 and written.size > 0 {
-      run(mut to, s, from, i)
+      append_run(mut to, s, from, i)
       append(mut to, written)
       from = i + 1
     }
   }
-  run(mut to, s, from, s.size)
+  append_run(mut to, s, from, s.size)
 }
 
 // The text as HTML holds it as text and nothing else: `<`, `>`, `&`, `"`, and
@@ -186,6 +186,43 @@ pub fn text(s: str) <Markup> {
 // A page put inside the one that is being written.
 pub fn insert(page: Html) <Markup> {
   include(page)
+}
+
+// Whether `name` is a valid HTML attribute name: non-empty and made only of
+// ASCII letters, digits, `-`, `_`, `:`, and `.`.
+fn is_valid_attr_name(name: str) -> bool {
+  if name.size == 0 {
+    return false
+  }
+  mut valid = true
+  loop b in name.bytes {
+    ok = (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '-' or b == '_' or b == ':' or b == '.'
+    if not ok {
+      valid = false
+      break
+    }
+  }
+  valid
+}
+
+// Writes an attribute whose name has already been checked at compile time.
+fn write_attr(name: str, value: str) <Markup> {
+  attribute(name, value)
+}
+
+// An attribute the library has no parameter for, such as `data-*`, `aria-*`,
+// or `hx-*`. Its name must be a plain string literal made only of ASCII
+// letters, digits, `-`, `_`, `:`, and `.`; its value is escaped like any other
+// attribute.
+pub fn attr(name: Code[str], value: Code[str]) -> Code[()] {
+  if __code_kind(name) != "literal" {
+    return __code_error("`attr` requires a plain string literal attribute name, not a dynamic or interpolated string")
+  }
+  raw = __code_label(name)
+  if not is_valid_attr_name(raw) {
+    return __code_error("`{raw}` is not a valid HTML attribute name: only ASCII letters, digits, `-`, `_`, `:`, and `.` are allowed")
+  }
+  code { write_attr(run(name), run(value)) }
 }
 
 // The page so far, with the `>` of the tag that is open written.
@@ -301,6 +338,12 @@ pub fn h2(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
   holds_block("h2", block)
 }
 
+pub fn h3(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
+  start("h3")
+  common(class, id)
+  holds_block("h3", block)
+}
+
 pub fn p(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
   start("p")
   common(class, id)
@@ -341,6 +384,66 @@ pub fn article(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
   start("article")
   common(class, id)
   holds_block("article", block)
+}
+
+pub fn main(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
+  start("main")
+  common(class, id)
+  holds_block("main", block)
+}
+
+pub fn section(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
+  start("section")
+  common(class, id)
+  holds_block("section", block)
+}
+
+pub fn nav(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
+  start("nav")
+  common(class, id)
+  holds_block("nav", block)
+}
+
+pub fn header(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
+  start("header")
+  common(class, id)
+  holds_block("header", block)
+}
+
+pub fn footer(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
+  start("footer")
+  common(class, id)
+  holds_block("footer", block)
+}
+
+pub fn form(block: fn() <Markup>; method: str = "", class: str = "", id: str = "") <Markup> {
+  start("form")
+  given("method", method)
+  common(class, id)
+  holds_block("form", block)
+}
+
+pub fn button(block: fn() <Markup>; type: str = "", name: str = "", value: str = "", class: str = "", id: str = "") <Markup> {
+  start("button")
+  given("type", type)
+  given("name", name)
+  given("value", value)
+  common(class, id)
+  holds_block("button", block)
+}
+
+pub fn label(block: fn() <Markup>; class: str = "", id: str = "") <Markup> {
+  start("label")
+  common(class, id)
+  holds_block("label", block)
+}
+
+pub fn svg(block: fn() <Markup>; width: str = "", height: str = "", class: str = "", id: str = "") <Markup> {
+  start("svg")
+  given("width", width)
+  given("height", height)
+  common(class, id)
+  holds_block("svg", block)
 }
 
 pub fn a(block: fn() <Markup>; href: Link, class: str = "", id: str = "") <Markup> {
