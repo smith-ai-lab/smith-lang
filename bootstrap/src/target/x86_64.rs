@@ -1395,6 +1395,9 @@ pub trait System {
                     | Raw::FetchTake
                     | Raw::SqlSend
                     | Raw::SqlTake
+                    | Raw::TelemetryEmit
+                    | Raw::TelemetrySpanEnter
+                    | Raw::TelemetrySpanExit
                     | Raw::GpuRead
                     | Raw::GpuWrite
                     | Raw::GpuOpen

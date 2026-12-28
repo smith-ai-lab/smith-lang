@@ -205,6 +205,14 @@ pub const ONCE: &[Test] = &[
         "a_module_with_console_input_and_sql_host_imports_all_four_cleanly",
         a_module_with_console_input_and_sql_host_imports_all_four_cleanly,
     ),
+    (
+        "a_module_imports_telemetry_if_and_only_if_telemetry_host_is_installed",
+        a_module_imports_telemetry_if_and_only_if_telemetry_host_is_installed,
+    ),
+    (
+        "std_telemetry_host_bridges_logs_and_nested_spans_to_node_host",
+        std_telemetry_host_bridges_logs_and_nested_spans_to_node_host,
+    ),
 ];
 
 /// The targets that write a module for a host.
@@ -1833,4 +1841,240 @@ assert.deepStrictEqual(seen[0].params, [{ text: "hello-sql" }]);
         );
     }
 }
+
+/// A WebAssembly module imports `telemetry.emit` when logging under
+/// `std.telemetry.host()`, omits `span_enter`/`span_exit` when no spans are
+/// used, and imports nothing from `telemetry` without `host()`. Default
+/// generated `node` stubs are no-ops.
+fn a_module_imports_telemetry_if_and_only_if_telemetry_host_is_installed() {
+    if !node() {
+        return;
+    }
+    let with_host_log_only = br#"use std.console (Console, print)
+use std.telemetry
+
+fn main() <Console, Alloc> {
+  telemetry.host {
+    telemetry.info("only-log", [])
+  }
+  print("log-only")
+}
+"#;
+    let without_host = br#"use std.console (Console, print)
+use std.telemetry
+
+fn main() <Console, Alloc> {
+  got = telemetry.capture {
+    telemetry.span("op", []) {
+      telemetry.info("hi", [])
+    }
+  }
+  print("cap:{got.spans.size}:{got.events.size}")
+}
+"#;
+    for target in modules() {
+        let (dir_log, out_log) = built(target, "telemetry_host_log", with_host_log_only);
+        assert!(out_log.status.success(), "{}", stderr(&out_log));
+        let path_log = dir_log.join(target.executable_name("telemetry_host_log"));
+
+        let (dir_cap, out_cap) = built(target, "telemetry_capture_wasm", without_host);
+        assert!(out_cap.status.success(), "{}", stderr(&out_cap));
+        let path_cap = dir_cap.join(target.executable_name("telemetry_capture_wasm"));
+
+        let inspected = inspect(&[path_log, path_cap]);
+        let (_, imports_log) = inspected[0].split_once(' ').unwrap();
+        let (_, imports_cap) = inspected[1].split_once(' ').unwrap();
+
+        assert!(
+            imports_log.contains("telemetry.emit:function")
+                && !imports_log.contains("telemetry.span_enter")
+                && !imports_log.contains("telemetry.span_exit"),
+            "expected only telemetry.emit for log-only host module, got: {imports_log}"
+        );
+        assert!(
+            !imports_cap.contains("telemetry."),
+            "did not expect telemetry imports without host(), got: {imports_cap}"
+        );
+
+        let ran_log = run_host(&dir_log, "telemetry_host_log");
+        assert_eq!(ran_log.status, 0);
+        assert_eq!(String::from_utf8(ran_log.stdout).unwrap(), "log-only\n");
+    }
+}
+
+/// Compiles a program using `std.telemetry.host()` and runs it under both the
+/// default generated `node` stub and a custom `node` host that parses every
+/// JSON payload from `telemetry.emit` and `telemetry.span_enter`, assigns host
+/// span ids, and verifies balanced `telemetry.span_exit` calls, parent linkage,
+/// and attribute encoding.
+fn std_telemetry_host_bridges_logs_and_nested_spans_to_node_host() {
+    if !node() {
+        return;
+    }
+    let source = br#"use std.console (Console, print)
+use std.telemetry (Log, Trace)
+use std.telemetry
+
+fn handle_item(id: str) -> Int <Log, Trace, Alloc> {
+  telemetry.debug("before", [])
+  telemetry.span("handle_item", [telemetry.attr("item.id", id)]) {
+    telemetry.info("processing item", [
+      telemetry.attr("item.id", id),
+      telemetry.attr_int("attempt", 3),
+      telemetry.attr_bool("retry", false),
+    ])
+    telemetry.span("db.query", [telemetry.attr("table", "items")]) {
+      telemetry.warn("slow", [])
+      telemetry.error("failed", [telemetry.attr("reason", "timeout")])
+      123
+    }
+  }
+}
+
+fn main() <Console, Alloc> {
+  v = telemetry.host { handle_item("42") }
+  print("done:{v}")
+}
+"#;
+
+    let custom_host = r#"
+const fs = require("fs");
+const assert = require("assert");
+const bytes = fs.readFileSync(process.argv[2]);
+let memory;
+let nextSpanId = 101;
+const timeline = [];
+const imports = {
+  console: {
+    print(to, address, length) {
+      fs.writeSync(to, new Uint8Array(memory.buffer, address, length));
+    },
+  },
+  telemetry: {
+    emit(address, length) {
+      const payload = JSON.parse(
+        Buffer.from(new Uint8Array(memory.buffer, address, length)).toString("utf8")
+      );
+      timeline.push({ kind: "emit", payload });
+    },
+    span_enter(address, length) {
+      const payload = JSON.parse(
+        Buffer.from(new Uint8Array(memory.buffer, address, length)).toString("utf8")
+      );
+      const id = nextSpanId++;
+      timeline.push({ kind: "enter", id, payload });
+      return id;
+    },
+    span_exit(spanId) {
+      timeline.push({ kind: "exit", id: spanId });
+    },
+  },
+};
+
+const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), imports);
+memory = instance.exports.memory;
+instance.exports.main();
+
+assert.strictEqual(timeline.length, 8);
+assert.deepStrictEqual(timeline[0], {
+  kind: "emit",
+  payload: {
+    type: "log",
+    severity: "DEBUG",
+    severityNumber: 5,
+    message: "before",
+    attributes: {},
+  },
+});
+assert.deepStrictEqual(timeline[1], {
+  kind: "enter",
+  id: 101,
+  payload: {
+    type: "span_start",
+    name: "handle_item",
+    attributes: { "item.id": "42" },
+  },
+});
+assert.deepStrictEqual(timeline[2], {
+  kind: "emit",
+  payload: {
+    type: "log",
+    severity: "INFO",
+    severityNumber: 9,
+    message: "processing item",
+    spanId: 101,
+    attributes: { "item.id": "42", attempt: 3, retry: false },
+  },
+});
+assert.deepStrictEqual(timeline[3], {
+  kind: "enter",
+  id: 102,
+  payload: {
+    type: "span_start",
+    parentSpanId: 101,
+    name: "db.query",
+    attributes: { table: "items" },
+  },
+});
+assert.deepStrictEqual(timeline[4], {
+  kind: "emit",
+  payload: {
+    type: "log",
+    severity: "WARN",
+    severityNumber: 13,
+    message: "slow",
+    spanId: 102,
+    attributes: {},
+  },
+});
+assert.deepStrictEqual(timeline[5], {
+  kind: "emit",
+  payload: {
+    type: "log",
+    severity: "ERROR",
+    severityNumber: 17,
+    message: "failed",
+    spanId: 102,
+    attributes: { reason: "timeout" },
+  },
+});
+assert.deepStrictEqual(timeline[6], { kind: "exit", id: 102 });
+assert.deepStrictEqual(timeline[7], { kind: "exit", id: 101 });
+"#;
+
+    for target in modules() {
+        let (dir, out) = built(target, "telemetry_host_e2e", source);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let module_path = dir.join(target.executable_name("telemetry_host_e2e"));
+        let inspected = inspect(std::slice::from_ref(&module_path));
+        let (_, imports) = inspected[0].split_once(' ').unwrap();
+        assert!(
+            imports.contains("telemetry.emit:function")
+                && imports.contains("telemetry.span_enter:function")
+                && imports.contains("telemetry.span_exit:function"),
+            "expected all three telemetry imports, got: {imports}"
+        );
+        let ran_default = run_host(&dir, "telemetry_host_e2e");
+        assert_eq!(ran_default.status, 0);
+        assert_eq!(String::from_utf8(ran_default.stdout).unwrap(), "done:123\n");
+
+        let host_js = dir.join("custom_telemetry_host.js");
+        std::fs::write(&host_js, custom_host).unwrap();
+        let output = crate::clock::output_within(
+            Command::new("node")
+                .arg(&host_js)
+                .arg(&module_path)
+                .current_dir(&dir),
+            true,
+        )
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "custom telemetry host failed: {}",
+            stderr(&output)
+        );
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "done:123\n");
+    }
+}
+
 

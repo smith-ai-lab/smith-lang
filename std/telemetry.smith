@@ -1,0 +1,409 @@
+use std.console (Console, Stream, print)
+use std.int (narrow)
+use std.json (encode as encode_json)
+use std.list (copy, push)
+use std.text (Text, append, finish, new as new_text)
+
+// The severity level of a structured log event.
+pub enum Level {
+  debug
+  info
+  warn
+  error
+}
+
+// A typed attribute value attached to a log event or trace span.
+pub enum AttrValue {
+  text: str
+  integer: Int
+  float: f64
+  boolean: bool
+}
+
+// A key-value attribute attached to a log event or trace span.
+pub struct Attr {
+  pub key: str
+  pub value: AttrValue
+}
+
+// Builds a string attribute.
+pub fn attr(key: str, value: str) -> Attr {
+  Attr(key: key, value: .text(value))
+}
+
+// Builds a signed integer attribute.
+pub fn attr_int(key: str, value: Int) -> Attr {
+  Attr(key: key, value: .integer(value))
+}
+
+// Builds a floating-point attribute.
+pub fn attr_float(key: str, value: f64) -> Attr {
+  Attr(key: key, value: .float(value))
+}
+
+// Builds a boolean attribute.
+pub fn attr_bool(key: str, value: bool) -> Attr {
+  Attr(key: key, value: .boolean(value))
+}
+
+// Structured logging effect.
+pub effect Log {
+  pub fn emit(level: Level, message: str, attrs: List[Attr])
+}
+
+// Scoped tracing effect.
+pub effect Trace {
+  pub fn enter(name: str, attrs: List[Attr]) -> Nat
+  pub fn exit(span_id: Nat)
+  pub fn current_span() -> Option[Nat]
+}
+
+// Emits a structured log event at `level`.
+pub fn log(level: Level, message: str, attrs: List[Attr]) <Log> {
+  emit(level, message, attrs)
+}
+
+// Emits a debug-level structured log event.
+pub fn debug(message: str, attrs: List[Attr]) <Log> {
+  emit(.debug, message, attrs)
+}
+
+// Emits an info-level structured log event.
+pub fn info(message: str, attrs: List[Attr]) <Log> {
+  emit(.info, message, attrs)
+}
+
+// Emits a warn-level structured log event.
+pub fn warn(message: str, attrs: List[Attr]) <Log> {
+  emit(.warn, message, attrs)
+}
+
+// Emits an error-level structured log event.
+pub fn error(message: str, attrs: List[Attr]) <Log> {
+  emit(.error, message, attrs)
+}
+
+// Runs `body` inside a scoped span named `name` with `attrs`, closing the span
+// once `body` returns and forwarding its result.
+pub fn span[T](name: str, attrs: List[Attr], body: fn() -> T) -> T <Trace> {
+  id = enter(name, attrs)
+  result = body()
+  exit(id)
+  result
+}
+
+// A log event recorded by `capture`.
+pub struct LogEvent {
+  pub level: Level
+  pub message: str
+  pub attrs: List[Attr]
+  pub span_id: Option[Nat]
+}
+
+// A trace span recorded by `capture`.
+pub struct SpanRecord {
+  pub id: Nat
+  pub parent_id: Option[Nat]
+  pub name: str
+  pub attrs: List[Attr]
+  pub closed: bool
+}
+
+// The result of running a block under `capture`: the block's value alongside
+// the recorded log events and trace spans.
+pub struct Captured[T] {
+  pub value: T
+  pub events: List[LogEvent]
+  pub spans: List[SpanRecord]
+}
+
+fn active_span(stack: List[Nat]) -> Option[Nat] {
+  if stack.size > 0 {
+    .some(stack[stack.size - 1])
+  } else {
+    .none
+  }
+}
+
+fn pop_span_id(stack: List[Nat], target: Nat) -> List[Nat] <Alloc> {
+  mut match_idx: Option[Nat] = .none
+  loop i in 0..stack.size {
+    if stack[i] == target {
+      match_idx = .some(i)
+    }
+  }
+  mut kept: List[Nat] = []
+  loop i in 0..stack.size {
+    keep = match match_idx {
+      .some(idx) { i != idx }
+      .none { true }
+    }
+    if keep {
+      push(mut kept, stack[i])
+    }
+  }
+  kept
+}
+
+// In-memory test handler for `Log` and `Trace`: records every emitted log event
+// (tagged with the active span id) and every entered/exited span (with parent
+// linkage and closed status), returning them alongside the block's value.
+pub fn capture[T](body: fn() -> T <Log, Trace>) -> Captured[T] <Alloc> {
+  mut next_id: Nat = 1
+  mut stack: List[Nat] = []
+  mut events: List[LogEvent] = []
+  mut spans: List[SpanRecord] = []
+  value = Trace(
+    enter: fn(name, attrs) {
+      id = next_id
+      if next_id < 18446744073709551615 {
+        next_id = next_id + 1
+      }
+      parent = active_span(stack)
+      push(mut stack, id)
+      push(
+        mut spans,
+        SpanRecord(
+          id: id,
+          parent_id: parent,
+          name: name,
+          attrs: copy(attrs),
+          closed: false,
+        ),
+      )
+      id
+    },
+    exit: fn(span_id) {
+      stack = pop_span_id(stack, span_id)
+      loop i in 0..spans.size {
+        if spans[i].id == span_id {
+          spans[i] = SpanRecord(
+            id: spans[i].id,
+            parent_id: spans[i].parent_id,
+            name: spans[i].name,
+            attrs: copy(spans[i].attrs),
+            closed: true,
+          )
+        }
+      }
+    },
+    current_span: { active_span(stack) },
+    body: {
+      Log(
+        emit: fn(level, message, attrs) {
+          push(
+            mut events,
+            LogEvent(
+              level: level,
+              message: message,
+              attrs: copy(attrs),
+              span_id: current_span(),
+            ),
+          )
+        },
+        body: body,
+      )
+    },
+  )
+  Captured(value: value, events: events, spans: spans)
+}
+
+// --- Structured JSON encoding (OpenTelemetry / Google Cloud Logging) ---
+
+fn severity_text(level: Level) -> str {
+  match level {
+    .debug { "DEBUG" }
+    .info { "INFO" }
+    .warn { "WARN" }
+    .error { "ERROR" }
+  }
+}
+
+fn severity_number(level: Level) -> str {
+  match level {
+    .debug { "5" }
+    .info { "9" }
+    .warn { "13" }
+    .error { "17" }
+  }
+}
+
+fn append_attr_value(buf: mut Text, v: AttrValue) <Alloc> {
+  match v {
+    .text(s) { append(mut buf, encode_json(s)) }
+    .integer(n) { append(mut buf, encode_json(n)) }
+    .float(f) {
+      if f >= -1.7976931348623157e308 and f <= 1.7976931348623157e308 {
+        append(mut buf, "{f}")
+      } else {
+        append(mut buf, "null")
+      }
+    }
+    .boolean(b) {
+      if b {
+        append(mut buf, "true")
+      } else {
+        append(mut buf, "false")
+      }
+    }
+  }
+}
+
+fn append_attrs_object(buf: mut Text, attrs: List[Attr]) <Alloc> {
+  append(mut buf, "\{")
+  loop i in 0..attrs.size {
+    if i > 0 {
+      append(mut buf, ",")
+    }
+    a = attrs[i]
+    append(mut buf, encode_json(a.key))
+    append(mut buf, ":")
+    append_attr_value(mut buf, a.value)
+  }
+  append(mut buf, "\}")
+}
+
+fn format_log_json(level: Level, message: str, attrs: List[Attr], span_id: Option[Nat]) -> str <Alloc> {
+  mut buf = new_text()
+  append(mut buf, "\{\"type\":\"log\",\"severity\":\"")
+  append(mut buf, severity_text(level))
+  append(mut buf, "\",\"severityNumber\":")
+  append(mut buf, severity_number(level))
+  append(mut buf, ",\"message\":")
+  append(mut buf, encode_json(message))
+  match span_id {
+    .some(id) {
+      append(mut buf, ",\"spanId\":")
+      append(mut buf, "{id}")
+    }
+    .none { }
+  }
+  append(mut buf, ",\"attributes\":")
+  append_attrs_object(mut buf, attrs)
+  append(mut buf, "\}")
+  finish(take buf)
+}
+
+fn format_span_start_json(span_id: Option[Nat], parent_id: Option[Nat], name: str, attrs: List[Attr]) -> str <Alloc> {
+  mut buf = new_text()
+  append(mut buf, "\{\"type\":\"span_start\"")
+  match span_id {
+    .some(id) {
+      append(mut buf, ",\"spanId\":")
+      append(mut buf, "{id}")
+    }
+    .none { }
+  }
+  match parent_id {
+    .some(pid) {
+      append(mut buf, ",\"parentSpanId\":")
+      append(mut buf, "{pid}")
+    }
+    .none { }
+  }
+  append(mut buf, ",\"name\":")
+  append(mut buf, encode_json(name))
+  append(mut buf, ",\"attributes\":")
+  append_attrs_object(mut buf, attrs)
+  append(mut buf, "\}")
+  finish(take buf)
+}
+
+fn format_span_end_json(span_id: Nat) -> str <Alloc> {
+  mut buf = new_text()
+  append(mut buf, "\{\"type\":\"span_end\",\"spanId\":")
+  append(mut buf, "{span_id}")
+  append(mut buf, "\}")
+  finish(take buf)
+}
+
+// Native structured JSON handler: writes one OTel / Cloud Logging-compatible
+// JSON line per log event and span start/end to `to` (standard error by default).
+pub fn json[T](body: fn() -> T <Log, Trace>; to: Stream = .stderr) -> T <Console, Alloc> {
+  mut next_id: Nat = 1
+  mut stack: List[Nat] = []
+  Trace(
+    enter: fn(name, attrs) {
+      id = next_id
+      if next_id < 18446744073709551615 {
+        next_id = next_id + 1
+      }
+      parent = active_span(stack)
+      push(mut stack, id)
+      print(format_span_start_json(.some(id), parent, name, attrs), to: to)
+      id
+    },
+    exit: fn(span_id) {
+      stack = pop_span_id(stack, span_id)
+      print(format_span_end_json(span_id), to: to)
+    },
+    current_span: { active_span(stack) },
+    body: {
+      Log(
+        emit: fn(level, message, attrs) {
+          print(format_log_json(level, message, attrs, current_span()), to: to)
+        },
+        body: body,
+      )
+    },
+  )
+}
+
+// --- WebAssembly host handler (`telemetry.emit`, `telemetry.span_enter`, `telemetry.span_exit`) ---
+
+fn str_to_bytes(payload: str) -> List[Byte] <Alloc> {
+  mut bytes: List[Byte] = []
+  raw = payload.bytes
+  loop i in 0..raw.size {
+    push(mut bytes, raw[i])
+  }
+  bytes
+}
+
+fn host_emit(payload: str) <Alloc> {
+  bytes = str_to_bytes(payload)
+  _ = __system(45, bytes, bytes.size, 0, 0, 0, 0)
+}
+
+fn host_span_enter(payload: str) -> Nat <Alloc> {
+  bytes = str_to_bytes(payload)
+  given = __system(46, bytes, bytes.size, 0, 0, 0, 0)
+  id: Option[Nat] = narrow(given)
+  match id {
+    .some(n) { n }
+    .none { 0 }
+  }
+}
+
+fn host_span_exit(span_id: Nat) {
+  _ = __system(47, span_id, 0, 0, 0, 0, 0)
+}
+
+// WebAssembly host handler: forwards structured logs through `telemetry.emit`
+// and scoped spans through `telemetry.span_enter` / `telemetry.span_exit`.
+pub fn host[T](body: fn() -> T <Log, Trace>) -> T <Alloc> {
+  mut stack: List[Nat] = []
+  Trace(
+    enter: fn(name, attrs) {
+      parent = active_span(stack)
+      payload = format_span_start_json(.none, parent, name, attrs)
+      id = host_span_enter(payload)
+      push(mut stack, id)
+      id
+    },
+    exit: fn(span_id) {
+      stack = pop_span_id(stack, span_id)
+      host_span_exit(span_id)
+    },
+    current_span: { active_span(stack) },
+    body: {
+      Log(
+        emit: fn(level, message, attrs) {
+          payload = format_log_json(level, message, attrs, current_span())
+          host_emit(payload)
+        },
+        body: body,
+      )
+    },
+  )
+}

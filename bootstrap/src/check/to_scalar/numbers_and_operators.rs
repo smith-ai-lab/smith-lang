@@ -1057,6 +1057,9 @@ impl<'a> Lowering<'a> {
                     ProcessEnv,
                     SqlSend,
                     SqlTake,
+                    TelemetryEmit,
+                    TelemetrySpanEnter,
+                    TelemetrySpanExit,
                 ];
                 let raw = order[*magnitude as usize];
                 let call = form::System::Raw(raw);
