@@ -1652,3 +1652,54 @@ pub fn perceive_and_learn_gpu[h: Pos, w: Pos](cortex: Cortex, obs: Obs[h, w]) ->
   with device(gpu)
   perceive_and_learn[h, w](cortex, obs)
 }
+
+// Per-agent fast working state (DEQ/PC latent, fast Continuum Memory tier,
+// and local surprise baseline) swapped in/out around shared slow/medium Cortex weights.
+pub struct AgentFastState {
+  pub last_latent: [20]f32
+  pub fast_memory: titans.Titans[20, 20]
+  pub baseline_energy: f32
+}
+
+// Initializes a per-agent fast working state from a shared `Cortex`.
+pub fn init_agent_fast_state(cx: Cortex) -> AgentFastState {
+  AgentFastState(
+    last_latent: cx.last_latent,
+    fast_memory: cx.memory.fast,
+    baseline_energy: cx.baseline_energy,
+  )
+}
+
+// Attaches an agent's per-agent fast working state onto the shared Cortex weights.
+pub fn attach_agent_fast_state(shared: Cortex, fast: AgentFastState) -> Cortex {
+  Cortex(
+    ..shared,
+    memory: ContinuumMemory(..shared.memory, fast: fast.fast_memory),
+    last_latent: fast.last_latent,
+    baseline_energy: fast.baseline_energy,
+  )
+}
+
+// Extracts an agent's updated fast working state after a Cortex step.
+pub fn extract_agent_fast_state(updated: Cortex) -> AgentFastState {
+  AgentFastState(
+    last_latent: updated.last_latent,
+    fast_memory: updated.memory.fast,
+    baseline_energy: updated.baseline_energy,
+  )
+}
+
+// Measures the L1 update magnitude of shared slow/medium Cortex parameters
+// (patch encoder/decoder + medium/slow Continuum Memory tiers).
+pub fn cortex_shared_param_delta(a: Cortex, b: Cortex) -> f32 {
+  aw_enc = a.pc.w_enc
+  bw_enc = b.pc.w_enc
+  aw_dec = a.pc.w_dec
+  bw_dec = b.pc.w_dec
+  d_enc = sum(for r, c { abs(aw_enc[r, c] - bw_enc[r, c]) })
+  d_dec = sum(for r, c { abs(aw_dec[r, c] - bw_dec[r, c]) })
+  d_med = titans_param_delta(a.memory.medium, b.memory.medium)
+  d_slow = titans_param_delta(a.memory.slow, b.memory.slow)
+  d_enc + d_dec + d_med + d_slow
+}
+

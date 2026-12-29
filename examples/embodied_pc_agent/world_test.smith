@@ -1,7 +1,33 @@
 use std.float (abs, is_finite, sqrt)
 use std.gpu
 use std.test (Failed, expect)
-use world (Action, WorldState, food_touch_radius, goal_distance, init_world, obs_bounded, observation_l1_diff, observe, observe_160x120, predator_distance, reached_goal, render_observation, render_offscreen_frame, reset_beacon, set_phase, step_world, visual_l1_diff, whisker_proximity, zero_action)
+use world (
+  Action,
+  AgentBody,
+  MultiWorldState,
+  WorldState,
+  food_touch_radius,
+  goal_distance,
+  init_multi_world,
+  init_world,
+  multi_set_phase,
+  obs_bounded,
+  observation_l1_diff,
+  observe,
+  observe_160x120,
+  observe_agent,
+  predator_distance,
+  reached_goal,
+  render_observation,
+  render_offscreen_frame,
+  reset_beacon,
+  set_phase,
+  step_multi_world,
+  step_world,
+  visual_l1_diff,
+  whisker_proximity,
+  zero_action,
+)
 
 fn state_in_bounds(w: WorldState) -> bool {
   limit = w.arena_half - 0.34
@@ -421,4 +447,87 @@ fn test_food_touch_radius_safe_corner_respawn_and_near_plane_culling() -> Result
   }
   expect { frame_diff == 0.0 }
 }
+
+fn test_multi_agent_visibility_food_competition_and_collision_interaction() -> Result[(), Failed] {
+  // 1. First-person mutual visibility: agent 0 sees agent 1 directly ahead,
+  //    producing a strong chromatically neutral (RGB-symmetric) visual signal
+  //    and raising center proximity whisker.
+  base = init_multi_world(2, 42)
+  mut a_facing = base.agents
+  a_facing[0] = AgentBody(..a_facing[0], x: -1.5, y: 0.0, heading: 0.0)
+  a_facing[1] = AgentBody(..a_facing[1], x: 0.2, y: 0.0, heading: 3.14159)
+  mw_visible = MultiWorldState(
+    ..base,
+    agents: a_facing,
+    bx: -3.2,
+    by: -3.2,
+    px: -3.2,
+    py: 3.2,
+    obstacle_active: false,
+  )
+  mut a_behind = a_facing
+  a_behind[1] = AgentBody(..a_behind[1], x: -3.0, y: 0.0, heading: 0.0)
+  mw_hidden = MultiWorldState(..mw_visible, agents: a_behind)
+
+  (obs_vis, obs_hid) = gpu.cpu {
+    (observe_agent[48, 64](mw_visible, 0), observe_agent[48, 64](mw_hidden, 0))
+  }
+  try expect { obs_bounded(obs_vis) and obs_bounded(obs_hid) }
+  try expect { visual_l1_diff(obs_vis, obs_hid) > 20.0 }
+  // Peer agent silhouette is chromatically neutral (R == G == B at center pixel).
+  center_r = obs_vis.rgb[24, 32, 0]
+  center_g = obs_vis.rgb[24, 32, 1]
+  center_b = obs_vis.rgb[24, 32, 2]
+  try expect { abs(center_r - center_g) < 0.0001 and abs(center_g - center_b) < 0.0001 }
+  // Center whisker senses the competing agent directly ahead.
+  try expect { obs_vis.body[1] > obs_hid.body[1] + 0.2 }
+
+  // 2. Food competition: when both agents are within food_touch_radius(),
+  //    only the closer agent claims the food and energy, and food respawns.
+  mut a_race = base.agents
+  a_race[0] = AgentBody(..a_race[0], x: -0.35, y: 0.0, heading: 0.0, energy: 0.45)
+  a_race[1] = AgentBody(..a_race[1], x: 0.65, y: 0.0, heading: 3.14159, energy: 0.45)
+  mw_race = MultiWorldState(
+    ..base,
+    agents: a_race,
+    bx: 0.0,
+    by: 0.0,
+    px: 3.2,
+    py: 3.2,
+  )
+  zero_m: [4, 2]f32 = zeros()
+  mw_after_race = step_multi_world(mw_race, zero_m)
+  try expect { mw_after_race.agents[0].foraged_count == 1 }
+  try expect { mw_after_race.agents[1].foraged_count == 0 }
+  try expect { mw_after_race.agents[0].energy > 0.80 }
+  try expect { mw_after_race.agents[1].energy < 0.45 }
+  try expect { abs(mw_after_race.bx) + abs(mw_after_race.by) > 0.5 }
+
+  // 3. Agent-agent physical collision & energy/health interaction:
+  //    overlapping agents separate cleanly and register bump shock/health/energy cost.
+  mut a_bump = base.agents
+  a_bump[0] = AgentBody(..a_bump[0], x: -0.20, y: 0.0, heading: 0.0, energy: 0.80, health: 1.0, shock: 0.0)
+  a_bump[1] = AgentBody(..a_bump[1], x: 0.20, y: 0.0, heading: 3.14159, energy: 0.80, health: 1.0, shock: 0.0)
+  mw_bump = MultiWorldState(
+    ..base,
+    agents: a_bump,
+    bx: -3.2,
+    by: -3.2,
+    px: 3.2,
+    py: 3.2,
+  )
+  mw_after_bump = step_multi_world(mw_bump, zero_m)
+  sep_dx = mw_after_bump.agents[1].x - mw_after_bump.agents[0].x
+  sep_dy = mw_after_bump.agents[1].y - mw_after_bump.agents[0].y
+  sep_d = sqrt(sep_dx * sep_dx + sep_dy * sep_dy)
+  try expect { sep_d >= 0.69 }
+  try expect { mw_after_bump.agents[0].health < 1.0 and mw_after_bump.agents[1].health < 1.0 }
+  try expect { mw_after_bump.agents[0].shock >= 0.25 and mw_after_bump.agents[1].shock >= 0.25 }
+
+  // 4. Phase switching preserves all agents' poses and vitals without resetting.
+  mw_p3 = multi_set_phase(mw_after_bump, 3)
+  try expect { mw_p3.phase == 3 and mw_p3.steering_inverted }
+  expect { mw_p3.agents[0].x == mw_after_bump.agents[0].x and mw_p3.agents[1].x == mw_after_bump.agents[1].x }
+}
+
 

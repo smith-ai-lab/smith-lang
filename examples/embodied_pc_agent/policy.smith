@@ -1,9 +1,9 @@
-use cortex (Cortex, CortexStep, perceive_and_learn_48, perceive_and_learn_budgeted_48, pixel_mse, pool_to_48x64, predict_observation_with_tokens_48, upsample_from_48x64, upsample_from_48x64_gpu)
+use cortex (AgentFastState, Cortex, CortexStep, attach_agent_fast_state, extract_agent_fast_state, perceive_and_learn_48, perceive_and_learn_budgeted_48, pixel_mse, pool_to_48x64, predict_observation_with_tokens_48, upsample_from_48x64, upsample_from_48x64_gpu)
 use std.float (abs, clamp, exp, sqrt)
 use std.int (wrapping_add, wrapping_mul)
 use std.random (seeded, uniform)
 use std.time (Instant, Time, elapsed_ms, now)
-use world (Obs, WorldState, goal_distance, observe, observe_pure, reached_goal, step_world_motor, uniform_obs)
+use world (MultiWorldState, Obs, WorldState, goal_distance, multi_goal_distance, multi_reached_goal, observe, observe_agent, observe_pure, reached_goal, step_multi_world, step_world_motor, uniform_obs)
 
 // Zero-backpropagation Pure Homeostatic Active Inference policy operating on a
 // generic continuous Motor Bus `motor: [a]f32` (values in `[-1, 1]`) with an
@@ -1665,3 +1665,444 @@ pub fn with_homeo_and_loom(policy: Policy[2], w_act_vis: [4, 2, 6]f32, w_loom: [
   p.sensory_transition.w_loom = w_loom
   p
 }
+
+// Per-agent episodic/working policy state (eligibility traces, previous
+// sensory/latent/motor snapshot, and 100-step forage ring) swapped around the
+// shared slow/medium Policy weights.
+pub struct AgentPolicyTrace {
+  pub elig_vis: [6]f32
+  pub elig_act_vis: [2, 6]f32
+  pub prev_latent: [20]f32
+  pub prev_sensory: [15]f32
+  pub prev_obs: Obs[48, 64]
+  pub prev_predicted_obs: Obs[48, 64]
+  pub prev_motor: [2]f32
+  pub has_prev: bool
+  pub seed: Nat
+  pub steps: Nat
+  pub forage_ring: [100]f32
+  pub forage_ring_pos: Nat
+}
+
+pub fn init_agent_policy_trace(seed: Nat) -> AgentPolicyTrace {
+  elig_vis: [6]f32 = zeros()
+  elig_act_vis: [2, 6]f32 = zeros()
+  zero_latent: [20]f32 = zeros()
+  zero_sensory: [15]f32 = zeros()
+  zero_motor: [2]f32 = zeros()
+  mid_obs: Obs[48, 64] = uniform_obs[48, 64](0.5)
+  ring: [100]f32 = zeros()
+  AgentPolicyTrace(
+    elig_vis: elig_vis,
+    elig_act_vis: elig_act_vis,
+    prev_latent: zero_latent,
+    prev_sensory: zero_sensory,
+    prev_obs: mid_obs,
+    prev_predicted_obs: mid_obs,
+    prev_motor: zero_motor,
+    has_prev: false,
+    seed: seed,
+    steps: 0,
+    forage_ring: ring,
+    forage_ring_pos: 0,
+  )
+}
+
+pub fn attach_agent_policy_trace(
+  shared: Policy[2],
+  trace: AgentPolicyTrace,
+) -> Policy[2] {
+  Policy(
+    ..shared,
+    elig_vis: trace.elig_vis,
+    elig_act_vis: trace.elig_act_vis,
+    prev_latent: trace.prev_latent,
+    prev_sensory: trace.prev_sensory,
+    prev_obs: trace.prev_obs,
+    prev_predicted_obs: trace.prev_predicted_obs,
+    prev_motor: trace.prev_motor,
+    has_prev: trace.has_prev,
+    seed: trace.seed,
+    steps: trace.steps,
+    forage_ring: trace.forage_ring,
+    forage_ring_pos: trace.forage_ring_pos,
+  )
+}
+
+pub fn extract_agent_policy_trace(updated: Policy[2]) -> AgentPolicyTrace {
+  AgentPolicyTrace(
+    elig_vis: updated.elig_vis,
+    elig_act_vis: updated.elig_act_vis,
+    prev_latent: updated.prev_latent,
+    prev_sensory: updated.prev_sensory,
+    prev_obs: updated.prev_obs,
+    prev_predicted_obs: updated.prev_predicted_obs,
+    prev_motor: updated.prev_motor,
+    has_prev: updated.has_prev,
+    seed: updated.seed,
+    steps: updated.steps,
+    forage_ring: updated.forage_ring,
+    forage_ring_pos: updated.forage_ring_pos,
+  )
+}
+
+// Decodes an agent's current working latent into a canonical `48x64` top-down
+// dream observation (used when switching focal camera via `Tab` while paused).
+pub fn decode_agent_dream_48(
+  shared_cx: Cortex,
+  fast: AgentFastState,
+) -> Obs[48, 64] {
+  cx_i = attach_agent_fast_state(shared_cx, fast)
+  (pred48, _toks) = predict_observation_with_tokens_48(cx_i, fast.last_latent)
+  pred48
+}
+
+// Output of a single simultaneous multi-agent sensorimotor tick at canonical
+// `48x64` sharing slow/medium Cortex and Policy weights while preserving
+// per-agent fast working state.
+pub struct MultiAgentStep48 {
+  pub world: MultiWorldState
+  pub cortex: Cortex
+  pub policy: Policy[2]
+  pub fast_states: [4]AgentFastState
+  pub policy_traces: [4]AgentPolicyTrace
+  pub motors: [4, 2]f32
+  pub focal_pred48: Obs[48, 64]
+  pub focal_free_energy: f32
+  pub focal_deq_iters: Nat
+  pub focal_patch_deq_iters: [48]Nat
+  pub focal_settle_steps: Nat
+  pub focal_settle_ms: Nat
+  pub focal_plan_depth: Nat
+  pub focal_surprise: f32
+  pub focal_memory_gate: f32
+  pub focal_transition_error: f32
+  pub focal_pixel_pred_error: f32
+  pub focal_forage_rate_100: f32
+  pub focal_goal_dist: f32
+  pub focal_reached: bool
+  pub any_foraged: bool
+  pub total_foraged_delta: Nat
+  pub avg_free_energy: f32
+  pub avg_transition_error: f32
+  pub avg_pixel_error: f32
+  pub avg_surprise: f32
+  pub peak_surprise: f32
+  pub avg_memory_gate: f32
+  pub avg_settle_steps: f32
+}
+
+fn record_trace_forage(trace: mut AgentPolicyTrace, foraged: bool) {
+  pos: 0..100 = trace.forage_ring_pos % 100
+  trace.forage_ring[pos] = if foraged { 1.0 } else { 0.0 }
+  trace.forage_ring_pos = wrapping_add(trace.forage_ring_pos, 1)
+}
+
+fn trace_forage_rate(trace: AgentPolicyTrace) -> f32 {
+  ring = trace.forage_ring
+  sum(for i { ring[i] })
+}
+
+// Simultaneous multi-agent continual-learning step (headless / unbudgeted).
+// Each active agent maintains its own fast working state (`AgentFastState` +
+// `AgentPolicyTrace`) while sharing and updating the common slow/medium Cortex
+// and Policy weights online.
+pub fn multi_agent_step_48(
+  world: MultiWorldState,
+  shared_cx: Cortex,
+  shared_pol: Policy[2],
+  fast_states: [4]AgentFastState,
+  policy_traces: [4]AgentPolicyTrace,
+  focal: 0..4,
+) -> MultiAgentStep48 <Gpu> {
+  mut cur_cx = shared_cx
+  mut cur_pol = shared_pol
+  mut cur_fast = fast_states
+  mut cur_traces = policy_traces
+  mut motors: [4, 2]f32 = zeros()
+
+  mut focal_pred48: Obs[48, 64] = uniform_obs[48, 64](0.5)
+  mut focal_fe: f32 = 0.0
+  mut focal_deq: Nat = 1
+  mut focal_patch_deq: [48]Nat = for _ { 1 }
+  mut focal_settle: Nat = 1
+  mut focal_settle_ms: Nat = 0
+  mut focal_plan_depth: Nat = 1
+  mut focal_surp: f32 = 0.0
+  mut focal_gate: f32 = 0.0
+  mut focal_tr_err: f32 = 0.0
+  mut focal_px_err: f32 = 0.0
+
+  mut fe_sum: f32 = 0.0
+  mut tr_sum: f32 = 0.0
+  mut px_sum: f32 = 0.0
+  mut surp_sum: f32 = 0.0
+  mut peak_surp: f32 = 0.0
+  mut gate_sum: f32 = 0.0
+  mut settle_sum: f32 = 0.0
+
+  loop i in 0..world.agent_count {
+    obs48: Obs[48, 64] = observe_agent[48, 64](world, i)
+
+    cx_i = attach_agent_fast_state(cur_cx, cur_fast[i])
+    c_step = perceive_and_learn_48(cx_i, obs48)
+    cur_fast[i] = extract_agent_fast_state(c_step.cortex)
+    cur_cx = c_step.cortex
+
+    pol_i = attach_agent_policy_trace(cur_pol, cur_traces[i])
+    (pol1, cur_s, px_err, tr_err, _hm_err) = update_policy_online[2](c_step, pol_i, obs48)
+    choice = select_action_with_fe[48, 64, 2](pol1, c_step.latent, obs48, c_step.free_energy)
+    (pol2, pred48, _pred_toks) = finalize_decision[2](c_step, pol1, cur_s, obs48, choice)
+    cur_traces[i] = extract_agent_policy_trace(pol2)
+    cur_pol = pol2
+
+    motors[i, 0] = choice.motor[0]
+    motors[i, 1] = choice.motor[1]
+
+    fe_sum = fe_sum + c_step.free_energy
+    tr_sum = tr_sum + tr_err
+    px_sum = px_sum + px_err
+    surp_sum = surp_sum + c_step.surprise
+    if c_step.surprise > peak_surp {
+      peak_surp = c_step.surprise
+    }
+    gate_sum = gate_sum + c_step.memory_gate
+    settle_sum = settle_sum + float(c_step.settle_steps)
+
+    if i == focal {
+      focal_pred48 = pred48
+      focal_fe = c_step.free_energy
+      focal_deq = c_step.deq_iters
+      focal_patch_deq = c_step.patch_deq_iters
+      focal_settle = c_step.settle_steps
+      focal_settle_ms = c_step.settle_ms
+      focal_plan_depth = choice.plan_depth
+      focal_surp = c_step.surprise
+      focal_gate = c_step.memory_gate
+      focal_tr_err = tr_err
+      focal_px_err = px_err
+    }
+  }
+
+  next_world = step_multi_world(world, motors)
+  mut any_foraged = false
+  mut total_foraged_delta: Nat = 0
+  mut focal_foraged = false
+  loop i in 0..world.agent_count {
+    foraged = next_world.agents[i].foraged_count > world.agents[i].foraged_count
+    mut tr = cur_traces[i]
+    record_trace_forage(mut tr, foraged)
+    cur_traces[i] = tr
+    if foraged {
+      any_foraged = true
+      total_foraged_delta = wrapping_add(total_foraged_delta, 1)
+      if i == focal {
+        focal_foraged = true
+      }
+    }
+  }
+
+  inv_n: f32 = 1.0 / float(world.agent_count)
+  focal_rate = trace_forage_rate(cur_traces[focal])
+  focal_dist: f32 = if focal_foraged { 0.0 } else { multi_goal_distance(next_world, focal) }
+  focal_reached = focal_foraged or multi_reached_goal(next_world, focal)
+
+  MultiAgentStep48(
+    world: next_world,
+    cortex: cur_cx,
+    policy: cur_pol,
+    fast_states: cur_fast,
+    policy_traces: cur_traces,
+    motors: motors,
+    focal_pred48: focal_pred48,
+    focal_free_energy: focal_fe,
+    focal_deq_iters: focal_deq,
+    focal_patch_deq_iters: focal_patch_deq,
+    focal_settle_steps: focal_settle,
+    focal_settle_ms: focal_settle_ms,
+    focal_plan_depth: focal_plan_depth,
+    focal_surprise: focal_surp,
+    focal_memory_gate: focal_gate,
+    focal_transition_error: focal_tr_err,
+    focal_pixel_pred_error: focal_px_err,
+    focal_forage_rate_100: focal_rate,
+    focal_goal_dist: focal_dist,
+    focal_reached: focal_reached,
+    any_foraged: any_foraged,
+    total_foraged_delta: total_foraged_delta,
+    avg_free_energy: fe_sum * inv_n,
+    avg_transition_error: tr_sum * inv_n,
+    avg_pixel_error: px_sum * inv_n,
+    avg_surprise: surp_sum * inv_n,
+    peak_surprise: peak_surp,
+    avg_memory_gate: gate_sum * inv_n,
+    avg_settle_steps: settle_sum * inv_n,
+  )
+}
+
+// Real-time wall-clock budgeted simultaneous multi-agent step at canonical
+// `48x64` sharing a single `ai_budget_ms` 60 FPS frame deadline across all
+// `world.agent_count` agents. Takes pre-pooled `focal_obs48` for the focal agent.
+pub fn multi_agent_step_framed_48(
+  world: MultiWorldState,
+  focal_obs48: Obs[48, 64],
+  shared_cx: Cortex,
+  shared_pol: Policy[2],
+  fast_states: [4]AgentFastState,
+  policy_traces: [4]AgentPolicyTrace,
+  focal: 0..4,
+  ai_start: Instant,
+  ai_budget_ms: Nat,
+  perception_cap_ms: Nat,
+  plan_cap_ms: Nat,
+) -> MultiAgentStep48 <Gpu, Time> {
+  mut cur_cx = shared_cx
+  mut cur_pol = shared_pol
+  mut cur_fast = fast_states
+  mut cur_traces = policy_traces
+  mut motors: [4, 2]f32 = zeros()
+
+  mut focal_pred48: Obs[48, 64] = uniform_obs[48, 64](0.5)
+  mut focal_fe: f32 = 0.0
+  mut focal_deq: Nat = 1
+  mut focal_patch_deq: [48]Nat = for _ { 1 }
+  mut focal_settle: Nat = 1
+  mut focal_settle_ms: Nat = 0
+  mut focal_plan_depth: Nat = 1
+  mut focal_surp: f32 = 0.0
+  mut focal_gate: f32 = 0.0
+  mut focal_tr_err: f32 = 0.0
+  mut focal_px_err: f32 = 0.0
+
+  mut fe_sum: f32 = 0.0
+  mut tr_sum: f32 = 0.0
+  mut px_sum: f32 = 0.0
+  mut surp_sum: f32 = 0.0
+  mut peak_surp: f32 = 0.0
+  mut gate_sum: f32 = 0.0
+  mut settle_sum: f32 = 0.0
+
+  n_agents: Nat = world.agent_count
+  per_perc_cap: Nat = if perception_cap_ms >= n_agents {
+    perception_cap_ms / n_agents
+  } else {
+    1
+  }
+  per_plan_cap: Nat = if plan_cap_ms >= n_agents {
+    plan_cap_ms / n_agents
+  } else {
+    1
+  }
+
+  loop i in 0..world.agent_count {
+    obs48: Obs[48, 64] = if i == focal {
+      focal_obs48
+    } else {
+      observe_agent[48, 64](world, i)
+    }
+
+    used_0 = elapsed_ms(ai_start)
+    rem_0: Nat = if used_0 < ai_budget_ms { ai_budget_ms - used_0 } else { 0 }
+    rem_1_raw: Nat = if rem_0 < per_perc_cap { rem_0 } else { per_perc_cap }
+    rem_1: Nat = if rem_1_raw < 1 { 1 } else { rem_1_raw }
+
+    cx_i = attach_agent_fast_state(cur_cx, cur_fast[i])
+    c_step = perceive_and_learn_budgeted_48(cx_i, obs48, rem_1)
+    cur_fast[i] = extract_agent_fast_state(c_step.cortex)
+    cur_cx = c_step.cortex
+
+    used_1 = elapsed_ms(ai_start)
+    rem_after_1: Nat = if used_1 < ai_budget_ms { ai_budget_ms - used_1 } else { 0 }
+    rem_2: Nat = if rem_after_1 < per_plan_cap { rem_after_1 } else { per_plan_cap }
+
+    pol_i = attach_agent_policy_trace(cur_pol, cur_traces[i])
+    (pol1, cur_s, px_err, tr_err, _hm_err) = update_policy_online[2](c_step, pol_i, obs48)
+    choice = select_action_budgeted[48, 64, 2](pol1, c_step.latent, obs48, c_step.free_energy, rem_2)
+    (pol2, pred48, _pred_toks) = finalize_decision[2](c_step, pol1, cur_s, obs48, choice)
+    cur_traces[i] = extract_agent_policy_trace(pol2)
+    cur_pol = pol2
+
+    motors[i, 0] = choice.motor[0]
+    motors[i, 1] = choice.motor[1]
+
+    fe_sum = fe_sum + c_step.free_energy
+    tr_sum = tr_sum + tr_err
+    px_sum = px_sum + px_err
+    surp_sum = surp_sum + c_step.surprise
+    if c_step.surprise > peak_surp {
+      peak_surp = c_step.surprise
+    }
+    gate_sum = gate_sum + c_step.memory_gate
+    settle_sum = settle_sum + float(c_step.settle_steps)
+
+    if i == focal {
+      focal_pred48 = pred48
+      focal_fe = c_step.free_energy
+      focal_deq = c_step.deq_iters
+      focal_patch_deq = c_step.patch_deq_iters
+      focal_settle = c_step.settle_steps
+      focal_settle_ms = c_step.settle_ms
+      focal_plan_depth = choice.plan_depth
+      focal_surp = c_step.surprise
+      focal_gate = c_step.memory_gate
+      focal_tr_err = tr_err
+      focal_px_err = px_err
+    }
+  }
+
+  next_world = step_multi_world(world, motors)
+  mut any_foraged = false
+  mut total_foraged_delta: Nat = 0
+  mut focal_foraged = false
+  loop i in 0..world.agent_count {
+    foraged = next_world.agents[i].foraged_count > world.agents[i].foraged_count
+    mut tr = cur_traces[i]
+    record_trace_forage(mut tr, foraged)
+    cur_traces[i] = tr
+    if foraged {
+      any_foraged = true
+      total_foraged_delta = wrapping_add(total_foraged_delta, 1)
+      if i == focal {
+        focal_foraged = true
+      }
+    }
+  }
+
+  inv_n: f32 = 1.0 / float(world.agent_count)
+  focal_rate = trace_forage_rate(cur_traces[focal])
+  focal_dist: f32 = if focal_foraged { 0.0 } else { multi_goal_distance(next_world, focal) }
+  focal_reached = focal_foraged or multi_reached_goal(next_world, focal)
+
+  MultiAgentStep48(
+    world: next_world,
+    cortex: cur_cx,
+    policy: cur_pol,
+    fast_states: cur_fast,
+    policy_traces: cur_traces,
+    motors: motors,
+    focal_pred48: focal_pred48,
+    focal_free_energy: focal_fe,
+    focal_deq_iters: focal_deq,
+    focal_patch_deq_iters: focal_patch_deq,
+    focal_settle_steps: focal_settle,
+    focal_settle_ms: focal_settle_ms,
+    focal_plan_depth: focal_plan_depth,
+    focal_surprise: focal_surp,
+    focal_memory_gate: focal_gate,
+    focal_transition_error: focal_tr_err,
+    focal_pixel_pred_error: focal_px_err,
+    focal_forage_rate_100: focal_rate,
+    focal_goal_dist: focal_dist,
+    focal_reached: focal_reached,
+    any_foraged: any_foraged,
+    total_foraged_delta: total_foraged_delta,
+    avg_free_energy: fe_sum * inv_n,
+    avg_transition_error: tr_sum * inv_n,
+    avg_pixel_error: px_sum * inv_n,
+    avg_surprise: surp_sum * inv_n,
+    peak_surprise: peak_surp,
+    avg_memory_gate: gate_sum * inv_n,
+    avg_settle_steps: settle_sum * inv_n,
+  )
+}
+
