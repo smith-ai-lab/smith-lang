@@ -192,6 +192,9 @@ fn run(
             return Err(e);
         }
     };
+    let heartbeat = (hang() / 2)
+        .min(Duration::from_secs(1))
+        .max(Duration::from_millis(1));
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break Some(status);
@@ -201,7 +204,7 @@ fn run(
             child.wait().unwrap();
             break None;
         }
-        if limit > hang() && last_heartbeat.elapsed() >= Duration::from_secs(1) {
+        if limit > hang() && last_heartbeat.elapsed() >= heartbeat {
             progressed();
             last_heartbeat = Instant::now();
         }
