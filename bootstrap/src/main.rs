@@ -20,7 +20,7 @@ const USAGE: &str =
     "usage: smith [--timings] build [--target <target>] [--map] [<file>.smith | <task>]
        smith [--timings] <task> [--<flag> <value>...]
        smith [--timings] run [--target <target>] [<file>.smith [<word>...]]
-       smith [--timings] check [<file>.smith]
+       smith [--timings] check [<file>.smith | <dir>]
        smith [--timings] hole [<file>.smith]
        smith [--timings] test [<file>_test.smith | <dir>...] [--name <text>] [--seed <n>]
        smith new [--web | --mcp | --native | --cli | --ml | --os] <dir>
@@ -181,8 +181,8 @@ fn parse_target(name: &str) -> Result<Target, String> {
 }
 
 /// The default target declared in the nearest `project.smith`, when set.
-fn package_target() -> Result<Option<Target>, String> {
-    let Some(root) = find_root() else {
+fn package_target(root: Option<&Path>) -> Result<Option<Target>, String> {
+    let Some(root) = root else {
         return Ok(None);
     };
     let Ok(source) = std::fs::read_to_string(root.join("project.smith")) else {
@@ -239,31 +239,37 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
             )
         })
     };
+    let (entry, root) = match entry {
+        Some(path) => {
+            let project_root = find_root_from(&path);
+            (path, project_root)
+        }
+        None => match find_root() {
+            Some(root) => {
+                let entry = if report.is_some()
+                    || (!Path::new("main.smith").is_file() && root.join("main.smith").is_file())
+                {
+                    root.join("main.smith")
+                } else {
+                    PathBuf::from("main.smith")
+                };
+                (entry, Some(root))
+            }
+            None => (PathBuf::from("main.smith"), None),
+        },
+    };
     let target = match target_arg.as_deref() {
         Some("host") if report.is_some() => host_target()?,
         Some(name) => parse_target(name)?,
         None => {
             let from_project = if task.is_none() {
-                package_target()?
+                package_target(root.as_deref())?
             } else {
                 None
             };
             match from_project {
                 Some(target) => target,
                 None => host_target()?,
-            }
-        }
-    };
-    let (entry, root) = match entry {
-        Some(path) => (path, None),
-        None => {
-            let project_root = find_root().filter(|root| {
-                report.is_some()
-                    || (!Path::new("main.smith").is_file() && root.join("main.smith").is_file())
-            });
-            match project_root {
-                Some(root) => (root.join("main.smith"), Some(root)),
-                None => (PathBuf::from("main.smith"), None),
             }
         }
     };
@@ -306,13 +312,38 @@ fn check_reading(
             entry = Some(PathBuf::from(arg));
         }
     }
+    if let Some(dir) = entry.as_deref()
+        && dir.is_dir()
+    {
+        return check_directory(dir, timings, read);
+    }
     let whole_project = entry.is_none();
-    let entry = entry.unwrap_or_else(|| PathBuf::from("main.smith"));
+    let (entry, project_root) = match entry {
+        Some(path) => {
+            let root = find_root_from(&path);
+            (path, root)
+        }
+        None => match find_root() {
+            Some(root) => {
+                let entry =
+                    if !Path::new("main.smith").is_file() && root.join("main.smith").is_file() {
+                        root.join("main.smith")
+                    } else {
+                        PathBuf::from("main.smith")
+                    };
+                (entry, Some(root))
+            }
+            None => (PathBuf::from("main.smith"), None),
+        },
+    };
     let mut stages = Timings::new();
     let (source, files) = stages.stage("read", || {
         read.push(absolute(&entry));
         let (_, source) = read_entry(&entry)?;
-        let files = Files::in_current_folder(&entry)?;
+        let files = match project_root {
+            Some(root) => Files::in_folder(root, &entry),
+            None => Files::in_current_folder(&entry)?,
+        };
         Ok::<_, String>((source, files))
     })?;
     let project = files.project();
@@ -348,6 +379,121 @@ fn check_reading(
     })
 }
 
+/// Checks a directory: `main.smith` directly in `dir`, or every nested
+/// `main.smith` and remaining `.smith` module under `dir`, resolving modules
+/// from the nearest ancestor `project.smith` (or `dir` itself when none exists).
+fn check_directory(dir: &Path, timings: bool, read: &mut Vec<PathBuf>) -> Result<ExitCode, String> {
+    let dir_abs = normalize(&absolute(dir));
+    let root = find_root_from(&dir_abs).unwrap_or_else(|| dir_abs.clone());
+    let mut stages = Timings::new();
+    let mut report = String::new();
+    let mut failed = false;
+    let direct_main = dir.join("main.smith");
+    if direct_main.is_file() {
+        let (source, files) = stages.stage("read", || {
+            read.push(absolute(&direct_main));
+            let (_, source) = read_entry(&direct_main)?;
+            let files = Files::in_folder(root, &direct_main);
+            Ok::<_, String>((source, files))
+        })?;
+        let project = files.project();
+        let found = match smith::check_project_timed(&source, &project, &mut stages) {
+            Ok(warnings) => warnings,
+            Err(errors) => errors,
+        };
+        report.push_str(&files.render(&direct_main.to_string_lossy(), &source, &found));
+        failed |= !found.is_empty();
+        let unreached = stages.stage("read", || files.unreached_in(&dir_abs));
+        for name in unreached {
+            if files.read.borrow().contains(&name) {
+                continue;
+            }
+            let found = stages.stage("check", || smith::check_module(&name, &project));
+            failed |= !found.is_empty();
+            report.push_str(&files.render(&direct_main.to_string_lossy(), &source, &found));
+        }
+        read.extend(files.paths());
+    } else {
+        let (mains, all_modules) = stages.stage("read", || {
+            let mut mains = Vec::new();
+            main_files(&dir_abs, &mut mains);
+            mains.sort();
+            let base = Files::at(&root);
+            let all_modules = base.unreached_in(&dir_abs);
+            (mains, all_modules)
+        });
+        if mains.is_empty() && all_modules.is_empty() {
+            return Err(format!("{}: no `.smith` files found", dir.display()));
+        }
+        let mut checked = BTreeSet::new();
+        for main_path in mains {
+            let shown = main_path
+                .strip_prefix(&root)
+                .unwrap_or(&main_path)
+                .to_string_lossy()
+                .into_owned();
+            let (source, files) = stages.stage("read", || {
+                read.push(main_path.clone());
+                let (_, source) = read_entry(&main_path)?;
+                let files = Files::in_folder(root.clone(), &main_path);
+                Ok::<_, String>((source, files))
+            })?;
+            let project = files.project();
+            let found = match smith::check_project_timed(&source, &project, &mut stages) {
+                Ok(warnings) => warnings,
+                Err(errors) => errors,
+            };
+            report.push_str(&files.render(&shown, &source, &found));
+            failed |= !found.is_empty();
+            if let Some(entry_mod) = &files.entry {
+                checked.insert(entry_mod.clone());
+            }
+            checked.extend(files.read.borrow().iter().cloned());
+            read.extend(files.paths());
+        }
+        let base = Files::at(&root);
+        let project = base.project();
+        for name in all_modules {
+            if checked.contains(&name) || base.read.borrow().contains(&name) {
+                continue;
+            }
+            let found = stages.stage("check", || smith::check_module(&name, &project));
+            failed |= !found.is_empty();
+            report.push_str(&base.render(&format!("{name}.smith"), b"", &found));
+        }
+        read.extend(base.paths());
+    }
+    if timings {
+        report.push_str(&stages.report());
+        report.push('\n');
+    }
+    eprint!("{report}");
+    Ok(if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+/// All `main.smith` files below `folder`, skipping hidden folders.
+fn main_files(folder: &Path, found: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            main_files(&path, found);
+        } else if name == "main.smith" {
+            found.push(path);
+        }
+    }
+}
+
 /// Reports each `hole(name)` in the entry, `main.smith` unless a file is
 /// named, in the order they are written.
 fn hole(args: &[OsString], timings: bool) -> Result<ExitCode, String> {
@@ -364,11 +510,31 @@ fn hole(args: &[OsString], timings: bool) -> Result<ExitCode, String> {
             entry = Some(PathBuf::from(arg));
         }
     }
-    let entry = entry.unwrap_or_else(|| PathBuf::from("main.smith"));
+    let (entry, project_root) = match entry {
+        Some(path) => {
+            let root = find_root_from(&path);
+            (path, root)
+        }
+        None => match find_root() {
+            Some(root) => {
+                let entry =
+                    if !Path::new("main.smith").is_file() && root.join("main.smith").is_file() {
+                        root.join("main.smith")
+                    } else {
+                        PathBuf::from("main.smith")
+                    };
+                (entry, Some(root))
+            }
+            None => (PathBuf::from("main.smith"), None),
+        },
+    };
     let mut stages = Timings::new();
     let (source, files) = stages.stage("read", || {
         let (_, source) = read_entry(&entry)?;
-        let files = Files::in_current_folder(&entry)?;
+        let files = match project_root {
+            Some(root) => Files::in_folder(root, &entry),
+            None => Files::in_current_folder(&entry)?,
+        };
         Ok::<_, String>((source, files))
     })?;
     let project = files.project();
@@ -400,27 +566,30 @@ fn hole(args: &[OsString], timings: bool) -> Result<ExitCode, String> {
 /// how many passed and failed, and the slowest, and fails when a test fails or
 /// a file of tests is refused.
 fn test(args: &[OsString], timings: bool) -> Result<ExitCode, String> {
-    let root = std::env::current_dir().map_err(|e| format!("cannot find this folder: {e}"))?;
-    let Chosen { target, name, seed } = tests_chosen(args, &root)?;
+    let cwd = std::env::current_dir().map_err(|e| format!("cannot find this folder: {e}"))?;
+    let Chosen { target, name, seed } = tests_chosen(args, &cwd)?;
     let seed = seed.unwrap_or_else(fresh_seed);
     let runs: Vec<(PathBuf, Vec<String>)> = match target {
         TestTarget::Here => {
+            let root = find_root_from(&cwd).unwrap_or(cwd);
             let mut found = Vec::new();
             test_files(&root, &mut Vec::new(), &mut found);
             found.sort();
             vec![(root, found)]
         }
-        TestTarget::File(file) => vec![(root, vec![file])],
+        TestTarget::File(root, file) => vec![(root, vec![file])],
         TestTarget::Dirs(dirs) => {
             let mut runs = Vec::with_capacity(dirs.len());
             for (shown, dir) in dirs {
+                let root = find_root_from(&dir).unwrap_or_else(|| dir.clone());
+                let mut above = relative_parts(&dir, &root);
                 let mut found = Vec::new();
-                test_files(&dir, &mut Vec::new(), &mut found);
+                test_files(&dir, &mut above, &mut found);
                 found.sort();
                 if found.is_empty() {
                     return Err(format!("{shown}: no files of tests (`*_test.smith`) found"));
                 }
-                runs.push((dir, found));
+                runs.push((root, found));
             }
             runs
         }
@@ -475,12 +644,13 @@ fn fresh_seed() -> u64 {
     (now as u64) ^ u64::from(std::process::id()).rotate_left(32)
 }
 
-/// What `smith test` is asked to run: every test below the current folder,
-/// one file of tests, or one or more folders of tests (each with the argument
-/// as given and its absolute path).
+/// What `smith test` is asked to run: every test below the project root (or
+/// current folder), one file of tests (with its module root and path relative
+/// to it), or one or more folders of tests (each with the argument as given
+/// and its normalized absolute path).
 enum TestTarget {
     Here,
-    File(String),
+    File(PathBuf, String),
     Dirs(Vec<(String, PathBuf)>),
 }
 
@@ -492,7 +662,7 @@ struct Chosen {
     seed: Option<u64>,
 }
 
-fn tests_chosen(args: &[OsString], root: &Path) -> Result<Chosen, String> {
+fn tests_chosen(args: &[OsString], cwd: &Path) -> Result<Chosen, String> {
     let (mut target, mut name, mut seed) = (TestTarget::Here, None, None);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -526,11 +696,11 @@ fn tests_chosen(args: &[OsString], root: &Path) -> Result<Chosen, String> {
             _ => {
                 let given = Path::new(arg);
                 if given.is_dir() {
-                    let dir = (arg.to_string(), absolute(given));
+                    let dir = (arg.to_string(), normalize(&absolute(given)));
                     match &mut target {
                         TestTarget::Here => target = TestTarget::Dirs(vec![dir]),
                         TestTarget::Dirs(dirs) => dirs.push(dir),
-                        TestTarget::File(_) => {
+                        TestTarget::File(_, _) => {
                             return Err(format!(
                                 "`smith test` takes one file of tests or one or more folders\n{USAGE}"
                             ));
@@ -538,12 +708,15 @@ fn tests_chosen(args: &[OsString], root: &Path) -> Result<Chosen, String> {
                     }
                 } else {
                     match &target {
-                        TestTarget::Here => target = TestTarget::File(test_file(arg, root)?),
-                        TestTarget::File(_) => {
+                        TestTarget::Here => {
+                            let (root, file) = test_file(arg, cwd)?;
+                            target = TestTarget::File(root, file);
+                        }
+                        TestTarget::File(_, _) => {
                             return Err(format!("`smith test` takes one file of tests\n{USAGE}"));
                         }
                         TestTarget::Dirs(_) => {
-                            let _ = test_file(arg, root)?;
+                            let _ = test_file(arg, cwd)?;
                             return Err(format!(
                                 "`smith test` takes one file of tests or one or more folders\n{USAGE}"
                             ));
@@ -556,8 +729,9 @@ fn tests_chosen(args: &[OsString], root: &Path) -> Result<Chosen, String> {
     Ok(Chosen { target, name, seed })
 }
 
-/// The path from the folder of a file of tests that `smith test` is given.
-fn test_file(arg: &str, root: &Path) -> Result<String, String> {
+/// The module root and path from that root of a file of tests that `smith test`
+/// is given.
+fn test_file(arg: &str, cwd: &Path) -> Result<(PathBuf, String), String> {
     let given = Path::new(arg);
     let is_tests = given
         .file_name()
@@ -570,8 +744,9 @@ fn test_file(arg: &str, root: &Path) -> Result<String, String> {
     if !given.is_file() {
         return Err(format!("{arg}: there is no such file"));
     }
-    let whole = absolute(given);
-    let relative = whole.strip_prefix(root).unwrap_or(&whole);
+    let whole = normalize(&absolute(given));
+    let root = find_root_from(&whole).unwrap_or_else(|| normalize(cwd));
+    let relative = whole.strip_prefix(&root).unwrap_or(&whole);
     let mut parts = Vec::new();
     for part in relative.components() {
         match part {
@@ -584,7 +759,7 @@ fn test_file(arg: &str, root: &Path) -> Result<String, String> {
             }
         }
     }
-    Ok(parts.join("/"))
+    Ok((root, parts.join("/")))
 }
 
 /// What a run of tests gave: how many passed and failed, where a file that is
@@ -919,7 +1094,9 @@ impl Files {
     }
 
     fn in_folder(root: PathBuf, entry: &Path) -> Files {
-        let relative = entry.strip_prefix(&root).unwrap_or(entry);
+        let abs_root = normalize(&absolute(&root));
+        let abs_entry = normalize(&absolute(entry));
+        let relative = abs_entry.strip_prefix(&abs_root).unwrap_or(entry);
         let mut parts: Vec<String> = Vec::new();
         for part in relative.with_extension("").components() {
             match part {
@@ -933,7 +1110,7 @@ impl Files {
         }
         let entry = (!parts.is_empty()).then(|| parts.join("."));
         Files {
-            root,
+            root: abs_root,
             entry,
             read: RefCell::new(BTreeSet::new()),
             written: BTreeMap::new(),
@@ -943,7 +1120,7 @@ impl Files {
     /// The files of the project in the folder, built from no file of it.
     fn at(root: &Path) -> Files {
         Files {
-            root: root.to_path_buf(),
+            root: normalize(&absolute(root)),
             entry: None,
             read: RefCell::new(BTreeSet::new()),
             written: BTreeMap::new(),
@@ -1001,8 +1178,15 @@ impl Files {
     /// The modules of the project's files that no `use` has read, which are
     /// all the files below the root but the entry and the hidden folders.
     fn unreached(&self) -> Vec<String> {
+        self.unreached_in(&self.root)
+    }
+
+    /// The modules of the project's files below `folder` that no `use` has
+    /// read, excluding the entry and hidden folders.
+    fn unreached_in(&self, folder: &Path) -> Vec<String> {
         let mut found = BTreeSet::new();
-        self.collect(&self.root, &mut Vec::new(), &mut found);
+        let mut above = relative_parts(&normalize(&absolute(folder)), &self.root);
+        self.collect(folder, &mut above, &mut found);
         let read = self.read.borrow();
         found
             .into_iter()
@@ -1316,12 +1500,25 @@ fn run_to_the_end(
     Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
 }
 
+/// The nearest folder at or above `start` that holds a `project.smith`.
+/// When `start` is a file (or does not exist as a directory), discovery starts
+/// from its parent directory.
+fn find_root_from(start: &Path) -> Option<PathBuf> {
+    let start = normalize(&absolute(start));
+    let dir = if start.is_dir() {
+        start.as_path()
+    } else {
+        start.parent().unwrap_or(start.as_path())
+    };
+    dir.ancestors()
+        .find(|folder| folder.join("project.smith").is_file())
+        .map(Path::to_path_buf)
+}
+
 /// The nearest folder at or above this one that holds a `project.smith`.
 fn find_root() -> Option<PathBuf> {
     let here = std::env::current_dir().ok()?;
-    here.ancestors()
-        .find(|folder| folder.join("project.smith").is_file())
-        .map(Path::to_path_buf)
+    find_root_from(&here)
 }
 
 /// What the `project.smith` of the folder says, or the errors in it as they
@@ -1449,6 +1646,43 @@ fn run_task(task: &str, flags: &[OsString], timings: bool) -> Result<ExitCode, S
 /// The path made absolute by the folder the command runs in.
 fn absolute(path: &Path) -> PathBuf {
     std::env::current_dir().map_or_else(|_| path.to_path_buf(), |folder| folder.join(path))
+}
+
+/// Lexically normalizes `.` and `..` components without resolving symlinks.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The normal path segments of `path` below `root`, or empty if `path` is equal
+/// to or outside `root`.
+fn relative_parts(path: &Path, root: &Path) -> Vec<String> {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return Vec::new();
+    };
+    relative
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// `smith --watch <command>`: the command again each time a file it read

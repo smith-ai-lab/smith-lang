@@ -11,7 +11,7 @@ built:
   - "a test's effects, which are the real ones, and a handler a test installs with `with`, which answers in their place"
   - "a test that takes a `Key` or typed parameters, which is a [property](properties.md) and is said as `passed` with `(proved)` when the checker proves it without running it, or with `(100 runs)` after its name when it runs, and a failure of one, which ends with the seed of the run"
   - "`smith test --seed <n>`, which runs with the seed `n`, so that a run gives the same keys, and the same results, as the run whose failure said that seed; a run given no seed makes one of its own, which differs from one run to the next"
-  - "`smith test <dir>...`, which finds and runs every file `x_test.smith` below each folder given, resolving modules from that folder as if `smith test` ran in it, and refuses a folder with no test files"
+  - "`smith test <dir>...`, which finds and runs every file `x_test.smith` below each folder given, resolving modules from the nearest ancestor `project.smith` root (or from that folder when there is none), and refuses a folder with no test files"
 ---
 
 # Running tests
@@ -36,7 +36,7 @@ smith test --name round_trip         tests whose name matches
 smith test --seed 4127               replay a failing run
 ```
 
-Running one test compiles only what that test reaches, so it stays fast in a large project. Passing one or more folders discovers and runs every `*_test.smith` file in each folder, resolving local modules from that folder as if `smith test` ran inside it; a folder with no test files is refused.
+Running one test compiles only what that test reaches, so it stays fast in a large project. Passing one or more folders discovers and runs every `*_test.smith` file in each folder, resolving local modules from the nearest ancestor `project.smith` root (or from that folder when there is none); a folder with no test files is refused.
 
 ## When a test fails
 
