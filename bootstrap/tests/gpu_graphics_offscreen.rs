@@ -50,6 +50,10 @@ pub const MACHINE: &[Test] = &[
         "metal_offscreen_rgb_triangle_pixel_verified",
         metal_offscreen_rgb_triangle_pixel_verified,
     ),
+    (
+        "metal_batched_compute_then_offscreen_render_does_not_deadlock",
+        metal_batched_compute_then_offscreen_render_does_not_deadlock,
+    ),
 ];
 
 const RGB_TRIANGLE_SOURCE: &str = r#"use std.gpu (Mesh, Pipeline, Vec2, Vec4)
@@ -640,6 +644,103 @@ fn metal_offscreen_rgb_triangle_pixel_verified() {
         1,
         "Metal offscreen draws with the same pipeline must compile it only once"
     );
+}
+
+fn metal_batched_compute_then_offscreen_render_does_not_deadlock() {
+    let Some(mut ctx) = MetalContext::new() else {
+        eprintln!(
+            "skipping metal_batched_compute_then_offscreen_render_does_not_deadlock: no Metal device"
+        );
+        return;
+    };
+
+    const ADD_ONE_MSL: &str = r#"#include <metal_stdlib>
+using namespace metal;
+kernel void add_one(
+    device const float* a [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    out[gid] = a[gid] + 1.0f;
+}
+"#;
+    let compute_pipe = ctx
+        .compile_pipeline_raw(ADD_ONE_MSL, "add_one", 2)
+        .unwrap_or_else(|e| panic!("Metal compute pipeline compile failed: {e}"));
+    let input_vals: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+    let mut input_bytes = Vec::with_capacity(16);
+    for v in input_vals {
+        input_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let in_buf = ctx
+        .upload(&input_bytes)
+        .unwrap_or_else(|e| panic!("Metal upload failed: {e}"));
+    let mut out_buf = ctx
+        .alloc_gpu_output_buffer(16)
+        .unwrap_or_else(|e| panic!("Metal alloc_gpu_output_buffer failed: {e}"));
+
+    let pipes = emit_gpu_msl_graphics_pipelines(RGB_TRIANGLE_SOURCE.as_bytes())
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let verts = rgb_triangle_vertex_bytes();
+    let clear = [0.1, 0.2, 0.3, 1.0];
+
+    // Queue a batched compute dispatch WITHOUT calling `flush()` or `download()`,
+    // then immediately submit an offscreen render pass on the same `MTLCommandQueue`.
+    // Without flushing the open compute batch first, Metal's FIFO queue deadlocks.
+    ctx.dispatch_batched(&compute_pipe, &[&in_buf], &mut out_buf, (1, 1, 1), (4, 1, 1))
+        .unwrap_or_else(|e| panic!("Metal dispatch_batched (1) failed: {e}"));
+
+    let rgba = ctx
+        .render_offscreen(
+            64,
+            64,
+            clear,
+            &[MslOffscreenDraw {
+                pipeline: &pipes[0],
+                vertex_bytes: &verts,
+                vertex_count: 3,
+                uniform_bytes: &1.0f32.to_le_bytes(),
+            }],
+        )
+        .unwrap_or_else(|e| panic!("Metal offscreen render after batched compute failed: {e}"));
+
+    // Repeat a second batched compute dispatch followed immediately by render_offscreen.
+    ctx.dispatch_batched(&compute_pipe, &[&in_buf], &mut out_buf, (1, 1, 1), (4, 1, 1))
+        .unwrap_or_else(|e| panic!("Metal dispatch_batched (2) failed: {e}"));
+
+    let rgba_half = ctx
+        .render_offscreen(
+            64,
+            64,
+            clear,
+            &[MslOffscreenDraw {
+                pipeline: &pipes[0],
+                vertex_bytes: &verts,
+                vertex_count: 3,
+                uniform_bytes: &0.5f32.to_le_bytes(),
+            }],
+        )
+        .unwrap_or_else(|e| {
+            panic!("Metal offscreen render (scale=0.5) after batched compute failed: {e}")
+        });
+
+    verify_rgb_triangle_pixels(&rgba, &rgba_half, 64, 64, "Metal (after batched compute)");
+
+    let out_bytes = ctx
+        .download(&out_buf)
+        .unwrap_or_else(|e| panic!("Metal download failed: {e}"));
+    assert_eq!(out_bytes.len(), 16);
+    for (i, expected) in [2.0f32, 3.0, 4.0, 5.0].iter().enumerate() {
+        let got = f32::from_le_bytes(out_bytes[i * 4..(i + 1) * 4].try_into().unwrap());
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "compute output[{i}] got {got}, expected {expected}"
+        );
+    }
+
+    ctx.destroy_buffer(in_buf);
+    ctx.destroy_buffer(out_buf);
+    ctx.destroy_pipeline(compute_pipe);
 }
 
 fn fixed_size_mesh_and_offscreen_zero_alloc_property() {
