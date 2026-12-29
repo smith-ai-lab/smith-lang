@@ -588,6 +588,11 @@ fn vulkan_offscreen_rgb_triangle_pixel_verified() {
         .unwrap_or_else(|e| panic!("Vulkan offscreen render (scale=0.5) failed: {e}"));
 
     verify_rgb_triangle_pixels(&rgba, &rgba_half, 64, 64, "Vulkan");
+    assert_eq!(
+        ctx.render_pipeline_compiles(),
+        1,
+        "Vulkan offscreen draws with the same pipeline must compile it only once"
+    );
 }
 
 fn metal_offscreen_rgb_triangle_pixel_verified() {
@@ -630,6 +635,11 @@ fn metal_offscreen_rgb_triangle_pixel_verified() {
         .unwrap_or_else(|e| panic!("Metal offscreen render (scale=0.5) failed: {e}"));
 
     verify_rgb_triangle_pixels(&rgba, &rgba_half, 64, 64, "Metal");
+    assert_eq!(
+        ctx.render_pipeline_compiles(),
+        1,
+        "Metal offscreen draws with the same pipeline must compile it only once"
+    );
 }
 
 fn fixed_size_mesh_and_offscreen_zero_alloc_property() {

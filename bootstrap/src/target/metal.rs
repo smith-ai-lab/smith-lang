@@ -11,7 +11,44 @@
 //! to CPU execution.
 
 use super::msl::CompiledMslGraphicsPipeline;
+use super::spirv::ShaderType;
 pub use super::vulkan::TransferStats;
+
+/// Cache key for a compiled Metal mesh `MTLRenderPipelineState`.
+///
+/// Includes every input that affects the compiled render pipeline state:
+/// MSL source, vertex and fragment entry names, vertex buffer stride,
+/// vertex attribute `(location, type, offset)` descriptors, and color
+/// attachment pixel format.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MeshPipelineKey {
+    source: String,
+    vertex_entry: String,
+    fragment_entry: String,
+    vertex_stride: u32,
+    vertex_fields: Vec<(u32, ShaderType, u32)>,
+    pixel_format: usize,
+}
+
+impl MeshPipelineKey {
+    /// Builds a cache key from a compiled MSL graphics pipeline and target
+    /// `MTLPixelFormat`.
+    pub fn from_pipeline(pipeline: &CompiledMslGraphicsPipeline, pixel_format: usize) -> Self {
+        Self {
+            source: pipeline.source.clone(),
+            vertex_entry: pipeline.vertex_entry.clone(),
+            fragment_entry: pipeline.fragment_entry.clone(),
+            vertex_stride: pipeline.spec.vertex_stride,
+            vertex_fields: pipeline
+                .spec
+                .vertex_fields
+                .iter()
+                .map(|f| (f.location, f.ty, f.offset))
+                .collect(),
+            pixel_format,
+        }
+    }
+}
 
 /// One draw call submitted to [`MetalContext::render_offscreen`].
 pub struct MslOffscreenDraw<'a> {
@@ -83,6 +120,7 @@ pub fn textured_quad_vertex_bytes(min: [f32; 2], max: [f32; 2]) -> [u8; 96] {
 #[cfg(target_os = "macos")]
 mod imp {
     use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::ptr;
     use std::sync::Arc;
@@ -90,7 +128,7 @@ mod imp {
     use super::super::msl::CompiledMslKernel;
     use super::super::spirv::ShaderType;
     use super::{
-        MslFrameOp, MslOffscreenDraw, TEXTURED_QUAD_MSL_SOURCE, TransferStats,
+        MeshPipelineKey, MslFrameOp, MslOffscreenDraw, TEXTURED_QUAD_MSL_SOURCE, TransferStats,
         textured_quad_vertex_bytes,
     };
 
@@ -797,6 +835,9 @@ mod imp {
         // Cached 2-triangle textured quad render pipeline states (lazily compiled).
         tex_quad_rps_rgba8: Id,
         tex_quad_rps_bgra8: Id,
+        // Cached mesh render pipeline states (lazily compiled, released on Drop).
+        mesh_pipelines: HashMap<MeshPipelineKey, Id>,
+        render_pipeline_compiles: usize,
     }
 
     const MTL_BATCH_MAX: u32 = 32;
@@ -884,6 +925,8 @@ mod imp {
                 buffer_pool: RefCell::new(MetalBufferPool::default()),
                 tex_quad_rps_rgba8: ptr::null_mut(),
                 tex_quad_rps_bgra8: ptr::null_mut(),
+                mesh_pipelines: HashMap::new(),
+                render_pipeline_compiles: 0,
             })
         }
 
@@ -905,6 +948,12 @@ mod imp {
         /// Resets transfer and dispatch counters.
         pub fn reset_stats(&mut self) {
             self.stats = TransferStats::default();
+        }
+
+        /// Total number of mesh `MTLRenderPipelineState` compilations performed
+        /// by this context (excludes cache hits).
+        pub fn render_pipeline_compiles(&self) -> usize {
+            self.render_pipeline_compiles
         }
 
         /// Number of idle `MTLBuffer`s currently held in the ready recycling pool.
@@ -1677,6 +1726,21 @@ mod imp {
             Ok(state)
         }
 
+        fn mesh_pipeline_state(
+            &mut self,
+            draw: &MslOffscreenDraw<'_>,
+            pixel_format: usize,
+        ) -> Result<Id, String> {
+            let key = MeshPipelineKey::from_pipeline(draw.pipeline, pixel_format);
+            if let Some(&state) = self.mesh_pipelines.get(&key) {
+                return Ok(state);
+            }
+            let state = self.compile_mesh_pipeline_state(draw, pixel_format)?;
+            self.mesh_pipelines.insert(key, state);
+            self.render_pipeline_compiles += 1;
+            Ok(state)
+        }
+
         fn compile_mesh_pipeline_state(
             &self,
             draw: &MslOffscreenDraw<'_>,
@@ -1940,7 +2004,6 @@ mod imp {
             // 3. Prepare draw calls (meshes and 2-triangle textured quads).
             struct PreparedMslOp {
                 state: Id,
-                owns_state: bool,
                 vertex_buf: MetalBuffer,
                 uniform_buf: Option<MetalBuffer>,
                 fragment_tex: Id,
@@ -1953,34 +2016,21 @@ mod imp {
                     match op {
                         MslFrameOp::Mesh(draw) => {
                             let spec = &draw.pipeline.spec;
-                            let state = self
-                                .compile_mesh_pipeline_state(draw, MTL_PIXEL_FORMAT_RGBA8_UNORM)?;
-                            let vertex_buf = match self.upload(draw.vertex_bytes) {
-                                Ok(b) => b,
-                                Err(e) => {
-                                    unsafe { self.libs.release(state) };
-                                    return Err(e);
-                                }
-                            };
+                            let state =
+                                self.mesh_pipeline_state(draw, MTL_PIXEL_FORMAT_RGBA8_UNORM)?;
+                            let vertex_buf = self.upload(draw.vertex_bytes)?;
                             let uniform_buf = if !spec.uniform_fields.is_empty() {
                                 let mut ubo = draw.uniform_bytes.to_vec();
                                 let min_len = (spec.uniform_size as usize).max(16);
                                 if ubo.len() < min_len {
                                     ubo.resize(min_len, 0);
                                 }
-                                match self.upload(&ubo) {
-                                    Ok(b) => Some(b),
-                                    Err(e) => {
-                                        unsafe { self.libs.release(state) };
-                                        return Err(e);
-                                    }
-                                }
+                                Some(self.upload(&ubo)?)
                             } else {
                                 None
                             };
                             prepared.push(PreparedMslOp {
                                 state,
-                                owns_state: true,
                                 vertex_buf,
                                 uniform_buf,
                                 fragment_tex: ptr::null_mut(),
@@ -1997,7 +2047,6 @@ mod imp {
                             let vertex_buf = self.upload(&quad_bytes)?;
                             prepared.push(PreparedMslOp {
                                 state,
-                                owns_state: false,
                                 vertex_buf,
                                 uniform_buf: None,
                                 fragment_tex: td.texture.texture,
@@ -2115,9 +2164,6 @@ mod imp {
             })();
 
             for d in prepared {
-                if d.owns_state {
-                    unsafe { self.libs.release(d.state) };
-                }
                 drop(d.vertex_buf);
                 drop(d.uniform_buf);
             }
@@ -2228,7 +2274,6 @@ mod imp {
 
             struct PreparedPresentOp {
                 state: Id,
-                owns_state: bool,
                 vertex_buf: MetalBuffer,
                 uniform_buf: Option<MetalBuffer>,
                 fragment_tex: Id,
@@ -2241,34 +2286,21 @@ mod imp {
                     match op {
                         MslFrameOp::Mesh(draw) => {
                             let spec = &draw.pipeline.spec;
-                            let state = self
-                                .compile_mesh_pipeline_state(draw, MTL_PIXEL_FORMAT_BGRA8_UNORM)?;
-                            let vertex_buf = match self.upload(draw.vertex_bytes) {
-                                Ok(b) => b,
-                                Err(e) => {
-                                    unsafe { self.libs.release(state) };
-                                    return Err(e);
-                                }
-                            };
+                            let state =
+                                self.mesh_pipeline_state(draw, MTL_PIXEL_FORMAT_BGRA8_UNORM)?;
+                            let vertex_buf = self.upload(draw.vertex_bytes)?;
                             let uniform_buf = if !spec.uniform_fields.is_empty() {
                                 let mut ubo = draw.uniform_bytes.to_vec();
                                 let min_len = (spec.uniform_size as usize).max(16);
                                 if ubo.len() < min_len {
                                     ubo.resize(min_len, 0);
                                 }
-                                match self.upload(&ubo) {
-                                    Ok(b) => Some(b),
-                                    Err(e) => {
-                                        unsafe { self.libs.release(state) };
-                                        return Err(e);
-                                    }
-                                }
+                                Some(self.upload(&ubo)?)
                             } else {
                                 None
                             };
                             prepared.push(PreparedPresentOp {
                                 state,
-                                owns_state: true,
                                 vertex_buf,
                                 uniform_buf,
                                 fragment_tex: ptr::null_mut(),
@@ -2285,7 +2317,6 @@ mod imp {
                             let vertex_buf = self.upload(&quad_bytes)?;
                             prepared.push(PreparedPresentOp {
                                 state,
-                                owns_state: false,
                                 vertex_buf,
                                 uniform_buf: None,
                                 fragment_tex: td.texture.texture,
@@ -2370,9 +2401,6 @@ mod imp {
             })();
 
             for d in prepared {
-                if d.owns_state {
-                    unsafe { self.libs.release(d.state) };
-                }
                 drop(d.vertex_buf);
                 drop(d.uniform_buf);
             }
@@ -2394,6 +2422,11 @@ mod imp {
                 unsafe { self.libs.release(entry.buffer) };
             }
             drop(pool);
+            for (_, state) in self.mesh_pipelines.drain() {
+                if !state.is_null() {
+                    unsafe { self.libs.release(state) };
+                }
+            }
             unsafe {
                 if !self.tex_quad_rps_rgba8.is_null() {
                     self.libs.release(self.tex_quad_rps_rgba8);
@@ -2483,6 +2516,10 @@ mod imp {
         }
 
         pub fn reset_stats(&mut self) {}
+
+        pub fn render_pipeline_compiles(&self) -> usize {
+            0
+        }
 
         pub fn pooled_buffer_count(&self) -> usize {
             0
@@ -2636,3 +2673,146 @@ mod imp {
 }
 
 pub use imp::{MetalBuffer, MetalContext, MetalPipeline, MetalTexture};
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::super::msl::CompiledMslGraphicsPipeline;
+    use super::super::spirv::{GraphicsPipelineSpec, ShaderField, ShaderType};
+    use super::MeshPipelineKey;
+    use crate::scalar::Function;
+
+    fn empty_fn() -> Function {
+        Function {
+            types: Vec::new(),
+            results: Vec::new(),
+            blocks: Vec::new(),
+            cold: false,
+            name: String::new(),
+        }
+    }
+
+    fn sample_pipeline() -> CompiledMslGraphicsPipeline {
+        CompiledMslGraphicsPipeline {
+            spec: GraphicsPipelineSpec {
+                name: "tri".to_string(),
+                vertex_fields: vec![
+                    ShaderField {
+                        name: "pos".to_string(),
+                        ty: ShaderType::Vec2,
+                        location: 0,
+                        offset: 0,
+                    },
+                    ShaderField {
+                        name: "col".to_string(),
+                        ty: ShaderType::Vec3,
+                        location: 1,
+                        offset: 8,
+                    },
+                ],
+                vertex_stride: 20,
+                uniform_fields: Vec::new(),
+                uniform_size: 0,
+                interpolant_fields: Vec::new(),
+                vertex_body: empty_fn(),
+                fragment_body: empty_fn(),
+            },
+            vertex_entry: "tri_vs".to_string(),
+            fragment_entry: "tri_fs".to_string(),
+            source: "vertex void tri_vs() {} fragment void tri_fs() {}".to_string(),
+        }
+    }
+
+    #[test]
+    fn mesh_pipeline_key_distinguishes_all_pipeline_inputs() {
+        let base = sample_pipeline();
+        let k_base = MeshPipelineKey::from_pipeline(&base, 70);
+        assert_eq!(k_base, MeshPipelineKey::from_pipeline(&base, 70));
+
+        // Different pixel format (e.g. RGBA8 vs BGRA8).
+        assert_ne!(k_base, MeshPipelineKey::from_pipeline(&base, 80));
+
+        // Different MSL source.
+        let mut diff_src = base.clone();
+        diff_src.source.push_str(" // v2");
+        assert_ne!(k_base, MeshPipelineKey::from_pipeline(&diff_src, 70));
+
+        // Different vertex entry name.
+        let mut diff_vs = base.clone();
+        diff_vs.vertex_entry = "tri_vs_2".to_string();
+        assert_ne!(k_base, MeshPipelineKey::from_pipeline(&diff_vs, 70));
+
+        // Different fragment entry name.
+        let mut diff_fs = base.clone();
+        diff_fs.fragment_entry = "tri_fs_2".to_string();
+        assert_ne!(k_base, MeshPipelineKey::from_pipeline(&diff_fs, 70));
+
+        // Different vertex stride.
+        let mut diff_stride = base.clone();
+        diff_stride.spec.vertex_stride = 24;
+        assert_ne!(k_base, MeshPipelineKey::from_pipeline(&diff_stride, 70));
+
+        // Different vertex field format.
+        let mut diff_ty = base.clone();
+        diff_ty.spec.vertex_fields[1].ty = ShaderType::Vec4;
+        assert_ne!(k_base, MeshPipelineKey::from_pipeline(&diff_ty, 70));
+
+        // Different vertex field offset.
+        let mut diff_off = base.clone();
+        diff_off.spec.vertex_fields[1].offset = 12;
+        assert_ne!(k_base, MeshPipelineKey::from_pipeline(&diff_off, 70));
+
+        // Different vertex field location.
+        let mut diff_loc = base.clone();
+        diff_loc.spec.vertex_fields[1].location = 2;
+        assert_ne!(k_base, MeshPipelineKey::from_pipeline(&diff_loc, 70));
+    }
+
+    #[test]
+    fn mesh_pipeline_cache_reuses_entries_across_repeated_draws() {
+        fn lookup_or_compile(
+            cache: &mut HashMap<MeshPipelineKey, usize>,
+            compiles: &mut usize,
+            pipe: &CompiledMslGraphicsPipeline,
+            fmt: usize,
+        ) -> usize {
+            let key = MeshPipelineKey::from_pipeline(pipe, fmt);
+            *cache.entry(key).or_insert_with(|| {
+                *compiles += 1;
+                *compiles
+            })
+        }
+
+        let pipe_a = sample_pipeline();
+        let mut pipe_b = sample_pipeline();
+        pipe_b.source.push_str(" // hud");
+
+        let mut cache: HashMap<MeshPipelineKey, usize> = HashMap::new();
+        let mut compiles = 0usize;
+
+        // Simulate 10 frames drawing two pipelines into BGRA8 (window) and RGBA8 (offscreen).
+        let id_a_bgra = lookup_or_compile(&mut cache, &mut compiles, &pipe_a, 80);
+        let id_b_bgra = lookup_or_compile(&mut cache, &mut compiles, &pipe_b, 80);
+        let id_a_rgba = lookup_or_compile(&mut cache, &mut compiles, &pipe_a, 70);
+        assert_eq!(compiles, 3);
+        assert_ne!(id_a_bgra, id_b_bgra);
+        assert_ne!(id_a_bgra, id_a_rgba);
+
+        for _ in 0..10 {
+            assert_eq!(
+                lookup_or_compile(&mut cache, &mut compiles, &pipe_a, 80),
+                id_a_bgra
+            );
+            assert_eq!(
+                lookup_or_compile(&mut cache, &mut compiles, &pipe_b, 80),
+                id_b_bgra
+            );
+            assert_eq!(
+                lookup_or_compile(&mut cache, &mut compiles, &pipe_a, 70),
+                id_a_rgba
+            );
+        }
+        assert_eq!(compiles, 3);
+    }
+}

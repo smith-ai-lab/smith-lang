@@ -5,6 +5,7 @@
 //! ICD, [`VulkanContext::new`] returns `None` so callers fall back cleanly to
 //! CPU execution.
 
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::ptr;
 
@@ -1384,6 +1385,7 @@ struct WsiFns {
 pub struct VulkanSwapchain {
     surface: VkSurfaceKHR,
     swapchain: VkSwapchainKHR,
+    format: u32,
     width: u32,
     height: u32,
     render_pass: VkRenderPass,
@@ -1404,6 +1406,88 @@ impl VulkanSwapchain {
     pub fn height(&self) -> u32 {
         self.height
     }
+}
+
+/// Descriptor set layout category for a Vulkan graphics pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VulkanPipelineDescKind {
+    None,
+    Uniform,
+    Texture,
+}
+
+/// Cache key for a compiled Vulkan graphics pipeline (`VkPipeline` +
+/// `VkPipelineLayout` + optional `VkDescriptorSetLayout`).
+///
+/// Includes every input that affects the compiled pipeline: vertex & fragment
+/// SPIR-V words, vertex buffer stride, vertex attribute `(location, format,
+/// offset)` descriptors, descriptor binding layout kind, render-pass color
+/// attachment format, and static viewport/scissor dimensions.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct VulkanGraphicsPipelineKey {
+    vertex_words: Vec<u32>,
+    fragment_words: Vec<u32>,
+    vertex_stride: u32,
+    vertex_attrs: Vec<(u32, u32, u32)>,
+    desc_kind: VulkanPipelineDescKind,
+    color_format: u32,
+    width: u32,
+    height: u32,
+}
+
+impl VulkanGraphicsPipelineKey {
+    /// Builds a cache key for a compiled SPIR-V mesh graphics pipeline.
+    pub fn from_mesh_pipeline(
+        pipeline: &CompiledGraphicsPipeline,
+        color_format: u32,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let spec = &pipeline.spec;
+        Self {
+            vertex_words: pipeline.vertex_words.clone(),
+            fragment_words: pipeline.fragment_words.clone(),
+            vertex_stride: spec.vertex_stride,
+            vertex_attrs: spec
+                .vertex_fields
+                .iter()
+                .map(|f| (f.location, shader_type_vk_format(f.ty), f.offset))
+                .collect(),
+            desc_kind: if spec.uniform_fields.is_empty() {
+                VulkanPipelineDescKind::None
+            } else {
+                VulkanPipelineDescKind::Uniform
+            },
+            color_format,
+            width,
+            height,
+        }
+    }
+
+    /// Builds a cache key for the built-in 2-triangle textured quad pipeline.
+    pub fn for_textured_quad(color_format: u32, width: u32, height: u32) -> Self {
+        let (vertex_words, fragment_words) = textured_quad_spirv();
+        Self {
+            vertex_words,
+            fragment_words,
+            vertex_stride: 16,
+            vertex_attrs: vec![
+                (0, VK_FORMAT_R32G32_SFLOAT, 0),
+                (1, VK_FORMAT_R32G32_SFLOAT, 8),
+            ],
+            desc_kind: VulkanPipelineDescKind::Texture,
+            color_format,
+            width,
+            height,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CachedVulkanGraphicsPipeline {
+    desc_layout: VkDescriptorSetLayout,
+    pipe_layout: VkPipelineLayout,
+    pipeline: VkPipeline,
 }
 
 /// Live Vulkan 1.1+ compute context.
@@ -1456,6 +1540,8 @@ pub struct VulkanContext {
     queue_wait_idle: PfnQueueWaitIdle,
     graphics: Option<GraphicsFns>,
     wsi: Option<WsiFns>,
+    graphics_pipelines: HashMap<VulkanGraphicsPipelineKey, CachedVulkanGraphicsPipeline>,
+    render_pipeline_compiles: usize,
 }
 
 struct InstanceGuard(Option<(VkInstance, PfnDestroyInstance)>);
@@ -2239,7 +2325,15 @@ impl VulkanContext {
             queue_wait_idle,
             graphics,
             wsi,
+            graphics_pipelines: HashMap::new(),
+            render_pipeline_compiles: 0,
         })
+    }
+
+    /// Total number of Vulkan graphics pipeline compilations (`vkCreateGraphicsPipelines`)
+    /// performed by this context (excludes cache hits).
+    pub fn render_pipeline_compiles(&self) -> usize {
+        self.render_pipeline_compiles
     }
 
     /// Whether the Vulkan device supports WSI swapchain presentation.
@@ -3419,7 +3513,13 @@ impl VulkanContext {
 
             // 3. Prepare pipelines and vertex/uniform buffers for each draw.
             for op in ops {
-                if let Some(p) = self.prepare_vulkan_op(render_pass, width, height, op)? {
+                if let Some(p) = self.prepare_vulkan_op(
+                    render_pass,
+                    VK_FORMAT_R8G8B8A8_UNORM,
+                    width,
+                    height,
+                    op,
+                )? {
                     prepared.push(p);
                 }
             }
@@ -3769,6 +3869,7 @@ impl VulkanContext {
         let mut sc = VulkanSwapchain {
             surface,
             swapchain,
+            format: chosen_fmt.format,
             width,
             height,
             render_pass: 0,
@@ -4028,6 +4129,7 @@ impl VulkanContext {
             for op in ops {
                 if let Some(pd) = self.prepare_vulkan_op(
                     swapchain.render_pass,
+                    swapchain.format,
                     swapchain.width,
                     swapchain.height,
                     op,
@@ -4167,95 +4269,25 @@ impl VulkanContext {
         result
     }
 
-    fn prepare_vulkan_op(
+    fn get_or_create_graphics_pipeline(
         &mut self,
         render_pass: VkRenderPass,
-        width: u32,
-        height: u32,
-        op: &VulkanFrameOp<'_>,
-    ) -> Result<Option<PreparedVulkanOp>, String> {
+        key: VulkanGraphicsPipelineKey,
+    ) -> Result<CachedVulkanGraphicsPipeline, String> {
+        if let Some(&cached) = self.graphics_pipelines.get(&key) {
+            return Ok(cached);
+        }
         let Some(gfx) = self.graphics.as_ref() else {
             return Err("Vulkan device does not support graphics rendering".to_string());
         };
         let create_graphics_pipelines = gfx.create_graphics_pipelines;
-        let create_sampler = gfx.create_sampler;
-        let destroy_sampler = gfx.destroy_sampler;
-
-        enum DescKind<'a> {
-            None,
-            Uniform(&'a [u8], u32),
-            Texture(&'a VulkanTexture),
-        }
-
-        let (
-            vs_words_owned,
-            fs_words_owned,
-            vertex_stride,
-            v_attrs,
-            vertex_bytes_owned,
-            vertex_count,
-            desc_kind,
-        );
-
-        match op {
-            VulkanFrameOp::Mesh(draw) => {
-                let spec = &draw.pipeline.spec;
-                vs_words_owned = draw.pipeline.vertex_words.clone();
-                fs_words_owned = draw.pipeline.fragment_words.clone();
-                vertex_stride = spec.vertex_stride;
-                v_attrs = spec
-                    .vertex_fields
-                    .iter()
-                    .map(|f| VkVertexInputAttributeDescription {
-                        location: f.location,
-                        binding: 0,
-                        format: shader_type_vk_format(f.ty),
-                        offset: f.offset,
-                    })
-                    .collect::<Vec<_>>();
-                vertex_bytes_owned = draw.vertex_bytes.to_vec();
-                vertex_count = draw.vertex_count;
-                desc_kind = if !spec.uniform_fields.is_empty() {
-                    DescKind::Uniform(draw.uniform_bytes, spec.uniform_size)
-                } else {
-                    DescKind::None
-                };
-            }
-            VulkanFrameOp::Texture(td) => {
-                if !(td.min[0] < td.max[0] && td.min[1] < td.max[1]) {
-                    return Ok(None);
-                }
-                let (vs, fs) = textured_quad_spirv();
-                vs_words_owned = vs;
-                fs_words_owned = fs;
-                vertex_stride = 16;
-                v_attrs = vec![
-                    VkVertexInputAttributeDescription {
-                        location: 0,
-                        binding: 0,
-                        format: VK_FORMAT_R32G32_SFLOAT,
-                        offset: 0,
-                    },
-                    VkVertexInputAttributeDescription {
-                        location: 1,
-                        binding: 0,
-                        format: VK_FORMAT_R32G32_SFLOAT,
-                        offset: 8,
-                    },
-                ];
-                vertex_bytes_owned =
-                    super::metal::textured_quad_vertex_bytes(td.min, td.max).to_vec();
-                vertex_count = 6;
-                desc_kind = DescKind::Texture(td.texture);
-            }
-        }
 
         let vs_info = VkShaderModuleCreateInfo {
             s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
             p_next: ptr::null(),
             flags: 0,
-            code_size: vs_words_owned.len() * 4,
-            p_code: vs_words_owned.as_ptr(),
+            code_size: key.vertex_words.len() * 4,
+            p_code: key.vertex_words.as_ptr(),
         };
         let mut vs_mod: VkShaderModule = 0;
         let res =
@@ -4268,8 +4300,8 @@ impl VulkanContext {
             s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
             p_next: ptr::null(),
             flags: 0,
-            code_size: fs_words_owned.len() * 4,
-            p_code: fs_words_owned.as_ptr(),
+            code_size: key.fragment_words.len() * 4,
+            p_code: key.fragment_words.as_ptr(),
         };
         let mut fs_mod: VkShaderModule = 0;
         let res =
@@ -4280,57 +4312,18 @@ impl VulkanContext {
         }
 
         let mut desc_layout: VkDescriptorSetLayout = 0;
-        let mut desc_pool: VkDescriptorPool = 0;
-        let mut desc_set: VkDescriptorSet = 0;
-        let mut uniform_buf: Option<VulkanBuffer> = None;
-        let mut sampler: VkSampler = 0;
-
-        #[allow(clippy::too_many_arguments)]
-        let cleanup_early = |ctx: &Self,
-                             sampler: VkSampler,
-                             ubo: Option<VulkanBuffer>,
-                             pipe: VkPipeline,
-                             pl: VkPipelineLayout,
-                             dp: VkDescriptorPool,
-                             dl: VkDescriptorSetLayout,
-                             fs: VkShaderModule,
-                             vs: VkShaderModule| {
-            if let Some(u) = ubo {
-                ctx.destroy_buffer(u);
-            }
-            unsafe {
-                if pipe != 0 {
-                    (ctx.destroy_pipeline)(ctx.device, pipe, ptr::null());
-                }
-                if pl != 0 {
-                    (ctx.destroy_pipeline_layout)(ctx.device, pl, ptr::null());
-                }
-                if dp != 0 {
-                    (ctx.destroy_descriptor_pool)(ctx.device, dp, ptr::null());
-                }
-                if dl != 0 {
-                    (ctx.destroy_descriptor_set_layout)(ctx.device, dl, ptr::null());
-                }
-                if sampler != 0 {
-                    destroy_sampler(ctx.device, sampler, ptr::null());
-                }
-                (ctx.destroy_shader_module)(ctx.device, fs, ptr::null());
-                (ctx.destroy_shader_module)(ctx.device, vs, ptr::null());
-            }
-        };
-
-        let has_desc = !matches!(desc_kind, DescKind::None);
+        let has_desc = !matches!(key.desc_kind, VulkanPipelineDescKind::None);
         if has_desc {
-            let (desc_type, stage_flags) = match desc_kind {
-                DescKind::Uniform(..) => (
+            let (desc_type, stage_flags) = match key.desc_kind {
+                VulkanPipelineDescKind::Uniform => (
                     VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                     VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                 ),
-                DescKind::Texture(_) => (
+                VulkanPipelineDescKind::Texture => (
                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                     VK_SHADER_STAGE_FRAGMENT_BIT,
                 ),
-                DescKind::None => unreachable!(),
+                VulkanPipelineDescKind::None => unreachable!(),
             };
             let binding = VkDescriptorSetLayoutBinding {
                 binding: 0,
@@ -4355,142 +4348,11 @@ impl VulkanContext {
                 )
             };
             if res != VK_SUCCESS {
-                cleanup_early(self, 0, None, 0, 0, 0, 0, fs_mod, vs_mod);
+                unsafe {
+                    (self.destroy_shader_module)(self.device, fs_mod, ptr::null());
+                    (self.destroy_shader_module)(self.device, vs_mod, ptr::null());
+                }
                 return Err(format!("vkCreateDescriptorSetLayout failed: {res}"));
-            }
-
-            let pool_size = VkDescriptorPoolSize {
-                ty: desc_type,
-                descriptor_count: 1,
-            };
-            let dp_info = VkDescriptorPoolCreateInfo {
-                s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-                p_next: ptr::null(),
-                flags: 0,
-                max_sets: 1,
-                pool_size_count: 1,
-                p_pool_sizes: &pool_size,
-            };
-            let res = unsafe {
-                (self.create_descriptor_pool)(self.device, &dp_info, ptr::null(), &mut desc_pool)
-            };
-            if res != VK_SUCCESS {
-                cleanup_early(self, 0, None, 0, 0, 0, desc_layout, fs_mod, vs_mod);
-                return Err(format!("vkCreateDescriptorPool failed: {res}"));
-            }
-
-            let ds_alloc = VkDescriptorSetAllocateInfo {
-                s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                p_next: ptr::null(),
-                descriptor_pool: desc_pool,
-                descriptor_set_count: 1,
-                p_set_layouts: &desc_layout,
-            };
-            let res =
-                unsafe { (self.allocate_descriptor_sets)(self.device, &ds_alloc, &mut desc_set) };
-            if res != VK_SUCCESS {
-                cleanup_early(self, 0, None, 0, 0, desc_pool, desc_layout, fs_mod, vs_mod);
-                return Err(format!("vkAllocateDescriptorSets failed: {res}"));
-            }
-
-            match desc_kind {
-                DescKind::Uniform(uniform_bytes, uniform_size) => {
-                    let mut ubo_data = uniform_bytes.to_vec();
-                    let min_len = (uniform_size as usize).max(16);
-                    if ubo_data.len() < min_len {
-                        ubo_data.resize(min_len, 0);
-                    }
-                    let ubo = match self
-                        .upload_with_usage(&ubo_data, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
-                    {
-                        Ok(b) => b,
-                        Err(e) => {
-                            cleanup_early(
-                                self,
-                                0,
-                                None,
-                                0,
-                                0,
-                                desc_pool,
-                                desc_layout,
-                                fs_mod,
-                                vs_mod,
-                            );
-                            return Err(e);
-                        }
-                    };
-                    let buf_info = VkDescriptorBufferInfo {
-                        buffer: ubo.buffer,
-                        offset: 0,
-                        range: ubo_data.len() as VkDeviceSize,
-                    };
-                    let write = VkWriteDescriptorSet {
-                        s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                        p_next: ptr::null(),
-                        dst_set: desc_set,
-                        dst_binding: 0,
-                        dst_array_element: 0,
-                        descriptor_count: 1,
-                        descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                        p_image_info: ptr::null(),
-                        p_buffer_info: &buf_info,
-                        p_texel_buffer_view: ptr::null(),
-                    };
-                    unsafe {
-                        (self.update_descriptor_sets)(self.device, 1, &write, 0, ptr::null())
-                    };
-                    uniform_buf = Some(ubo);
-                }
-                DescKind::Texture(tex) => {
-                    let samp_info = VkSamplerCreateInfo {
-                        s_type: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-                        p_next: ptr::null(),
-                        flags: 0,
-                        mag_filter: VK_FILTER_NEAREST,
-                        min_filter: VK_FILTER_NEAREST,
-                        mipmap_mode: VK_SAMPLER_MIPMAP_MODE_NEAREST,
-                        address_mode_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                        address_mode_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                        address_mode_w: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                        mip_lod_bias: 0.0,
-                        anisotropy_enable: 0,
-                        max_anisotropy: 1.0,
-                        compare_enable: 0,
-                        compare_op: 0,
-                        min_lod: 0.0,
-                        max_lod: 0.0,
-                        border_color: 0,
-                        unnormalized_coordinates: 0,
-                    };
-                    let res = unsafe {
-                        create_sampler(self.device, &samp_info, ptr::null(), &mut sampler)
-                    };
-                    if res != VK_SUCCESS {
-                        cleanup_early(self, 0, None, 0, 0, desc_pool, desc_layout, fs_mod, vs_mod);
-                        return Err(format!("vkCreateSampler failed: {res}"));
-                    }
-                    let img_info = VkDescriptorImageInfo {
-                        sampler,
-                        image_view: tex.view,
-                        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    };
-                    let write = VkWriteDescriptorSet {
-                        s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                        p_next: ptr::null(),
-                        dst_set: desc_set,
-                        dst_binding: 0,
-                        dst_array_element: 0,
-                        descriptor_count: 1,
-                        descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                        p_image_info: (&img_info as *const VkDescriptorImageInfo).cast::<c_void>(),
-                        p_buffer_info: ptr::null(),
-                        p_texel_buffer_view: ptr::null(),
-                    };
-                    unsafe {
-                        (self.update_descriptor_sets)(self.device, 1, &write, 0, ptr::null())
-                    };
-                }
-                DescKind::None => unreachable!(),
             }
         }
 
@@ -4508,17 +4370,13 @@ impl VulkanContext {
             (self.create_pipeline_layout)(self.device, &pl_info, ptr::null(), &mut pipe_layout)
         };
         if res != VK_SUCCESS {
-            cleanup_early(
-                self,
-                sampler,
-                uniform_buf,
-                0,
-                0,
-                desc_pool,
-                desc_layout,
-                fs_mod,
-                vs_mod,
-            );
+            unsafe {
+                if desc_layout != 0 {
+                    (self.destroy_descriptor_set_layout)(self.device, desc_layout, ptr::null());
+                }
+                (self.destroy_shader_module)(self.device, fs_mod, ptr::null());
+                (self.destroy_shader_module)(self.device, vs_mod, ptr::null());
+            }
             return Err(format!("vkCreatePipelineLayout failed: {res}"));
         }
 
@@ -4542,9 +4400,21 @@ impl VulkanContext {
                 p_specialization_info: ptr::null(),
             },
         ];
+        let v_attrs: Vec<VkVertexInputAttributeDescription> = key
+            .vertex_attrs
+            .iter()
+            .map(
+                |&(location, format, offset)| VkVertexInputAttributeDescription {
+                    location,
+                    binding: 0,
+                    format,
+                    offset,
+                },
+            )
+            .collect();
         let v_binding = VkVertexInputBindingDescription {
             binding: 0,
-            stride: vertex_stride,
+            stride: key.vertex_stride,
             input_rate: VK_VERTEX_INPUT_RATE_VERTEX,
         };
         let vertex_input = VkPipelineVertexInputStateCreateInfo {
@@ -4573,15 +4443,18 @@ impl VulkanContext {
         };
         let viewport = VkViewport {
             x: 0.0,
-            y: height as f32,
-            width: width as f32,
-            height: -(height as f32),
+            y: key.height as f32,
+            width: key.width as f32,
+            height: -(key.height as f32),
             min_depth: 0.0,
             max_depth: 1.0,
         };
         let scissor = VkRect2D {
             offset: VkOffset2D { x: 0, y: 0 },
-            extent: VkExtent2D { width, height },
+            extent: VkExtent2D {
+                width: key.width,
+                height: key.height,
+            },
         };
         let viewport_state = VkPipelineViewportStateCreateInfo {
             s_type: VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
@@ -4663,49 +4536,250 @@ impl VulkanContext {
         let res = unsafe {
             create_graphics_pipelines(self.device, 0, 1, &gp_info, ptr::null(), &mut pipeline)
         };
+        // Shader modules are only needed during pipeline creation.
+        unsafe {
+            (self.destroy_shader_module)(self.device, fs_mod, ptr::null());
+            (self.destroy_shader_module)(self.device, vs_mod, ptr::null());
+        }
         if res != VK_SUCCESS {
-            cleanup_early(
-                self,
-                sampler,
-                uniform_buf,
-                0,
-                pipe_layout,
-                desc_pool,
-                desc_layout,
-                fs_mod,
-                vs_mod,
-            );
+            unsafe {
+                (self.destroy_pipeline_layout)(self.device, pipe_layout, ptr::null());
+                if desc_layout != 0 {
+                    (self.destroy_descriptor_set_layout)(self.device, desc_layout, ptr::null());
+                }
+            }
             return Err(format!("vkCreateGraphicsPipelines failed: {res}"));
+        }
+
+        let cached = CachedVulkanGraphicsPipeline {
+            desc_layout,
+            pipe_layout,
+            pipeline,
+        };
+        self.graphics_pipelines.insert(key, cached);
+        self.render_pipeline_compiles += 1;
+        Ok(cached)
+    }
+
+    fn prepare_vulkan_op(
+        &mut self,
+        render_pass: VkRenderPass,
+        color_format: u32,
+        width: u32,
+        height: u32,
+        op: &VulkanFrameOp<'_>,
+    ) -> Result<Option<PreparedVulkanOp>, String> {
+        let Some(gfx) = self.graphics.as_ref() else {
+            return Err("Vulkan device does not support graphics rendering".to_string());
+        };
+        let create_sampler = gfx.create_sampler;
+        let destroy_sampler = gfx.destroy_sampler;
+
+        enum DescKind<'a> {
+            None,
+            Uniform(&'a [u8], u32),
+            Texture(&'a VulkanTexture),
+        }
+
+        let (key, vertex_bytes_owned, vertex_count, desc_kind) = match op {
+            VulkanFrameOp::Mesh(draw) => {
+                let spec = &draw.pipeline.spec;
+                let key = VulkanGraphicsPipelineKey::from_mesh_pipeline(
+                    draw.pipeline,
+                    color_format,
+                    width,
+                    height,
+                );
+                let desc_kind = if !spec.uniform_fields.is_empty() {
+                    DescKind::Uniform(draw.uniform_bytes, spec.uniform_size)
+                } else {
+                    DescKind::None
+                };
+                (
+                    key,
+                    draw.vertex_bytes.to_vec(),
+                    draw.vertex_count,
+                    desc_kind,
+                )
+            }
+            VulkanFrameOp::Texture(td) => {
+                if !(td.min[0] < td.max[0] && td.min[1] < td.max[1]) {
+                    return Ok(None);
+                }
+                let key = VulkanGraphicsPipelineKey::for_textured_quad(color_format, width, height);
+                let vertex_bytes_owned =
+                    super::metal::textured_quad_vertex_bytes(td.min, td.max).to_vec();
+                (key, vertex_bytes_owned, 6, DescKind::Texture(td.texture))
+            }
+        };
+
+        let cached = self.get_or_create_graphics_pipeline(render_pass, key)?;
+
+        let mut desc_pool: VkDescriptorPool = 0;
+        let mut desc_set: VkDescriptorSet = 0;
+        let mut uniform_buf: Option<VulkanBuffer> = None;
+        let mut sampler: VkSampler = 0;
+
+        let cleanup_transient =
+            |ctx: &Self, sampler: VkSampler, ubo: Option<VulkanBuffer>, dp: VkDescriptorPool| {
+                if let Some(u) = ubo {
+                    ctx.destroy_buffer(u);
+                }
+                unsafe {
+                    if dp != 0 {
+                        (ctx.destroy_descriptor_pool)(ctx.device, dp, ptr::null());
+                    }
+                    if sampler != 0 {
+                        destroy_sampler(ctx.device, sampler, ptr::null());
+                    }
+                }
+            };
+
+        if cached.desc_layout != 0 {
+            let desc_type = match desc_kind {
+                DescKind::Uniform(..) => VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                DescKind::Texture(_) => VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                DescKind::None => unreachable!(),
+            };
+            let pool_size = VkDescriptorPoolSize {
+                ty: desc_type,
+                descriptor_count: 1,
+            };
+            let dp_info = VkDescriptorPoolCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                max_sets: 1,
+                pool_size_count: 1,
+                p_pool_sizes: &pool_size,
+            };
+            let res = unsafe {
+                (self.create_descriptor_pool)(self.device, &dp_info, ptr::null(), &mut desc_pool)
+            };
+            if res != VK_SUCCESS {
+                return Err(format!("vkCreateDescriptorPool failed: {res}"));
+            }
+
+            let ds_alloc = VkDescriptorSetAllocateInfo {
+                s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                p_next: ptr::null(),
+                descriptor_pool: desc_pool,
+                descriptor_set_count: 1,
+                p_set_layouts: &cached.desc_layout,
+            };
+            let res =
+                unsafe { (self.allocate_descriptor_sets)(self.device, &ds_alloc, &mut desc_set) };
+            if res != VK_SUCCESS {
+                cleanup_transient(self, 0, None, desc_pool);
+                return Err(format!("vkAllocateDescriptorSets failed: {res}"));
+            }
+
+            match desc_kind {
+                DescKind::Uniform(uniform_bytes, uniform_size) => {
+                    let mut ubo_data = uniform_bytes.to_vec();
+                    let min_len = (uniform_size as usize).max(16);
+                    if ubo_data.len() < min_len {
+                        ubo_data.resize(min_len, 0);
+                    }
+                    let ubo = match self
+                        .upload_with_usage(&ubo_data, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
+                    {
+                        Ok(b) => b,
+                        Err(e) => {
+                            cleanup_transient(self, 0, None, desc_pool);
+                            return Err(e);
+                        }
+                    };
+                    let buf_info = VkDescriptorBufferInfo {
+                        buffer: ubo.buffer,
+                        offset: 0,
+                        range: ubo_data.len() as VkDeviceSize,
+                    };
+                    let write = VkWriteDescriptorSet {
+                        s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                        p_next: ptr::null(),
+                        dst_set: desc_set,
+                        dst_binding: 0,
+                        dst_array_element: 0,
+                        descriptor_count: 1,
+                        descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                        p_image_info: ptr::null(),
+                        p_buffer_info: &buf_info,
+                        p_texel_buffer_view: ptr::null(),
+                    };
+                    unsafe {
+                        (self.update_descriptor_sets)(self.device, 1, &write, 0, ptr::null())
+                    };
+                    uniform_buf = Some(ubo);
+                }
+                DescKind::Texture(tex) => {
+                    let samp_info = VkSamplerCreateInfo {
+                        s_type: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                        p_next: ptr::null(),
+                        flags: 0,
+                        mag_filter: VK_FILTER_NEAREST,
+                        min_filter: VK_FILTER_NEAREST,
+                        mipmap_mode: VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                        address_mode_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                        address_mode_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                        address_mode_w: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                        mip_lod_bias: 0.0,
+                        anisotropy_enable: 0,
+                        max_anisotropy: 1.0,
+                        compare_enable: 0,
+                        compare_op: 0,
+                        min_lod: 0.0,
+                        max_lod: 0.0,
+                        border_color: 0,
+                        unnormalized_coordinates: 0,
+                    };
+                    let res = unsafe {
+                        create_sampler(self.device, &samp_info, ptr::null(), &mut sampler)
+                    };
+                    if res != VK_SUCCESS {
+                        cleanup_transient(self, 0, None, desc_pool);
+                        return Err(format!("vkCreateSampler failed: {res}"));
+                    }
+                    let img_info = VkDescriptorImageInfo {
+                        sampler,
+                        image_view: tex.view,
+                        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    };
+                    let write = VkWriteDescriptorSet {
+                        s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                        p_next: ptr::null(),
+                        dst_set: desc_set,
+                        dst_binding: 0,
+                        dst_array_element: 0,
+                        descriptor_count: 1,
+                        descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                        p_image_info: (&img_info as *const VkDescriptorImageInfo).cast::<c_void>(),
+                        p_buffer_info: ptr::null(),
+                        p_texel_buffer_view: ptr::null(),
+                    };
+                    unsafe {
+                        (self.update_descriptor_sets)(self.device, 1, &write, 0, ptr::null())
+                    };
+                }
+                DescKind::None => unreachable!(),
+            }
         }
 
         let vertex_buf =
             match self.upload_with_usage(&vertex_bytes_owned, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) {
                 Ok(b) => b,
                 Err(e) => {
-                    cleanup_early(
-                        self,
-                        sampler,
-                        uniform_buf,
-                        pipeline,
-                        pipe_layout,
-                        desc_pool,
-                        desc_layout,
-                        fs_mod,
-                        vs_mod,
-                    );
+                    cleanup_transient(self, sampler, uniform_buf, desc_pool);
                     return Err(e);
                 }
             };
 
         Ok(Some(PreparedVulkanOp {
-            vs_mod,
-            fs_mod,
-            desc_layout,
             desc_pool,
             desc_set,
             sampler,
-            pipe_layout,
-            pipeline,
+            pipe_layout: cached.pipe_layout,
+            pipeline: cached.pipeline,
             vertex_buf,
             uniform_buf,
             vertex_count,
@@ -4718,21 +4792,14 @@ impl VulkanContext {
             self.destroy_buffer(ubo);
         }
         unsafe {
-            (self.destroy_pipeline)(self.device, d.pipeline, ptr::null());
-            (self.destroy_pipeline_layout)(self.device, d.pipe_layout, ptr::null());
             if d.desc_pool != 0 {
                 (self.destroy_descriptor_pool)(self.device, d.desc_pool, ptr::null());
-            }
-            if d.desc_layout != 0 {
-                (self.destroy_descriptor_set_layout)(self.device, d.desc_layout, ptr::null());
             }
             if d.sampler != 0
                 && let Some(gfx) = self.graphics.as_ref()
             {
                 (gfx.destroy_sampler)(self.device, d.sampler, ptr::null());
             }
-            (self.destroy_shader_module)(self.device, d.fs_mod, ptr::null());
-            (self.destroy_shader_module)(self.device, d.vs_mod, ptr::null());
         }
     }
 
@@ -4816,9 +4883,6 @@ pub enum VulkanFrameOp<'a> {
 }
 
 struct PreparedVulkanOp {
-    vs_mod: VkShaderModule,
-    fs_mod: VkShaderModule,
-    desc_layout: VkDescriptorSetLayout,
     desc_pool: VkDescriptorPool,
     desc_set: VkDescriptorSet,
     sampler: VkSampler,
@@ -4948,10 +5012,270 @@ fn shader_type_vk_format(st: ShaderType) -> u32 {
 
 impl Drop for VulkanContext {
     fn drop(&mut self) {
+        for (_, cached) in self.graphics_pipelines.drain() {
+            unsafe {
+                if cached.pipeline != 0 {
+                    (self.destroy_pipeline)(self.device, cached.pipeline, ptr::null());
+                }
+                if cached.pipe_layout != 0 {
+                    (self.destroy_pipeline_layout)(self.device, cached.pipe_layout, ptr::null());
+                }
+                if cached.desc_layout != 0 {
+                    (self.destroy_descriptor_set_layout)(
+                        self.device,
+                        cached.desc_layout,
+                        ptr::null(),
+                    );
+                }
+            }
+        }
         unsafe {
             (self.destroy_command_pool)(self.device, self.command_pool, ptr::null());
             (self.destroy_device)(self.device, ptr::null());
             (self.destroy_instance)(self.instance, ptr::null());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::super::spirv::{
+        CompiledGraphicsPipeline, GraphicsPipelineSpec, ShaderField, ShaderType,
+    };
+    use super::{VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VulkanGraphicsPipelineKey};
+    use crate::scalar::Function;
+
+    fn empty_fn() -> Function {
+        Function {
+            types: Vec::new(),
+            results: Vec::new(),
+            blocks: Vec::new(),
+            cold: false,
+            name: String::new(),
+        }
+    }
+
+    fn sample_pipeline() -> CompiledGraphicsPipeline {
+        CompiledGraphicsPipeline {
+            spec: GraphicsPipelineSpec {
+                name: "tri".to_string(),
+                vertex_fields: vec![
+                    ShaderField {
+                        name: "pos".to_string(),
+                        ty: ShaderType::Vec2,
+                        location: 0,
+                        offset: 0,
+                    },
+                    ShaderField {
+                        name: "col".to_string(),
+                        ty: ShaderType::Vec3,
+                        location: 1,
+                        offset: 8,
+                    },
+                ],
+                vertex_stride: 20,
+                uniform_fields: Vec::new(),
+                uniform_size: 0,
+                interpolant_fields: Vec::new(),
+                vertex_body: empty_fn(),
+                fragment_body: empty_fn(),
+            },
+            vertex_words: vec![0x0723_0203, 0x0001_0300, 1],
+            fragment_words: vec![0x0723_0203, 0x0001_0300, 2],
+        }
+    }
+
+    #[test]
+    fn vulkan_graphics_pipeline_key_distinguishes_all_pipeline_inputs() {
+        let base = sample_pipeline();
+        let k_base = VulkanGraphicsPipelineKey::from_mesh_pipeline(
+            &base,
+            VK_FORMAT_R8G8B8A8_UNORM,
+            640,
+            480,
+        );
+        assert_eq!(
+            k_base,
+            VulkanGraphicsPipelineKey::from_mesh_pipeline(
+                &base,
+                VK_FORMAT_R8G8B8A8_UNORM,
+                640,
+                480
+            )
+        );
+
+        // Different color format (RGBA8 offscreen vs BGRA8 swapchain).
+        assert_ne!(
+            k_base,
+            VulkanGraphicsPipelineKey::from_mesh_pipeline(
+                &base,
+                VK_FORMAT_B8G8R8A8_UNORM,
+                640,
+                480
+            )
+        );
+
+        // Different viewport dimensions.
+        assert_ne!(
+            k_base,
+            VulkanGraphicsPipelineKey::from_mesh_pipeline(
+                &base,
+                VK_FORMAT_R8G8B8A8_UNORM,
+                800,
+                480
+            )
+        );
+        assert_ne!(
+            k_base,
+            VulkanGraphicsPipelineKey::from_mesh_pipeline(
+                &base,
+                VK_FORMAT_R8G8B8A8_UNORM,
+                640,
+                600
+            )
+        );
+
+        // Different vertex SPIR-V words.
+        let mut diff_vs = base.clone();
+        diff_vs.vertex_words.push(42);
+        assert_ne!(
+            k_base,
+            VulkanGraphicsPipelineKey::from_mesh_pipeline(
+                &diff_vs,
+                VK_FORMAT_R8G8B8A8_UNORM,
+                640,
+                480
+            )
+        );
+
+        // Different fragment SPIR-V words.
+        let mut diff_fs = base.clone();
+        diff_fs.fragment_words.push(99);
+        assert_ne!(
+            k_base,
+            VulkanGraphicsPipelineKey::from_mesh_pipeline(
+                &diff_fs,
+                VK_FORMAT_R8G8B8A8_UNORM,
+                640,
+                480
+            )
+        );
+
+        // Different vertex stride.
+        let mut diff_stride = base.clone();
+        diff_stride.spec.vertex_stride = 24;
+        assert_ne!(
+            k_base,
+            VulkanGraphicsPipelineKey::from_mesh_pipeline(
+                &diff_stride,
+                VK_FORMAT_R8G8B8A8_UNORM,
+                640,
+                480
+            )
+        );
+
+        // Different vertex attribute format.
+        let mut diff_ty = base.clone();
+        diff_ty.spec.vertex_fields[1].ty = ShaderType::Vec4;
+        assert_ne!(
+            k_base,
+            VulkanGraphicsPipelineKey::from_mesh_pipeline(
+                &diff_ty,
+                VK_FORMAT_R8G8B8A8_UNORM,
+                640,
+                480
+            )
+        );
+
+        // Different descriptor layout (None vs Uniform).
+        let mut with_ubo = base.clone();
+        with_ubo.spec.uniform_fields.push(ShaderField {
+            name: "scale".to_string(),
+            ty: ShaderType::F32,
+            location: 0,
+            offset: 0,
+        });
+        assert_ne!(
+            k_base,
+            VulkanGraphicsPipelineKey::from_mesh_pipeline(
+                &with_ubo,
+                VK_FORMAT_R8G8B8A8_UNORM,
+                640,
+                480
+            )
+        );
+
+        // Textured quad key differs from mesh key.
+        assert_ne!(
+            k_base,
+            VulkanGraphicsPipelineKey::for_textured_quad(VK_FORMAT_R8G8B8A8_UNORM, 640, 480)
+        );
+    }
+
+    #[test]
+    fn vulkan_graphics_pipeline_cache_reuses_entries_across_frames() {
+        fn lookup(
+            cache: &mut HashMap<VulkanGraphicsPipelineKey, usize>,
+            compiles: &mut usize,
+            key: VulkanGraphicsPipelineKey,
+        ) -> usize {
+            *cache.entry(key).or_insert_with(|| {
+                *compiles += 1;
+                *compiles
+            })
+        }
+
+        let pipe = sample_pipeline();
+        let mut cache: HashMap<VulkanGraphicsPipelineKey, usize> = HashMap::new();
+        let mut compiles = 0usize;
+
+        let mesh_id = lookup(
+            &mut cache,
+            &mut compiles,
+            VulkanGraphicsPipelineKey::from_mesh_pipeline(
+                &pipe,
+                VK_FORMAT_B8G8R8A8_UNORM,
+                800,
+                600,
+            ),
+        );
+        let quad_id = lookup(
+            &mut cache,
+            &mut compiles,
+            VulkanGraphicsPipelineKey::for_textured_quad(VK_FORMAT_B8G8R8A8_UNORM, 800, 600),
+        );
+        assert_eq!(compiles, 2);
+        assert_ne!(mesh_id, quad_id);
+
+        for _ in 0..10 {
+            assert_eq!(
+                lookup(
+                    &mut cache,
+                    &mut compiles,
+                    VulkanGraphicsPipelineKey::from_mesh_pipeline(
+                        &pipe,
+                        VK_FORMAT_B8G8R8A8_UNORM,
+                        800,
+                        600,
+                    ),
+                ),
+                mesh_id
+            );
+            assert_eq!(
+                lookup(
+                    &mut cache,
+                    &mut compiles,
+                    VulkanGraphicsPipelineKey::for_textured_quad(
+                        VK_FORMAT_B8G8R8A8_UNORM,
+                        800,
+                        600,
+                    ),
+                ),
+                quad_id
+            );
+        }
+        assert_eq!(compiles, 2);
     }
 }
