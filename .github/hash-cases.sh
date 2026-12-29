@@ -44,7 +44,7 @@ for target in $targets; do
       if (cd "$tdir" && "$smith" build --target "$target" "$file") >/dev/null 2>&1; then
         for built in "$tdir"/*; do
           [ "$(basename "$built")" = "$file" ] && continue
-          case "$built" in *.js) continue ;; esac
+          case "$built" in *.js|*.wit) continue ;; esac
           echo "$target $file $(hash "$built")" >> "$out"
         done
       fi

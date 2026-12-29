@@ -16,40 +16,44 @@ use crate::targets;
 
 /// The fingerprints are made for one target at a time, so a part of a test
 /// needs the work of one target and not of all.
-const PARTS: usize = 8;
+const PARTS: usize = 9;
 
 pub const ONCE: &[Test] = &[
     (
-        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_1_of_8",
+        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_1_of_9",
         || a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it(0),
     ),
     (
-        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_2_of_8",
+        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_2_of_9",
         || a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it(1),
     ),
     (
-        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_3_of_8",
+        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_3_of_9",
         || a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it(2),
     ),
     (
-        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_4_of_8",
+        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_4_of_9",
         || a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it(3),
     ),
     (
-        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_5_of_8",
+        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_5_of_9",
         || a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it(4),
     ),
     (
-        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_6_of_8",
+        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_6_of_9",
         || a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it(5),
     ),
     (
-        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_7_of_8",
+        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_7_of_9",
         || a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it(6),
     ),
     (
-        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_8_of_8",
+        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_8_of_9",
         || a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it(7),
+    ),
+    (
+        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_9_of_9",
+        || a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it(8),
     ),
     (
         "the_machines_file_names_every_target_but_one_once",
