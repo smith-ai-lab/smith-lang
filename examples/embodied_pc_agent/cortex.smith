@@ -475,6 +475,13 @@ pub fn upsample_from_48x64[h: Pos, w: Pos](src: [48, 64, 3]f32) -> [h, w, 3]f32 
   }
 }
 
+// GPU-capable wrapper running bilinear upsampling from `[48, 64, 3]` to
+// `[h, w, 3]` inside `with device(gpu)` so high-resolution frames avoid CPU loops.
+pub fn upsample_from_48x64_gpu[h: Pos, w: Pos](src: [48, 64, 3]f32) -> [h, w, 3]f32 <Gpu> {
+  with device(gpu)
+  upsample_from_48x64[h, w](src)
+}
+
 // Partitions a canonical `[48, 64, 3]f32` RGB frame into 48 spatial 8x8x3
 // patches centered in [-1, 1], plus the 8 centered body channels.
 fn split_centered_48x64(rgb48: [48, 64, 3]f32, body: [8]f32) -> ([48, 192]f32, [8]f32) {
@@ -1158,8 +1165,36 @@ pub fn infer_latent[h: Pos, w: Pos](cortex: Cortex, obs: Obs[h, w]) -> ([20]f32,
   (settled.state.pred, settled.energy, settled.steps)
 }
 
-// Computes mean squared error over the `[h, w, 3]` visual RGB channels (`obs.rgb`).
+// Computes mean squared error over the `[h, w, 3]` visual RGB channels (`obs.rgb`)
+// on a fixed strided `48x64` grid (exact full-frame identity at `48x64`, O(1) at `640x480`).
 pub fn pixel_mse[h: Pos, w: Pos](a: Obs[h, w], b: Obs[h, w]) -> f32 {
+  ra = a.rgb
+  rb = b.rgb
+  if h == 48 and w == 64 {
+    mean(for r, c, ch {
+      d = ra[r, c, ch] - rb[r, c, ch]
+      d * d
+    })
+  } else {
+    mut sq_sum: f32 = 0.0
+    loop r_s in 0..48 {
+      r = map_index_256(r_s, h, 48)
+      loop c_s in 0..64 {
+        c = map_index_256(c_s, w, 64)
+        d0 = ra[r, c, 0] - rb[r, c, 0]
+        d1 = ra[r, c, 1] - rb[r, c, 1]
+        d2 = ra[r, c, 2] - rb[r, c, 2]
+        sq_sum = sq_sum + d0 * d0 + d1 * d1 + d2 * d2
+      }
+    }
+    sq_sum / 9216.0
+  }
+}
+
+// GPU-capable full-frame mean squared error over `[h, w, 3]` visual RGB channels
+// using a parallel `device(gpu)` reduction.
+pub fn pixel_mse_gpu[h: Pos, w: Pos](a: Obs[h, w], b: Obs[h, w]) -> f32 <Gpu> {
+  with device(gpu)
   ra = a.rgb
   rb = b.rgb
   mean(for r, c, ch {

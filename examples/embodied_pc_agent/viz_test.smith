@@ -1,4 +1,4 @@
-use cortex (init_cortex)
+use cortex (init_cortex, pixel_mse, pixel_mse_gpu, upsample_from_48x64, upsample_from_48x64_gpu)
 use policy (init_policy)
 use std.console (capture)
 use std.float (abs, is_finite, is_nan)
@@ -17,6 +17,7 @@ use viz (
   compute_heat_color,
   compute_stage_budget,
   dream_match_pct,
+  dream_metrics,
   dream_mse,
   heat_color,
   pace_frame_60fps,
@@ -843,6 +844,61 @@ fn test_compute_heatmap_color_ramp_overlay_badge_and_h_key_live_and_paused() -> 
   try expect { redraw_requests == 6 }
   try expect { captured.stdout.size == 1 }
   expect { closed }
+}
+
+fn test_high_res_gpu_upsample_strided_metrics_and_profile_stage_breakdown() -> Result[(), Failed] <Alloc> {
+  // 1. upsample_from_48x64_gpu matches CPU upsample_from_48x64 at 160x120.
+  src48 = make_gradient_rgb_48(false)
+  up_cpu: [120, 160, 3]f32 = upsample_from_48x64[120, 160](src48)
+  up_gpu: [120, 160, 3]f32 = gpu.cpu { upsample_from_48x64_gpu[120, 160](src48) }
+  mut up_diff: f32 = 0.0
+  loop r in 0..120 {
+    loop c in 0..160 {
+      loop ch in 0..3 {
+        up_diff = up_diff + abs(up_cpu[r, c, ch] - up_gpu[r, c, ch])
+      }
+    }
+  }
+  try expect { up_diff < 0.0001 }
+
+  // 2. Strided dream_metrics and pixel_mse / pixel_mse_gpu agree on 160x120 frames.
+  body: [8]f32 = for _ { 0.5 }
+  obs_a = make_obs(up_cpu, body)
+  shifted_rgb: [120, 160, 3]f32 = for r, c, ch {
+    v = up_cpu[r, c, ch]
+    if v >= 0.25 { v - 0.25 } else { v + 0.25 }
+  }
+  obs_b = make_obs(shifted_rgb, body)
+  (m_pct, d_mse) = dream_metrics[120, 160](obs_a, obs_b, true)
+  p_mse = pixel_mse[120, 160](obs_a, obs_b)
+  p_mse_gpu = gpu.cpu { pixel_mse_gpu[120, 160](obs_a, obs_b) }
+  try expect { abs(m_pct - 75.0) < 0.01 }
+  try expect { abs(d_mse - 0.0625) < 0.001 }
+  try expect { abs(p_mse - 0.0625) < 0.001 }
+  try expect { abs(p_mse_gpu - 0.0625) < 0.001 }
+
+  // 3. ProfileReport accounts for render_obs, cortex_policy, flow, and hud_upload stages.
+  mut clock_ms: 0..4611686018427387904 = 0
+  rep = gpu.cpu {
+    Time(
+      now: {
+        cur = clock_ms
+        if cur < 4611686018427387900 {
+          clock_ms = cur + 1
+        }
+        instant(cur)
+      },
+      sleep: fn(_d) {},
+      body: { profile_frame_stages(1, 42, true) },
+    )
+  }
+  try expect { rep.frames == 1 }
+  try expect { rep.render_obs_ms > 0 }
+  try expect { rep.cortex_policy_ms > 0 }
+  try expect { rep.flow_ms > 0 }
+  try expect { rep.hud_upload_ms > 0 }
+  try expect { rep.tick_ms == wrapping_add(rep.render_obs_ms, rep.cortex_policy_ms) }
+  expect { rep.render_ms == rep.hud_upload_ms and rep.total_ms > 0 }
 }
 
 
