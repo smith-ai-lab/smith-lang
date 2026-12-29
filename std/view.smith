@@ -1,0 +1,2094 @@
+use std.list (push)
+use std.text (Text, append, append_ascii, encode, finish, from_utf8, new as new_text)
+
+// --- DOM types ---
+
+pub struct Attr {
+  pub name: str
+  pub value: str
+}
+
+pub struct Element {
+  pub tag: str
+  pub attrs: List[Attr]
+  pub children: List[Node]
+}
+
+pub enum Node {
+  element: Element
+  text: str
+}
+
+pub enum ParseError {
+  empty_input
+  unexpected_eof: Nat
+  invalid_tag: Nat
+  unclosed_tag: str
+  mismatched_tag: (str, str)
+  unexpected_closing_tag: str
+  unterminated_attribute: Nat
+}
+
+impl Fmt[ParseError] {
+  fn fmt(value: ParseError) -> str <Alloc> {
+    match value {
+      .empty_input { "empty HTML input" }
+      .unexpected_eof(at) { "unexpected end of input at byte {at}" }
+      .invalid_tag(at) { "invalid tag name at byte {at}" }
+      .unclosed_tag(tag) { "unclosed tag <{tag}>" }
+      .mismatched_tag(pair) {
+        (expected, found) = pair
+        "mismatched closing tag </{found}>, expected </{expected}>"
+      }
+      .unexpected_closing_tag(tag) { "unexpected closing tag </{tag}>" }
+      .unterminated_attribute(at) { "unterminated attribute value at byte {at}" }
+    }
+  }
+}
+
+// --- CSS Style types ---
+
+pub enum Display {
+  block
+  flex
+  none
+}
+
+pub enum FlexDirection {
+  row
+  column
+}
+
+pub enum JustifyContent {
+  start
+  center
+  end
+  space_between
+  space_around
+}
+
+pub enum AlignItems {
+  start
+  center
+  end
+  stretch
+}
+
+pub struct Color {
+  pub r: Byte
+  pub g: Byte
+  pub b: Byte
+  pub a: Byte
+}
+
+pub struct Edges {
+  pub top: f32
+  pub right: f32
+  pub bottom: f32
+  pub left: f32
+}
+
+pub struct Style {
+  pub display: Display
+  pub flex_direction: FlexDirection
+  pub justify_content: JustifyContent
+  pub align_items: AlignItems
+  pub flex_grow: f32
+  pub flex_shrink: f32
+  pub gap: f32
+  pub width: Option[f32]
+  pub height: Option[f32]
+  pub min_width: Option[f32]
+  pub min_height: Option[f32]
+  pub max_width: Option[f32]
+  pub max_height: Option[f32]
+  pub padding: Edges
+  pub margin: Edges
+  pub color: Option[Color]
+  pub background: Option[Color]
+  pub border_width: f32
+  pub border_color: Option[Color]
+  pub font_size: f32
+  pub opacity: f32
+}
+
+// --- Layout and hit-testing types ---
+
+pub struct Rect {
+  pub x: f32
+  pub y: f32
+  pub width: f32
+  pub height: f32
+}
+
+pub struct LayoutBox {
+  pub tag: str
+  pub text: str
+  pub id: str
+  pub attrs: List[Attr]
+  pub style: Style
+  pub rect: Rect
+  pub children: List[LayoutBox]
+}
+
+pub struct Hit {
+  pub tag: str
+  pub id: str
+  pub rect: Rect
+  pub attrs: List[Attr]
+}
+
+// --- String & byte helpers ---
+
+fn lowered(b: Byte) -> Byte {
+  if b >= 'A' and b <= 'Z' { b + 32 } else { b }
+}
+
+fn is_ws(b: Byte) -> bool {
+  b == ' ' or b == '\t' or b == '\n' or b == 13
+}
+
+fn is_ascii_letter(b: Byte) -> bool {
+  (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')
+}
+
+fn is_ascii_digit(b: Byte) -> bool {
+  b >= '0' and b <= '9'
+}
+
+fn is_tag_char(b: Byte) -> bool {
+  is_ascii_letter(b) or is_ascii_digit(b) or b == '-' or b == '_' or b == ':'
+}
+
+fn is_attr_char(b: Byte) -> bool {
+  is_ascii_letter(b) or is_ascii_digit(b) or b == '-' or b == '_' or b == ':' or b == '.'
+}
+
+fn slice_str(s: str, from: Nat, end: Nat) -> str {
+  if from <= end and end <= s.size {
+    match from_utf8(s.bytes[from..end]) {
+      .ok(sub) { sub }
+      .err(_) { "" }
+    }
+  } else {
+    ""
+  }
+}
+
+fn eq_ci(a: str, lower_b: str) -> bool {
+  ab = a.bytes
+  bb = lower_b.bytes
+  if ab.size != bb.size {
+    false
+  } else {
+    mut same = true
+    loop i in 0..ab.size {
+      if lowered(ab[i]) != bb[i] {
+        same = false
+        break
+      }
+    }
+    same
+  }
+}
+
+fn eq_ci_str(a: str, b: str) -> bool {
+  ab = a.bytes
+  bb = b.bytes
+  if ab.size != bb.size {
+    false
+  } else {
+    mut same = true
+    loop i in 0..ab.size {
+      if lowered(ab[i]) != lowered(bb[i]) {
+        same = false
+        break
+      }
+    }
+    same
+  }
+}
+
+fn trim_bounds(s: str, from: Nat, end: Nat) -> (Nat, Nat) {
+  if from >= end or end > s.size {
+    return (from, from)
+  }
+  mut lo: Nat = from
+  loop decreases end - lo {
+    if lo >= end { break }
+    if not is_ws(s[lo]) { break }
+    lo = lo + 1
+  }
+  mut hi: Nat = end
+  loop decreases hi - lo {
+    if hi <= lo or hi > s.size { break }
+    if not is_ws(s[hi - 1]) { break }
+    hi = hi - 1
+  }
+  (lo, hi)
+}
+
+fn clone_attrs(attrs: List[Attr]) -> List[Attr] <Alloc> {
+  mut copy: List[Attr] = []
+  loop a in attrs {
+    push(mut copy, Attr(name: a.name, value: a.value))
+  }
+  copy
+}
+
+fn trim_slice(s: str, from: Nat, end: Nat) -> str {
+  (lo, hi) = trim_bounds(s, from, end)
+  slice_str(s, lo, hi)
+}
+
+fn is_all_ws(s: str) -> bool {
+  mut yes = true
+  loop i in 0..s.size {
+    if not is_ws(s[i]) {
+      yes = false
+      break
+    }
+  }
+  yes
+}
+
+// --- Attribute & DOM lookup helpers ---
+
+pub fn element_attr(el: Element, name: str) -> Option[str] {
+  loop i in 0..el.attrs.size {
+    if eq_ci_str(el.attrs[i].name, name) {
+      return .some(el.attrs[i].value)
+    }
+  }
+  .none
+}
+
+pub fn attr(node: Node, name: str) -> Option[str] {
+  match node {
+    .element(el) { element_attr(el, name) }
+    .text(_) { .none }
+  }
+}
+
+pub fn node_id(node: Node) -> Option[str] {
+  attr(node, "id")
+}
+
+pub fn node_tag(node: Node) -> Option[str] {
+  match node {
+    .element(el) { .some(el.tag) }
+    .text(_) { .none }
+  }
+}
+
+pub fn hit_attr(hit: Hit, name: str) -> Option[str] {
+  loop i in 0..hit.attrs.size {
+    if eq_ci_str(hit.attrs[i].name, name) {
+      return .some(hit.attrs[i].value)
+    }
+  }
+  .none
+}
+
+// --- HTML entity unescaping ---
+
+fn hex_val(b: Byte) -> Option[0..16] {
+  if b >= '0' and b <= '9' {
+    .some(b - '0')
+  } else if b >= 'a' and b <= 'f' {
+    .some(b - 'a' + 10)
+  } else if b >= 'A' and b <= 'F' {
+    .some(b - 'A' + 10)
+  } else {
+    .none
+  }
+}
+
+fn parse_numeric_entity(s: str) -> Option[u32] {
+  if s.size < 2 or s[0] != '#' {
+    return .none
+  }
+  if s.size >= 3 and (s[1] == 'x' or s[1] == 'X') {
+    mut val: u32 = 0
+    loop i in 2..s.size {
+      match hex_val(s[i]) {
+        .some(d) {
+          if val > 1114111 { return .none }
+          val = val * 16 + d
+        }
+        .none { return .none }
+      }
+    }
+    .some(val)
+  } else {
+    mut val: u32 = 0
+    loop i in 1..s.size {
+      b = s[i]
+      if not is_ascii_digit(b) { return .none }
+      if val > 1114111 { return .none }
+      d: u32 = b - '0'
+      val = val * 10 + d
+    }
+    .some(val)
+  }
+}
+
+fn unescape_entities(s: str) -> str <Alloc> {
+  mut buf = new_text()
+  mut i: Nat = 0
+  loop decreases s.size - i {
+    if i >= s.size { break }
+    b = s[i]
+    if b == '&' {
+      mut semi: Nat = i + 1
+      mut found = false
+      loop decreases s.size - semi {
+        if semi >= s.size { break }
+        if semi - i > 12 { break }
+        if s[semi] == ';' {
+          found = true
+          break
+        }
+        if s[semi] == '&' or s[semi] == '<' { break }
+        semi = semi + 1
+      }
+      if found and semi > i and semi < s.size {
+        ent = slice_str(s, i + 1, semi)
+        if ent == "amp" {
+          append(mut buf, "&")
+          i = semi + 1
+        } else if ent == "lt" {
+          append(mut buf, "<")
+          i = semi + 1
+        } else if ent == "gt" {
+          append(mut buf, ">")
+          i = semi + 1
+        } else if ent == "quot" {
+          append(mut buf, "\"")
+          i = semi + 1
+        } else if ent == "apos" or ent == "#39" {
+          append(mut buf, "'")
+          i = semi + 1
+        } else if ent == "nbsp" {
+          append(mut buf, " ")
+          i = semi + 1
+        } else {
+          match parse_numeric_entity(ent) {
+            .some(code) {
+              match encode(code) {
+                .some(ch) {
+                  append(mut buf, ch)
+                  i = semi + 1
+                }
+                .none {
+                  append(mut buf, "&")
+                  i = i + 1
+                }
+              }
+            }
+            .none {
+              append(mut buf, "&")
+              i = i + 1
+            }
+          }
+        }
+      } else {
+        append(mut buf, "&")
+        i = i + 1
+      }
+    } else {
+      mut run_end: Nat = i + 1
+      loop decreases s.size - run_end {
+        if run_end >= s.size { break }
+        if s[run_end] == '&' { break }
+        run_end = run_end + 1
+      }
+      if run_end > i and run_end <= s.size {
+        append(mut buf, slice_str(s, i, run_end))
+        i = run_end
+      } else {
+        i = i + 1
+      }
+    }
+  }
+  finish(take buf)
+}
+
+// --- HTML + inline SVG parser ---
+
+fn is_html_void_tag(tag: str) -> bool {
+  eq_ci(tag, "br") or eq_ci(tag, "hr") or eq_ci(tag, "img") or eq_ci(tag, "input") or eq_ci(tag, "meta") or eq_ci(tag, "link") or eq_ci(tag, "area") or eq_ci(tag, "base") or eq_ci(tag, "col") or eq_ci(tag, "embed") or eq_ci(tag, "param") or eq_ci(tag, "source") or eq_ci(tag, "track") or eq_ci(tag, "wbr")
+}
+
+fn is_svg_leaf_tag(tag: str) -> bool {
+  eq_ci(tag, "rect") or eq_ci(tag, "circle") or eq_ci(tag, "line") or eq_ci(tag, "path") or eq_ci(tag, "polyline") or eq_ci(tag, "polygon") or eq_ci(tag, "ellipse")
+}
+
+fn skip_ws(s: str, at: Nat) -> next: Nat
+  requires at <= s.size
+  ensures next >= at and next <= s.size
+{
+  loop k in at..s.size {
+    if not is_ws(s[k]) {
+      return k
+    }
+  }
+  s.size
+}
+
+fn starts_at(s: str, at: Nat, pat: str) -> bool {
+  if at > s.size or pat.size > s.size - at {
+    return false
+  }
+  mut ok = true
+  loop j in 0..pat.size {
+    if s[at + j] != pat[j] {
+      ok = false
+      break
+    }
+  }
+  ok
+}
+
+// Skips whitespace, HTML comments (`<!-- ... -->`), and doctypes (`<!DOCTYPE ...>`).
+fn skip_trivia(s: str, at: Nat) -> next: Nat
+  requires at <= s.size
+  ensures next >= at and next <= s.size
+{
+  mut i: Nat = at
+  loop decreases s.size - i {
+    if i >= s.size { break }
+    ws_end = skip_ws(s, i)
+    if ws_end > i {
+      i = ws_end
+    } else if starts_at(s, i, "<!--") {
+      mut j: Nat = i + 4
+      loop decreases s.size - j {
+        if j >= s.size { break }
+        if starts_at(s, j, "-->") {
+          j = j + 3
+          break
+        }
+        j = j + 1
+      }
+      if j > i and j <= s.size {
+        i = j
+      } else {
+        i = s.size
+      }
+    } else if starts_at(s, i, "<!") {
+      mut j: Nat = i + 2
+      loop decreases s.size - j {
+        if j >= s.size { break }
+        if s[j] == '>' {
+          j = j + 1
+          break
+        }
+        j = j + 1
+      }
+      if j > i and j <= s.size {
+        i = j
+      } else {
+        i = s.size
+      }
+    } else {
+      break
+    }
+  }
+  if i < at { at } else if i > s.size { s.size } else { i }
+}
+
+struct ParsedAttrs {
+  attrs: List[Attr]
+  self_closing: bool
+  next: Nat
+}
+
+fn parse_attrs(s: str, at: Nat) -> Result[ParsedAttrs, ParseError] <Alloc>
+  requires at <= s.size
+{
+  mut attrs: List[Attr] = []
+  mut i: Nat = at
+  loop decreases s.size - i {
+    if i >= s.size {
+      return .err(.unexpected_eof(i))
+    }
+    ws_next = skip_ws(s, i)
+    if ws_next > i {
+      i = ws_next
+    } else if s[i] == '>' {
+      return .ok(ParsedAttrs(attrs: attrs, self_closing: false, next: i + 1))
+    } else if s[i] == '/' and i + 1 < s.size and s[i + 1] == '>' {
+      return .ok(ParsedAttrs(attrs: attrs, self_closing: true, next: i + 2))
+    } else if is_attr_char(s[i]) {
+      name_start = i
+      mut name_end: Nat = i + 1
+      loop decreases s.size - name_end {
+        if name_end >= s.size { break }
+        if not is_attr_char(s[name_end]) { break }
+        name_end = name_end + 1
+      }
+      if name_end <= i or name_end > s.size {
+        return .err(.invalid_tag(i))
+      }
+      name = slice_str(s, name_start, name_end)
+      after_name = skip_ws(s, name_end)
+      if after_name < s.size and s[after_name] == '=' {
+        val_start = skip_ws(s, after_name + 1)
+        if val_start >= s.size {
+          return .err(.unterminated_attribute(val_start))
+        }
+        q = s[val_start]
+        if q == '"' or q == '\'' {
+          mut j: Nat = val_start + 1
+          mut closed = false
+          loop decreases s.size - j {
+            if j >= s.size { break }
+            if s[j] == q {
+              closed = true
+              break
+            }
+            j = j + 1
+          }
+          if not closed or j <= i or j >= s.size {
+            return .err(.unterminated_attribute(val_start))
+          }
+          raw_val = slice_str(s, val_start + 1, j)
+          push(mut attrs, Attr(name: name, value: unescape_entities(raw_val)))
+          i = j + 1
+        } else {
+          mut j: Nat = val_start
+          loop decreases s.size - j {
+            if j >= s.size { break }
+            ch = s[j]
+            if is_ws(ch) or ch == '>' or ch == '/' { break }
+            j = j + 1
+          }
+          if j <= i or j > s.size {
+            return .err(.unterminated_attribute(val_start))
+          }
+          raw_val = slice_str(s, val_start, j)
+          push(mut attrs, Attr(name: name, value: unescape_entities(raw_val)))
+          i = j
+        }
+      } else {
+        push(mut attrs, Attr(name: name, value: ""))
+        i = after_name
+      }
+    } else {
+      return .err(.invalid_tag(i))
+    }
+  }
+  .err(.unexpected_eof(i))
+}
+
+struct ParsedClose {
+  tag: str
+  next: Nat
+}
+
+fn parse_closing_tag(s: str, at: Nat) -> Result[ParsedClose, ParseError] {
+  if at > s.size or s.size - at < 2 or s[at] != '<' or s[at + 1] != '/' {
+    return .err(.invalid_tag(at))
+  }
+  name_start = skip_ws(s, at + 2)
+  if name_start >= s.size or not is_ascii_letter(s[name_start]) {
+    return .err(.invalid_tag(name_start))
+  }
+  mut name_end: Nat = name_start + 1
+  loop decreases s.size - name_end {
+    if name_end >= s.size { break }
+    if not is_tag_char(s[name_end]) { break }
+    name_end = name_end + 1
+  }
+  if name_end > s.size {
+    return .err(.unexpected_eof(s.size))
+  }
+  tag = slice_str(s, name_start, name_end)
+  end_gt = skip_ws(s, name_end)
+  if end_gt >= s.size or s[end_gt] != '>' {
+    return .err(.unexpected_eof(end_gt))
+  }
+  .ok(ParsedClose(tag: tag, next: end_gt + 1))
+}
+
+struct ParsedNode {
+  node: Node
+  next: Nat
+}
+
+fn parse_element(s: str, at: Nat) -> Result[ParsedNode, ParseError] <Alloc>
+  requires at <= s.size
+  decreases s.size - at
+{
+  if at >= s.size or s[at] != '<' {
+    return .err(.invalid_tag(at))
+  }
+  name_start = at + 1
+  if name_start >= s.size or not is_ascii_letter(s[name_start]) {
+    return .err(.invalid_tag(at))
+  }
+  mut name_end: Nat = name_start + 1
+  loop decreases s.size - name_end {
+    if name_end >= s.size { break }
+    if not is_tag_char(s[name_end]) { break }
+    name_end = name_end + 1
+  }
+  if name_end > s.size {
+    return .err(.unexpected_eof(s.size))
+  }
+  tag = slice_str(s, name_start, name_end)
+  parsed_attrs = try parse_attrs(s, name_end)
+  mut i: Nat = parsed_attrs.next
+  if i > s.size {
+    return .err(.unexpected_eof(s.size))
+  }
+
+  if parsed_attrs.self_closing or is_html_void_tag(tag) {
+    return .ok(ParsedNode(
+      node: .element(Element(tag: tag, attrs: parsed_attrs.attrs, children: [])),
+      next: i,
+    ))
+  }
+
+  // SVG leaf tags (`rect`, `circle`, `line`, `path`, ...) may be written either
+  // as `<rect ...></rect>` (as emitted by `std.html`) or as void `<rect ...>`.
+  if is_svg_leaf_tag(tag) {
+    peek = skip_ws(s, i)
+    if starts_at(s, peek, "</") {
+      match parse_closing_tag(s, peek) {
+        .ok(cl) {
+          if eq_ci_str(cl.tag, tag) {
+            return .ok(ParsedNode(
+              node: .element(Element(tag: tag, attrs: parsed_attrs.attrs, children: [])),
+              next: cl.next,
+            ))
+          }
+        }
+        .err(_) { }
+      }
+    }
+    return .ok(ParsedNode(
+      node: .element(Element(tag: tag, attrs: parsed_attrs.attrs, children: [])),
+      next: i,
+    ))
+  }
+
+  // Ensure progress before recursing into children.
+  if i <= at {
+    return .err(.unclosed_tag(tag))
+  }
+
+  mut children: List[Node] = []
+  loop decreases s.size - i {
+    if i >= s.size {
+      return .err(.unclosed_tag(tag))
+    }
+    if starts_at(s, i, "<!--") or starts_at(s, i, "<!") {
+      next_i = skip_trivia(s, i)
+      if next_i <= i { return .err(.unclosed_tag(tag)) }
+      i = next_i
+    } else if starts_at(s, i, "</") {
+      cl = try parse_closing_tag(s, i)
+      if not eq_ci_str(cl.tag, tag) {
+        return .err(.mismatched_tag((tag, cl.tag)))
+      }
+      return .ok(ParsedNode(
+        node: .element(Element(tag: tag, attrs: parsed_attrs.attrs, children: children)),
+        next: cl.next,
+      ))
+    } else if s[i] == '<' {
+      if i <= at {
+        return .err(.unexpected_eof(i))
+      }
+      child = try parse_element(s, i)
+      if child.next <= i or child.next > s.size {
+        return .err(.unexpected_eof(i))
+      }
+      push(mut children, take child.node)
+      i = child.next
+    } else {
+      mut text_end: Nat = i + 1
+      loop decreases s.size - text_end {
+        if text_end >= s.size { break }
+        if s[text_end] == '<' { break }
+        text_end = text_end + 1
+      }
+      if text_end <= i or text_end > s.size {
+        return .err(.unexpected_eof(i))
+      }
+      raw_text = slice_str(s, i, text_end)
+      if not is_all_ws(raw_text) {
+        push(mut children, .text(unescape_entities(raw_text)))
+      }
+      i = text_end
+    }
+  }
+  .err(.unclosed_tag(tag))
+}
+
+fn push_root(first: take Option[Node], rest: mut List[Node], node: take Node) -> Option[Node] <Alloc> {
+  if rest.size == 0 {
+    match first {
+      .none { .some(node) }
+      .some(prev) {
+        push(mut rest, take prev)
+        push(mut rest, take node)
+        .none
+      }
+    }
+  } else {
+    push(mut rest, take node)
+    .none
+  }
+}
+
+fn unwrap_first(first: take Option[Node]) -> Result[Node, ParseError] {
+  match first {
+    .some(r) { .ok(r) }
+    .none { .err(.empty_input) }
+  }
+}
+
+pub fn parse(html: str) -> Result[Node, ParseError] <Alloc> {
+  mut i: Nat = skip_trivia(html, 0)
+  if i >= html.size {
+    return .err(.empty_input)
+  }
+  mut first: Option[Node] = .none
+  mut roots: List[Node] = []
+  loop decreases html.size - i {
+    if i >= html.size { break }
+    if starts_at(html, i, "<!--") or starts_at(html, i, "<!") {
+      next_i = skip_trivia(html, i)
+      if next_i <= i { break }
+      i = next_i
+    } else if starts_at(html, i, "</") {
+      cl = try parse_closing_tag(html, i)
+      return .err(.unexpected_closing_tag(cl.tag))
+    } else if html[i] == '<' {
+      parsed = try parse_element(html, i)
+      if parsed.next <= i or parsed.next > html.size {
+        return .err(.unexpected_eof(i))
+      }
+      first = push_root(take first, mut roots, take parsed.node)
+      i = skip_trivia(html, parsed.next)
+    } else {
+      mut text_end: Nat = i + 1
+      loop decreases html.size - text_end {
+        if text_end >= html.size { break }
+        if html[text_end] == '<' { break }
+        text_end = text_end + 1
+      }
+      if text_end <= i or text_end > html.size { break }
+      raw = slice_str(html, i, text_end)
+      if not is_all_ws(raw) {
+        first = push_root(take first, mut roots, .text(unescape_entities(raw)))
+      }
+      i = skip_trivia(html, text_end)
+    }
+  }
+  if roots.size == 0 {
+    unwrap_first(take first)
+  } else {
+    .ok(.element(Element(tag: "div", attrs: [], children: roots)))
+  }
+}
+
+// --- CSS Style parser (pure, zero allocation) ---
+
+pub fn default_style() -> Style {
+  zero = Edges(top: 0.0, right: 0.0, bottom: 0.0, left: 0.0)
+  Style(
+    display: .block,
+    flex_direction: .row,
+    justify_content: .start,
+    align_items: .stretch,
+    flex_grow: 0.0,
+    flex_shrink: 1.0,
+    gap: 0.0,
+    width: .none,
+    height: .none,
+    min_width: .none,
+    min_height: .none,
+    max_width: .none,
+    max_height: .none,
+    padding: zero,
+    margin: zero,
+    color: .none,
+    background: .none,
+    border_width: 0.0,
+    border_color: .none,
+    font_size: 16.0,
+    opacity: 1.0,
+  )
+}
+
+fn parse_f32_slice(s: str, from: Nat, end: Nat) -> Option[f32] {
+  (lo, hi) = trim_bounds(s, from, end)
+  if lo >= hi or hi > s.size {
+    return .none
+  }
+  mut i: Nat = lo
+  mut neg = false
+  if s[i] == '-' {
+    neg = true
+    i = i + 1
+  } else if s[i] == '+' {
+    i = i + 1
+  }
+  mut val: f32 = 0.0
+  mut has_digits = false
+  loop decreases hi - i {
+    if i >= hi { break }
+    b = s[i]
+    if is_ascii_digit(b) {
+      d: f32 = float(b - '0')
+      val = val * 10.0 + d
+      has_digits = true
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  if i < hi and s[i] == '.' {
+    i = i + 1
+    mut place: f32 = 0.1
+    loop decreases hi - i {
+      if i >= hi { break }
+      b = s[i]
+      if is_ascii_digit(b) {
+        d: f32 = float(b - '0')
+        val = val + d * place
+        place = place * 0.1
+        has_digits = true
+        i = i + 1
+      } else {
+        break
+      }
+    }
+  }
+  if not has_digits {
+    return .none
+  }
+  // Allow optional "px" suffix.
+  if i + 2 == hi and lowered(s[i]) == 'p' and lowered(s[i + 1]) == 'x' {
+    i = hi
+  }
+  if i != hi {
+    return .none
+  }
+  if neg { .some(-val) } else { .some(val) }
+}
+
+fn parse_f32(s: str) -> Option[f32] {
+  parse_f32_slice(s, 0, s.size)
+}
+
+fn hex_byte(h1: Byte, h2: Byte) -> Option[Byte] {
+  match hex_val(h1) {
+    .none { .none }
+    .some(a) {
+      match hex_val(h2) {
+        .none { .none }
+        .some(b) { .some(a * 16 + b) }
+      }
+    }
+  }
+}
+
+pub fn parse_color(raw: str) -> Option[Color] {
+  s = trim_slice(raw, 0, raw.size)
+  if s.size == 0 {
+    return .none
+  }
+  if s[0] == '#' {
+    if s.size == 4 {
+      r = match hex_byte(s[1], s[1]) {
+        .some(v) { v }
+        .none { return .none }
+      }
+      g = match hex_byte(s[2], s[2]) {
+        .some(v) { v }
+        .none { return .none }
+      }
+      b = match hex_byte(s[3], s[3]) {
+        .some(v) { v }
+        .none { return .none }
+      }
+      return .some(Color(r: r, g: g, b: b, a: 255))
+    } else if s.size == 7 {
+      r = match hex_byte(s[1], s[2]) {
+        .some(v) { v }
+        .none { return .none }
+      }
+      g = match hex_byte(s[3], s[4]) {
+        .some(v) { v }
+        .none { return .none }
+      }
+      b = match hex_byte(s[5], s[6]) {
+        .some(v) { v }
+        .none { return .none }
+      }
+      return .some(Color(r: r, g: g, b: b, a: 255))
+    } else if s.size == 9 {
+      r = match hex_byte(s[1], s[2]) {
+        .some(v) { v }
+        .none { return .none }
+      }
+      g = match hex_byte(s[3], s[4]) {
+        .some(v) { v }
+        .none { return .none }
+      }
+      b = match hex_byte(s[5], s[6]) {
+        .some(v) { v }
+        .none { return .none }
+      }
+      a = match hex_byte(s[7], s[8]) {
+        .some(v) { v }
+        .none { return .none }
+      }
+      return .some(Color(r: r, g: g, b: b, a: a))
+    }
+    return .none
+  }
+  if eq_ci(s, "black") {
+    .some(Color(r: 0, g: 0, b: 0, a: 255))
+  } else if eq_ci(s, "white") {
+    .some(Color(r: 255, g: 255, b: 255, a: 255))
+  } else if eq_ci(s, "red") {
+    .some(Color(r: 255, g: 0, b: 0, a: 255))
+  } else if eq_ci(s, "green") {
+    .some(Color(r: 0, g: 128, b: 0, a: 255))
+  } else if eq_ci(s, "lime") {
+    .some(Color(r: 0, g: 255, b: 0, a: 255))
+  } else if eq_ci(s, "blue") {
+    .some(Color(r: 0, g: 0, b: 255, a: 255))
+  } else if eq_ci(s, "yellow") {
+    .some(Color(r: 255, g: 255, b: 0, a: 255))
+  } else if eq_ci(s, "cyan") {
+    .some(Color(r: 0, g: 255, b: 255, a: 255))
+  } else if eq_ci(s, "magenta") {
+    .some(Color(r: 255, g: 0, b: 255, a: 255))
+  } else if eq_ci(s, "gray") or eq_ci(s, "grey") {
+    .some(Color(r: 128, g: 128, b: 128, a: 255))
+  } else if eq_ci(s, "orange") {
+    .some(Color(r: 255, g: 165, b: 0, a: 255))
+  } else if eq_ci(s, "purple") {
+    .some(Color(r: 128, g: 0, b: 128, a: 255))
+  } else if eq_ci(s, "transparent") {
+    .some(Color(r: 0, g: 0, b: 0, a: 0))
+  } else {
+    .none
+  }
+}
+
+fn next_token_range(s: str, from: Nat, end: Nat) -> Option[(Nat, Nat)] {
+  if from >= end or end > s.size {
+    return .none
+  }
+  mut lo: Nat = from
+  loop decreases end - lo {
+    if lo >= end { break }
+    if not is_ws(s[lo]) { break }
+    lo = lo + 1
+  }
+  if lo >= end {
+    return .none
+  }
+  mut hi: Nat = lo + 1
+  loop decreases end - hi {
+    if hi >= end { break }
+    if is_ws(s[hi]) { break }
+    hi = hi + 1
+  }
+  .some((lo, hi))
+}
+
+fn parse_edges(s: str, prev: Edges) -> Edges {
+  mut v0: f32 = 0.0
+  mut v1: f32 = 0.0
+  mut v2: f32 = 0.0
+  mut v3: f32 = 0.0
+  mut count: 0..5 = 0
+  mut pos: Nat = 0
+  loop decreases s.size - pos {
+    if pos >= s.size { break }
+    match next_token_range(s, pos, s.size) {
+      .none { break }
+      .some((lo, hi)) {
+        match parse_f32_slice(s, lo, hi) {
+          .some(v) {
+            if count == 0 {
+              v0 = v
+              count = 1
+            } else if count == 1 {
+              v1 = v
+              count = 2
+            } else if count == 2 {
+              v2 = v
+              count = 3
+            } else if count == 3 {
+              v3 = v
+              count = 4
+            }
+          }
+          .none { }
+        }
+        if hi <= pos or hi > s.size { break }
+        pos = hi
+      }
+    }
+  }
+  if count == 1 {
+    Edges(top: v0, right: v0, bottom: v0, left: v0)
+  } else if count == 2 {
+    Edges(top: v0, right: v1, bottom: v0, left: v1)
+  } else if count == 3 {
+    Edges(top: v0, right: v1, bottom: v2, left: v1)
+  } else if count >= 4 {
+    Edges(top: v0, right: v1, bottom: v2, left: v3)
+  } else {
+    prev
+  }
+}
+
+fn apply_style_decl(st: mut Style, prop: str, val: str) {
+  if eq_ci(prop, "display") {
+    if eq_ci(val, "flex") {
+      st.display = .flex
+    } else if eq_ci(val, "none") {
+      st.display = .none
+    } else if eq_ci(val, "block") {
+      st.display = .block
+    }
+  } else if eq_ci(prop, "flex-direction") {
+    if eq_ci(val, "column") {
+      st.flex_direction = .column
+    } else if eq_ci(val, "row") {
+      st.flex_direction = .row
+    }
+  } else if eq_ci(prop, "justify-content") {
+    if eq_ci(val, "start") or eq_ci(val, "flex-start") {
+      st.justify_content = .start
+    } else if eq_ci(val, "center") {
+      st.justify_content = .center
+    } else if eq_ci(val, "end") or eq_ci(val, "flex-end") {
+      st.justify_content = .end
+    } else if eq_ci(val, "space-between") {
+      st.justify_content = .space_between
+    } else if eq_ci(val, "space-around") {
+      st.justify_content = .space_around
+    }
+  } else if eq_ci(prop, "align-items") {
+    if eq_ci(val, "start") or eq_ci(val, "flex-start") {
+      st.align_items = .start
+    } else if eq_ci(val, "center") {
+      st.align_items = .center
+    } else if eq_ci(val, "end") or eq_ci(val, "flex-end") {
+      st.align_items = .end
+    } else if eq_ci(val, "stretch") {
+      st.align_items = .stretch
+    }
+  } else if eq_ci(prop, "flex-grow") {
+    match parse_f32(val) {
+      .some(v) { if v >= 0.0 { st.flex_grow = v } }
+      .none { }
+    }
+  } else if eq_ci(prop, "flex-shrink") {
+    match parse_f32(val) {
+      .some(v) { if v >= 0.0 { st.flex_shrink = v } }
+      .none { }
+    }
+  } else if eq_ci(prop, "flex") {
+    match parse_f32(val) {
+      .some(v) { if v >= 0.0 { st.flex_grow = v } }
+      .none { }
+    }
+  } else if eq_ci(prop, "gap") or eq_ci(prop, "row-gap") or eq_ci(prop, "column-gap") {
+    match parse_f32(val) {
+      .some(v) { if v >= 0.0 { st.gap = v } }
+      .none { }
+    }
+  } else if eq_ci(prop, "width") {
+    if eq_ci(val, "auto") {
+      st.width = .none
+    } else {
+      match parse_f32(val) {
+        .some(v) { if v >= 0.0 { st.width = .some(v) } }
+        .none { }
+      }
+    }
+  } else if eq_ci(prop, "height") {
+    if eq_ci(val, "auto") {
+      st.height = .none
+    } else {
+      match parse_f32(val) {
+        .some(v) { if v >= 0.0 { st.height = .some(v) } }
+        .none { }
+      }
+    }
+  } else if eq_ci(prop, "min-width") {
+    match parse_f32(val) {
+      .some(v) { if v >= 0.0 { st.min_width = .some(v) } }
+      .none { }
+    }
+  } else if eq_ci(prop, "min-height") {
+    match parse_f32(val) {
+      .some(v) { if v >= 0.0 { st.min_height = .some(v) } }
+      .none { }
+    }
+  } else if eq_ci(prop, "max-width") {
+    match parse_f32(val) {
+      .some(v) { if v >= 0.0 { st.max_width = .some(v) } }
+      .none { }
+    }
+  } else if eq_ci(prop, "max-height") {
+    match parse_f32(val) {
+      .some(v) { if v >= 0.0 { st.max_height = .some(v) } }
+      .none { }
+    }
+  } else if eq_ci(prop, "padding") {
+    st.padding = parse_edges(val, st.padding)
+  } else if eq_ci(prop, "padding-top") {
+    match parse_f32(val) {
+      .some(v) { st.padding.top = v }
+      .none { }
+    }
+  } else if eq_ci(prop, "padding-right") {
+    match parse_f32(val) {
+      .some(v) { st.padding.right = v }
+      .none { }
+    }
+  } else if eq_ci(prop, "padding-bottom") {
+    match parse_f32(val) {
+      .some(v) { st.padding.bottom = v }
+      .none { }
+    }
+  } else if eq_ci(prop, "padding-left") {
+    match parse_f32(val) {
+      .some(v) { st.padding.left = v }
+      .none { }
+    }
+  } else if eq_ci(prop, "margin") {
+    st.margin = parse_edges(val, st.margin)
+  } else if eq_ci(prop, "margin-top") {
+    match parse_f32(val) {
+      .some(v) { st.margin.top = v }
+      .none { }
+    }
+  } else if eq_ci(prop, "margin-right") {
+    match parse_f32(val) {
+      .some(v) { st.margin.right = v }
+      .none { }
+    }
+  } else if eq_ci(prop, "margin-bottom") {
+    match parse_f32(val) {
+      .some(v) { st.margin.bottom = v }
+      .none { }
+    }
+  } else if eq_ci(prop, "margin-left") {
+    match parse_f32(val) {
+      .some(v) { st.margin.left = v }
+      .none { }
+    }
+  } else if eq_ci(prop, "color") {
+    match parse_color(val) {
+      .some(c) { st.color = .some(c) }
+      .none { }
+    }
+  } else if eq_ci(prop, "background") or eq_ci(prop, "background-color") {
+    match parse_color(val) {
+      .some(c) { st.background = .some(c) }
+      .none { }
+    }
+  } else if eq_ci(prop, "border-width") {
+    match parse_f32(val) {
+      .some(v) { if v >= 0.0 { st.border_width = v } }
+      .none { }
+    }
+  } else if eq_ci(prop, "border-color") {
+    match parse_color(val) {
+      .some(c) { st.border_color = .some(c) }
+      .none { }
+    }
+  } else if eq_ci(prop, "font-size") {
+    match parse_f32(val) {
+      .some(v) { if v > 0.0 { st.font_size = v } }
+      .none { }
+    }
+  } else if eq_ci(prop, "opacity") {
+    match parse_f32(val) {
+      .some(v) {
+        if v < 0.0 {
+          st.opacity = 0.0
+        } else if v > 1.0 {
+          st.opacity = 1.0
+        } else {
+          st.opacity = v
+        }
+      }
+      .none { }
+    }
+  }
+}
+
+fn parse_style_into(css: str, base: Style) -> Style {
+  mut st = base
+  mut pos: Nat = 0
+  loop decreases css.size - pos {
+    if pos >= css.size { break }
+    mut end: Nat = pos
+    loop decreases css.size - end {
+      if end >= css.size { break }
+      if css[end] == ';' { break }
+      end = end + 1
+    }
+    if end > css.size { break }
+    mut colon: Nat = pos
+    mut found_colon = false
+    loop decreases end - colon {
+      if colon >= end or colon >= css.size { break }
+      if css[colon] == ':' {
+        found_colon = true
+        break
+      }
+      colon = colon + 1
+    }
+    if found_colon and colon < end {
+      prop = trim_slice(css, pos, colon)
+      val = trim_slice(css, colon + 1, end)
+      if prop.size > 0 and val.size > 0 {
+        apply_style_decl(mut st, prop, val)
+      }
+    }
+    if end >= pos and end < css.size {
+      pos = end + 1
+    } else {
+      pos = css.size
+    }
+  }
+  st
+}
+
+pub fn parse_style(css: str) -> Style {
+  parse_style_into(css, default_style())
+}
+
+// --- Layout engine ---
+
+fn max_f32(a: f32, b: f32) -> f32 {
+  if a > b { a } else { b }
+}
+
+fn min_f32(a: f32, b: f32) -> f32 {
+  if a < b { a } else { b }
+}
+
+fn clamp_dim(val: f32, min_v: Option[f32], max_v: Option[f32]) -> f32 {
+  mut res = max_f32(0.0, val)
+  match min_v {
+    .some(lo) { res = max_f32(res, lo) }
+    .none { }
+  }
+  match max_v {
+    .some(hi) { res = min_f32(res, hi) }
+    .none { }
+  }
+  max_f32(0.0, res)
+}
+
+fn parse_viewbox_size(vb: str) -> Option[(f32, f32)] {
+  mut v0: f32 = 0.0
+  mut v1: f32 = 0.0
+  mut v2: f32 = 0.0
+  mut v3: f32 = 0.0
+  mut count: 0..5 = 0
+  mut pos: Nat = 0
+  loop decreases vb.size - pos {
+    if pos >= vb.size { break }
+    mut lo: Nat = pos
+    loop decreases vb.size - lo {
+      if lo >= vb.size { break }
+      b = vb[lo]
+      if not is_ws(b) and b != ',' { break }
+      lo = lo + 1
+    }
+    if lo >= vb.size { break }
+    mut hi: Nat = lo + 1
+    loop decreases vb.size - hi {
+      if hi >= vb.size { break }
+      b = vb[hi]
+      if is_ws(b) or b == ',' { break }
+      hi = hi + 1
+    }
+    match parse_f32_slice(vb, lo, hi) {
+      .some(v) {
+        if count == 0 {
+          v0 = v
+          count = 1
+        } else if count == 1 {
+          v1 = v
+          count = 2
+        } else if count == 2 {
+          v2 = v
+          count = 3
+        } else if count == 3 {
+          v3 = v
+          count = 4
+        }
+      }
+      .none { }
+    }
+    if hi > pos and hi <= vb.size {
+      pos = hi
+    } else {
+      break
+    }
+  }
+  if count >= 4 and v2 >= 0.0 and v3 >= 0.0 {
+    .some((v2, v3))
+  } else {
+    .none
+  }
+}
+
+fn resolve_element_style(el: Element, parent_font_size: f32) -> Style {
+  mut base = default_style()
+  base.font_size = if eq_ci(el.tag, "h1") {
+    32.0
+  } else if eq_ci(el.tag, "h2") {
+    24.0
+  } else if eq_ci(el.tag, "h3") {
+    20.0
+  } else if eq_ci(el.tag, "h4") {
+    18.0
+  } else if eq_ci(el.tag, "h5") {
+    16.0
+  } else if eq_ci(el.tag, "h6") {
+    14.0
+  } else {
+    parent_font_size
+  }
+
+  // Inline `<svg>` intrinsic dimensions from attributes (`width`, `height`, `viewBox`).
+  if eq_ci(el.tag, "svg") {
+    match element_attr(el, "viewBox") {
+      .some(vb) {
+        match parse_viewbox_size(vb) {
+          .some((vw, vh)) {
+            base.width = .some(vw)
+            base.height = .some(vh)
+          }
+          .none { }
+        }
+      }
+      .none { }
+    }
+    match element_attr(el, "width") {
+      .some(w_str) {
+        match parse_f32(w_str) {
+          .some(w) { if w >= 0.0 { base.width = .some(w) } }
+          .none { }
+        }
+      }
+      .none { }
+    }
+    match element_attr(el, "height") {
+      .some(h_str) {
+        match parse_f32(h_str) {
+          .some(h) { if h >= 0.0 { base.height = .some(h) } }
+          .none { }
+        }
+      }
+      .none { }
+    }
+  }
+
+  match element_attr(el, "style") {
+    .some(css) { parse_style_into(css, base) }
+    .none { base }
+  }
+}
+
+// Deterministic text measurement with word-wrapping.
+// Uses a fixed proportional advance (`0.6 * font_size`) and line height (`1.25 * font_size`).
+fn count_codepoints(s: str, from: Nat, end: Nat) -> Nat {
+  if from >= end or end > s.size {
+    return 0
+  }
+  mut count: Nat = 0
+  loop i in from..end {
+    b = s[i]
+    // Count non-continuation UTF-8 bytes (not 10xxxxxx, i.e. < 128 or >= 192).
+    if b < 128 or b >= 192 {
+      if count < s.size {
+        count = count + 1
+      }
+    }
+  }
+  count
+}
+
+fn measure_text(s: str, font_size: f32, max_width: f32) -> (f32, f32) {
+  (lo, hi) = trim_bounds(s, 0, s.size)
+  if lo >= hi or hi > s.size {
+    return (0.0, 0.0)
+  }
+  char_w = font_size * 0.6
+  line_h = font_size * 1.25
+  mut cur_w: f32 = 0.0
+  mut max_line_w: f32 = 0.0
+  mut lines: Nat = 1
+  mut pos: Nat = lo
+
+  loop decreases hi - pos {
+    if pos >= hi { break }
+    match next_token_range(s, pos, hi) {
+      .none { break }
+      .some((w_lo, w_hi)) {
+        word_chars = count_codepoints(s, w_lo, w_hi)
+        word_w = float(word_chars) * char_w
+        if cur_w == 0.0 {
+          if max_width > char_w and word_w > max_width {
+            // Wrap an unbroken long word across multiple lines.
+            mut rem_w = word_w
+            loop _ in 0..word_chars {
+              if rem_w <= max_width {
+                cur_w = rem_w
+                max_line_w = max_f32(max_line_w, cur_w)
+                break
+              }
+              max_line_w = max_f32(max_line_w, max_width)
+              rem_w = rem_w - max_width
+              if lines < 1000000 {
+                lines = lines + 1
+              }
+            }
+          } else {
+            cur_w = word_w
+            max_line_w = max_f32(max_line_w, cur_w)
+          }
+        } else {
+          next_w = cur_w + char_w + word_w
+          if max_width > 0.0 and next_w > max_width {
+            if lines < 1000000 {
+              lines = lines + 1
+            }
+            cur_w = word_w
+            max_line_w = max_f32(max_line_w, cur_w)
+          } else {
+            cur_w = next_w
+            max_line_w = max_f32(max_line_w, cur_w)
+          }
+        }
+        if w_hi <= pos or w_hi > hi { break }
+        pos = w_hi
+      }
+    }
+  }
+  final_w = if max_width > 0.0 { min_f32(max_line_w, max_width) } else { max_line_w }
+  (final_w, float(lines) * line_h)
+}
+
+fn translate_box(b: LayoutBox, dx: f32, dy: f32) -> LayoutBox <Alloc> {
+  mut moved_children: List[LayoutBox] = []
+  loop child in b.children {
+    push(mut moved_children, translate_box(child, dx, dy))
+  }
+  LayoutBox(
+    tag: b.tag,
+    text: b.text,
+    id: b.id,
+    attrs: clone_attrs(b.attrs),
+    style: b.style,
+    rect: Rect(x: b.rect.x + dx, y: b.rect.y + dy, width: b.rect.width, height: b.rect.height),
+    children: moved_children,
+  )
+}
+
+// Estimates the intrinsic width of a node when no explicit width is set (used for flex row items).
+fn intrinsic_width(node: Node, parent_font_size: f32) -> f32 <Alloc> {
+  match node {
+    .text(t) {
+      (w, _) = measure_text(t, parent_font_size, 0.0)
+      w
+    }
+    .element(el) {
+      st = resolve_element_style(el, parent_font_size)
+      match st.display {
+        .none { return 0.0 }
+        .block { }
+        .flex { }
+      }
+      match st.width {
+        .some(w) { return clamp_dim(w, st.min_width, st.max_width) }
+        .none { }
+      }
+      pad_x = st.padding.left + st.padding.right + 2.0 * st.border_width
+      mut content_w: f32 = 0.0
+      mut visible_count: Nat = 0
+      is_flex_row = match st.display {
+        .flex {
+          match st.flex_direction {
+            .row { true }
+            .column { false }
+          }
+        }
+        .block { false }
+        .none { false }
+      }
+      loop child in el.children {
+        cw = intrinsic_width(child, st.font_size)
+        cm_x: f32 = match child {
+          .element(cel) {
+            cst = resolve_element_style(cel, st.font_size)
+            match cst.display {
+              .none { 0.0 }
+              .block { cst.margin.left + cst.margin.right }
+              .flex { cst.margin.left + cst.margin.right }
+            }
+          }
+          .text(_) { 0.0 }
+        }
+        child_visible = match child {
+          .element(cel) {
+            cst = resolve_element_style(cel, st.font_size)
+            match cst.display {
+              .none { false }
+              .block { true }
+              .flex { true }
+            }
+          }
+          .text(_) { true }
+        }
+        if child_visible {
+          if visible_count < el.children.size {
+            visible_count = visible_count + 1
+          }
+          if is_flex_row {
+            content_w = content_w + cw + cm_x
+          } else {
+            content_w = max_f32(content_w, cw + cm_x)
+          }
+        }
+      }
+      if is_flex_row and visible_count > 1 {
+        content_w = content_w + st.gap * float(visible_count - 1)
+      }
+      clamp_dim(content_w + pad_x, st.min_width, st.max_width)
+    }
+  }
+}
+
+fn node_is_visible(node: Node, parent_font_size: f32) -> bool {
+  match node {
+    .text(_) { true }
+    .element(el) {
+      st = resolve_element_style(el, parent_font_size)
+      match st.display {
+        .none { false }
+        .block { true }
+        .flex { true }
+      }
+    }
+  }
+}
+
+fn node_style(node: Node, parent_font_size: f32) -> Style {
+  match node {
+    .text(_) {
+      mut st = default_style()
+      st.font_size = parent_font_size
+      st
+    }
+    .element(el) { resolve_element_style(el, parent_font_size) }
+  }
+}
+
+fn layout_node(
+  node: Node,
+  origin_x: f32,
+  origin_y: f32,
+  avail_w: f32,
+  avail_h: f32,
+  stretch_w: Option[f32],
+  stretch_h: Option[f32],
+  parent_font_size: f32,
+) -> LayoutBox <Alloc> {
+  match node {
+    .text(t) {
+      mut st = default_style()
+      st.font_size = parent_font_size
+      wrap_w = match stretch_w {
+        .some(w) { w }
+        .none { avail_w }
+      }
+      (tw, th) = measure_text(t, parent_font_size, wrap_w)
+      final_w = match stretch_w {
+        .some(w) { w }
+        .none { tw }
+      }
+      final_h = match stretch_h {
+        .some(h) { h }
+        .none { th }
+      }
+      LayoutBox(
+        tag: "",
+        text: t,
+        id: "",
+        attrs: [],
+        style: st,
+        rect: Rect(x: origin_x, y: origin_y, width: final_w, height: final_h),
+        children: [],
+      )
+    }
+    .element(el) {
+      st = resolve_element_style(el, parent_font_size)
+      el_id = match element_attr(el, "id") {
+        .some(v) { v }
+        .none { "" }
+      }
+      match st.display {
+        .none {
+          return LayoutBox(
+            tag: el.tag,
+            text: "",
+            id: el_id,
+            attrs: clone_attrs(el.attrs),
+            style: st,
+            rect: Rect(x: origin_x, y: origin_y, width: 0.0, height: 0.0),
+            children: [],
+          )
+        }
+        .block { }
+        .flex { }
+      }
+
+      pad_x = st.padding.left + st.padding.right + 2.0 * st.border_width
+      pad_y = st.padding.top + st.padding.bottom + 2.0 * st.border_width
+      content_x = origin_x + st.padding.left + st.border_width
+      content_y = origin_y + st.padding.top + st.border_width
+
+      box_w = match stretch_w {
+        .some(w) { clamp_dim(w, st.min_width, st.max_width) }
+        .none {
+          match st.width {
+            .some(w) { clamp_dim(w, st.min_width, st.max_width) }
+            .none { clamp_dim(avail_w, st.min_width, st.max_width) }
+          }
+        }
+      }
+      inner_w = max_f32(0.0, box_w - pad_x)
+
+      explicit_h: Option[f32] = match stretch_h {
+        .some(h) { .some(clamp_dim(h, st.min_height, st.max_height)) }
+        .none {
+          match st.height {
+            .some(h) { .some(clamp_dim(h, st.min_height, st.max_height)) }
+            .none { .none }
+          }
+        }
+      }
+      inner_h_hint = match explicit_h {
+        .some(h) { max_f32(0.0, h - pad_y) }
+        .none { max_f32(0.0, avail_h - pad_y) }
+      }
+
+      match st.display {
+        .block {
+          mut laid_children: List[LayoutBox] = []
+          mut cursor_y = content_y
+          loop child in el.children {
+            if node_is_visible(child, st.font_size) {
+              cst = node_style(child, st.font_size)
+              child_avail_w = max_f32(0.0, inner_w - cst.margin.left - cst.margin.right)
+              child_x = content_x + cst.margin.left
+              child_y = cursor_y + cst.margin.top
+              cbox = layout_node(
+                child,
+                child_x,
+                child_y,
+                child_avail_w,
+                inner_h_hint,
+                .none,
+                .none,
+                st.font_size,
+              )
+              cursor_y = child_y + cbox.rect.height + cst.margin.bottom
+              push(mut laid_children, take cbox)
+            }
+          }
+          auto_h = (cursor_y - content_y) + pad_y
+          box_h = match explicit_h {
+            .some(h) { h }
+            .none { clamp_dim(auto_h, st.min_height, st.max_height) }
+          }
+          LayoutBox(
+            tag: el.tag,
+            text: "",
+            id: el_id,
+            attrs: clone_attrs(el.attrs),
+            style: st,
+            rect: Rect(x: origin_x, y: origin_y, width: box_w, height: box_h),
+            children: laid_children,
+          )
+        }
+        .flex {
+          mut vis_styles: List[Style] = []
+          mut vis_count: Nat = 0
+          loop child in el.children {
+            if node_is_visible(child, st.font_size) {
+              push(mut vis_styles, node_style(child, st.font_size))
+              if vis_count < el.children.size {
+                vis_count = vis_count + 1
+              }
+            }
+          }
+          total_gap = if vis_count > 1 { st.gap * float(vis_count - 1) } else { 0.0 }
+
+          match st.flex_direction {
+            .row {
+              // Step 1: compute base widths for visible children.
+              mut base_ws: List[f32] = []
+              mut used_main: f32 = total_gap
+              mut total_grow: f32 = 0.0
+              mut total_shrink_weighted: f32 = 0.0
+              mut vi: Nat = 0
+              loop child in el.children {
+                if node_is_visible(child, st.font_size) {
+                  if vi < vis_styles.size {
+                    cst = vis_styles[vi]
+                    bw = match cst.width {
+                      .some(w) { clamp_dim(w, cst.min_width, cst.max_width) }
+                      .none { intrinsic_width(child, st.font_size) }
+                    }
+                    push(mut base_ws, bw)
+                    used_main = used_main + bw + cst.margin.left + cst.margin.right
+                    total_grow = total_grow + cst.flex_grow
+                    total_shrink_weighted = total_shrink_weighted + cst.flex_shrink * bw
+                    vi = vi + 1
+                  }
+                }
+              }
+
+              // Step 2: resolve flex-grow / flex-shrink on main axis.
+              free_space = inner_w - used_main
+              mut final_ws: List[f32] = []
+              mut sum_final_main: f32 = total_gap
+              loop k in 0..base_ws.size {
+                if k < vis_styles.size {
+                  cst = vis_styles[k]
+                  bw = base_ws[k]
+                  fw = if free_space > 0.0 and total_grow > 0.0 {
+                    clamp_dim(bw + free_space * (cst.flex_grow / total_grow), cst.min_width, cst.max_width)
+                  } else if free_space < 0.0 and total_shrink_weighted > 0.0 {
+                    overflow = -free_space
+                    shrunk = bw - overflow * (cst.flex_shrink * bw / total_shrink_weighted)
+                    clamp_dim(shrunk, cst.min_width, cst.max_width)
+                  } else {
+                    bw
+                  }
+                  push(mut final_ws, fw)
+                  sum_final_main = sum_final_main + fw + cst.margin.left + cst.margin.right
+                }
+              }
+
+              // Step 3: layout each child at (0, 0) with its resolved width to find its cross height.
+              mut temp_boxes: List[LayoutBox] = []
+              mut max_cross: f32 = 0.0
+              mut idx: Nat = 0
+              loop child in el.children {
+                if node_is_visible(child, st.font_size) {
+                  if idx < final_ws.size and idx < vis_styles.size {
+                    cst = vis_styles[idx]
+                    fw = final_ws[idx]
+                    cbox = layout_node(child, 0.0, 0.0, fw, inner_h_hint, .some(fw), .none, st.font_size)
+                    cross_total = cbox.rect.height + cst.margin.top + cst.margin.bottom
+                    max_cross = max_f32(max_cross, cross_total)
+                    push(mut temp_boxes, take cbox)
+                    idx = idx + 1
+                  }
+                }
+              }
+
+              box_h = match explicit_h {
+                .some(h) { h }
+                .none { clamp_dim(max_cross + pad_y, st.min_height, st.max_height) }
+              }
+              inner_h = max_f32(0.0, box_h - pad_y)
+
+              // Step 4: justify-content along main axis (x).
+              rem = max_f32(0.0, inner_w - sum_final_main)
+              main_offset: f32 = match st.justify_content {
+                .start { 0.0 }
+                .center { rem / 2.0 }
+                .end { rem }
+                .space_between { 0.0 }
+                .space_around { if vis_count > 0 { rem / float(vis_count) / 2.0 } else { 0.0 } }
+              }
+              extra_gap: f32 = match st.justify_content {
+                .start { 0.0 }
+                .center { 0.0 }
+                .end { 0.0 }
+                .space_between { if vis_count > 1 { rem / float(vis_count - 1) } else { 0.0 } }
+                .space_around { if vis_count > 0 { rem / float(vis_count) } else { 0.0 } }
+              }
+
+              // Step 5: align-items along cross axis (y) and position children.
+              mut laid_children: List[LayoutBox] = []
+              mut cursor_x = content_x + main_offset
+              mut pi: Nat = 0
+              loop child in el.children {
+                if node_is_visible(child, st.font_size) {
+                  if pi < temp_boxes.size and pi < vis_styles.size and pi < final_ws.size {
+                    cst = vis_styles[pi]
+                    fw = final_ws[pi]
+                    tbox = temp_boxes[pi]
+                    cx = cursor_x + cst.margin.left
+                    avail_cross = max_f32(0.0, inner_h - cst.margin.top - cst.margin.bottom)
+                    should_stretch = match st.align_items {
+                      .stretch {
+                        match cst.height {
+                          .none { true }
+                          .some(_) { false }
+                        }
+                      }
+                      .start { false }
+                      .center { false }
+                      .end { false }
+                    }
+                    placed = if should_stretch {
+                      layout_node(
+                        child,
+                        cx,
+                        content_y + cst.margin.top,
+                        fw,
+                        avail_cross,
+                        .some(fw),
+                        .some(avail_cross),
+                        st.font_size,
+                      )
+                    } else {
+                      cy = match st.align_items {
+                        .start { content_y + cst.margin.top }
+                        .stretch { content_y + cst.margin.top }
+                        .center { content_y + cst.margin.top + (avail_cross - tbox.rect.height) / 2.0 }
+                        .end { content_y + inner_h - cst.margin.bottom - tbox.rect.height }
+                      }
+                      translate_box(tbox, cx - tbox.rect.x, cy - tbox.rect.y)
+                    }
+                    cursor_x = cx + placed.rect.width + cst.margin.right + st.gap + extra_gap
+                    push(mut laid_children, take placed)
+                    pi = pi + 1
+                  }
+                }
+              }
+
+              LayoutBox(
+                tag: el.tag,
+                text: "",
+                id: el_id,
+                attrs: clone_attrs(el.attrs),
+                style: st,
+                rect: Rect(x: origin_x, y: origin_y, width: box_w, height: box_h),
+                children: laid_children,
+              )
+            }
+            .column {
+              // Step 1: measure base heights (laying out at tentative width).
+              mut base_hs: List[f32] = []
+              mut temp_boxes: List[LayoutBox] = []
+              mut used_main: f32 = total_gap
+              mut total_grow: f32 = 0.0
+              mut total_shrink_weighted: f32 = 0.0
+              mut vi: Nat = 0
+              loop child in el.children {
+                if node_is_visible(child, st.font_size) {
+                  if vi < vis_styles.size {
+                    cst = vis_styles[vi]
+                    avail_cross = max_f32(0.0, inner_w - cst.margin.left - cst.margin.right)
+                    should_stretch_w = match st.align_items {
+                      .stretch {
+                        match cst.width {
+                          .none { true }
+                          .some(_) { false }
+                        }
+                      }
+                      .start { false }
+                      .center { false }
+                      .end { false }
+                    }
+                    child_sw: Option[f32] = if should_stretch_w {
+                      .some(avail_cross)
+                    } else {
+                      match cst.width {
+                        .some(w) { .some(clamp_dim(w, cst.min_width, cst.max_width)) }
+                        .none { .some(min_f32(avail_cross, intrinsic_width(child, st.font_size))) }
+                      }
+                    }
+                    tbox = layout_node(child, 0.0, 0.0, avail_cross, inner_h_hint, child_sw, .none, st.font_size)
+                    bh = tbox.rect.height
+                    push(mut base_hs, bh)
+                    push(mut temp_boxes, take tbox)
+                    used_main = used_main + bh + cst.margin.top + cst.margin.bottom
+                    total_grow = total_grow + cst.flex_grow
+                    total_shrink_weighted = total_shrink_weighted + cst.flex_shrink * bh
+                    vi = vi + 1
+                  }
+                }
+              }
+
+              box_h = match explicit_h {
+                .some(h) { h }
+                .none { clamp_dim(used_main + pad_y, st.min_height, st.max_height) }
+              }
+              inner_h = max_f32(0.0, box_h - pad_y)
+
+              // Step 2: resolve flex-grow / flex-shrink on vertical main axis.
+              free_space = inner_h - used_main
+              mut final_hs: List[f32] = []
+              mut sum_final_main: f32 = total_gap
+              loop k in 0..base_hs.size {
+                if k < vis_styles.size {
+                  cst = vis_styles[k]
+                  bh = base_hs[k]
+                  fh = if free_space > 0.0 and total_grow > 0.0 {
+                    clamp_dim(bh + free_space * (cst.flex_grow / total_grow), cst.min_height, cst.max_height)
+                  } else if free_space < 0.0 and total_shrink_weighted > 0.0 {
+                    overflow = -free_space
+                    shrunk = bh - overflow * (cst.flex_shrink * bh / total_shrink_weighted)
+                    clamp_dim(shrunk, cst.min_height, cst.max_height)
+                  } else {
+                    bh
+                  }
+                  push(mut final_hs, fh)
+                  sum_final_main = sum_final_main + fh + cst.margin.top + cst.margin.bottom
+                }
+              }
+
+              // Step 3: justify-content along vertical main axis (y).
+              rem = max_f32(0.0, inner_h - sum_final_main)
+              main_offset: f32 = match st.justify_content {
+                .start { 0.0 }
+                .center { rem / 2.0 }
+                .end { rem }
+                .space_between { 0.0 }
+                .space_around { if vis_count > 0 { rem / float(vis_count) / 2.0 } else { 0.0 } }
+              }
+              extra_gap: f32 = match st.justify_content {
+                .start { 0.0 }
+                .center { 0.0 }
+                .end { 0.0 }
+                .space_between { if vis_count > 1 { rem / float(vis_count - 1) } else { 0.0 } }
+                .space_around { if vis_count > 0 { rem / float(vis_count) } else { 0.0 } }
+              }
+
+              // Step 4: align-items along horizontal cross axis (x) and position children.
+              mut laid_children: List[LayoutBox] = []
+              mut cursor_y = content_y + main_offset
+              mut pi: Nat = 0
+              loop child in el.children {
+                if node_is_visible(child, st.font_size) {
+                  if pi < temp_boxes.size and pi < vis_styles.size and pi < final_hs.size {
+                    cst = vis_styles[pi]
+                    tbox = temp_boxes[pi]
+                    fh = final_hs[pi]
+                    avail_cross = max_f32(0.0, inner_w - cst.margin.left - cst.margin.right)
+                    cx = match st.align_items {
+                      .start { content_x + cst.margin.left }
+                      .stretch { content_x + cst.margin.left }
+                      .center { content_x + cst.margin.left + (avail_cross - tbox.rect.width) / 2.0 }
+                      .end { content_x + inner_w - cst.margin.right - tbox.rect.width }
+                    }
+                    cy = cursor_y + cst.margin.top
+                    placed = if fh != tbox.rect.height {
+                      layout_node(
+                        child,
+                        cx,
+                        cy,
+                        tbox.rect.width,
+                        fh,
+                        .some(tbox.rect.width),
+                        .some(fh),
+                        st.font_size,
+                      )
+                    } else {
+                      translate_box(tbox, cx - tbox.rect.x, cy - tbox.rect.y)
+                    }
+                    cursor_y = cy + placed.rect.height + cst.margin.bottom + st.gap + extra_gap
+                    push(mut laid_children, take placed)
+                    pi = pi + 1
+                  }
+                }
+              }
+
+              LayoutBox(
+                tag: el.tag,
+                text: "",
+                id: el_id,
+                attrs: clone_attrs(el.attrs),
+                style: st,
+                rect: Rect(x: origin_x, y: origin_y, width: box_w, height: box_h),
+                children: laid_children,
+              )
+            }
+          }
+        }
+        .none {
+          LayoutBox(
+            tag: el.tag,
+            text: "",
+            id: el_id,
+            attrs: clone_attrs(el.attrs),
+            style: st,
+            rect: Rect(x: origin_x, y: origin_y, width: 0.0, height: 0.0),
+            children: [],
+          )
+        }
+      }
+    }
+  }
+}
+
+pub fn layout(root: Node, viewport_w: f32, viewport_h: f32) -> LayoutBox <Alloc> {
+  st = node_style(root, 16.0)
+  avail_w = max_f32(0.0, viewport_w - st.margin.left - st.margin.right)
+  avail_h = max_f32(0.0, viewport_h - st.margin.top - st.margin.bottom)
+  layout_node(root, st.margin.left, st.margin.top, avail_w, avail_h, .none, .none, 16.0)
+}
+
+// --- Hit-testing ---
+
+fn rect_contains(r: Rect, x: f32, y: f32) -> bool {
+  x >= r.x and x < r.x + r.width and y >= r.y and y < r.y + r.height
+}
+
+pub fn hit_test(box: LayoutBox, x: f32, y: f32) -> Option[Hit] <Alloc> {
+  match box.style.display {
+    .none { return .none }
+    .block { }
+    .flex { }
+  }
+  if not rect_contains(box.rect, x, y) {
+    return .none
+  }
+  // Search all children; last matching child wins (topmost painted child, deepest-first).
+  mut found: Option[Hit] = .none
+  loop child in box.children {
+    match hit_test(child, x, y) {
+      .some(h) { found = .some(h) }
+      .none { }
+    }
+  }
+  match found {
+    .some(h) { .some(h) }
+    .none {
+      if box.tag.size == 0 {
+        .none
+      } else {
+        .some(Hit(tag: box.tag, id: box.id, rect: box.rect, attrs: clone_attrs(box.attrs)))
+      }
+    }
+  }
+}
