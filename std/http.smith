@@ -2,7 +2,7 @@ use std.alloc (arena)
 use std.deserialize (Deserialize, Problem, ProvenRaw, ReadError, Reader)
 use std.describe (Describe, Describer)
 use std.html (Html)
-use std.http1 (RequestHead, body_of, chunk, request_head)
+use std.http1 (RequestHead, body_of, chunk, request_head, write_chunk)
 use std.int (saturating_add, saturating_sub)
 use std.json (In, RawJson, ended, reader)
 use std.list (append, freeze, push, with_capacity)
@@ -1268,23 +1268,6 @@ fn request_of(method: Method, head: take RequestHead, body: str) -> Request {
   Request(method: method, path: target_path(head.target), query: target_query(head.target), headers: head.headers, body: body)
 }
 
-// What the routes answer for the request, encoded as HTTP/1.1 bytes, which is
-// 500 for a block that gives no response.
-fn answer_bytes[T](request: Request, keep: bool, body: fn() -> T <Http>) -> List[Byte] <Alloc>
-  requires Discard[T]
-{
-  mut encoded: List[Byte] = []
-  mut sent_any = false
-  _ = Http(
-    request: { copy_of(request) },
-    send: fn(r) {
-      encoded = response_bytes(r, keep)
-      sent_any = true
-    },
-    body: body,
-  )
-  if sent_any { encoded } else { response_bytes(bare(500), keep) }
-}
 
 fn status_line(status: 100..600) -> str {
   if status == 200 {
@@ -1407,13 +1390,113 @@ fn sent(c: Connection, bytes: take List[Byte]) -> bool <Net> {
   }
 }
 
+fn sse_head_bytes() -> List[Byte] <Alloc> {
+  mut made: List[Byte] = with_capacity(128)
+  append(mut made, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n".bytes)
+  made
+}
+
+fn write_sse_chunk(c: Connection, frame: Slice[Byte]) -> bool <Net, Alloc> {
+  mut buf: List[Byte] = with_capacity(saturating_add(frame.size, 32))
+  write_chunk(mut buf, frame)
+  sent(c, take buf)
+}
+
+// Runs `body` for one HTTP request, streaming SSE chunks synchronously on `c`
+// if `Sse` is invoked, or writing a whole HTTP response otherwise.
+fn serve_request[T](c: Connection, req: Request, keep: bool, body: fn() -> T <Http, Sse>) -> bool <Net, Alloc>
+  requires Discard[T]
+{
+  mut encoded: List[Byte] = []
+  mut sent_any = false
+  mut sse_started = false
+  mut sse_closed = false
+  _ = Http(
+    request: { copy_of(req) },
+    send: fn(r) {
+      encoded = response_bytes(r, keep)
+      sent_any = true
+    },
+    body: {
+      Sse(
+        sse_send: fn(event) {
+          if sse_closed {
+            SseStatus.closed
+          } else {
+            match format_sse_event_bytes(event) {
+              .err(_why) {
+                sse_closed = true
+                SseStatus.closed
+              }
+              .ok(frame) {
+                head_ok = if sse_started {
+                  true
+                } else if sent(c, sse_head_bytes()) {
+                  sse_started = true
+                  true
+                } else {
+                  sse_closed = true
+                  false
+                }
+                if head_ok and write_sse_chunk(c, freeze(take frame)) {
+                  SseStatus.sent
+                } else {
+                  sse_closed = true
+                  SseStatus.closed
+                }
+              }
+            }
+          }
+        },
+        sse_comment: fn(text) {
+          if sse_closed {
+            SseStatus.closed
+          } else {
+            frame = format_sse_comment_bytes(text)
+            head_ok = if sse_started {
+              true
+            } else if sent(c, sse_head_bytes()) {
+              sse_started = true
+              true
+            } else {
+              sse_closed = true
+              false
+            }
+            if head_ok and write_sse_chunk(c, freeze(take frame)) {
+              SseStatus.sent
+            } else {
+              sse_closed = true
+              SseStatus.closed
+            }
+          }
+        },
+        body: body,
+      )
+    },
+  )
+  if sse_started {
+    if not sse_closed {
+      mut end_chunk: List[Byte] = []
+      write_chunk(mut end_chunk, [])
+      _ = sent(c, take end_chunk)
+    }
+    false
+  } else if sent_any {
+    written = sent(c, take encoded)
+    keep and written
+  } else {
+    written = sent(c, response_bytes(bare(500), keep))
+    keep and written
+  }
+}
+
 // Reads one request of the connection and answers it, and gives whether the
 // connection is kept. A client that sent the next request before it had the
 // response to this one has it answered by a response that says the connection
 // is closed, and the connection is closed, as the client of RFC 9112 is ready
 // for. So nothing read is carried from one request to the next, and the
 // memory of a request is released with it.
-fn serve_one[T](c: Connection, body: fn() -> T <Http>) -> bool <Net, Alloc>
+fn serve_one[T](c: Connection, body: fn() -> T <Http, Sse>) -> bool <Net, Alloc>
   requires Discard[T]
 {
   match read_head(c, []) {
@@ -1447,8 +1530,7 @@ fn serve_one[T](c: Connection, body: fn() -> T <Http>) -> bool <Net, Alloc>
                 }
                 .some(method) {
                   keep = keeps(head) and after_body.size == 0
-                  written = sent(c, answer_bytes(request_of(method, take head, text), keep, body))
-                  return keep and written
+                  return serve_request(c, request_of(method, take head, text), keep, body)
                 }
               }
             }
@@ -1460,7 +1542,7 @@ fn serve_one[T](c: Connection, body: fn() -> T <Http>) -> bool <Net, Alloc>
 }
 
 // Serves the requests of a connection, one after another, until it is ended.
-fn serve_connection[T](c: Connection, body: fn() -> T <Http>) <Net, Alloc, Diverge>
+fn serve_connection[T](c: Connection, body: fn() -> T <Http, Sse>) <Net, Alloc, Diverge>
   requires Discard[T]
 {
   loop {
@@ -1470,7 +1552,7 @@ fn serve_connection[T](c: Connection, body: fn() -> T <Http>) <Net, Alloc, Diver
 
 // One request of a connection, with the memory it builds freed whole when it is
 // answered, whether or not it waited for the connection to say more.
-fn serve_round[T](c: Connection, body: fn() -> T <Http>) -> bool <Net, Alloc>
+fn serve_round[T](c: Connection, body: fn() -> T <Http, Sse>) -> bool <Net, Alloc>
   requires Discard[T]
 {
   with arena()
@@ -1512,13 +1594,13 @@ fn is_closed(e: NetError) -> bool {
 // On Windows every call waits where it is, as the number 12 of `__system` says
 // by being 2, and a task that waits there would hold up the one that accepts, so
 // the connections are served one at a time.
-fn serve_listener[T](l: Listener, body: fn() -> T <Http>) <Net, Alloc, Diverge>
+fn serve_listener[T](l: Listener, body: fn() -> T <Http, Sse>) <Net, Alloc, Diverge>
   requires Discard[T]
 {
   if __system(12) == 2 { serve_one_at_a_time(l, body) } else { serve_in_tasks(l, body) }
 }
 
-fn serve_in_tasks[T](l: Listener, body: fn() -> T <Http>) <Net, Alloc, Diverge>
+fn serve_in_tasks[T](l: Listener, body: fn() -> T <Http, Sse>) <Net, Alloc, Diverge>
   requires Discard[T]
 {
   with tasks()
@@ -1542,7 +1624,7 @@ fn serve_in_tasks[T](l: Listener, body: fn() -> T <Http>) <Net, Alloc, Diverge>
   }
 }
 
-fn serve_one_at_a_time[T](l: Listener, body: fn() -> T <Http>) <Net, Alloc, Diverge>
+fn serve_one_at_a_time[T](l: Listener, body: fn() -> T <Http, Sse>) <Net, Alloc, Diverge>
   requires Discard[T]
 {
   loop {
@@ -1560,20 +1642,26 @@ fn serve_one_at_a_time[T](l: Listener, body: fn() -> T <Http>) <Net, Alloc, Dive
 
 // What the routes answer when nothing asks them, which `listen` never needs:
 // it ends only with the program.
-fn unasked[T](body: fn() -> T <Http>) -> T {
+fn unasked[T](body: fn() -> T <Http, Sse>) -> T {
   Http(
     request: { Request(method: .get, path: "/", query: "", headers: [], body: "") },
     send: fn(r) { },
-    body: body,
+    body: {
+      Sse(
+        sse_send: fn(_event) { SseStatus.closed },
+        sse_comment: fn(_text) { SseStatus.closed },
+        body: body,
+      )
+    },
   )
 }
 
-// The handler of a native executable: it answers `http` for the block by
+// The handler of a native executable: it answers `http` and `Sse` for the block by
 // listening on the port, each connection in a task of its own where tasks wait
 // for the system, and one request after another on each. It ends only with the program: a port that cannot be
 // listened on ends the program with a failing status, and the error on
 // standard error.
-pub fn listen[T](body: fn() -> T <Http>; port: 1..65536) -> T <Net, Alloc, Diverge>
+pub fn listen[T](body: fn() -> T <Http, Sse>; port: 1..65536) -> T <Net, Alloc, Diverge>
   requires Discard[T]
 {
   match open(port) {
@@ -1639,4 +1727,255 @@ pub fn dispatch[T](
     body: app,
   )
   resp
+}
+
+// A single Server-Sent Events frame.
+// `event` and `id` must not contain CR (`\r`) or LF (`\n`).
+// `data` may span multiple lines; each line is emitted as `data: <line>\n`.
+pub struct SseEvent {
+  pub event: Option[str]
+  pub id: Option[str]
+  pub data: str
+  pub retry_ms: Option[Nat]
+}
+
+// The outcome of sending an SSE event or comment.
+pub enum SseStatus {
+  sent
+  closed
+}
+
+// The effect for streaming Server-Sent Events over an HTTP response.
+pub effect Sse {
+  pub fn sse_send(event: SseEvent) -> SseStatus
+  pub fn sse_comment(text: str) -> SseStatus
+}
+
+// Whether `s` contains no CR (`\r`) or LF (`\n`) bytes.
+fn sse_no_line_breaks(s: str) -> bool {
+  loop i in 0..s.size {
+    b = s[i]
+    if b == 10 or b == 13 {
+      return false
+    }
+  }
+  true
+}
+
+// Appends `text` split on `\r\n`, `\n`, or `\r` with `prefix` before each
+// line and `\n` after each line.
+fn append_sse_lines(buf: mut List[Byte], prefix: str, text: str) <Alloc> {
+  mut line_start: Nat = 0
+  mut i: Nat = 0
+  loop _step in 0..text.size {
+    if i < text.size {
+      b = text[i]
+      if b == 13 or b == 10 {
+        append(mut buf, prefix.bytes)
+        if line_start < i and i <= text.size {
+          append(mut buf, text.bytes[line_start..i])
+        }
+        push(mut buf, 10)
+        if b == 13 and i + 1 < text.size and text[i + 1] == 10 {
+          i = saturating_add(i, 2)
+        } else {
+          i = saturating_add(i, 1)
+        }
+        line_start = i
+      } else {
+        i = saturating_add(i, 1)
+      }
+    }
+  }
+  append(mut buf, prefix.bytes)
+  if line_start < text.size {
+    append(mut buf, text.bytes[line_start..text.size])
+  }
+  push(mut buf, 10)
+}
+
+fn format_sse_event_bytes(event: SseEvent) -> Result[List[Byte], str] <Alloc> {
+  match event.event {
+    .some(name) {
+      if not sse_no_line_breaks(name) {
+        return Result.err("SSE event name must not contain CR or LF")
+      }
+    }
+    .none { }
+  }
+  match event.id {
+    .some(id_val) {
+      if not sse_no_line_breaks(id_val) {
+        return Result.err("SSE event id must not contain CR or LF")
+      }
+    }
+    .none { }
+  }
+  mut buf: List[Byte] = with_capacity(saturating_add(event.data.size, 32))
+  match event.event {
+    .some(name) {
+      append(mut buf, "event: ".bytes)
+      append(mut buf, name.bytes)
+      push(mut buf, 10)
+    }
+    .none { }
+  }
+  match event.id {
+    .some(id_val) {
+      append(mut buf, "id: ".bytes)
+      append(mut buf, id_val.bytes)
+      push(mut buf, 10)
+    }
+    .none { }
+  }
+  match event.retry_ms {
+    .some(ms) {
+      append(mut buf, "retry: ".bytes)
+      append_nat(mut buf, ms)
+      push(mut buf, 10)
+    }
+    .none { }
+  }
+  append_sse_lines(mut buf, "data: ", event.data)
+  push(mut buf, 10)
+  Result.ok(buf)
+}
+
+fn format_sse_comment_bytes(text: str) -> List[Byte] <Alloc> {
+  mut buf: List[Byte] = with_capacity(saturating_add(text.size, 8))
+  append_sse_lines(mut buf, ": ", text)
+  push(mut buf, 10)
+  buf
+}
+
+// Formats an `SseEvent` into its wire text (`event:`, `id:`, `retry:`, `data:`
+// lines terminated by `\n\n`), rejecting CR or LF in `event` or `id`.
+pub fn format_sse_event(event: SseEvent) -> Result[str, str] <Alloc> {
+  match format_sse_event_bytes(event) {
+    .err(why) { Result.err(why) }
+    .ok(raw) {
+      match from_utf8(freeze(take raw)) {
+        .ok(s) { Result.ok(s) }
+        .err(_e) { Result.err("SSE event is not valid UTF-8") }
+      }
+    }
+  }
+}
+
+// Formats an SSE comment (keepalive) into its wire text (`: <line>\n\n`),
+// splitting any line breaks safely onto comment lines.
+pub fn format_sse_comment(text: str) -> str <Alloc> {
+  raw = format_sse_comment_bytes(text)
+  match from_utf8(freeze(take raw)) {
+    .ok(s) { s }
+    .err(_e) { ": \n\n" }
+  }
+}
+
+fn sse_empty_response() -> Response <Alloc> {
+  Response.with_body(WithBody(
+    status: 200,
+    headers: [(header_name("cache-control"), header_value("no-cache"))],
+    body: bytes([], header_value("text/event-stream")),
+  ))
+}
+
+// Registers a Server-Sent Events route at `path` under `with routes()`.
+// Answers non-GET requests to `path` with 405; for GET requests, extracts the
+// `Last-Event-ID` header (case-insensitive) and calls `handler`.
+pub fn sse(path: str, handler: fn(last_event_id: Option[str])) <Routing, Alloc> {
+  if fits_path(path) {
+    asked = asked_of()
+    if asked.method != .get {
+      answered(bare(405))
+    } else {
+      last_id = find_header(asked.headers, "last-event-id")
+      handler(last_id)
+      answered(sse_empty_response())
+    }
+  }
+}
+
+// One item recorded by `capture_sse`: either an `SseEvent` or a comment.
+pub enum SseFrame {
+  event: SseEvent
+  comment: str
+}
+
+// The result of running a block under `capture_sse`: the block's value
+// alongside every recorded event, comment, ordered frame, and formatted wire
+// text, plus whether the stream ended in a closed state.
+pub struct CapturedSse[T] {
+  pub value: T
+  pub events: List[SseEvent]
+  pub comments: List[str]
+  pub frames: List[SseFrame]
+  pub wire: List[str]
+  pub closed: bool
+}
+
+fn sse_limit_reached(limit: Option[Nat], count: Nat) -> bool {
+  match limit {
+    .some(n) { count >= n }
+    .none { false }
+  }
+}
+
+// Runs `body` with `Sse` handled in memory without sockets, recording every
+// valid event and comment. When `close_after` is `.some(n)`, the handler
+// accepts `n` frames and returns `.closed` for every subsequent call.
+pub fn capture_sse[T](
+  body: fn() -> T <Sse>;
+  close_after: Option[Nat] = .none,
+) -> CapturedSse[T] <Alloc> {
+  mut events: List[SseEvent] = []
+  mut comments: List[str] = []
+  mut frames: List[SseFrame] = []
+  mut wire: List[str] = []
+  mut count: Nat = 0
+  mut is_closed = false
+  value = Sse(
+    sse_send: fn(event) {
+      if is_closed or sse_limit_reached(close_after, count) {
+        is_closed = true
+        SseStatus.closed
+      } else {
+        match format_sse_event(event) {
+          .err(_why) {
+            is_closed = true
+            SseStatus.closed
+          }
+          .ok(text) {
+            push(mut events, event)
+            push(mut frames, SseFrame.event(event))
+            push(mut wire, text)
+            count = saturating_add(count, 1)
+            SseStatus.sent
+          }
+        }
+      }
+    },
+    sse_comment: fn(text) {
+      if is_closed or sse_limit_reached(close_after, count) {
+        is_closed = true
+        SseStatus.closed
+      } else {
+        formatted = format_sse_comment(text)
+        push(mut comments, text)
+        push(mut frames, SseFrame.comment(text))
+        push(mut wire, formatted)
+        count = saturating_add(count, 1)
+        SseStatus.sent
+      }
+    },
+    body: body,
+  )
+  CapturedSse(
+    value: value,
+    events: events,
+    comments: comments,
+    frames: frames,
+    wire: wire,
+    closed: is_closed,
+  )
 }
