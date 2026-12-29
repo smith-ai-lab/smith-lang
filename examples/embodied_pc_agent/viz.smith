@@ -1,4 +1,4 @@
-use cortex (Cortex, init_cortex)
+use cortex (AgentFastState, Cortex, init_agent_fast_state, init_cortex, pool_to_48x64, upsample_from_48x64_gpu)
 use flow (
   FlowDreamHead,
   flow_train_step,
@@ -6,17 +6,42 @@ use flow (
   init_flow_head,
   sample_flow_dream_device,
 )
-use policy (AgentTick, Policy, agent_step_framed, agent_step_framed_with_obs, init_policy)
+use policy (
+  AgentPolicyTrace,
+  AgentTick,
+  MultiAgentStep48,
+  Policy,
+  agent_step_framed,
+  agent_step_framed_with_obs,
+  decode_agent_dream_48,
+  init_agent_policy_trace,
+  init_policy,
+  multi_agent_step_framed_48,
+)
 use std.alloc (arena)
 use std.bits (bit_and, shift_right)
 use std.console (Console, print)
 use std.float (abs, clamp, cos, floor, is_finite, is_nan, sin, sqrt)
-use std.gpu as gpu (Mesh, Pipeline, Texture, Vec2, Vec3, Vec4, vec2, vec3, vec4)
+use std.gpu as gpu (Mesh, Texture, Vec2, Vec3, Vec4, vec2, vec3, vec4)
 use std.int (wrapping_add, wrapping_mul)
 use std.list (push, with_capacity)
 use std.time (Instant, Time, elapsed_ms, ms, now, sleep)
 use std.window
-use world (Obs, Res, WorldState, init_world, observe, reset_beacon, set_phase, uniform_obs, zero_motor)
+use world (
+  MultiWorldState,
+  Obs,
+  Res,
+  WorldState,
+  init_multi_world,
+  init_world,
+  multi_agent_world,
+  multi_reset_beacon,
+  multi_set_phase,
+  observe,
+  observe_agent,
+  uniform_obs,
+  zero_motor,
+)
 
 // 2D NDC vertex carrying position and linear RGB color for the live visualizer.
 pub struct VizVertex {
@@ -60,6 +85,8 @@ pub struct VizTelemetry {
   pub flow_ode_steps: Nat
   pub patch_deq_iters: [48]Nat
   pub patch_ode_steps: [48]Nat
+  pub active_agent: 0..4 = 0
+  pub agent_count: 1..5 = 1
 }
 
 fn clamp_pos(p: Vec2) -> Vec2 {
@@ -667,6 +694,103 @@ fn push_minimap(
   push_tri(mut verts, tip, bl, br, vec3(0.24, 0.96, 0.92))
 }
 
+// Cycles the active focal camera agent index across `[0, agent_count)`.
+pub fn cycle_focal_agent(active: 0..4, agent_count: 1..5) -> 0..4 {
+  next = active + 1
+  if next < agent_count {
+    next
+  } else {
+    0
+  }
+}
+
+// Distinct HUD / minimap accent color per competing agent index (`0..4`).
+pub fn agent_accent_color(idx: 0..4) -> Vec3 {
+  if idx == 0 {
+    vec3(0.24, 0.96, 0.92)
+  } else if idx == 1 {
+    vec3(0.98, 0.78, 0.22)
+  } else if idx == 2 {
+    vec3(0.94, 0.36, 0.88)
+  } else {
+    vec3(0.76, 0.98, 0.44)
+  }
+}
+
+fn push_minimap_multi(
+  verts: mut List[VizVertex],
+  x0: f32,
+  y0: f32,
+  x1: f32,
+  y1: f32,
+  world: MultiWorldState,
+  active_agent: 0..4,
+) <Alloc> {
+  push_box(
+    mut verts,
+    x0,
+    y0,
+    x1,
+    y1,
+    0.006,
+    0.014,
+    vec3(0.30, 0.38, 0.50),
+    vec3(0.06, 0.08, 0.12),
+  )
+
+  mx = 0.5 * (x0 + x1)
+  my = 0.5 * (y0 + y1)
+  mw = 0.5 * (x1 - x0) - 0.020
+  mh = 0.5 * (y1 - y0) - 0.042
+  inv_half = if world.arena_half > 0.01 { 1.0 / world.arena_half } else { 0.25 }
+
+  if world.obstacle_active {
+    ox = mx + clamp(world.ox * inv_half, -1.0, 1.0) * mw
+    oy = my + clamp(world.oy * inv_half, -1.0, 1.0) * mh
+    push_rect(
+      mut verts,
+      ox - 0.016,
+      oy - 0.036,
+      ox + 0.016,
+      oy + 0.036,
+      vec3(0.56, 0.24, 0.72),
+    )
+  }
+
+  bx = mx + clamp(world.bx * inv_half, -1.0, 1.0) * mw
+  by = my + clamp(world.by * inv_half, -1.0, 1.0) * mh
+  beacon_c = clamp_color(vec3(world.br, world.bg, world.bb))
+  push_diamond(mut verts, bx, by, 0.016, 0.036, beacon_c)
+
+  px = mx + clamp(world.px * inv_half, -1.0, 1.0) * mw
+  py = my + clamp(world.py * inv_half, -1.0, 1.0) * mh
+  pred_c = clamp_color(vec3(world.pr, world.pg, world.pb))
+  push_diamond(mut verts, px, py, 0.015, 0.034, pred_c)
+
+  // Draw all competing agents as oriented triangles; highlight the active focal agent.
+  loop i in 0..world.agent_count {
+    ag = world.agents[i]
+    ax = mx + clamp(ag.x * inv_half, -1.0, 1.0) * mw
+    ay = my + clamp(ag.y * inv_half, -1.0, 1.0) * mh
+    c = cos(ag.heading)
+    s = sin(ag.heading)
+    rx: f32 = 0.018
+    ry: f32 = 0.040
+    if i == active_agent {
+      hrx: f32 = 0.025
+      hry: f32 = 0.055
+      htip = vec2(ax + c * hrx, ay + s * hry)
+      hbl = vec2(ax + (-0.75 * c - 0.58 * s) * hrx, ay + (-0.75 * s + 0.58 * c) * hry)
+      hbr = vec2(ax + (-0.75 * c + 0.58 * s) * hrx, ay + (-0.75 * s - 0.58 * c) * hry)
+      push_tri(mut verts, htip, hbl, hbr, vec3(0.98, 0.98, 1.00))
+    }
+    tip = vec2(ax + c * rx, ay + s * ry)
+    bl = vec2(ax + (-0.75 * c - 0.58 * s) * rx, ay + (-0.75 * s + 0.58 * c) * ry)
+    br = vec2(ax + (-0.75 * c + 0.58 * s) * rx, ay + (-0.75 * s - 0.58 * c) * ry)
+    push_tri(mut verts, tip, bl, br, agent_accent_color(i))
+  }
+}
+
 fn push_hud_bar(
   verts: mut List[VizVertex],
   x0: f32,
@@ -900,14 +1024,27 @@ fn push_bottom_hud(
   push_rect(mut verts, 0.646, bar1_y0, 0.728, bar1_y1, inv_bg)
   push_text(mut verts, 0.665, row1_y, pw, ph, "INV", inv_fg)
 
+  agent_bg = agent_accent_color(telem.active_agent)
+  agent_label = if telem.active_agent == 0 {
+    "A0"
+  } else if telem.active_agent == 1 {
+    "A1"
+  } else if telem.active_agent == 2 {
+    "A2"
+  } else {
+    "A3"
+  }
+  push_rect(mut verts, 0.740, bar1_y0, 0.808, bar1_y1, agent_bg)
+  push_text(mut verts, 0.758, row1_y, pw, ph, agent_label, vec3(0.05, 0.07, 0.10))
+
   pause_bg = if telem.paused {
     vec3(0.92, 0.24, 0.22)
   } else {
     vec3(0.14, 0.46, 0.42)
   }
   pause_text = if telem.paused { "PAUSE" } else { "LIVE" }
-  push_rect(mut verts, 0.740, bar1_y0, 0.966, bar1_y1, pause_bg)
-  push_text(mut verts, 0.810, row1_y, pw, ph, pause_text, vec3(0.98, 0.98, 1.00))
+  push_rect(mut verts, 0.818, bar1_y0, 0.966, bar1_y1, pause_bg)
+  push_text(mut verts, 0.858, row1_y, pw, ph, pause_text, vec3(0.98, 0.98, 1.00))
 
   push_text(mut verts, 0.570, row2_y, pw, ph, "ALIVE:", label_c)
   push_nat(mut verts, 0.652, row2_y, pw, ph, world.alive_steps, vec3(0.44, 0.96, 0.66))
@@ -1058,6 +1195,17 @@ pub fn build_minimap_vertices(world: WorldState) -> List[VizVertex] <Alloc> {
   verts
 }
 
+// Builds the optional corner PiP minimap overlay vertices displaying all competing
+// agents in `world` and highlighting `active_agent`.
+pub fn build_minimap_vertices_multi(
+  world: MultiWorldState,
+  active_agent: 0..4,
+) -> List[VizVertex] <Alloc> {
+  mut verts: List[VizVertex] = with_capacity(128)
+  push_minimap_multi(mut verts, -0.958, -0.628, -0.738, -0.128, world, active_agent)
+  verts
+}
+
 // Draws the left (`TRUE`) and right (`DREAM` / `SURPRISE`) GPU textures into
 // their symmetric clip-space viewport rectangles via `gpu.draw_texture`.
 pub fn draw_viewports[h: Pos, w: Pos](
@@ -1122,19 +1270,19 @@ fn viz_fragment_shader(inter: VizInter, _u: VizUniforms) -> Vec4 {
 // Executes one sensorimotor tick under the shared wall-clock AI frame budget.
 // When `use_gpu_device` is true, `[h, w, 3]` observation rendering runs on `device(gpu)`
 // while budgeted DEQ+PC settling and the scalar Active Inference planner run on CPU.
-pub fn run_agent_tick[h: Pos = 48, w: Pos = 64](
+pub fn run_agent_tick(
   world: WorldState,
   cx: Cortex,
   pol: Policy[2],
   use_gpu_device: bool,
   ai_start: Instant,
   ai_budget_ms: Nat,
-) -> AgentTick[h, w, 2] <Gpu, Time> {
+) -> AgentTick[48, 64, 2] <Gpu, Time> {
   if use_gpu_device {
-    agent_step_framed[h, w, 2](world, cx, pol, ai_start, ai_budget_ms, 5, 3)
+    agent_step_framed[48, 64, 2](world, cx, pol, ai_start, ai_budget_ms, 5, 3)
   } else {
     with gpu.cpu()
-    agent_step_framed[h, w, 2](world, cx, pol, ai_start, ai_budget_ms, 5, 3)
+    agent_step_framed[48, 64, 2](world, cx, pol, ai_start, ai_budget_ms, 5, 3)
   }
 }
 
@@ -1195,41 +1343,11 @@ fn build_chrome_mesh(
   gpu.mesh[10240](packed)
 }
 
-fn build_minimap_mesh(world: WorldState) -> Mesh[VizVertex] <Gpu> {
+fn build_minimap_mesh_multi(world: MultiWorldState, active_agent: 0..4) -> Mesh[VizVertex] <Gpu> {
   with arena()
-  verts = build_minimap_vertices(world)
+  verts = build_minimap_vertices_multi(world, active_agent)
   packed: [256]VizVertex = pack_viz_vertices[256](verts)
   gpu.mesh[256](packed)
-}
-
-fn render_scene_frame[h: Pos, w: Pos](
-  win: mut window.Win,
-  pipe: Pipeline[VizVertex, VizUniforms],
-  left_tex: Texture[h, w],
-  right_tex: Texture[h, w],
-  world: WorldState,
-  match_pct: f32,
-  cur_dream_err: f32,
-  telem: VizTelemetry,
-) <window.Window, Gpu> {
-  chrome_mesh = build_chrome_mesh(w, h, world, match_pct, cur_dream_err, telem)
-  if telem.show_minimap {
-    minimap_mesh = build_minimap_mesh(world)
-    window.render(mut win) { frame: mut gpu.Frame ->
-      gpu.clear(mut frame, vec4(0.04, 0.05, 0.08, 1.0))
-      gpu.draw(mut frame, pipe, chrome_mesh, VizUniforms(dummy: 0.0))
-      gpu.draw_texture[h, w](mut frame, left_tex, vec2(-0.962, -0.638), vec2(-0.028, 0.836))
-      gpu.draw_texture[h, w](mut frame, right_tex, vec2(0.028, -0.638), vec2(0.962, 0.836))
-      gpu.draw(mut frame, pipe, minimap_mesh, VizUniforms(dummy: 0.0))
-    }
-  } else {
-    window.render(mut win) { frame: mut gpu.Frame ->
-      gpu.clear(mut frame, vec4(0.04, 0.05, 0.08, 1.0))
-      gpu.draw(mut frame, pipe, chrome_mesh, VizUniforms(dummy: 0.0))
-      gpu.draw_texture[h, w](mut frame, left_tex, vec2(-0.962, -0.638), vec2(-0.028, 0.836))
-      gpu.draw_texture[h, w](mut frame, right_tex, vec2(0.028, -0.638), vec2(0.962, 0.836))
-    }
-  }
 }
 
 // Per-stage headless profiling report for `profile_frame_stages` and `--profile`.
@@ -1386,15 +1504,88 @@ pub fn profile_frame_stages(
   profile_frame_stages_res[48, 64](res, frames, seed, use_gpu_device)
 }
 
-// Opens a 1280x560 live native window rendering `[h, w]` TRUE retina alongside
-// `[h, w]` DREAM (adaptive spatial-residual Flow Matching / Mean) or Black=0
-// Surprise Heatmap via persistent `gpu.Texture[h, w]` quads and a 60 FPS paced
-// HUD sharing a single 10 ms wall-clock AI deadline across DEQ, PC, Planner, and Flow ODE.
-pub fn run_window_res[h: Pos, w: Pos](
+struct MultiAgentSim {
+  mw: MultiWorldState
+  cx: Cortex
+  pol: Policy[2]
+  fast_states: [4]AgentFastState
+  policy_traces: [4]AgentPolicyTrace
+}
+
+fn init_multi_sim(agent_count: 1..5, seed: u64) -> MultiAgentSim {
+  cx = init_cortex(wrapping_add(seed, 101))
+  MultiAgentSim(
+    mw: init_multi_world(agent_count, seed),
+    cx: cx,
+    pol: init_policy(wrapping_add(seed, 202)),
+    fast_states: for _ { init_agent_fast_state(cx) },
+    policy_traces: [
+      init_agent_policy_trace(wrapping_add(seed, 202)),
+      init_agent_policy_trace(wrapping_add(seed, 213)),
+      init_agent_policy_trace(wrapping_add(seed, 224)),
+      init_agent_policy_trace(wrapping_add(seed, 235)),
+    ],
+  )
+}
+
+fn step_multi_sim_48(
+  sim: MultiAgentSim,
+  focal_obs48: Obs[48, 64],
+  focal: 0..4,
+  ai_start: Instant,
+  ai_budget_ms: Nat,
+  use_gpu: bool,
+) -> (MultiAgentSim, MultiAgentStep48) <Gpu, Time> {
+  tick = if use_gpu {
+    multi_agent_step_framed_48(
+      sim.mw,
+      focal_obs48,
+      sim.cx,
+      sim.pol,
+      sim.fast_states,
+      sim.policy_traces,
+      focal,
+      ai_start,
+      ai_budget_ms,
+      5,
+      3,
+    )
+  } else {
+    with gpu.cpu()
+    multi_agent_step_framed_48(
+      sim.mw,
+      focal_obs48,
+      sim.cx,
+      sim.pol,
+      sim.fast_states,
+      sim.policy_traces,
+      focal,
+      ai_start,
+      ai_budget_ms,
+      5,
+      3,
+    )
+  }
+  next_sim = MultiAgentSim(
+    mw: tick.world,
+    cx: tick.cortex,
+    pol: tick.policy,
+    fast_states: tick.fast_states,
+    policy_traces: tick.policy_traces,
+  )
+  (next_sim, tick)
+}
+
+// Opens a 1280x560 live native window running `agent_count` (`1..=4`) competing
+// agents sharing slow/medium Cortex, Policy, and Flow weights while maintaining
+// per-agent fast working state, with `Tab` camera switching (live or paused)
+// and a single 10 ms 60 FPS AI frame budget.
+pub fn run_window_res_agents[h: Pos, w: Pos](
   _res: Res[h, w],
   seed: u64,
+  agent_count: 1..5,
 ) <window.Window, Gpu, Console, Time, Alloc, Diverge> {
-  print("embodied_pc_agent --window --res {w}x{h} | [1/2/3] Phase  [F] Flow/Mean  [H] Heat  [M] Minimap  [S] Surprise  [Space] Pause  [Esc] Quit")
+  print("embodied_pc_agent --window --res {w}x{h} --agents {agent_count} | [Tab] Agent  [1/2/3] Phase  [F] Flow/Mean  [H] Heat  [M] Minimap  [S] Surprise  [Space] Pause  [Esc] Quit")
   pipe = gpu.pipeline(
     vertex: viz_vertex_shader,
     fragment: viz_fragment_shader,
@@ -1402,10 +1593,10 @@ pub fn run_window_res[h: Pos, w: Pos](
 
   use_gpu = gpu.available()
   ai_budget_ms: Nat = 10
-  mut cur_w = init_world(seed)
-  mut cur_cx = init_cortex(wrapping_add(seed, 101))
-  mut cur_pol: Policy[2] = init_policy(wrapping_add(seed, 202))
+  mut sim = init_multi_sim(agent_count, seed)
   mut cur_flow: FlowDreamHead[2] = init_flow_head(wrapping_add(seed, 303))
+  mut focal_agent: 0..4 = 0
+  mut focal_switched = false
   mut prev_obs: Obs[h, w] = uniform_obs[h, w](0.0)
   mut prev_motor: [2]f32 = zero_motor[2]()
   mut has_prev_obs = false
@@ -1452,20 +1643,29 @@ pub fn run_window_res[h: Pos, w: Pos](
       match ev {
         .close { break }
         .key_down(.escape) { break }
+        .key_down(.tab) {
+          focal_agent = cycle_focal_agent(focal_agent, sim.mw.agent_count)
+          focal_switched = true
+          has_prev_obs = false
+          has_prev_mean = false
+          has_prev_flow = false
+          flow_pred_fresh = false
+          window.request_redraw(mut win)
+        }
         .key_down(.space) {
           paused = not paused
           window.request_redraw(mut win)
         }
         .key_down(.char('1')) {
-          cur_w = set_phase(cur_w, 1)
+          sim.mw = multi_set_phase(sim.mw, 1)
           window.request_redraw(mut win)
         }
         .key_down(.char('2')) {
-          cur_w = set_phase(cur_w, 2)
+          sim.mw = multi_set_phase(sim.mw, 2)
           window.request_redraw(mut win)
         }
         .key_down(.char('3')) {
-          cur_w = set_phase(cur_w, 3)
+          sim.mw = multi_set_phase(sim.mw, 3)
           window.request_redraw(mut win)
         }
         .key_down(.char('m')) {
@@ -1506,19 +1706,37 @@ pub fn run_window_res[h: Pos, w: Pos](
           if not paused {
             ai_start = now()
             prev_mean_pred = cur_mean_pred
-            had_prev_mean = cur_pol.has_prev
+            had_prev_mean = sim.policy_traces[focal_agent].has_prev and not focal_switched
             prev_flow_pred = cur_flow_pred
-            had_prev_flow = flow_pred_fresh
-            prev_foraged = cur_w.foraged_count
-            tick = run_agent_tick[h, w](cur_w, cur_cx, cur_pol, use_gpu, ai_start, ai_budget_ms)
+            had_prev_flow = flow_pred_fresh and not focal_switched
+            prev_foraged = sim.mw.agents[focal_agent].foraged_count
 
-            cur_obs = tick.obs
-            cur_mean_pred = tick.predicted_next_obs
-            cur_surprise = tick.surprise
-            cur_deq_iters = tick.deq_iters
-            cur_patch_deq_iters = tick.patch_deq_iters
-            cur_pc_steps = tick.settle_steps
-            cur_plan_depth = tick.plan_depth
+            focal_obs: Obs[h, w] = if use_gpu {
+              observe_agent[h, w](sim.mw, focal_agent)
+            } else {
+              with gpu.cpu()
+              observe_agent[h, w](sim.mw, focal_agent)
+            }
+            focal_obs48: Obs[48, 64] = Obs(rgb: pool_to_48x64[h, w](focal_obs.rgb), body: focal_obs.body)
+
+            (next_sim, tick) = step_multi_sim_48(sim, focal_obs48, focal_agent, ai_start, ai_budget_ms, use_gpu)
+            sim = next_sim
+
+            focal_pred_rgb: [h, w, 3]f32 = if use_gpu {
+              upsample_from_48x64_gpu[h, w](tick.focal_pred48.rgb)
+            } else {
+              with gpu.cpu()
+              upsample_from_48x64_gpu[h, w](tick.focal_pred48.rgb)
+            }
+            focal_pred_obs: Obs[h, w] = Obs(rgb: focal_pred_rgb, body: tick.focal_pred48.body)
+            focal_motor: [2]f32 = [tick.motors[focal_agent, 0], tick.motors[focal_agent, 1]]
+            cur_obs = focal_obs
+            cur_mean_pred = focal_pred_obs
+            cur_surprise = tick.focal_surprise
+            cur_deq_iters = tick.focal_deq_iters
+            cur_patch_deq_iters = tick.focal_patch_deq_iters
+            cur_pc_steps = tick.focal_settle_steps
+            cur_plan_depth = tick.focal_plan_depth
 
             if use_flow_dream {
               rem_3 = remaining_budget_ms(ai_start, ai_budget_ms, ai_budget_ms, 1)
@@ -1528,10 +1746,10 @@ pub fn run_window_res[h: Pos, w: Pos](
                 prev_obs,
                 prev_motor,
                 prev_mean_pred,
-                tick.obs,
-                tick.motor,
-                tick.predicted_next_obs,
-                tick.surprise,
+                focal_obs,
+                focal_motor,
+                focal_pred_obs,
+                tick.focal_surprise,
                 rem_3,
                 step_idx,
                 use_gpu,
@@ -1544,27 +1762,25 @@ pub fn run_window_res[h: Pos, w: Pos](
             } else {
               if has_prev_obs {
                 cur_flow = if use_gpu {
-                  flow_train_step_gpu[h, w, 2](cur_flow, prev_obs, prev_motor, prev_mean_pred, tick.obs).head
+                  flow_train_step_gpu[h, w, 2](cur_flow, prev_obs, prev_motor, prev_mean_pred, focal_obs).head
                 } else {
-                  flow_train_step[h, w, 2](cur_flow, prev_obs, prev_motor, prev_mean_pred, tick.obs).head
+                  flow_train_step[h, w, 2](cur_flow, prev_obs, prev_motor, prev_mean_pred, focal_obs).head
                 }
               }
               flow_pred_fresh = false
             }
             cur_ai_ms = elapsed_ms(ai_start)
-            prev_obs = tick.obs
-            prev_motor = tick.motor
+            prev_obs = focal_obs
+            prev_motor = focal_motor
             has_prev_obs = true
+            focal_switched = false
 
             has_prev_mean = had_prev_mean
             has_prev_flow = had_prev_flow
-            cur_fe = tick.free_energy
-            cur_settle_ms = tick.settle_ms
-            cur_gate = tick.memory_gate
-            cur_forage_rate = tick.forage_rate_100
-            cur_w = tick.world
-            cur_cx = tick.cortex
-            cur_pol = tick.policy
+            cur_fe = tick.focal_free_energy
+            cur_settle_ms = tick.focal_settle_ms
+            cur_gate = tick.focal_memory_gate
+            cur_forage_rate = tick.focal_forage_rate_100
             step_idx = wrapping_add(step_idx, 1)
 
             tick_prev_pred = if use_flow_dream { prev_flow_pred } else { prev_mean_pred }
@@ -1577,15 +1793,44 @@ pub fn run_window_res[h: Pos, w: Pos](
               ring_len = ring_len + 1
             }
 
-            if tick.reached {
+            if tick.focal_reached {
               goals = wrapping_add(goals, 1)
-              if cur_w.foraged_count == prev_foraged {
-                phase_offset: u64 = wrapping_mul(cur_w.phase, 10000)
+              if sim.mw.agents[focal_agent].foraged_count == prev_foraged and not tick.any_foraged {
+                phase_offset: u64 = wrapping_mul(sim.mw.phase, 10000)
                 step_offset: u64 = wrapping_add(step_idx, goals)
                 beacon_seed: u64 = wrapping_add(seed, wrapping_add(phase_offset, step_offset))
-                cur_w = reset_beacon(cur_w, beacon_seed)
+                sim.mw = multi_reset_beacon(sim.mw, beacon_seed)
               }
             }
+          } else if focal_switched {
+            // Live camera switch while paused: immediately render the newly
+            // selected focal agent's TRUE retina and DREAM viewport.
+            cur_obs = if use_gpu {
+              observe_agent[h, w](sim.mw, focal_agent)
+            } else {
+              with gpu.cpu()
+              observe_agent[h, w](sim.mw, focal_agent)
+            }
+            dream48 = decode_agent_dream_48(sim.cx, sim.fast_states[focal_agent])
+            dream_rgb: [h, w, 3]f32 = if use_gpu {
+              upsample_from_48x64_gpu[h, w](dream48.rgb)
+            } else {
+              with gpu.cpu()
+              upsample_from_48x64_gpu[h, w](dream48.rgb)
+            }
+            cur_mean_pred = Obs(rgb: dream_rgb, body: dream48.body)
+            prev_motor = sim.policy_traces[focal_agent].prev_motor
+            ring = sim.policy_traces[focal_agent].forage_ring
+            cur_forage_rate = sum(for k { ring[k] })
+            if use_flow_dream {
+              sample_budget = remaining_budget_ms(frame_start, ai_budget_ms, 4, 1)
+              sample = sample_flow_dream_device[h, w, 2](cur_flow, cur_obs, prev_motor, cur_mean_pred, cur_surprise, sample_budget, step_idx, use_gpu)
+              cur_flow_pred = Obs(rgb: sample.rgb, body: cur_mean_pred.body)
+              cur_ode_steps = sample.ode_steps
+              cur_patch_ode_steps = sample.patch_ode_steps
+              flow_pred_fresh = true
+            }
+            focal_switched = false
           }
           if use_flow_dream and not flow_pred_fresh and has_prev_obs {
             sample_budget = remaining_budget_ms(frame_start, ai_budget_ms, 4, 1)
@@ -1622,6 +1867,8 @@ pub fn run_window_res[h: Pos, w: Pos](
             flow_ode_steps: cur_ode_steps,
             patch_deq_iters: cur_patch_deq_iters,
             patch_ode_steps: cur_patch_ode_steps,
+            active_agent: focal_agent,
+            agent_count: sim.mw.agent_count,
           )
           left_rgb = if telem.show_compute_heatmap {
             if use_gpu {
@@ -1648,16 +1895,25 @@ pub fn run_window_res[h: Pos, w: Pos](
           gpu.update_texture_rgb[h, w](mut left_tex, left_rgb)
           gpu.update_texture_rgb[h, w](mut right_tex, right_rgb)
           (match_pct, cur_dream_err) = dream_metrics[h, w](cur_obs, active_prev_pred, active_has_prev)
-          render_scene_frame[h, w](
-            mut win,
-            pipe,
-            left_tex,
-            right_tex,
-            cur_w,
-            match_pct,
-            cur_dream_err,
-            telem,
-          )
+          focal_w = multi_agent_world(sim.mw, focal_agent)
+          chrome_mesh = build_chrome_mesh(w, h, focal_w, match_pct, cur_dream_err, telem)
+          if telem.show_minimap {
+            minimap_mesh = build_minimap_mesh_multi(sim.mw, focal_agent)
+            window.render(mut win) { frame: mut gpu.Frame ->
+              gpu.clear(mut frame, vec4(0.04, 0.05, 0.08, 1.0))
+              gpu.draw(mut frame, pipe, chrome_mesh, VizUniforms(dummy: 0.0))
+              gpu.draw_texture[h, w](mut frame, left_tex, vec2(-0.962, -0.638), vec2(-0.028, 0.836))
+              gpu.draw_texture[h, w](mut frame, right_tex, vec2(0.028, -0.638), vec2(0.962, 0.836))
+              gpu.draw(mut frame, pipe, minimap_mesh, VizUniforms(dummy: 0.0))
+            }
+          } else {
+            window.render(mut win) { frame: mut gpu.Frame ->
+              gpu.clear(mut frame, vec4(0.04, 0.05, 0.08, 1.0))
+              gpu.draw(mut frame, pipe, chrome_mesh, VizUniforms(dummy: 0.0))
+              gpu.draw_texture[h, w](mut frame, left_tex, vec2(-0.962, -0.638), vec2(-0.028, 0.836))
+              gpu.draw_texture[h, w](mut frame, right_tex, vec2(0.028, -0.638), vec2(0.962, 0.836))
+            }
+          }
           pace_frame_60fps(frame_start)
           if not paused {
             window.request_redraw(mut win)
@@ -1669,8 +1925,25 @@ pub fn run_window_res[h: Pos, w: Pos](
   }
 }
 
-// Default 64x48 wrapper for `run_window_res`.
+// Backwards-compatible single-agent resolution wrapper for `run_window_res_agents`.
+pub fn run_window_res[h: Pos, w: Pos](
+  res: Res[h, w],
+  seed: u64,
+) <window.Window, Gpu, Console, Time, Alloc, Diverge> {
+  run_window_res_agents[h, w](res, seed, 1)
+}
+
+// Default 64x48 single-agent wrapper for `run_window_res`.
 pub fn run_window(seed: u64) <window.Window, Gpu, Console, Time, Alloc, Diverge> {
   res: Res[48, 64] = Res(tag: 0)
-  run_window_res[48, 64](res, seed)
+  run_window_res_agents[48, 64](res, seed, 1)
+}
+
+// Default 64x48 multi-agent wrapper for `run_window_res_agents`.
+pub fn run_window_agents(
+  seed: u64,
+  agent_count: 1..5,
+) <window.Window, Gpu, Console, Time, Alloc, Diverge> {
+  res: Res[48, 64] = Res(tag: 0)
+  run_window_res_agents[48, 64](res, seed, agent_count)
 }

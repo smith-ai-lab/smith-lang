@@ -12,10 +12,12 @@ use viz (
   VizVertex,
   build_chrome_and_hud_vertices,
   build_minimap_vertices,
+  build_minimap_vertices_multi,
   compose_compute_heatmap_rgb,
   compose_surprise_rgb,
   compute_heat_color,
   compute_stage_budget,
+  cycle_focal_agent,
   dream_match_pct,
   dream_metrics,
   dream_mse,
@@ -32,8 +34,9 @@ use viz (
   render_viewports_offscreen,
   run_agent_tick,
   run_window,
+  run_window_agents,
 )
-use world (WorldState, init_world, make_obs, res_160x120, set_phase, uniform_obs)
+use world (WorldState, init_multi_world, init_world, make_obs, res_160x120, set_phase, uniform_obs)
 
 fn vertices_valid(verts: List[VizVertex]) -> bool {
   if verts.size == 0 or verts.size % 3 != 0 {
@@ -900,6 +903,94 @@ fn test_high_res_gpu_upsample_strided_metrics_and_profile_stage_breakdown() -> R
   try expect { rep.tick_ms == wrapping_add(rep.render_obs_ms, rep.cortex_policy_ms) }
   expect { rep.render_ms == rep.hud_upload_ms and rep.total_ms > 0 }
 }
+
+fn test_multi_agent_minimap_hud_badge_and_tab_camera_switching_live_and_paused() -> Result[(), Failed] <Alloc, Diverge> {
+  // 1. cycle_focal_agent wraps cleanly across 1, 2, and 4 agents.
+  try expect { cycle_focal_agent(0, 1) == 0 }
+  try expect { cycle_focal_agent(0, 2) == 1 }
+  try expect { cycle_focal_agent(1, 2) == 0 }
+  try expect { cycle_focal_agent(0, 4) == 1 }
+  try expect { cycle_focal_agent(2, 4) == 3 }
+  try expect { cycle_focal_agent(3, 4) == 0 }
+
+  // 2. Multi-agent minimap renders all competing agents and highlights the focal agent.
+  mw1 = init_multi_world(1, 42)
+  mw2 = init_multi_world(2, 42)
+  mw4 = init_multi_world(4, 42)
+  mm1 = build_minimap_vertices_multi(mw1, 0)
+  mm2_a0 = build_minimap_vertices_multi(mw2, 0)
+  mm2_a1 = build_minimap_vertices_multi(mw2, 1)
+  mm4 = build_minimap_vertices_multi(mw4, 0)
+  try expect { vertices_valid(mm1) and vertices_valid(mm2_a0) and vertices_valid(mm2_a1) and vertices_valid(mm4) }
+  try expect { mm2_a0.size > mm1.size }
+  try expect { mm4.size > mm2_a0.size }
+  try expect { scene_l1_diff(mm2_a0, mm2_a1) > 0.1 }
+
+  // 3. Bottom HUD emits distinct bounded active agent badges for A0 vs A1.
+  w = init_world(42)
+  obs = uniform_obs(0.35)
+  t_a0 = VizTelemetry(..default_telem(), active_agent: 0, agent_count: 2)
+  t_a1 = VizTelemetry(..default_telem(), active_agent: 1, agent_count: 2)
+  c_a0 = build_chrome_and_hud_vertices(w, obs, obs, true, t_a0)
+  c_a1 = build_chrome_and_hud_vertices(w, obs, obs, true, t_a1)
+  try expect { vertices_valid(c_a0) and vertices_valid(c_a1) }
+  try expect { scene_l1_diff(c_a0, c_a1) > 0.5 }
+
+  // 4. Pressing Tab cycles focal camera both live and while paused in run_window_agents
+  //    while preserving 60 FPS pacing.
+  mut step: u64 = 0
+  mut rendered: u64 = 0
+  mut redraw_requests: u64 = 0
+  mut sleep_calls: u64 = 0
+  mut closed = false
+
+  captured = capture {
+    gpu.cpu {
+      window.Window(
+        create: fn(_title, _w, _h) { window.handle(1) },
+        close: fn(_win) { closed = true },
+        next_event: fn(_win: mut window.Win) -> window.Event {
+          s = step
+          step = wrapping_add(s, 1)
+          match s {
+            0 { .redraw }
+            1 { .key_down(.tab) }
+            2 { .redraw }
+            3 { .key_down(.space) }
+            4 { .redraw }
+            5 { .key_down(.tab) }
+            6 { .redraw }
+            7 { .key_down(.tab) }
+            8 { .redraw }
+            _ { .key_down(.escape) }
+          }
+        },
+        request_redraw: fn(_win: mut window.Win) {
+          redraw_requests = wrapping_add(redraw_requests, 1)
+        },
+        render: fn(_win: mut window.Win, _draw) {
+          rendered = wrapping_add(rendered, 1)
+        },
+        body: {
+          Time(
+            now: { instant(0) },
+            sleep: fn(_d) { sleep_calls = wrapping_add(sleep_calls, 1) },
+            body: { run_window_agents(42, 2) },
+          )
+        },
+      )
+    }
+  }
+
+  // 2 live redraws (A0, then A1 after live Tab) + 3 paused redraws (paused A1, paused Tab->A0, paused Tab->A1).
+  try expect { rendered == 5 }
+  // 2 unpaused redraws + live Tab + Space + 2 paused Tabs = 6 redraw requests.
+  try expect { redraw_requests == 6 }
+  try expect { sleep_calls == 5 }
+  try expect { captured.stdout.size == 1 }
+  expect { closed }
+}
+
 
 
 
