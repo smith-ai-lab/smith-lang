@@ -1,26 +1,31 @@
 use cortex (Cortex, CortexStep, perceive_and_learn_48, perceive_and_learn_budgeted_48, pixel_mse, pool_to_48x64, predict_observation_with_tokens_48, upsample_from_48x64, upsample_from_48x64_gpu)
-use std.float (abs, clamp)
-use std.int (wrapping_add)
-use std.random (seeded, split, uniform)
+use std.float (abs, clamp, exp, sqrt)
+use std.int (wrapping_add, wrapping_mul)
+use std.random (seeded, uniform)
 use std.time (Instant, Time, elapsed_ms, now)
-use world (Action, Obs, WorldState, goal_distance, observe, observe_pure, reached_goal, step_world, uniform_obs, zero_action)
+use world (Obs, WorldState, goal_distance, observe, observe_pure, reached_goal, step_world_motor, uniform_obs)
 
-// Zero-backpropagation Pure Homeostatic Active Inference policy.
+// Zero-backpropagation Pure Homeostatic Active Inference policy operating on a
+// generic continuous Motor Bus `motor: [a]f32` (values in `[-1, 1]`) with an
+// anytime iterative CEM/MPPI trajectory planner.
 //
-// The agent has ZERO hardcoded knowledge of food color, predator color, or
-// world coordinates. Its only prior is internal homeostasis:
+// The brain has ZERO hardcoded knowledge of food color, predator color, world
+// coordinates, or what any motor channel means. Its only prior is internal
+// homeostasis:
 //   energy near 1.0, health near 1.0, shock near 0.0, and avoiding wall jams.
 //
-// Two 100% local online models are trained via NLMS (zero global backprop,
-// zero replay buffer, zero weight resets):
-//   1. Bilinear forward latent transition model `TransitionModel`:
-//        z_hat_{t+1} = clamp(z_t + W_z @ z_t + W_a @ u(z_t, a_t) + b, -1.5, 1.5)
-//   2. 3-factor local eligibility-trace `HomeostaticModel`:
-//        predicts (delta_energy, delta_health, next_shock, next_wall_prox)
-//        from RGB-symmetric visual contrast + whisker + motor features.
-pub struct TransitionModel {
+// Three 100% local online models are trained via NLMS (zero global backprop,
+// zero `std.autodiff`, zero replay buffer, zero weight resets):
+//   1. Bilinear forward latent transition model `TransitionModel[a]`:
+//        z_hat_{t+1} = clamp(z_t + W_z @ z_t + sum_m W_a[:, m, :] @ u(z_t, motor[m]) + b, -1.5, 1.5)
+//   2. RGB-symmetric, motor-channel-symmetric `SensoryTransition[a]`:
+//        learns visual band advection/looming and whisker dynamics directly from `[a]f32`.
+//   3. 3-factor local eligibility-trace `HomeostaticModel[a]`:
+//        predicts `(delta_energy, delta_health, next_shock, next_wall_prox)`
+//        from RGB-symmetric visual contrast + whisker + motor-visual features.
+pub struct TransitionModel[a: Pos = 2] {
   pub w_z: [20, 20]f32
-  pub w_a: [20, 10]f32
+  pub w_a: [20, a, 5]f32
   pub b: [20]f32
   pub lr_z: f32
   pub lr_a: f32
@@ -30,19 +35,20 @@ pub struct TransitionModel {
 // Local online NLMS forward transition model over the 15-dim RGB-symmetric
 // sensory-salience vector `[sal_r[0..4], sal_g[0..4], sal_b[0..4], w_l, w_c, w_r]`.
 // Visual optical-flow weights (`w_vis`, `w_va`) are shared identically across
-// R, G, and B (exact RGB equivariance and zero whisker-to-color leakage), while
-// whisker dynamics (`w_w`, `w_wa`) model wall/pillar proximity cleanly.
-pub struct SensoryTransition {
+// R, G, and B (exact RGB equivariance and zero whisker-to-color leakage), and
+// every motor channel `m in 0..a` has the exact same feature basis.
+pub struct SensoryTransition[a: Pos = 2] {
   pub w_vis: [4, 4]f32
-  pub w_va: [4, 5]f32
+  pub w_va: [4, a, 4]f32
+  pub w_loom: [a]f32
   pub w_w: [3, 3]f32
-  pub w_wa: [3, 4]f32
+  pub w_wa: [3, a, 4]f32
   pub lr_s: f32
   pub lr_a: f32
   pub decay: f32
 }
 
-// Predicted homeostatic outcome for a candidate `(sensory, action)` step.
+// Predicted homeostatic outcome for a candidate `(sensory, motor)` step.
 pub struct HomeostaticPrediction {
   pub delta_energy: f32
   pub delta_health: f32
@@ -50,56 +56,62 @@ pub struct HomeostaticPrediction {
   pub next_wall_prox: f32
 }
 
-// Local online NLMS predictor mapping 12 color-agnostic visual/whisker/motor
-// features to `(delta_energy, delta_health, next_shock, next_wall_prox)`.
-pub struct HomeostaticModel {
-  pub w: [4, 12]f32
+// Local online NLMS predictor mapping RGB-symmetric visual contrast,
+// motor-channel-symmetric visual-motor interactions, motor magnitude, and
+// whiskers to `(delta_energy, delta_health, next_shock, next_wall_prox)`.
+pub struct HomeostaticModel[a: Pos = 2] {
+  pub w_vis: [4, 6]f32
+  pub w_act_vis: [4, a, 6]f32
+  pub w_act_mag: [4, a]f32
+  pub w_wall: [4, 2]f32
   pub b: [4]f32
   pub lr: f32
   pub decay: f32
   pub color_visits: [3]f32
 }
 
-// Selected first action, Expected Free Energy, and horizon depth from anytime
-// iterative-deepening Active Inference planning.
-pub struct ActionChoice {
-  pub action: Action
-  pub idx: Nat
+// Selected first continuous motor vector, Expected Free Energy, and CEM/MPPI
+// iteration count from anytime planning.
+pub struct ActionChoice[a: Pos = 2] {
+  pub motor: [a]f32
   pub efe: f32
   pub plan_depth: Nat
 }
 
 // Active Inference policy state combining the local cortex latent transition
 // model, local RGB-symmetric sensory transition model, local homeostatic
-// predictor, epistemic uncertainty, and 100-step forage ring.
-pub struct Policy {
-  pub transition: TransitionModel
-  pub sensory_transition: SensoryTransition
-  pub homeostasis: HomeostaticModel
-  pub eligibility: [12]f32
+// predictor, continuous per-channel directional novelty, and 100-step forage ring.
+pub struct Policy[a: Pos = 2] {
+  pub transition: TransitionModel[a]
+  pub sensory_transition: SensoryTransition[a]
+  pub homeostasis: HomeostaticModel[a]
+  pub elig_vis: [6]f32
+  pub elig_act_vis: [a, 6]f32
   pub beta: f32
   pub error_ema: f32
   pub homeo_error_ema: f32
-  pub action_err_ema: [9]f32
-  pub action_visits: [9]f32
+  pub motor_pos_err: [a]f32
+  pub motor_neg_err: [a]f32
+  pub motor_pos_visits: [a]f32
+  pub motor_neg_visits: [a]f32
   pub prev_latent: [20]f32
   pub prev_sensory: [15]f32
   pub prev_obs: Obs[48, 64]
   pub prev_predicted_obs: Obs[48, 64]
-  pub prev_action: Action
-  pub prev_action_idx: Nat
+  pub prev_motor: [a]f32
   pub has_prev: bool
+  pub seed: Nat
   pub steps: Nat
   pub forage_ring: [100]f32
   pub forage_ring_pos: Nat
 }
 
 // Output of a single closed-loop sensorimotor tick.
-pub struct AgentTick[h: Pos, w: Pos] {
+pub struct AgentTick[h: Pos, w: Pos, a: Pos = 2] {
   pub world: WorldState
   pub cortex: Cortex
-  pub policy: Policy
-  pub action: Action
+  pub policy: Policy[a]
+  pub motor: [a]f32
   pub obs: Obs[h, w]
   pub predicted_next_obs: Obs[h, w]
   pub attended_tokens: [48, 16]f32
@@ -122,33 +134,15 @@ pub struct AgentTick[h: Pos, w: Pos] {
   pub reached: bool
 }
 
-// Discrete set of 9 continuous motor primitives spanning left/straight/right
-// steering and forward/pivot/reverse thrust.
-pub fn candidate_actions() -> [9]Action {
-  [
-    Action(turn: 0.0, thrust: 1.0),
-    Action(turn: 0.45, thrust: 0.9),
-    Action(turn: -0.45, thrust: 0.9),
-    Action(turn: 0.9, thrust: 0.55),
-    Action(turn: -0.9, thrust: 0.55),
-    Action(turn: 1.0, thrust: 0.0),
-    Action(turn: -1.0, thrust: 0.0),
-    Action(turn: 0.0, thrust: 0.35),
-    Action(turn: 0.0, thrust: -0.5),
-  ]
-}
-
-// Deterministically initializes a `Policy` with small random latent transition
-// weights, RGB-symmetric zero-initialized sensory transition and homeostatic
-// predictor weights, and an empty 100-step forage ring.
-pub fn init_policy(seed: Nat) -> Policy {
-  (k_z, k_a) = split(seeded(seed))
-  uz: [20, 20]f32 = uniform(take k_z)
-  ua: [20, 10]f32 = uniform(take k_a)
+// Deterministically initializes a generic `Policy[a]` with small random latent
+// transition weights, zero-initialized motor-channel-agnostic sensory
+// transition and homeostatic predictor weights, and an empty 100-step forage ring.
+pub fn init_policy_n[a: Pos](seed: Nat) -> Policy[a] {
+  uz: [20, 20]f32 = uniform(seeded(seed))
   w_z: [20, 20]f32 = for i, j { (uz[i, j] - 0.5) * 0.005 }
-  w_a: [20, 10]f32 = for i, j { (ua[i, j] - 0.5) * 0.002 }
-  b: [20]f32 = for _ { 0.0 }
-  model = TransitionModel(
+  w_a: [20, a, 5]f32 = zeros()
+  b: [20]f32 = zeros()
+  model: TransitionModel[a] = TransitionModel(
     w_z: w_z,
     w_a: w_a,
     b: b,
@@ -156,57 +150,80 @@ pub fn init_policy(seed: Nat) -> Policy {
     lr_a: 1.0,
     decay: 0.002,
   )
-  w_vis: [4, 4]f32 = for _r, _c { 0.0 }
-  w_va: [4, 5]f32 = for _r, _c { 0.0 }
-  w_w: [3, 3]f32 = for _r, _c { 0.0 }
-  w_wa: [3, 4]f32 = for _r, _c { 0.0 }
-  sensory_model = SensoryTransition(
+  w_vis: [4, 4]f32 = zeros()
+  w_va: [4, a, 4]f32 = zeros()
+  w_loom: [a]f32 = zeros()
+  w_w: [3, 3]f32 = zeros()
+  w_wa: [3, a, 4]f32 = zeros()
+  sensory_model: SensoryTransition[a] = SensoryTransition(
     w_vis: w_vis,
     w_va: w_va,
+    w_loom: w_loom,
     w_w: w_w,
     w_wa: w_wa,
     lr_s: 0.12,
-    lr_a: 0.85,
+    lr_a: 1.15,
     decay: 0.002,
   )
-  hw: [4, 12]f32 = for _r, _c { 0.0 }
+  hw_vis: [4, 6]f32 = zeros()
+  hw_act_vis: [4, a, 6]f32 = zeros()
+  hw_act_mag: [4, a]f32 = zeros()
+  hw_wall: [4, 2]f32 = zeros()
   hb: [4]f32 = [-0.006, 0.0, 0.0, 0.0]
   h_visits: [3]f32 = [0.0, 0.0, 0.0]
-  homeo = HomeostaticModel(
-    w: hw,
+  homeo: HomeostaticModel[a] = HomeostaticModel(
+    w_vis: hw_vis,
+    w_act_vis: hw_act_vis,
+    w_act_mag: hw_act_mag,
+    w_wall: hw_wall,
     b: hb,
     lr: 0.45,
     decay: 0.0005,
     color_visits: h_visits,
   )
-  elig: [12]f32 = for _ { 0.0 }
-  init_err: [9]f32 = for _ { 0.15 }
-  init_visits: [9]f32 = for _ { 0.0 }
-  zero_latent: [20]f32 = for _ { 0.0 }
-  zero_sensory: [15]f32 = for _ { 0.0 }
-  mid_obs: Obs[48, 64] = uniform_obs(0.5)
-  ring: [100]f32 = for _ { 0.0 }
+  elig_vis: [6]f32 = zeros()
+  elig_act_vis: [a, 6]f32 = zeros()
+  init_pos_err: [a]f32 = for _ { 0.15 }
+  init_neg_err: [a]f32 = for _ { 0.15 }
+  init_pos_visits: [a]f32 = zeros()
+  init_neg_visits: [a]f32 = zeros()
+  zero_latent: [20]f32 = zeros()
+  zero_sensory: [15]f32 = zeros()
+  zero_motor: [a]f32 = zeros()
+  mid_obs: Obs[48, 64] = uniform_obs[48, 64](0.5)
+  ring: [100]f32 = zeros()
   Policy(
     transition: model,
     sensory_transition: sensory_model,
     homeostasis: homeo,
-    eligibility: elig,
+    elig_vis: elig_vis,
+    elig_act_vis: elig_act_vis,
     beta: 0.35,
     error_ema: 0.15,
     homeo_error_ema: 0.05,
-    action_err_ema: init_err,
-    action_visits: init_visits,
+    motor_pos_err: init_pos_err,
+    motor_neg_err: init_neg_err,
+    motor_pos_visits: init_pos_visits,
+    motor_neg_visits: init_neg_visits,
     prev_latent: zero_latent,
     prev_sensory: zero_sensory,
     prev_obs: mid_obs,
     prev_predicted_obs: mid_obs,
-    prev_action: zero_action(),
-    prev_action_idx: 0,
+    prev_motor: zero_motor,
     has_prev: false,
+    seed: seed,
     steps: 0,
     forage_ring: ring,
     forage_ring_pos: 0,
   )
+}
+
+pub fn init_policy(seed: Nat) -> Policy[2] {
+  init_policy_n[2](seed)
+}
+
+pub fn init_policy_3(seed: Nat) -> Policy[3] {
+  init_policy_n[3](seed)
 }
 
 fn max2(a: f32, b: f32) -> f32 {
@@ -239,8 +256,6 @@ fn map_index_64(i: 0..64, limit: Pos, den: Pos) -> 0..limit {
 //   [4..8]   4 horizontal bands of Green chromatic salience in [0, 1]
 //   [8..12]  4 horizontal bands of Blue chromatic salience in [0, 1]
 //   [12..15] 3 real wall/obstacle proximity whiskers (`obs.body[0..3]`)
-// Uses dominant-channel excess `ch - max(other1, other2)` combined with
-// horizontal contrast above the 4-band minimum and strong-fill excess.
 // 100% permutation-symmetric across R, G, and B.
 pub fn extract_sensory[h: Pos, w: Pos](obs: Obs[h, w]) -> [15]f32 {
   mut raw_r: [4]f32 = [0.0, 0.0, 0.0, 0.0]
@@ -289,7 +304,7 @@ pub fn extract_sensory[h: Pos, w: Pos](obs: Obs[h, w]) -> [15]f32 {
   min_g = min4(raw_g[0], raw_g[1], raw_g[2], raw_g[3])
   min_b = min4(raw_b[0], raw_b[1], raw_b[2], raw_b[3])
 
-  mut s: [15]f32 = for _ { 0.0 }
+  mut s: [15]f32 = zeros()
   loop k in 0..4 {
     sr_c = clamp(raw_r[k] - min_r, 0.0, 1.0)
     sr_f = clamp(raw_r[k] - 0.12, 0.0, 1.0)
@@ -309,142 +324,47 @@ pub fn extract_sensory[h: Pos, w: Pos](obs: Obs[h, w]) -> [15]f32 {
   s
 }
 
-// Builds a 10-dim bilinear action-context feature vector over the learned
-// 20-dim cortex latent `(z_t, a_t)` without assuming fixed channel semantics.
-fn latent_action_features(latent: [20]f32, action: Action) -> [10]f32 {
-  turn = clamp(action.turn, -1.0, 1.0)
-  thrust = clamp(action.thrust, -1.0, 1.0)
+// Predicts the next 20-dim cortex latent state `z_hat_{t+1}` from `(z_t, motor)`.
+pub fn predict_next[a: Pos](
+  policy: Policy[a],
+  latent: [20]f32,
+  motor: [a]f32,
+) -> [20]f32 {
   b0 = 0.2 * (latent[0] + latent[1] + latent[2] + latent[3] + latent[4])
   b1 = 0.2 * (latent[5] + latent[6] + latent[7] + latent[8] + latent[9])
   b2 = 0.2 * (latent[10] + latent[11] + latent[12] + latent[13] + latent[14])
   b3 = 0.2 * (latent[15] + latent[16] + latent[17] + latent[18] + latent[19])
-  [
-    0.5 * turn,
-    0.25 * thrust,
-    turn * b0,
-    turn * b1,
-    turn * b2,
-    turn * b3,
-    thrust * b0,
-    thrust * b1,
-    thrust * b2,
-    thrust * b3,
-  ]
-}
-
-// Builds the 5-dim exact 1D optical-flow advection + looming feature vector
-// for a single 4-band visual color channel `c` (shared identically across R, G, B):
-//   [0..4] turn * b[0..4] (exact horizontal band advection under rotation)
-//   [4]    thrust * center salience (looming / receding under forward thrust)
-fn channel_action_features(
-  b0: f32,
-  b1: f32,
-  b2: f32,
-  b3: f32,
-  action: Action,
-) -> [5]f32 {
-  turn = clamp(action.turn, -1.0, 1.0)
-  thrust = clamp(action.thrust, -1.0, 1.0)
-  ctr = 0.5 * (b1 + b2)
-  straight_factor = clamp(1.0 - abs(turn), 0.0, 1.0)
-  [turn * b0, turn * b1, turn * b2, turn * b3, thrust * straight_factor * ctr]
-}
-
-// Builds the 4-dim action-context feature vector for the 3 wall/pillar whiskers:
-//   [0] turn * (w_left - w_right) (turn away from closer side wall)
-//   [1] abs(turn) * w_center      (turning either way clears a head-on wall)
-//   [2] thrust * w_center         (approaching/backing from a head-on wall)
-//   [3] 0.25 * thrust             (general forward/reverse wall approach)
-fn whisker_action_features(
-  w_left: f32,
-  w_center: f32,
-  w_right: f32,
-  action: Action,
-) -> [4]f32 {
-  turn = clamp(action.turn, -1.0, 1.0)
-  thrust = clamp(action.thrust, -1.0, 1.0)
-  [
-    turn * (w_left - w_right),
-    abs(turn) * w_center,
-    thrust * w_center,
-    0.25 * thrust,
-  ]
-}
-
-// Extracts 12 completely RGB-symmetric visual-contrast, whisker, and motor
-// features from `(sensory, action)` for the local homeostatic outcome predictor.
-// Zero hardcoded knowledge of which color corresponds to food or predator.
-fn homeostatic_features_sensory(sensory: [15]f32, action: Action) -> [12]f32 {
-  r_mean = 0.25 * (sensory[0] + sensory[1] + sensory[2] + sensory[3])
-  g_mean = 0.25 * (sensory[4] + sensory[5] + sensory[6] + sensory[7])
-  b_mean = 0.25 * (sensory[8] + sensory[9] + sensory[10] + sensory[11])
-  rc = 0.5 * (sensory[1] + sensory[2])
-  gc = 0.5 * (sensory[5] + sensory[6])
-  bc = 0.5 * (sensory[9] + sensory[10])
-
-  thrust = clamp(action.thrust, -1.0, 1.0)
-  thrust_pos = clamp(thrust, 0.0, 1.0)
-  w_left = sensory[12]
-  w_center = sensory[13]
-  w_right = sensory[14]
-  w_max = max3(w_left, w_center, w_right)
-
-  [
-    0.5 * r_mean,
-    0.5 * g_mean,
-    0.5 * b_mean,
-    0.6 * rc,
-    0.6 * gc,
-    0.6 * bc,
-    1.4 * thrust_pos * rc,
-    1.4 * thrust_pos * gc,
-    1.4 * thrust_pos * bc,
-    abs(thrust),
-    w_center,
-    w_max,
-  ]
-}
-
-fn nearest_action_index(action: Action) -> Nat {
-  actions = candidate_actions()
-  mut best_idx: Nat = 0
-  mut best_dist: f32 = 1000000.0
-  loop i in 0..9 {
-    a = actions[i]
-    dt = action.turn - a.turn
-    df = action.thrust - a.thrust
-    d = dt * dt + df * df
-    if d < best_dist {
-      best_dist = d
-      best_idx = i
-    }
+  u: [a, 5]f32 = for m, k {
+    um = clamp(motor[m], -1.0, 1.0)
+    if k == 0 { 0.5 * um } else if k == 1 { um * b0 } else if k == 2 { um * b1 } else if k == 3 { um * b2 } else { um * b3 }
   }
-  best_idx
-}
-
-// Predicts the next 20-dim cortex latent state `z_hat_{t+1}` from `(z_t, a_t)`.
-pub fn predict_next(policy: Policy, latent: [20]f32, action: Action) -> [20]f32 {
-  u = latent_action_features(latent, action)
   w_z = policy.transition.w_z
   w_a = policy.transition.w_a
   b = policy.transition.b
   for i {
     dz = sum(for j { w_z[i, j] * latent[j] })
-    da = sum(for k { w_a[i, k] * u[k] })
+    da = sum(for m, k { w_a[i, m, k] * u[m, k] })
     clamp(latent[i] + dz + da + b[i], -1.5, 1.5)
   }
 }
 
 // Predicts the next 15-dim RGB-symmetric sensory-salience state `s_hat_{t+1}`
-// from `(s_t, a_t)` using the locally-learned weight-shared optical-flow and
+// from `(s_t, motor)` using the locally-learned weight-shared optical-flow and
 // whisker transition model.
-pub fn predict_next_sensory(
-  policy: Policy,
+pub fn predict_next_sensory[a: Pos](
+  policy: Policy[a],
   sensory: [15]f32,
-  action: Action,
+  motor: [a]f32,
 ) -> [15]f32 {
   st = policy.sensory_transition
-  mut next_s: [15]f32 = for _ { 0.0 }
+  mut next_s: [15]f32 = zeros()
+
+  mut loom_delta: f32 = 0.0
+  loop m in 0..a {
+    um = clamp(motor[m], -1.0, 1.0)
+    loom_delta = loom_delta + um * st.w_loom[m]
+  }
+  loom_mult = clamp(1.0 + loom_delta, 0.55, 1.45)
 
   loop ch in 0..3 {
     base = ch * 4
@@ -452,78 +372,123 @@ pub fn predict_next_sensory(
     c1 = sensory[base + 1]
     c2 = sensory[base + 2]
     c3 = sensory[base + 3]
-    u = channel_action_features(c0, c1, c2, c3, action)
+    cur_tot = c0 + c1 + c2 + c3
+    mut adv: [4]f32 = zeros()
+    mut adv_tot: f32 = 0.0
     loop k in 0..4 {
       ds = st.w_vis[k, 0] * c0 + st.w_vis[k, 1] * c1 + st.w_vis[k, 2] * c2 + st.w_vis[k, 3] * c3
-      da = st.w_va[k, 0] * u[0] + st.w_va[k, 1] * u[1] + st.w_va[k, 2] * u[2] + st.w_va[k, 3] * u[3] + st.w_va[k, 4] * u[4]
-      next_s[base + k] = clamp(sensory[base + k] + ds + da, 0.0, 1.0)
+      mut da: f32 = 0.0
+      loop m in 0..a {
+        um = clamp(motor[m], -1.0, 1.0)
+        da = da + um * (st.w_va[k, m, 0] * c0 + st.w_va[k, m, 1] * c1 + st.w_va[k, m, 2] * c2 + st.w_va[k, m, 3] * c3)
+      }
+      ak = clamp(sensory[base + k] + ds + da, 0.0, 1.0)
+      adv[k] = ak
+      adv_tot = adv_tot + ak
+    }
+    norm_scale: f32 = if adv_tot > cur_tot and adv_tot > 0.0001 {
+      cur_tot / adv_tot
+    } else {
+      1.0
+    }
+    loop k in 0..4 {
+      next_s[base + k] = clamp(adv[k] * norm_scale * loom_mult, 0.0, 1.0)
     }
   }
 
   wl = sensory[12]
   wc = sensory[13]
   wr = sensory[14]
-  uw = whisker_action_features(wl, wc, wr, action)
+  w_diff = wl - wr
   loop i in 0..3 {
     dw = st.w_w[i, 0] * wl + st.w_w[i, 1] * wc + st.w_w[i, 2] * wr
-    da = st.w_wa[i, 0] * uw[0] + st.w_wa[i, 1] * uw[1] + st.w_wa[i, 2] * uw[2] + st.w_wa[i, 3] * uw[3]
+    mut da: f32 = 0.0
+    loop m in 0..a {
+      um = clamp(motor[m], -1.0, 1.0)
+      da = da + st.w_wa[i, m, 0] * (um * w_diff) + st.w_wa[i, m, 1] * (um * wc) + st.w_wa[i, m, 2] * (abs(um) * wc) + st.w_wa[i, m, 3] * (0.25 * um)
+    }
     next_s[12 + i] = clamp(sensory[12 + i] + dw + da, 0.0, 1.0)
   }
   next_s
 }
 
 // Predicts `(delta_energy, delta_health, next_shock, next_wall_prox)` from
-// `(sensory, action)` using the locally-learned NLMS homeostatic model.
-pub fn predict_homeostasis_sensory(
-  policy: Policy,
+// `(sensory, motor)` using the locally-learned NLMS homeostatic model.
+pub fn predict_homeostasis_sensory[a: Pos](
+  policy: Policy[a],
   sensory: [15]f32,
-  action: Action,
+  motor: [a]f32,
 ) -> HomeostaticPrediction {
-  feat = homeostatic_features_sensory(sensory, action)
-  w = policy.homeostasis.w
-  b = policy.homeostasis.b
-  de = b[0] + sum(for j { w[0, j] * feat[j] })
-  dh = b[1] + sum(for j { w[1, j] * feat[j] })
-  sh = b[2] + sum(for j { w[2, j] * feat[j] })
-  wp = b[3] + sum(for j { w[3, j] * feat[j] })
+  r_mean = 0.25 * (sensory[0] + sensory[1] + sensory[2] + sensory[3])
+  g_mean = 0.25 * (sensory[4] + sensory[5] + sensory[6] + sensory[7])
+  b_mean = 0.25 * (sensory[8] + sensory[9] + sensory[10] + sensory[11])
+  rc = 0.5 * (sensory[1] + sensory[2])
+  gc = 0.5 * (sensory[5] + sensory[6])
+  bc = 0.5 * (sensory[9] + sensory[10])
+  f_vis: [6]f32 = [0.5 * r_mean, 0.5 * g_mean, 0.5 * b_mean, 0.6 * rc, 0.6 * gc, 0.6 * bc]
   w_left = sensory[12]
   w_center = sensory[13]
   w_right = sensory[14]
-  whisker_wall = 0.70 * w_center + 0.30 * max3(w_left, w_center, w_right)
+  w_max = max3(w_left, w_center, w_right)
+  h = policy.homeostasis
+  mut vals: [4]f32 = zeros()
+  loop r in 0..4 {
+    mut acc = h.b[r]
+    loop j in 0..6 {
+      acc = acc + h.w_vis[r, j] * f_vis[j]
+    }
+    loop m in 0..a {
+      um = clamp(motor[m], -1.0, 1.0)
+      pos_u = clamp(um, 0.0, 1.0)
+      neg_u = clamp(-um, 0.0, 1.0)
+      acc = acc + h.w_act_vis[r, m, 0] * (1.4 * pos_u * rc) + h.w_act_vis[r, m, 1] * (1.4 * pos_u * gc) + h.w_act_vis[r, m, 2] * (1.4 * pos_u * bc)
+      acc = acc + h.w_act_vis[r, m, 3] * (1.4 * neg_u * rc) + h.w_act_vis[r, m, 4] * (1.4 * neg_u * gc) + h.w_act_vis[r, m, 5] * (1.4 * neg_u * bc)
+      acc = acc + h.w_act_mag[r, m] * abs(um)
+    }
+    vals[r] = acc + h.w_wall[r, 0] * w_center + h.w_wall[r, 1] * w_max
+  }
+  whisker_wall = 0.70 * w_center + 0.30 * w_max
   HomeostaticPrediction(
-    delta_energy: clamp(de, -0.5, 0.8),
-    delta_health: clamp(dh, -0.6, 0.3),
-    next_shock: clamp(sh, 0.0, 1.0),
-    next_wall_prox: clamp(0.25 * clamp(wp, 0.0, 1.0) + 0.75 * whisker_wall, 0.0, 1.0),
+    delta_energy: clamp(vals[0], -0.5, 0.8),
+    delta_health: clamp(vals[1], -0.6, 0.3),
+    next_shock: clamp(vals[2], 0.0, 1.0),
+    next_wall_prox: clamp(0.25 * clamp(vals[3], 0.0, 1.0) + 0.75 * whisker_wall, 0.0, 1.0),
   )
 }
 
 // Predicts `(delta_energy, delta_health, next_shock, next_wall_prox)` from
-// `(obs, action)` using the locally-learned NLMS homeostatic model.
-pub fn predict_homeostasis[h: Pos, w: Pos](
-  policy: Policy,
+// `(obs, motor)` using the locally-learned NLMS homeostatic model.
+pub fn predict_homeostasis[h: Pos, w: Pos, a: Pos](
+  policy: Policy[a],
   obs: Obs[h, w],
-  action: Action,
+  motor: [a]f32,
 ) -> HomeostaticPrediction {
-  predict_homeostasis_sensory(policy, extract_sensory(obs), action)
+  predict_homeostasis_sensory[a](policy, extract_sensory[h, w](obs), motor)
 }
 
 // Performs one 100% local online delta-rule update of the forward cortex latent
-// transition model from `(prev_latent, action)` to `next_latent`.
+// transition model from `(prev_latent, motor)` to `next_latent`.
 // Updates `policy` in place and returns the transition MSE.
-pub fn update_transition(
-  policy: mut Policy,
+pub fn update_transition[a: Pos](
+  policy: mut Policy[a],
   prev_latent: [20]f32,
-  action: Action,
+  motor: [a]f32,
   next_latent: [20]f32,
 ) -> f32 {
-  u = latent_action_features(prev_latent, action)
-  pred = predict_next(policy, prev_latent, action)
+  b0 = 0.2 * (prev_latent[0] + prev_latent[1] + prev_latent[2] + prev_latent[3] + prev_latent[4])
+  b1 = 0.2 * (prev_latent[5] + prev_latent[6] + prev_latent[7] + prev_latent[8] + prev_latent[9])
+  b2 = 0.2 * (prev_latent[10] + prev_latent[11] + prev_latent[12] + prev_latent[13] + prev_latent[14])
+  b3 = 0.2 * (prev_latent[15] + prev_latent[16] + prev_latent[17] + prev_latent[18] + prev_latent[19])
+  u: [a, 5]f32 = for m, k {
+    um = clamp(motor[m], -1.0, 1.0)
+    if k == 0 { 0.5 * um } else if k == 1 { um * b0 } else if k == 2 { um * b1 } else if k == 3 { um * b2 } else { um * b3 }
+  }
+  pred = predict_next[a](policy, prev_latent, motor)
   err: [20]f32 = for i { next_latent[i] - pred[i] }
   mse = mean(for i { err[i] * err[i] })
 
   z_norm2 = sum(for j { prev_latent[j] * prev_latent[j] })
-  u_norm2 = sum(for k { u[k] * u[k] })
+  u_norm2 = sum(for m, k { u[m, k] * u[m, k] })
   step_z = policy.transition.lr_z / (1.0 + z_norm2)
   step_a = policy.transition.lr_a / (1.0 + u_norm2)
   keep = 1.0 - policy.transition.decay
@@ -534,8 +499,8 @@ pub fn update_transition(
   next_w_z: [20, 20]f32 = for i, j {
     clamp(w_z[i, j] * keep + step_z * err[i] * prev_latent[j], -2.0, 2.0)
   }
-  next_w_a: [20, 10]f32 = for i, k {
-    clamp(w_a[i, k] * keep + step_a * err[i] * u[k], -2.0, 2.0)
+  next_w_a: [20, a, 5]f32 = for i, m, k {
+    clamp(w_a[i, m, k] * keep + step_a * err[i] * u[m, k], -2.0, 2.0)
   }
   next_b: [20]f32 = for i {
     clamp(b[i] * keep + step_z * err[i], -2.0, 2.0)
@@ -547,40 +512,48 @@ pub fn update_transition(
     b: next_b,
   )
 
-  idx = nearest_action_index(action)
-  mut next_err_ema = policy.action_err_ema
-  mut next_visits = policy.action_visits
-  loop k in 0..9 {
-    next_visits[k] = 0.96 * next_visits[k]
-    if k == idx {
-      next_err_ema[k] = 0.65 * next_err_ema[k] + 0.35 * mse
-      next_visits[k] = next_visits[k] + 1.0
+  mut next_pos_err = policy.motor_pos_err
+  mut next_neg_err = policy.motor_neg_err
+  mut next_pos_visits = policy.motor_pos_visits
+  mut next_neg_visits = policy.motor_neg_visits
+  loop m in 0..a {
+    um = clamp(motor[m], -1.0, 1.0)
+    next_pos_visits[m] = 0.96 * next_pos_visits[m]
+    next_neg_visits[m] = 0.96 * next_neg_visits[m]
+    if um > 0.1 {
+      next_pos_err[m] = 0.65 * next_pos_err[m] + 0.35 * mse
+      next_pos_visits[m] = next_pos_visits[m] + um
+    } else if um < -0.1 {
+      next_neg_err[m] = 0.65 * next_neg_err[m] + 0.35 * mse
+      next_neg_visits[m] = next_neg_visits[m] - um
     }
   }
-  policy.action_err_ema = next_err_ema
-  policy.action_visits = next_visits
+  policy.motor_pos_err = next_pos_err
+  policy.motor_neg_err = next_neg_err
+  policy.motor_pos_visits = next_pos_visits
+  policy.motor_neg_visits = next_neg_visits
   policy.error_ema = 0.80 * policy.error_ema + 0.20 * mse
   mse
 }
 
 // Performs one 100% local online NLMS update of the weight-shared RGB-symmetric
-// sensory transition model from `(prev_sensory, action)` to `next_sensory`.
-pub fn update_sensory_transition(
-  policy: mut Policy,
+// sensory transition model from `(prev_sensory, motor)` to `next_sensory`.
+pub fn update_sensory_transition[a: Pos](
+  policy: mut Policy[a],
   prev_sensory: [15]f32,
-  action: Action,
+  motor: [a]f32,
   next_sensory: [15]f32,
   memory_gate: f32,
 ) -> f32 {
-  pred = predict_next_sensory(policy, prev_sensory, action)
+  pred = predict_next_sensory[a](policy, prev_sensory, motor)
   err: [15]f32 = for i { next_sensory[i] - pred[i] }
   mse = mean(for i { err[i] * err[i] })
 
   st = policy.sensory_transition
   keep = clamp(1.0 - (st.decay + 0.05 * memory_gate), 0.85, 1.0)
 
-  mut gw_vis: [4, 4]f32 = for _r, _c { 0.0 }
-  mut gw_va: [4, 5]f32 = for _r, _c { 0.0 }
+  mut gw_vis: [4, 4]f32 = zeros()
+  mut gw_va: [4, a, 4]f32 = zeros()
   mut vis_s_norm2: f32 = 0.0
   mut vis_u_norm2: f32 = 0.0
 
@@ -590,20 +563,26 @@ pub fn update_sensory_transition(
     c1 = prev_sensory[base + 1]
     c2 = prev_sensory[base + 2]
     c3 = prev_sensory[base + 3]
-    u = channel_action_features(c0, c1, c2, c3, action)
-    vis_s_norm2 = vis_s_norm2 + c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3
-    vis_u_norm2 = vis_u_norm2 + u[0] * u[0] + u[1] * u[1] + u[2] * u[2] + u[3] * u[3] + u[4] * u[4]
+    c_sq = c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3
+    vis_s_norm2 = vis_s_norm2 + c_sq
+    loop m in 0..a {
+      um = clamp(motor[m], -1.0, 1.0)
+      vis_u_norm2 = vis_u_norm2 + um * um * c_sq
+    }
     loop k in 0..4 {
       ek = err[base + k]
       gw_vis[k, 0] = gw_vis[k, 0] + ek * c0
       gw_vis[k, 1] = gw_vis[k, 1] + ek * c1
       gw_vis[k, 2] = gw_vis[k, 2] + ek * c2
       gw_vis[k, 3] = gw_vis[k, 3] + ek * c3
-      gw_va[k, 0] = gw_va[k, 0] + ek * u[0]
-      gw_va[k, 1] = gw_va[k, 1] + ek * u[1]
-      gw_va[k, 2] = gw_va[k, 2] + ek * u[2]
-      gw_va[k, 3] = gw_va[k, 3] + ek * u[3]
-      gw_va[k, 4] = gw_va[k, 4] + ek * u[4]
+      loop m in 0..a {
+        um = clamp(motor[m], -1.0, 1.0)
+        ek_u = ek * um
+        gw_va[k, m, 0] = gw_va[k, m, 0] + ek_u * c0
+        gw_va[k, m, 1] = gw_va[k, m, 1] + ek_u * c1
+        gw_va[k, m, 2] = gw_va[k, m, 2] + ek_u * c2
+        gw_va[k, m, 3] = gw_va[k, m, 3] + ek_u * c3
+      }
     }
   }
 
@@ -613,39 +592,92 @@ pub fn update_sensory_transition(
   }
   vis_mse = vis_err2 / 12.0
   vis_keep: f32 = if vis_s_norm2 > 0.001 {
-    clamp(1.0 - (st.decay + 0.05 * memory_gate + 0.5 * vis_mse), 0.80, 1.0)
+    clamp(1.0 - (st.decay + 0.03 * memory_gate), 0.92, 1.0)
   } else {
     0.998
   }
-  step_vis = st.lr_s / (0.10 + vis_s_norm2)
-  step_va = st.lr_a / (0.10 + vis_u_norm2)
+  step_vis = st.lr_s / (0.08 + vis_s_norm2)
+  lr_boost: f32 = if memory_gate > 0.85 { 1.35 } else { 1.0 }
+  step_va = (st.lr_a * lr_boost) / (0.05 + vis_u_norm2)
   next_w_vis: [4, 4]f32 = for r, c {
     clamp(st.w_vis[r, c] * vis_keep + step_vis * gw_vis[r, c], -1.5, 1.5)
   }
-  next_w_va: [4, 5]f32 = for r, c {
-    clamp(st.w_va[r, c] * vis_keep + step_va * gw_va[r, c], -1.5, 1.5)
+  raw_w_va: [4, a, 4]f32 = for r, m, c {
+    clamp(st.w_va[r, m, c] * vis_keep + step_va * gw_va[r, m, c], -1.5, 1.5)
+  }
+  next_w_va: [4, a, 4]f32 = for r, m, c {
+    if c == 1 or c == 2 {
+      col_mean = 0.25 * (raw_w_va[0, m, c] + raw_w_va[1, m, c] + raw_w_va[2, m, c] + raw_w_va[3, m, c])
+      clamp(raw_w_va[r, m, c] - col_mean, -1.5, 1.5)
+    } else {
+      raw_w_va[r, m, c]
+    }
+  }
+
+  // Learn unconfounded per-channel looming `w_loom[a]` from interior total
+  // salience growth (immune to band-to-band yaw shifts across all 3 RGB channels).
+  mut loom_pred: f32 = 0.0
+  mut u_loom_norm2: f32 = 0.0
+  loop m in 0..a {
+    um = clamp(motor[m], -1.0, 1.0)
+    loom_pred = loom_pred + um * st.w_loom[m]
+    u_loom_norm2 = u_loom_norm2 + um * um
+  }
+  mut loom_err_sum: f32 = 0.0
+  mut loom_cnt: f32 = 0.0
+  loop ch in 0..3 {
+    base = ch * 4
+    p1 = prev_sensory[base + 1]
+    p2 = prev_sensory[base + 2]
+    n1 = next_sensory[base + 1]
+    n2 = next_sensory[base + 2]
+    p_in = p1 + p2
+    n_in = n1 + n2
+    p_edge = prev_sensory[base] + prev_sensory[base + 3]
+    n_edge = next_sensory[base] + next_sensory[base + 3]
+    same_sup = (p1 > 0.04) == (n1 > 0.04) and (p2 > 0.04) == (n2 > 0.04)
+    if same_sup and p_in > 0.08 and n_in > 0.08 and p_edge < 0.02 and n_edge < 0.02 {
+      rel_growth = clamp((n_in - p_in) / (0.10 + p_in), -0.25, 0.25)
+      loom_err_sum = loom_err_sum + (rel_growth - loom_pred)
+      loom_cnt = loom_cnt + 1.0
+    }
+  }
+  next_w_loom: [a]f32 = if loom_cnt > 0.5 and u_loom_norm2 > 0.01 {
+    loom_err = loom_err_sum / loom_cnt
+    step_loom = 0.65 / (0.20 + u_loom_norm2)
+    for m {
+      um = clamp(motor[m], -1.0, 1.0)
+      clamp(st.w_loom[m] * 0.995 + step_loom * loom_err * um, -0.45, 0.45)
+    }
+  } else {
+    for m { st.w_loom[m] * 0.999 }
   }
 
   wl = prev_sensory[12]
   wc = prev_sensory[13]
   wr = prev_sensory[14]
-  uw = whisker_action_features(wl, wc, wr, action)
+  w_diff = wl - wr
+  uw: [a, 4]f32 = for m, k {
+    um = clamp(motor[m], -1.0, 1.0)
+    if k == 0 { um * w_diff } else if k == 1 { um * wc } else if k == 2 { abs(um) * wc } else { 0.25 * um }
+  }
   w_norm2 = wl * wl + wc * wc + wr * wr
-  uw_norm2 = uw[0] * uw[0] + uw[1] * uw[1] + uw[2] * uw[2] + uw[3] * uw[3]
+  uw_norm2 = sum(for m, k { uw[m, k] * uw[m, k] })
   step_w = st.lr_s / (0.25 + w_norm2)
   step_wa = st.lr_a / (0.25 + uw_norm2)
 
   next_w_w: [3, 3]f32 = for i, j {
     clamp(st.w_w[i, j] * keep + step_w * err[12 + i] * prev_sensory[12 + j], -1.5, 1.5)
   }
-  next_w_wa: [3, 4]f32 = for i, k {
-    clamp(st.w_wa[i, k] * keep + step_wa * err[12 + i] * uw[k], -1.5, 1.5)
+  next_w_wa: [3, a, 4]f32 = for i, m, k {
+    clamp(st.w_wa[i, m, k] * keep + step_wa * err[12 + i] * uw[m, k], -1.5, 1.5)
   }
 
   policy.sensory_transition = SensoryTransition(
     ..st,
     w_vis: next_w_vis,
     w_va: next_w_va,
+    w_loom: next_w_loom,
     w_w: next_w_w,
     w_wa: next_w_wa,
   )
@@ -653,18 +685,44 @@ pub fn update_sensory_transition(
 }
 
 // Performs one 100% local 3-factor eligibility-trace NLMS update of the
-// homeostatic outcome predictor from observed internal body vitals and
-// RGB-symmetric sensory salience. Updates `policy` in place and returns MSE.
-pub fn update_homeostasis[h: Pos, w: Pos](
-  policy: mut Policy,
-  action: Action,
+// homeostatic outcome predictor from observed internal body vitals,
+// RGB-symmetric sensory salience, and generic `motor: [a]f32`.
+pub fn update_homeostasis[h: Pos, w: Pos, a: Pos](
+  policy: mut Policy[a],
+  motor: [a]f32,
   prev_obs: Obs[h, w],
   obs: Obs[h, w],
   memory_gate: f32,
 ) -> f32 {
-  prev_sensory = extract_sensory(prev_obs)
-  feat = homeostatic_features_sensory(prev_sensory, action)
-  pred = predict_homeostasis_sensory(policy, prev_sensory, action)
+  prev_sensory = extract_sensory[h, w](prev_obs)
+  r_mean = 0.25 * (prev_sensory[0] + prev_sensory[1] + prev_sensory[2] + prev_sensory[3])
+  g_mean = 0.25 * (prev_sensory[4] + prev_sensory[5] + prev_sensory[6] + prev_sensory[7])
+  b_mean = 0.25 * (prev_sensory[8] + prev_sensory[9] + prev_sensory[10] + prev_sensory[11])
+  rc = 0.5 * (prev_sensory[1] + prev_sensory[2])
+  gc = 0.5 * (prev_sensory[5] + prev_sensory[6])
+  bc = 0.5 * (prev_sensory[9] + prev_sensory[10])
+  f_vis: [6]f32 = [0.5 * r_mean, 0.5 * g_mean, 0.5 * b_mean, 0.6 * rc, 0.6 * gc, 0.6 * bc]
+  f_act_vis: [a, 6]f32 = for m, k {
+    um = clamp(motor[m], -1.0, 1.0)
+    pos_u = clamp(um, 0.0, 1.0)
+    neg_u = clamp(-um, 0.0, 1.0)
+    if k == 0 {
+      1.4 * pos_u * rc
+    } else if k == 1 {
+      1.4 * pos_u * gc
+    } else if k == 2 {
+      1.4 * pos_u * bc
+    } else if k == 3 {
+      1.4 * neg_u * rc
+    } else if k == 4 {
+      1.4 * neg_u * gc
+    } else {
+      1.4 * neg_u * bc
+    }
+  }
+  f_act_mag: [a]f32 = for m { abs(clamp(motor[m], -1.0, 1.0)) }
+  f_wall: [2]f32 = [prev_sensory[13], max3(prev_sensory[12], prev_sensory[13], prev_sensory[14])]
+  pred = predict_homeostasis_sensory[a](policy, prev_sensory, motor)
 
   prev_e = prev_obs.body[3]
   prev_h = prev_obs.body[4]
@@ -674,8 +732,6 @@ pub fn update_homeostasis[h: Pos, w: Pos](
   cur_shock = obs.body[5]
   cur_wall = 0.70 * obs.body[1] + 0.30 * max3(obs.body[0], obs.body[1], obs.body[2])
 
-  // Distinguish predator contact damage from starvation respawn so starvation
-  // while approaching food never teaches aversion to the food's color.
   is_respawn = cur_shock >= 0.99
   is_starvation_respawn = is_respawn and prev_h >= 0.35
   is_lethal_hit = is_respawn and prev_h < 0.35
@@ -699,12 +755,14 @@ pub fn update_homeostasis[h: Pos, w: Pos](
   pain_event = actual_dh < -0.05 or shock_onset
   homeo_event = food_event or pain_event
 
-  // Local 3-factor synaptic eligibility trace (decays smoothly, zero replay buffer).
-  next_elig: [12]f32 = for j {
-    clamp(0.75 * policy.eligibility[j] + feat[j], 0.0, 2.5)
+  // Local 3-factor synaptic eligibility traces (non-negative ON/OFF opponent channels).
+  next_elig_vis: [6]f32 = for j {
+    clamp(0.75 * policy.elig_vis[j] + f_vis[j], 0.0, 2.5)
+  }
+  next_elig_act_vis: [a, 6]f32 = for m, k {
+    clamp(0.75 * policy.elig_act_vis[m, k] + f_act_vis[m, k], 0.0, 2.5)
   }
 
-  // Exact 1-step homeostatic outcome targets (no unstable TD drift).
   food_target_de: f32 = if actual_de > 0.40 { actual_de } else { 0.40 }
   target_de: f32 = if food_event {
     food_target_de
@@ -725,9 +783,6 @@ pub fn update_homeostasis[h: Pos, w: Pos](
   ]
   mse = 0.25 * (errs[0] * errs[0] + errs[1] * errs[1] + errs[2] * errs[2] + errs[3] * errs[3])
 
-  // 3-factor neo-Hebbian plasticity: visual-outcome weights (cols 0..9) update
-  // when a homeostatic neuromodulator fires (food or pain contact), while motor
-  // and wall weights (cols 9..12) and wall prediction (row 3) update every step.
   base_lr = policy.homeostasis.lr
   event_lr = base_lr * 4.5
   calm_lr = base_lr * 0.25
@@ -742,9 +797,9 @@ pub fn update_homeostasis[h: Pos, w: Pos](
   decay_val = policy.homeostasis.decay + extra_decay
   keep = clamp(1.0 - decay_val, 0.85, 1.0)
 
-  er_tot = next_elig[0] + next_elig[3] + next_elig[6]
-  eg_tot = next_elig[1] + next_elig[4] + next_elig[7]
-  eb_tot = next_elig[2] + next_elig[5] + next_elig[8]
+  er_tot = next_elig_vis[0] + next_elig_vis[3] + sum(for m { next_elig_act_vis[m, 0] + next_elig_act_vis[m, 3] })
+  eg_tot = next_elig_vis[1] + next_elig_vis[4] + sum(for m { next_elig_act_vis[m, 1] + next_elig_act_vis[m, 4] })
+  eb_tot = next_elig_vis[2] + next_elig_vis[5] + sum(for m { next_elig_act_vis[m, 2] + next_elig_act_vis[m, 5] })
   dom_col: Nat = if er_tot >= eg_tot and er_tot >= eb_tot {
     0
   } else if eg_tot >= er_tot and eg_tot >= eb_tot {
@@ -752,19 +807,24 @@ pub fn update_homeostasis[h: Pos, w: Pos](
   } else {
     2
   }
-  event_elig: [12]f32 = for j {
-    if pain_event and j < 9 and (j % 3) != dom_col {
+
+  event_elig_vis: [6]f32 = for j {
+    if pain_event and (j % 3) != dom_col {
       0.0
     } else {
-      next_elig[j]
+      next_elig_vis[j]
+    }
+  }
+  event_elig_act_vis: [a, 6]f32 = for m, k {
+    if pain_event and (k % 3) != dom_col {
+      0.0
+    } else {
+      next_elig_act_vis[m, k]
     }
   }
 
-  mut vis_elig_norm2: f32 = 0.0
-  loop j in 0..9 {
-    vis_elig_norm2 = vis_elig_norm2 + event_elig[j] * event_elig[j]
-  }
-  feat_norm2 = sum(for j { feat[j] * feat[j] })
+  vis_elig_norm2 = sum(for j { event_elig_vis[j] * event_elig_vis[j] }) + sum(for m, k { event_elig_act_vis[m, k] * event_elig_act_vis[m, k] })
+  feat_norm2 = sum(for j { f_vis[j] * f_vis[j] }) + sum(for m, k { f_act_vis[m, k] * f_act_vis[m, k] }) + sum(for m { f_act_mag[m] * f_act_mag[m] }) + f_wall[0] * f_wall[0] + f_wall[1] * f_wall[1]
   step_event: f32 = if pain_event {
     event_lr / (0.80 + vis_elig_norm2)
   } else {
@@ -773,28 +833,50 @@ pub fn update_homeostasis[h: Pos, w: Pos](
   step_calm = calm_lr / (0.50 + feat_norm2)
   step_wall = wall_lr / (0.50 + feat_norm2)
 
-  w_h = policy.homeostasis.w
-  b = policy.homeostasis.b
-  metabolic_err = actual_de - (b[0] + w_h[0, 9] * feat[9])
-  next_w: [4, 12]f32 = for r, c {
+  hm = policy.homeostasis
+  hm_act_mag = hm.w_act_mag
+  metabolic_pred = hm.b[0] + sum(for m { hm_act_mag[0, m] * f_act_mag[m] })
+  metabolic_err = actual_de - metabolic_pred
+
+  next_w_vis: [4, 6]f32 = for r, c {
     if r == 3 {
-      clamp(w_h[r, c] * keep + step_wall * errs[r] * feat[c], -2.0, 2.0)
-    } else if c < 9 {
-      if homeo_event {
-        clamp(w_h[r, c] * keep + step_event * errs[r] * event_elig[c], -3.0, 3.0)
-      } else {
-        w_h[r, c] * keep
-      }
-    } else if r == 0 and c == 9 {
+      clamp(hm.w_vis[r, c] * keep + step_wall * errs[r] * f_vis[c], -2.0, 2.0)
+    } else if homeo_event {
+      clamp(hm.w_vis[r, c] * keep + step_event * errs[r] * event_elig_vis[c], -3.0, 3.0)
+    } else {
+      hm.w_vis[r, c] * keep
+    }
+  }
+  next_w_act_vis: [4, a, 6]f32 = for r, m, k {
+    if r == 3 {
+      clamp(hm.w_act_vis[r, m, k] * keep + step_wall * errs[r] * f_act_vis[m, k], -2.0, 2.0)
+    } else if homeo_event {
+      clamp(hm.w_act_vis[r, m, k] * keep + step_event * errs[r] * event_elig_act_vis[m, k], -3.0, 3.0)
+    } else {
+      hm.w_act_vis[r, m, k] * keep
+    }
+  }
+  next_w_act_mag: [4, a]f32 = for r, m {
+    if r == 3 {
+      clamp(hm.w_act_mag[r, m] * keep + step_wall * errs[r] * f_act_mag[m], -2.0, 2.0)
+    } else if r == 0 {
       if not homeo_event and not is_respawn {
-        clamp(w_h[0, 9] * keep + step_calm * metabolic_err * feat[9], -0.05, 0.05)
+        clamp(hm.w_act_mag[0, m] * keep + step_calm * metabolic_err * f_act_mag[m], -0.05, 0.05)
       } else {
-        w_h[0, 9] * keep
+        hm.w_act_mag[0, m] * keep
       }
     } else {
       0.0
     }
   }
+  next_w_wall: [4, 2]f32 = for r, c {
+    if r == 3 {
+      clamp(hm.w_wall[r, c] * keep + step_wall * errs[r] * f_wall[c], -2.0, 2.0)
+    } else {
+      0.0
+    }
+  }
+  b = hm.b
   next_b: [4]f32 = for r {
     if r == 3 {
       clamp(b[r] * keep + 0.35 * step_wall * errs[r], -1.0, 1.0)
@@ -811,17 +893,16 @@ pub fn update_homeostasis[h: Pos, w: Pos](
     }
   }
 
-  // Update color-agnostic contact visit counts for epistemic curiosity.
-  mut cv = policy.homeostasis.color_visits
+  mut cv = hm.color_visits
   if pain_event or memory_gate > 0.82 {
     cv = [cv[0] * 0.55, cv[1] * 0.55, cv[2] * 0.55]
   } else if is_starvation_respawn {
     cv = [cv[0] * 0.65, cv[1] * 0.65, cv[2] * 0.65]
   }
   if homeo_event {
-    er = next_elig[0] + next_elig[3]
-    eg = next_elig[1] + next_elig[4]
-    eb = next_elig[2] + next_elig[5]
+    er = next_elig_vis[0] + next_elig_vis[3]
+    eg = next_elig_vis[1] + next_elig_vis[4]
+    eb = next_elig_vis[2] + next_elig_vis[5]
     if er >= eg and er >= eb and er > 0.06 {
       cv[0] = cv[0] + 1.0
     } else if eg >= er and eg >= eb and eg > 0.06 {
@@ -832,22 +913,22 @@ pub fn update_homeostasis[h: Pos, w: Pos](
   }
 
   policy.homeostasis = HomeostaticModel(
-    ..policy.homeostasis,
-    w: next_w,
+    ..hm,
+    w_vis: next_w_vis,
+    w_act_vis: next_w_act_vis,
+    w_act_mag: next_w_act_mag,
+    w_wall: next_w_wall,
     b: next_b,
     color_visits: cv,
   )
-  policy.eligibility = if is_respawn or homeo_event {
-    for _ { 0.0 }
-  } else {
-    next_elig
-  }
+  policy.elig_vis = if is_respawn or homeo_event { zeros() } else { next_elig_vis }
+  policy.elig_act_vis = if is_respawn or homeo_event { zeros() } else { next_elig_act_vis }
   policy.homeo_error_ema = 0.80 * policy.homeo_error_ema + 0.20 * mse
   mse
 }
 
 // Records whether the agent foraged on the current step into the 100-step ring buffer.
-pub fn record_forage(policy: mut Policy, foraged: bool) {
+pub fn record_forage[a: Pos](policy: mut Policy[a], foraged: bool) {
   pos = policy.forage_ring_pos % 100
   mut ring = policy.forage_ring
   ring[pos] = if foraged { 1.0 } else { 0.0 }
@@ -856,91 +937,147 @@ pub fn record_forage(policy: mut Policy, foraged: bool) {
 }
 
 // Returns the total number of forages in the most recent 100 steps (never capped at 10).
-pub fn rolling_forage_rate(policy: Policy) -> f32 {
+pub fn rolling_forage_rate[a: Pos](policy: Policy[a]) -> f32 {
   ring = policy.forage_ring
   sum(for i { ring[i] })
 }
 
-fn epistemic_curiosity_sensory(
-  policy: Policy,
+// Channel-agnostic, 100% RGB-symmetric epistemic curiosity for taking `motor`
+// from `sensory` (predicting `s_next`), with motor-space persistence from
+// `prev_motor` to escape blank corners without knowing channel semantics.
+fn epistemic_curiosity_sensory[a: Pos](
+  policy: Policy[a],
   sensory: [15]f32,
-  prev_turn_norm: f32,
+  prev_motor: [a]f32,
   hunger_drive: f32,
-  action: Action,
+  motor: [a]f32,
   s_next: [15]f32,
 ) -> f32 {
-  idx = nearest_action_index(action)
-  mut act_err: f32 = policy.error_ema
-  mut visits: f32 = 0.0
-  loop k in 0..9 {
-    if k == idx {
-      act_err = policy.action_err_ema[k]
-      visits = policy.action_visits[k]
+  cr_mean = 0.25 * (sensory[0] + sensory[1] + sensory[2] + sensory[3])
+  cg_mean = 0.25 * (sensory[4] + sensory[5] + sensory[6] + sensory[7])
+  cb_mean = 0.25 * (sensory[8] + sensory[9] + sensory[10] + sensory[11])
+  crc = 0.5 * (sensory[1] + sensory[2])
+  cgc = 0.5 * (sensory[5] + sensory[6])
+  cbc = 0.5 * (sensory[9] + sensory[10])
+  ctr_sal = max3(0.6 * crc, 0.6 * cgc, 0.6 * cbc)
+  fov_sal = max2(ctr_sal, max3(0.5 * cr_mean, 0.5 * cg_mean, 0.5 * cb_mean))
+
+  // 1. Continuous per-channel directional novelty + visual-motor uncertainty
+  //    (disentangled motor babbling). When a salient object is visible and a
+  //    motor channel's visual effect `w_va[:, m, :]` is still unknown, boost
+  //    probing that channel so looming and yaw are both discovered online.
+  w_va = policy.sensory_transition.w_va
+  mut motor_nov_sum: f32 = 0.0
+  mut vis_babble_sum: f32 = 0.0
+  mut scan_sum: f32 = 0.0
+  mut scan_denom: f32 = 0.0
+  mut m_l1: f32 = 0.0
+  mut m_norm2: f32 = 0.0
+  mut pm_norm2: f32 = 0.0
+  mut m_dot_pm: f32 = 0.0
+  loop m in 0..a {
+    um = clamp(motor[m], -1.0, 1.0)
+    pm = clamp(prev_motor[m], -1.0, 1.0)
+    au = abs(um)
+    m_l1 = m_l1 + au
+    m_norm2 = m_norm2 + um * um
+    pm_norm2 = pm_norm2 + pm * pm
+    m_dot_pm = m_dot_pm + um * pm
+    v = if um >= 0.0 { policy.motor_pos_visits[m] } else { policy.motor_neg_visits[m] }
+    e = if um >= 0.0 { policy.motor_pos_err[m] } else { policy.motor_neg_err[m] }
+    visit_bonus = 1.0 / (1.0 + 4.0 * v * v)
+    motor_nov_sum = motor_nov_sum + au * (0.65 * e + 0.35 * policy.error_ema) * visit_bonus
+
+    mut w_mag: f32 = 8.0 * abs(policy.sensory_transition.w_loom[m])
+    mut shift_mag: f32 = 0.0
+    loop k in 0..4 {
+      loop c in 0..4 {
+        av = abs(w_va[k, m, c])
+        w_mag = w_mag + av
+        if k != c {
+          shift_mag = shift_mag + av
+        }
+      }
     }
+    vis_unc_m = 1.0 / (1.0 + 6.0 * w_mag)
+    vis_babble_sum = vis_babble_sum + au * vis_unc_m
+    scan_sum = scan_sum + au * shift_mag
+    scan_denom = scan_denom + shift_mag
   }
-  visit_bonus = 1.0 / (1.0 + 4.0 * visits * visits)
   state_scale = 0.8 + 0.2 * clamp(mean(for i { abs(sensory[i]) }), 0.0, 1.0)
-  motor_epistemic = (0.65 * act_err + 0.35 * policy.error_ema) * visit_bonus * state_scale
+  l1_denom: f32 = if m_l1 > 1.0 { m_l1 } else { 1.0 }
+  motor_epistemic = (0.35 * (motor_nov_sum / l1_denom) + 0.65 * fov_sal * (vis_babble_sum / l1_denom)) * state_scale
 
-  // Visual epistemic curiosity: exploring an untested color in the predicted next view.
-  nf = homeostatic_features_sensory(s_next, action)
+  // 2. Visual epistemic curiosity: exploring an untested color in predicted next view.
+  nr_mean = 0.25 * (s_next[0] + s_next[1] + s_next[2] + s_next[3])
+  ng_mean = 0.25 * (s_next[4] + s_next[5] + s_next[6] + s_next[7])
+  nb_mean = 0.25 * (s_next[8] + s_next[9] + s_next[10] + s_next[11])
+  nrc = 0.5 * (s_next[1] + s_next[2])
+  ngc = 0.5 * (s_next[5] + s_next[6])
+  nbc = 0.5 * (s_next[9] + s_next[10])
   cv = policy.homeostasis.color_visits
-  unc_r = (nf[3] + 0.8 * nf[6]) / (1.0 + 4.0 * cv[0])
-  unc_g = (nf[4] + 0.8 * nf[7]) / (1.0 + 4.0 * cv[1])
-  unc_b = (nf[5] + 0.8 * nf[8]) / (1.0 + 4.0 * cv[2])
-  visual_epistemic = 0.55 * hunger_drive * (unc_r + unc_g + unc_b)
+  unc_r = (1.10 * nrc + 0.70 * nr_mean) / (1.0 + 4.0 * cv[0])
+  unc_g = (1.10 * ngc + 0.70 * ng_mean) / (1.0 + 4.0 * cv[1])
+  unc_b = (1.10 * nbc + 0.70 * nb_mean) / (1.0 + 4.0 * cv[2])
+  visual_epistemic = 4.50 * hunger_drive * (unc_r + unc_g + unc_b)
 
-  // Active visual search and corner-escape heading persistence: when visual
-  // chromatic salience is low (no salient object in FOV) or front wall
-  // whiskers are high, break left/right symmetry by persisting in the current
-  // turn direction (via motor efference copy `obs.body[6]`), or—when neutral—
-  // turning away from the closer side whisker until salience rises or the wall
-  // clears. 100% RGB-symmetric.
-  cur_f = homeostatic_features_sensory(sensory, action)
-  ctr_sal = max3(cur_f[3], cur_f[4], cur_f[5])
-  fov_sal = max2(ctr_sal, max3(cur_f[0], cur_f[1], cur_f[2]))
-  empty_scene = clamp(1.0 - 4.0 * ctr_sal, 0.0, 1.0)
+  // 3. Active visual search & motor-space persistence for blank-corner escape.
+  //    100% RGB-symmetric and 100% motor-channel-agnostic: uses learned
+  //    off-diagonal `w_va` visual-shift power to prefer scanning channels
+  //    when FOV has no rewarding or untested color or is wall-blocked.
+  hw_vis = policy.homeostasis.w_vis
+  val_r = clamp(hw_vis[0, 3] * 4.0, 0.0, 1.0)
+  val_g = clamp(hw_vis[0, 4] * 4.0, 0.0, 1.0)
+  val_b = clamp(hw_vis[0, 5] * 4.0, 0.0, 1.0)
+  useful_r = 0.6 * crc * max2(1.0 / (1.0 + 4.0 * cv[0]), val_r)
+  useful_g = 0.6 * cgc * max2(1.0 / (1.0 + 4.0 * cv[1]), val_g)
+  useful_b = 0.6 * cbc * max2(1.0 / (1.0 + 4.0 * cv[2]), val_b)
+  useful_sal = max3(useful_r, useful_g, useful_b)
+  empty_scene = clamp(1.0 - 4.0 * useful_sal, 0.0, 1.0)
   blank_fov = clamp(1.0 - 6.0 * fov_sal, 0.0, 1.0)
-  w_left = sensory[12]
   w_center = sensory[13]
-  w_right = sensory[14]
-  open_ahead = clamp(1.0 - w_center, 0.0, 1.0)
   wall_blocked = clamp((w_center - 0.35) * 2.0, 0.0, 1.0)
   wall_jam = clamp((w_center - 0.65) * 3.0, 0.0, 1.0)
   escape_gate = max2(blank_fov * wall_blocked, wall_jam)
-  thrust_pos = clamp(action.thrust, 0.0, 1.0)
-  turn_dir: f32 = if prev_turn_norm < 0.45 {
-    -1.0
-  } else if prev_turn_norm > 0.55 {
-    1.0
-  } else if w_left > w_right + 0.01 {
-    -1.0
+
+  wall_relief = clamp(w_center - s_next[13], 0.0, 1.0)
+
+  m_norm = sqrt(m_norm2)
+  pm_norm = sqrt(pm_norm2)
+  motor_activity = clamp(m_norm, 0.0, 1.0)
+  scan_activity = if scan_denom > 0.20 { clamp(scan_sum / scan_denom, 0.0, 1.0) } else { motor_activity }
+  cos_align: f32 = if pm_norm > 0.15 and m_norm > 0.10 {
+    clamp(m_dot_pm / (pm_norm * m_norm), -1.0, 1.0)
   } else {
-    1.0
+    0.0
   }
-  same_dir = clamp(action.turn * turn_dir, 0.0, 1.0)
-  opp_dir = clamp(-action.turn * turn_dir, 0.0, 1.0)
-  no_wall_push = clamp(1.0 - wall_blocked * thrust_pos, 0.0, 1.0)
-  sweep_drive = 0.35 * same_dir + 0.65 * thrust_pos * open_ahead
-  spatial_epistemic = 0.12 * hunger_drive * empty_scene * sweep_drive
-  corner_escape = 0.25 * escape_gate * same_dir * no_wall_push
-  heading_persist = -0.18 * max2(blank_fov, wall_blocked) * opp_dir
+  same_dir = clamp(cos_align, 0.0, 1.0)
+  opp_dir = clamp(-cos_align, 0.0, 1.0)
+
+  prev_wall_stuck = policy.has_prev and w_center > 0.40 and w_center >= policy.prev_sensory[13] - 0.01
+  persist_dir: f32 = if prev_wall_stuck { -same_dir } else { same_dir }
+  anti_osc: f32 = if prev_wall_stuck { -0.35 * same_dir } else { -0.22 * max2(blank_fov, wall_blocked) * opp_dir }
+
+  spatial_epistemic = 0.18 * hunger_drive * empty_scene * (0.55 * scan_activity + 0.45 * clamp(persist_dir, 0.0, 1.0) * scan_activity)
+  corner_escape = 0.48 * escape_gate * (0.40 * clamp(persist_dir, 0.0, 1.0) * scan_activity + 0.85 * wall_relief + 0.15 * scan_activity)
+  heading_persist = anti_osc
 
   motor_epistemic + visual_epistemic + spatial_epistemic + corner_escape + heading_persist
 }
 
-// Epistemic curiosity (predicted information gain) for taking `action`.
-// Combines action transition uncertainty (decays with visits), color-agnostic
-// curiosity toward salient visual objects whose homeostatic outcome is unknown,
-// and active visual sweeping when no salient object is in view.
-pub fn epistemic_curiosity(policy: Policy, latent: [20]f32, action: Action) -> f32 {
-  s_next = predict_next_sensory(policy, policy.prev_sensory, action)
-  base = epistemic_curiosity_sensory(
+// Epistemic curiosity (predicted information gain) for taking `motor`.
+pub fn epistemic_curiosity[a: Pos](
+  policy: Policy[a],
+  latent: [20]f32,
+  motor: [a]f32,
+) -> f32 {
+  s_next = predict_next_sensory[a](policy, policy.prev_sensory, motor)
+  base = epistemic_curiosity_sensory[a](
     policy,
     policy.prev_sensory,
-    policy.prev_obs.body[6],
+    policy.prev_motor,
     1.0,
-    action,
+    motor,
     s_next,
   )
   latent_scale = 0.9 + 0.1 * clamp(mean(for i { abs(latent[i]) }), 0.0, 1.0)
@@ -962,517 +1099,308 @@ fn homeostatic_step_cost(
   2.0 * e_err * e_err + 5.0 * h_err * h_err + 4.0 * s_err * s_err + 3.2 * w_err * w_err
 }
 
-fn expected_free_energy_1step_sensory(
-  policy: Policy,
+// Evaluates Expected Free Energy over a 3-step continuous motor trajectory
+// `(m1, m2, m3)` starting from `(s0, e0, h0, prev_motor)`.
+fn expected_free_energy_traj_sensory[a: Pos](
+  policy: Policy[a],
   s0: [15]f32,
   e0: f32,
   h0: f32,
-  t0: f32,
-  a1: Action,
+  prev_motor: [a]f32,
+  m1: [a]f32,
+  m2: [a]f32,
+  m3: [a]f32,
 ) -> f32 {
-  s1 = predict_next_sensory(policy, s0, a1)
-  p1 = predict_homeostasis_sensory(policy, s1, a1)
-  e1 = clamp(e0 + p1.delta_energy, 0.0, 1.80)
-  h1 = clamp(h0 + p1.delta_health, 0.0, 1.0)
-  c1 = homeostatic_step_cost(e1, h1, p1.next_shock, p1.next_wall_prox)
-  hunger_drive = 1.5 + 3.0 * clamp(1.0 - e0, 0.0, 1.0)
-  ep1 = epistemic_curiosity_sensory(policy, s0, t0, hunger_drive, a1, s1)
-  c1 - policy.beta * ep1
-}
-
-fn expected_free_energy_2step_sensory(
-  policy: Policy,
-  s0: [15]f32,
-  e0: f32,
-  h0: f32,
-  t0: f32,
-  a1: Action,
-  a2: Action,
-) -> f32 {
-  s1 = predict_next_sensory(policy, s0, a1)
-  p1 = predict_homeostasis_sensory(policy, s1, a1)
+  s1 = predict_next_sensory[a](policy, s0, m1)
+  p1 = predict_homeostasis_sensory[a](policy, s1, m1)
   e1 = clamp(e0 + p1.delta_energy, 0.0, 1.80)
   h1 = clamp(h0 + p1.delta_health, 0.0, 1.0)
   c1 = homeostatic_step_cost(e1, h1, p1.next_shock, p1.next_wall_prox)
 
-  s2 = predict_next_sensory(policy, s1, a2)
-  p2 = predict_homeostasis_sensory(policy, s2, a2)
+  s2 = predict_next_sensory[a](policy, s1, m2)
+  p2 = predict_homeostasis_sensory[a](policy, s2, m2)
   e2 = clamp(e1 + p2.delta_energy, 0.0, 1.80)
   h2 = clamp(h1 + p2.delta_health, 0.0, 1.0)
   c2 = homeostatic_step_cost(e2, h2, p2.next_shock, p2.next_wall_prox)
 
-  pragmatic = 0.50 * c1 + 0.50 * c2
-  hunger_drive = 1.5 + 3.0 * clamp(1.0 - e0, 0.0, 1.0)
-  ep1 = epistemic_curiosity_sensory(policy, s0, t0, hunger_drive, a1, s1)
-  t1 = clamp((a1.turn + 1.0) * 0.5, 0.0, 1.0)
-  ep2 = epistemic_curiosity_sensory(policy, s1, t1, hunger_drive, a2, s2)
-  epistemic = 0.65 * ep1 + 0.35 * ep2
-  pragmatic - policy.beta * epistemic
-}
-
-fn expected_free_energy_plan_sensory(
-  policy: Policy,
-  s0: [15]f32,
-  e0: f32,
-  h0: f32,
-  t0: f32,
-  a1: Action,
-  a2: Action,
-  a3: Action,
-) -> f32 {
-  s1 = predict_next_sensory(policy, s0, a1)
-  p1 = predict_homeostasis_sensory(policy, s1, a1)
-  e1 = clamp(e0 + p1.delta_energy, 0.0, 1.80)
-  h1 = clamp(h0 + p1.delta_health, 0.0, 1.0)
-  c1 = homeostatic_step_cost(e1, h1, p1.next_shock, p1.next_wall_prox)
-
-  s2 = predict_next_sensory(policy, s1, a2)
-  p2 = predict_homeostasis_sensory(policy, s2, a2)
-  e2 = clamp(e1 + p2.delta_energy, 0.0, 1.80)
-  h2 = clamp(h1 + p2.delta_health, 0.0, 1.0)
-  c2 = homeostatic_step_cost(e2, h2, p2.next_shock, p2.next_wall_prox)
-
-  s3 = predict_next_sensory(policy, s2, a3)
-  p3 = predict_homeostasis_sensory(policy, s3, a3)
+  s3 = predict_next_sensory[a](policy, s2, m3)
+  p3 = predict_homeostasis_sensory[a](policy, s3, m3)
   e3 = clamp(e2 + p3.delta_energy, 0.0, 1.80)
   h3 = clamp(h2 + p3.delta_health, 0.0, 1.0)
   c3 = homeostatic_step_cost(e3, h3, p3.next_shock, p3.next_wall_prox)
 
   pragmatic = 0.35 * c1 + 0.35 * c2 + 0.30 * c3
   hunger_drive = 1.5 + 3.0 * clamp(1.0 - e0, 0.0, 1.0)
-  ep1 = epistemic_curiosity_sensory(policy, s0, t0, hunger_drive, a1, s1)
-  t1 = clamp((a1.turn + 1.0) * 0.5, 0.0, 1.0)
-  ep2 = epistemic_curiosity_sensory(policy, s1, t1, hunger_drive, a2, s2)
-  epistemic = 0.65 * ep1 + 0.35 * ep2
+  ep1 = epistemic_curiosity_sensory[a](policy, s0, prev_motor, hunger_drive, m1, s1)
+  ep2 = epistemic_curiosity_sensory[a](policy, s1, m1, hunger_drive, m2, s2)
+  ep3 = epistemic_curiosity_sensory[a](policy, s2, m2, hunger_drive, m3, s3)
+  epistemic = 0.25 * ep1 + 0.35 * ep2 + 0.40 * ep3
   pragmatic - policy.beta * epistemic
 }
 
-fn expected_free_energy_5step_sensory(
-  policy: Policy,
-  s0: [15]f32,
-  e0: f32,
-  h0: f32,
-  t0: f32,
-  a1: Action,
-  a2: Action,
-  a3: Action,
-  a4: Action,
-  a5: Action,
-) -> f32 {
-  s1 = predict_next_sensory(policy, s0, a1)
-  p1 = predict_homeostasis_sensory(policy, s1, a1)
-  e1 = clamp(e0 + p1.delta_energy, 0.0, 1.80)
-  h1 = clamp(h0 + p1.delta_health, 0.0, 1.0)
-  c1 = homeostatic_step_cost(e1, h1, p1.next_shock, p1.next_wall_prox)
-
-  s2 = predict_next_sensory(policy, s1, a2)
-  p2 = predict_homeostasis_sensory(policy, s2, a2)
-  e2 = clamp(e1 + p2.delta_energy, 0.0, 1.80)
-  h2 = clamp(h1 + p2.delta_health, 0.0, 1.0)
-  c2 = homeostatic_step_cost(e2, h2, p2.next_shock, p2.next_wall_prox)
-
-  s3 = predict_next_sensory(policy, s2, a3)
-  p3 = predict_homeostasis_sensory(policy, s3, a3)
-  e3 = clamp(e2 + p3.delta_energy, 0.0, 1.80)
-  h3 = clamp(h2 + p3.delta_health, 0.0, 1.0)
-  c3 = homeostatic_step_cost(e3, h3, p3.next_shock, p3.next_wall_prox)
-
-  s4 = predict_next_sensory(policy, s3, a4)
-  p4 = predict_homeostasis_sensory(policy, s4, a4)
-  dh4_loss = clamp(0.0 - p4.delta_health, 0.0, 1.0)
-  s4_err = clamp(p4.next_shock, 0.0, 1.0)
-  w4_err = clamp(p4.next_wall_prox - 0.65, 0.0, 1.0)
-  e4_gain = clamp(p4.delta_energy, 0.0, 0.8)
-  haz4 = 5.0 * dh4_loss * dh4_loss + 4.0 * s4_err * s4_err + 3.2 * w4_err * w4_err - 2.0 * e4_gain
-
-  s5 = predict_next_sensory(policy, s4, a5)
-  p5 = predict_homeostasis_sensory(policy, s5, a5)
-  dh5_loss = clamp(0.0 - p5.delta_health, 0.0, 1.0)
-  s5_err = clamp(p5.next_shock, 0.0, 1.0)
-  w5_err = clamp(p5.next_wall_prox - 0.65, 0.0, 1.0)
-  e5_gain = clamp(p5.delta_energy, 0.0, 0.8)
-  haz5 = 5.0 * dh5_loss * dh5_loss + 4.0 * s5_err * s5_err + 3.2 * w5_err * w5_err - 2.0 * e5_gain
-
-  pragmatic = 0.35 * c1 + 0.35 * c2 + 0.30 * c3 + 0.04 * haz4 + 0.02 * haz5
-  hunger_drive = 1.5 + 3.0 * clamp(1.0 - e0, 0.0, 1.0)
-  ep1 = epistemic_curiosity_sensory(policy, s0, t0, hunger_drive, a1, s1)
-  t1 = clamp((a1.turn + 1.0) * 0.5, 0.0, 1.0)
-  ep2 = epistemic_curiosity_sensory(policy, s1, t1, hunger_drive, a2, s2)
-  epistemic = 0.65 * ep1 + 0.35 * ep2
-  pragmatic - policy.beta * epistemic
-}
-
-// Evaluates Expected Free Energy over a 3-step branching action plan `(a1, a2, a3)`
-// starting from `(latent, obs)`:
-//   EFE(plan) = discounted homeostatic pragmatic cost - beta * epistemic curiosity.
-pub fn expected_free_energy_plan[h: Pos, w: Pos](
-  policy: Policy,
+// Evaluates Expected Free Energy over a 3-step continuous motor plan `(m1, m2, m3)`
+// starting from `(latent, obs)`.
+pub fn expected_free_energy_plan[h: Pos, w: Pos, a: Pos](
+  policy: Policy[a],
   _latent: [20]f32,
   obs: Obs[h, w],
-  a1: Action,
-  a2: Action,
-  a3: Action,
+  m1: [a]f32,
+  m2: [a]f32,
+  m3: [a]f32,
 ) -> f32 {
-  s0 = extract_sensory(obs)
+  s0 = extract_sensory[h, w](obs)
   e0 = clamp(obs.body[3], 0.0, 1.0)
   h0 = clamp(obs.body[4], 0.0, 1.0)
-  t0 = obs.body[6]
-  expected_free_energy_plan_sensory(policy, s0, e0, h0, t0, a1, a2, a3)
+  expected_free_energy_traj_sensory[a](policy, s0, e0, h0, policy.prev_motor, m1, m2, m3)
 }
 
-struct DepthPass {
-  best_idx: 0..9
-  best_action: Action
-  best_efe: f32
-  second_best_efe: f32
-  top0: 0..9
-  top1: 0..9
-  top2: 0..9
+fn cem_unit(seed: u64, idx: Nat) -> f32 {
+  x0: u64 = wrapping_add(seed, wrapping_mul(idx, 2654435761))
+  x1: u64 = wrapping_mul(wrapping_add(x0, 3266489917), 2246822519)
+  hi: u64 = (x1 / 65536) % 65536
+  f_hi: f32 = float(hi)
+  f_hi / 65535.0
 }
 
-fn plan_depth_1(
-  policy: Policy,
-  actions: [9]Action,
+// Single pure iteration of the CEM / MPPI planner over continuous `[3, a]f32`
+// motor trajectories. Shared identically by CPU, `device(gpu)`, and `Time`-budgeted paths.
+fn cem_iter_step[a: Pos](
+  policy: Policy[a],
   s0: [15]f32,
   e0: f32,
   h0: f32,
-  t0: f32,
-) -> DepthPass {
-  mut best_idx: 0..9 = 0
-  mut second_idx: 0..9 = 1
-  mut third_idx: 0..9 = 2
-  mut best_efe: f32 = 1000000.0
-  mut second_efe: f32 = 1000000.0
-  mut third_efe: f32 = 1000000.0
+  mu: [3, a]f32,
+  sigma: [3, a]f32,
+  prev_best_motor: [a]f32,
+  prev_best_efe: f32,
+  base_seed: Nat,
+  it: Nat,
+) -> ([3, a]f32, [3, a]f32, [a]f32, f32, f32, f32) {
+  iter_seed: u64 = wrapping_add(base_seed, wrapping_mul(it, 1013904223))
 
-  loop i in 0..9 {
-    efe = expected_free_energy_1step_sensory(policy, s0, e0, h0, t0, actions[i])
-    if efe < best_efe {
-      third_efe = second_efe
-      third_idx = second_idx
-      second_efe = best_efe
-      second_idx = best_idx
-      best_efe = efe
-      best_idx = i
-    } else if efe < second_efe {
-      third_efe = second_efe
-      third_idx = second_idx
-      second_efe = efe
-      second_idx = i
-    } else if efe < third_efe {
-      third_efe = efe
-      third_idx = i
-    }
-  }
-
-  DepthPass(
-    best_idx: best_idx,
-    best_action: actions[best_idx],
-    best_efe: best_efe,
-    second_best_efe: second_efe,
-    top0: best_idx,
-    top1: second_idx,
-    top2: third_idx,
-  )
-}
-
-fn plan_depth_2(
-  policy: Policy,
-  actions: [9]Action,
-  s0: [15]f32,
-  e0: f32,
-  h0: f32,
-  t0: f32,
-) -> DepthPass {
-  straight = actions[0]
-  mut best_idx: 0..9 = 0
-  mut second_idx: 0..9 = 1
-  mut third_idx: 0..9 = 2
-  mut best_efe: f32 = 1000000.0
-  mut second_efe: f32 = 1000000.0
-  mut third_efe: f32 = 1000000.0
-
-  loop i in 0..9 {
-    a1 = actions[i]
-    efe0 = expected_free_energy_2step_sensory(policy, s0, e0, h0, t0, a1, a1)
-    efe1 = expected_free_energy_2step_sensory(policy, s0, e0, h0, t0, a1, straight)
-    best_i = if efe0 < efe1 { efe0 } else { efe1 }
-    if best_i < best_efe {
-      third_efe = second_efe
-      third_idx = second_idx
-      second_efe = best_efe
-      second_idx = best_idx
-      best_efe = best_i
-      best_idx = i
-    } else if best_i < second_efe {
-      third_efe = second_efe
-      third_idx = second_idx
-      second_efe = best_i
-      second_idx = i
-    } else if best_i < third_efe {
-      third_efe = best_i
-      third_idx = i
-    }
-  }
-
-  DepthPass(
-    best_idx: best_idx,
-    best_action: actions[best_idx],
-    best_efe: best_efe,
-    second_best_efe: second_efe,
-    top0: best_idx,
-    top1: second_idx,
-    top2: third_idx,
-  )
-}
-
-fn plan_depth_3(
-  policy: Policy,
-  actions: [9]Action,
-  s0: [15]f32,
-  e0: f32,
-  h0: f32,
-  t0: f32,
-) -> DepthPass {
-  straight = actions[0]
-  gentle_left = actions[1]
-  gentle_right = actions[2]
-  escape_turn = actions[3]
-
-  mut best_idx: 0..9 = 0
-  mut second_idx: 0..9 = 1
-  mut third_idx: 0..9 = 2
-  mut best_efe: f32 = 1000000.0
-  mut second_efe: f32 = 1000000.0
-  mut third_efe: f32 = 1000000.0
-
-  loop i in 0..9 {
-    a1 = actions[i]
-    efe0 = expected_free_energy_plan_sensory(policy, s0, e0, h0, t0, a1, a1, a1)
-    efe1 = expected_free_energy_plan_sensory(policy, s0, e0, h0, t0, a1, straight, straight)
-    a2_alt = if a1.turn > 0.1 {
-      gentle_right
-    } else if a1.turn < -0.1 {
-      gentle_left
+  cands: [24, 3, a]f32 = for k, t, m {
+    if k == 0 {
+      clamp(mu[t, m], -1.0, 1.0)
+    } else if it == 0 and k == 1 and policy.has_prev {
+      clamp(policy.prev_motor[m], -1.0, 1.0)
+    } else if it == 0 and k >= 2 and k < 2 + 2 * a and k < 14 {
+      axis = (k - 2) / 2
+      sign: f32 = if (k - 2) % 2 == 0 { 1.0 } else { -1.0 }
+      if m == axis { sign } else { 0.0 }
+    } else if k < 14 {
+      // Constant-across-horizon continuous motor proposals (coherent arcs & straight runs).
+      k_u: u64 = k
+      a_u: u64 = a
+      m_u: u64 = m
+      idx0: u64 = wrapping_add(wrapping_mul(k_u, a_u), m_u)
+      idx1: u64 = wrapping_add(idx0, 9973)
+      u0 = cem_unit(iter_seed, idx0)
+      u1 = cem_unit(iter_seed, idx1)
+      z = (u0 + u1 - 1.0) * 1.7320508
+      clamp(mu[0, m] + sigma[0, m] * z, -1.0, 1.0)
     } else {
-      escape_turn
-    }
-    efe2 = expected_free_energy_plan_sensory(policy, s0, e0, h0, t0, a1, a2_alt, straight)
-    best_01 = if efe0 < efe1 { efe0 } else { efe1 }
-    best_i = if best_01 < efe2 { best_01 } else { efe2 }
-
-    if best_i < best_efe {
-      third_efe = second_efe
-      third_idx = second_idx
-      second_efe = best_efe
-      second_idx = best_idx
-      best_efe = best_i
-      best_idx = i
-    } else if best_i < second_efe {
-      third_efe = second_efe
-      third_idx = second_idx
-      second_efe = best_i
-      second_idx = i
-    } else if best_i < third_efe {
-      third_efe = best_i
-      third_idx = i
+      // Temporally correlated continuous trajectories (turn-then-thrust / dodge maneuvers).
+      k_u: u64 = k
+      t_u: u64 = t
+      a_u: u64 = a
+      m_u: u64 = m
+      b_idx0: u64 = wrapping_add(wrapping_mul(k_u, a_u), m_u)
+      b_idx1: u64 = wrapping_add(b_idx0, 7919)
+      z_base = (cem_unit(iter_seed, b_idx0) + cem_unit(iter_seed, b_idx1) - 1.0) * 1.7320508
+      idx0: u64 = wrapping_add(wrapping_mul(wrapping_add(wrapping_mul(k_u, 3), t_u), a_u), m_u)
+      idx1: u64 = wrapping_add(idx0, 9973)
+      z_step = (cem_unit(iter_seed, idx0) + cem_unit(iter_seed, idx1) - 1.0) * 1.7320508
+      z = 0.70 * z_base + 0.55 * z_step
+      clamp(mu[t, m] + sigma[t, m] * z, -1.0, 1.0)
     }
   }
 
-  DepthPass(
-    best_idx: best_idx,
-    best_action: actions[best_idx],
-    best_efe: best_efe,
-    second_best_efe: second_efe,
-    top0: best_idx,
-    top1: second_idx,
-    top2: third_idx,
-  )
-}
-
-fn plan_depth_5(
-  policy: Policy,
-  actions: [9]Action,
-  s0: [15]f32,
-  e0: f32,
-  h0: f32,
-  t0: f32,
-  top0: 0..9,
-  top1: 0..9,
-  top2: 0..9,
-) -> ActionChoice {
-  straight = actions[0]
-  gentle_left = actions[1]
-  gentle_right = actions[2]
-  escape_turn = actions[3]
-  cands: [3]0..9 = [top0, top1, top2]
-
-  mut best_idx: 0..9 = top0
-  mut best_efe: f32 = 1000000.0
-
-  loop c in 0..3 {
-    idx = cands[c]
-    a1 = actions[idx]
-    efe0 = expected_free_energy_5step_sensory(policy, s0, e0, h0, t0, a1, a1, a1, a1, a1)
-    if efe0 < best_efe {
-      best_efe = efe0
-      best_idx = idx
-    }
-    efe1 = expected_free_energy_5step_sensory(policy, s0, e0, h0, t0, a1, straight, straight, straight, straight)
-    if efe1 < best_efe {
-      best_efe = efe1
-      best_idx = idx
-    }
-    a2_alt = if a1.turn > 0.1 {
-      gentle_right
-    } else if a1.turn < -0.1 {
-      gentle_left
-    } else {
-      escape_turn
-    }
-    efe2 = expected_free_energy_5step_sensory(policy, s0, e0, h0, t0, a1, a2_alt, straight, straight, straight)
-    if efe2 < best_efe {
-      best_efe = efe2
-      best_idx = idx
+  mut efes: [24]f32 = zeros()
+  mut iter_min_efe: f32 = 1000000.0
+  mut iter_best_k: 0..24 = 0
+  loop k in 0..24 {
+    m1: [a]f32 = for m { cands[k, 0, m] }
+    m2: [a]f32 = for m { cands[k, 1, m] }
+    m3: [a]f32 = for m { cands[k, 2, m] }
+    e = expected_free_energy_traj_sensory[a](policy, s0, e0, h0, policy.prev_motor, m1, m2, m3)
+    efes[k] = e
+    if e < iter_min_efe {
+      iter_min_efe = e
+      iter_best_k = k
     }
   }
 
-  ActionChoice(
-    action: actions[best_idx],
-    idx: best_idx,
-    efe: best_efe,
-    plan_depth: 5,
-  )
+  best_efe: f32 = if iter_min_efe < prev_best_efe { iter_min_efe } else { prev_best_efe }
+  best_motor: [a]f32 = if iter_min_efe < prev_best_efe {
+    for m { cands[iter_best_k, 0, m] }
+  } else {
+    prev_best_motor
+  }
+
+  temp: f32 = 0.12
+  mut weights: [24]f32 = zeros()
+  mut w_sum: f32 = 0.0
+  loop k in 0..24 {
+    diff = clamp((efes[k] - iter_min_efe) / temp, 0.0, 20.0)
+    wk = exp(-diff)
+    weights[k] = wk
+    w_sum = w_sum + wk
+  }
+  inv_w: f32 = if w_sum > 0.000001 { 1.0 / w_sum } else { 1.0 / 24.0 }
+
+  new_mu: [3, a]f32 = for t, m {
+    mut acc: f32 = 0.0
+    loop k in 0..24 {
+      acc = acc + weights[k] * cands[k, t, m]
+    }
+    clamp(acc * inv_w, -1.0, 1.0)
+  }
+  new_sigma: [3, a]f32 = for t, m {
+    mut var: f32 = 0.0
+    loop k in 0..24 {
+      d = cands[k, t, m] - new_mu[t, m]
+      var = var + weights[k] * d * d
+    }
+    clamp(sqrt(var * inv_w) + 0.05, 0.06, 0.90)
+  }
+
+  mut max_shift: f32 = 0.0
+  mut max_sig: f32 = 0.0
+  loop t in 0..3 {
+    loop m in 0..a {
+      sh = abs(new_mu[t, m] - mu[t, m])
+      if sh > max_shift {
+        max_shift = sh
+      }
+      if new_sigma[t, m] > max_sig {
+        max_sig = new_sigma[t, m]
+      }
+    }
+  }
+
+  next_mu: [3, a]f32 = for t, m { clamp(0.25 * mu[t, m] + 0.75 * new_mu[t, m], -1.0, 1.0) }
+  next_sigma: [3, a]f32 = for t, m { clamp(0.25 * sigma[t, m] + 0.75 * new_sigma[t, m], 0.06, 0.90) }
+  (next_mu, next_sigma, best_motor, best_efe, max_shift, max_sig)
 }
 
-// Pure anytime iterative-deepening Active Inference planner (Depth 1, 2, 3, 5).
-// Exits early at Depth 1 or 2 when calm and decisive, evaluates full 27-branch
-// Depth 3 when uncertain, and deepens top candidates to Depth 5 under threat,
-// high free energy, hunger, or close wall proximity. 100% RGB-symmetric.
-pub fn select_action_with_fe[h: Pos, w: Pos](
-  policy: Policy,
+// Pure anytime iterative CEM/MPPI Active Inference planner.
+// Exits early when calm and converged, refines deeper under threat/hunger/high FE.
+// 100% RGB-symmetric and 100% motor-channel-agnostic.
+pub fn select_action_with_fe[h: Pos, w: Pos, a: Pos](
+  policy: Policy[a],
   _latent: [20]f32,
   obs: Obs[h, w],
   free_energy: f32,
-) -> ActionChoice {
-  actions = candidate_actions()
-  s0 = extract_sensory(obs)
-  e0 = clamp(obs.body[3], 0.0, 1.0)
-  h0 = clamp(obs.body[4], 0.0, 1.0)
-  shock = clamp(obs.body[5], 0.0, 1.0)
-  t0 = obs.body[6]
-  w_max = max3(s0[12], s0[13], s0[14])
-
-  is_high_threat = free_energy > 0.12 or shock > 0.10 or e0 < 0.45 or w_max > 0.35
-  is_calm = free_energy <= 0.06 and shock <= 0.05 and e0 >= 0.55 and w_max <= 0.25
-
-  p1 = plan_depth_1(policy, actions, s0, e0, h0, t0)
-  margin1 = p1.second_best_efe - p1.best_efe
-  if is_calm and margin1 > 0.15 {
-    return ActionChoice(action: p1.best_action, idx: p1.best_idx, efe: p1.best_efe, plan_depth: 1)
-  }
-
-  p2 = plan_depth_2(policy, actions, s0, e0, h0, t0)
-  margin2 = p2.second_best_efe - p2.best_efe
-  if is_calm and margin2 > 0.18 {
-    return ActionChoice(action: p2.best_action, idx: p2.best_idx, efe: p2.best_efe, plan_depth: 2)
-  }
-
-  p3 = plan_depth_3(policy, actions, s0, e0, h0, t0)
-  if not is_high_threat {
-    return ActionChoice(action: p3.best_action, idx: p3.best_idx, efe: p3.best_efe, plan_depth: 3)
-  }
-
-  plan_depth_5(policy, actions, s0, e0, h0, t0, p3.top0, p3.top1, p3.top2)
-}
-
-// Pure anytime iterative-deepening Active Inference planner with default calm
-// free energy (`0.0`). 100% RGB-symmetric.
-pub fn select_action[h: Pos, w: Pos](
-  policy: Policy,
-  latent: [20]f32,
-  obs: Obs[h, w],
-) -> ActionChoice {
-  select_action_with_fe(policy, latent, obs, 0.0)
-}
-
-// Wall-clock budgeted anytime iterative-deepening Active Inference planner via
-// `std.time.Time`. Always executes Depth 1, then deepens to Depth 2, 3, and 5
-// only while remaining time allows and the state is not calm/decisive.
-pub fn select_action_budgeted[h: Pos, w: Pos](
-  policy: Policy,
-  _latent: [20]f32,
-  obs: Obs[h, w],
-  free_energy: f32,
-  budget_ms: Nat,
-) -> ActionChoice <Time> {
-  start = now()
-  actions = candidate_actions()
+) -> ActionChoice[a] {
   s0 = extract_sensory[h, w](obs)
   e0 = clamp(obs.body[3], 0.0, 1.0)
   h0 = clamp(obs.body[4], 0.0, 1.0)
   shock = clamp(obs.body[5], 0.0, 1.0)
-  t0 = obs.body[6]
   w_max = max3(s0[12], s0[13], s0[14])
-
   is_high_threat = free_energy > 0.12 or shock > 0.10 or e0 < 0.45 or w_max > 0.35
   is_calm = free_energy <= 0.06 and shock <= 0.05 and e0 >= 0.55 and w_max <= 0.25
+  max_iters: Nat = if is_high_threat { 5 } else if is_calm { 2 } else { 3 }
 
-  p1 = plan_depth_1(policy, actions, s0, e0, h0, t0)
-  margin1 = p1.second_best_efe - p1.best_efe
-  if (is_calm and margin1 > 0.15) or budget_ms == 0 or elapsed_ms(start) >= budget_ms {
-    return ActionChoice(action: p1.best_action, idx: p1.best_idx, efe: p1.best_efe, plan_depth: 1)
+  mut mu: [3, a]f32 = zeros()
+  mut sigma: [3, a]f32 = for _t, _m { 0.85 }
+  mut best_motor: [a]f32 = zeros()
+  mut best_efe: f32 = 1000000.0
+  mut iters_done: Nat = 0
+  base_seed = wrapping_add(
+    wrapping_mul(policy.steps, 2654435761),
+    wrapping_add(policy.seed, 911),
+  )
+
+  loop it in 0..5 {
+    if it >= max_iters {
+      break
+    }
+    (n_mu, n_sig, b_mot, b_efe, max_sh, max_sg) = cem_iter_step[a](policy, s0, e0, h0, mu, sigma, best_motor, best_efe, base_seed, it)
+    mu = n_mu
+    sigma = n_sig
+    best_motor = b_mot
+    best_efe = b_efe
+    iters_done = it + 1
+    if is_calm and iters_done >= 1 and max_sh < 0.08 {
+      break
+    }
+    if not is_high_threat and iters_done >= 2 and max_sg < 0.14 and max_sh < 0.05 {
+      break
+    }
   }
 
-  p2 = plan_depth_2(policy, actions, s0, e0, h0, t0)
-  margin2 = p2.second_best_efe - p2.best_efe
-  if (is_calm and margin2 > 0.18) or elapsed_ms(start) >= budget_ms {
-    return ActionChoice(action: p2.best_action, idx: p2.best_idx, efe: p2.best_efe, plan_depth: 2)
+  ActionChoice(motor: best_motor, efe: best_efe, plan_depth: iters_done)
+}
+
+// Pure anytime iterative CEM/MPPI Active Inference planner with default calm
+// free energy (`0.0`). 100% RGB-symmetric and 100% motor-channel-agnostic.
+pub fn select_action[h: Pos, w: Pos, a: Pos](
+  policy: Policy[a],
+  latent: [20]f32,
+  obs: Obs[h, w],
+) -> ActionChoice[a] {
+  select_action_with_fe[h, w, a](policy, latent, obs, 0.0)
+}
+
+// Wall-clock budgeted anytime iterative CEM/MPPI planner via `std.time.Time`.
+// Always executes at least 1 CEM/MPPI iteration, then refines while remaining
+// budget allows and the distribution has not converged.
+pub fn select_action_budgeted[h: Pos, w: Pos, a: Pos](
+  policy: Policy[a],
+  _latent: [20]f32,
+  obs: Obs[h, w],
+  free_energy: f32,
+  budget_ms: Nat,
+) -> ActionChoice[a] <Time> {
+  start = now()
+  s0 = extract_sensory[h, w](obs)
+  e0 = clamp(obs.body[3], 0.0, 1.0)
+  h0 = clamp(obs.body[4], 0.0, 1.0)
+  shock = clamp(obs.body[5], 0.0, 1.0)
+  w_max = max3(s0[12], s0[13], s0[14])
+  is_high_threat = free_energy > 0.12 or shock > 0.10 or e0 < 0.45 or w_max > 0.35
+  is_calm = free_energy <= 0.06 and shock <= 0.05 and e0 >= 0.55 and w_max <= 0.25
+  max_iters: Nat = if is_high_threat { 5 } else if is_calm { 2 } else { 3 }
+
+  mut mu: [3, a]f32 = zeros()
+  mut sigma: [3, a]f32 = for _t, _m { 0.85 }
+  mut best_motor: [a]f32 = zeros()
+  mut best_efe: f32 = 1000000.0
+  mut iters_done: Nat = 0
+  base_seed = wrapping_add(
+    wrapping_mul(policy.steps, 2654435761),
+    wrapping_add(policy.seed, 911),
+  )
+
+  loop it in 0..5 {
+    if it >= max_iters {
+      break
+    }
+    (n_mu, n_sig, b_mot, b_efe, max_sh, max_sg) = cem_iter_step[a](policy, s0, e0, h0, mu, sigma, best_motor, best_efe, base_seed, it)
+    mu = n_mu
+    sigma = n_sig
+    best_motor = b_mot
+    best_efe = b_efe
+    iters_done = it + 1
+    if budget_ms == 0 or elapsed_ms(start) >= budget_ms {
+      break
+    }
+    if is_calm and iters_done >= 1 and max_sh < 0.25 {
+      break
+    }
+    if not is_high_threat and iters_done >= 2 and max_sg < 0.14 and max_sh < 0.05 {
+      break
+    }
   }
 
-  p3 = plan_depth_3(policy, actions, s0, e0, h0, t0)
-  if not is_high_threat or elapsed_ms(start) >= budget_ms {
-    return ActionChoice(action: p3.best_action, idx: p3.best_idx, efe: p3.best_efe, plan_depth: 3)
-  }
-
-  plan_depth_5(policy, actions, s0, e0, h0, t0, p3.top0, p3.top1, p3.top2)
+  ActionChoice(motor: best_motor, efe: best_efe, plan_depth: iters_done)
 }
 
-struct StepDecision {
-  cortex: Cortex
-  policy: Policy
-  action: Action
-  predicted_next_obs48: Obs[48, 64]
-  attended_tokens: [48, 16]f32
-  pred_next_tokens: [48, 16]f32
-  pixel_pred_error: f32
-  free_energy: f32
-  deq_iters: Nat
-  patch_deq_iters: [48]Nat
-  deq_residual: f32
-  settle_steps: Nat
-  settle_ms: Nat
-  budget_hit: bool
-  plan_depth: Nat
-  surprise: f32
-  memory_gate: f32
-  transition_error: f32
-  homeostatic_error: f32
-}
-
-struct PolicyLearnOut {
-  policy: Policy
-  cur_sensory: [15]f32
-  pixel_pred_error: f32
-  transition_error: f32
-  homeostatic_error: f32
-}
-
-fn update_policy_online(
+fn update_policy_online[a: Pos](
   c_step: CortexStep,
-  policy: Policy,
+  policy: Policy[a],
   obs48: Obs[48, 64],
-) -> PolicyLearnOut {
+) -> (Policy[a], [15]f32, f32, f32, f32) {
   mut pol = policy
   cur_sensory = extract_sensory[48, 64](obs48)
   pixel_err = if pol.has_prev {
@@ -1494,10 +1422,10 @@ fn update_policy_online(
       lr_a: saved_lr_a * prec_w,
       decay: saved_decay + 0.06 * c_step.memory_gate,
     )
-    trans_err = update_transition(
+    trans_err = update_transition[a](
       mut pol,
       pol.prev_latent,
-      pol.prev_action,
+      pol.prev_motor,
       c_step.latent,
     )
     pol.transition = TransitionModel(
@@ -1508,59 +1436,82 @@ fn update_policy_online(
     )
     is_teleport = obs48.body[5] >= 0.99 or (obs48.body[3] - pol.prev_obs.body[3]) > 0.05
     if not is_teleport {
-      _ = update_sensory_transition(
+      _ = update_sensory_transition[a](
         mut pol,
         pol.prev_sensory,
-        pol.prev_action,
+        pol.prev_motor,
         cur_sensory,
         c_step.memory_gate,
       )
     }
-    homeo_err = update_homeostasis[48, 64](
+    homeo_err = update_homeostasis[48, 64, a](
       mut pol,
-      pol.prev_action,
+      pol.prev_motor,
       pol.prev_obs,
       obs48,
       c_step.memory_gate,
     )
   }
 
-  PolicyLearnOut(
-    policy: pol,
-    cur_sensory: cur_sensory,
-    pixel_pred_error: pixel_err,
-    transition_error: trans_err,
-    homeostatic_error: homeo_err,
-  )
+  (pol, cur_sensory, pixel_err, trans_err, homeo_err)
 }
 
-fn finalize_decision(
+fn finalize_decision[a: Pos](
   c_step: CortexStep,
-  learned: PolicyLearnOut,
+  policy: Policy[a],
+  cur_sensory: [15]f32,
   obs48: Obs[48, 64],
-  choice: ActionChoice,
-) -> StepDecision {
-  mut pol = learned.policy
-  pred_next_latent = predict_next(pol, c_step.latent, choice.action)
+  choice: ActionChoice[a],
+) -> (Policy[a], Obs[48, 64], [48, 16]f32) {
+  mut pol = policy
+  pred_next_latent = predict_next[a](pol, c_step.latent, choice.motor)
   (pred48, pred_next_tokens) = predict_observation_with_tokens_48(c_step.cortex, pred_next_latent)
 
   pol.prev_latent = c_step.latent
-  pol.prev_sensory = learned.cur_sensory
+  pol.prev_sensory = cur_sensory
   pol.prev_obs = obs48
   pol.prev_predicted_obs = pred48
-  pol.prev_action = choice.action
-  pol.prev_action_idx = choice.idx
+  pol.prev_motor = choice.motor
   pol.has_prev = true
   pol.steps = wrapping_add(pol.steps, 1)
 
-  StepDecision(
+  (pol, pred48, pred_next_tokens)
+}
+
+fn finish_tick_with_pred[h: Pos, w: Pos, a: Pos](
+  world: WorldState,
+  obs: Obs[h, w],
+  c_step: CortexStep,
+  policy: Policy[a],
+  choice: ActionChoice[a],
+  pred48_body: [8]f32,
+  pred_next_tokens: [48, 16]f32,
+  pixel_err: f32,
+  trans_err: f32,
+  homeo_err: f32,
+  pred_rgb: [h, w, 3]f32,
+) -> AgentTick[h, w, a] {
+  next_world = step_world_motor[a](world, choice.motor)
+  foraged = next_world.foraged_count > world.foraged_count
+  reached = foraged or reached_goal(next_world)
+  dist: f32 = if foraged { 0.0 } else { goal_distance(next_world) }
+  mut pol = policy
+  record_forage[a](mut pol, foraged)
+  rate = rolling_forage_rate[a](pol)
+  pred_obs: Obs[h, w] = Obs(
+    rgb: pred_rgb,
+    body: pred48_body,
+  )
+  AgentTick(
+    world: next_world,
     cortex: c_step.cortex,
     policy: pol,
-    action: choice.action,
-    predicted_next_obs48: pred48,
+    motor: choice.motor,
+    obs: obs,
+    predicted_next_obs: pred_obs,
     attended_tokens: c_step.attended_tokens,
     pred_next_tokens: pred_next_tokens,
-    pixel_pred_error: learned.pixel_pred_error,
+    pixel_pred_error: pixel_err,
     free_energy: c_step.free_energy,
     deq_iters: c_step.deq_iters,
     patch_deq_iters: c_step.patch_deq_iters,
@@ -1571,144 +1522,63 @@ fn finalize_decision(
     plan_depth: choice.plan_depth,
     surprise: c_step.surprise,
     memory_gate: c_step.memory_gate,
-    transition_error: learned.transition_error,
-    homeostatic_error: learned.homeostatic_error,
-  )
-}
-
-// Pure Homeostatic Active Inference transition/homeostasis update and anytime
-// iterative-deepening action selection from a settled `CortexStep`.
-fn decide_from_cortex_step(
-  c_step: CortexStep,
-  policy: Policy,
-  obs48: Obs[48, 64],
-) -> StepDecision {
-  learned = update_policy_online(c_step, policy, obs48)
-  choice = select_action_with_fe[48, 64](learned.policy, c_step.latent, obs48, c_step.free_energy)
-  finalize_decision(c_step, learned, obs48, choice)
-}
-
-// Wall-clock budgeted Homeostatic Active Inference update and anytime planning.
-fn decide_from_cortex_step_budgeted(
-  c_step: CortexStep,
-  policy: Policy,
-  obs48: Obs[48, 64],
-  plan_budget_ms: Nat,
-) -> StepDecision <Time> {
-  learned = update_policy_online(c_step, policy, obs48)
-  choice = select_action_budgeted[48, 64](learned.policy, c_step.latent, obs48, c_step.free_energy, plan_budget_ms)
-  finalize_decision(c_step, learned, obs48, choice)
-}
-
-// Pure fixed-size perception + local learning + Homeostatic Active Inference
-// core shared by CPU (`agent_step`) and GPU (`agent_step_gpu`) paths.
-fn decide_step(
-  cortex: Cortex,
-  policy: Policy,
-  obs48: Obs[48, 64],
-) -> StepDecision {
-  c_step = perceive_and_learn_48(cortex, obs48)
-  decide_from_cortex_step(c_step, policy, obs48)
-}
-
-fn finish_tick_with_pred[h: Pos, w: Pos](
-  world: WorldState,
-  obs: Obs[h, w],
-  dec: StepDecision,
-  pred_rgb: [h, w, 3]f32,
-) -> AgentTick[h, w] {
-  next_world = step_world(world, dec.action)
-  foraged = next_world.foraged_count > world.foraged_count
-  reached = foraged or reached_goal(next_world)
-  dist: f32 = if foraged { 0.0 } else { goal_distance(next_world) }
-  mut pol = dec.policy
-  record_forage(mut pol, foraged)
-  rate = rolling_forage_rate(pol)
-  pred_obs: Obs[h, w] = Obs(
-    rgb: pred_rgb,
-    body: dec.predicted_next_obs48.body,
-  )
-  AgentTick(
-    world: next_world,
-    cortex: dec.cortex,
-    policy: pol,
-    action: dec.action,
-    obs: obs,
-    predicted_next_obs: pred_obs,
-    attended_tokens: dec.attended_tokens,
-    pred_next_tokens: dec.pred_next_tokens,
-    pixel_pred_error: dec.pixel_pred_error,
-    free_energy: dec.free_energy,
-    deq_iters: dec.deq_iters,
-    patch_deq_iters: dec.patch_deq_iters,
-    deq_residual: dec.deq_residual,
-    settle_steps: dec.settle_steps,
-    settle_ms: dec.settle_ms,
-    budget_hit: dec.budget_hit,
-    plan_depth: dec.plan_depth,
-    surprise: dec.surprise,
-    memory_gate: dec.memory_gate,
-    transition_error: dec.transition_error,
-    homeostatic_error: dec.homeostatic_error,
+    transition_error: trans_err,
+    homeostatic_error: homeo_err,
     forage_rate_100: rate,
     goal_dist: dist,
     reached: reached,
   )
 }
 
-fn finish_tick[h: Pos, w: Pos](world: WorldState, obs: Obs[h, w], dec: StepDecision) -> AgentTick[h, w] <Gpu> {
-  pred_rgb: [h, w, 3]f32 = upsample_from_48x64_gpu[h, w](dec.predicted_next_obs48.rgb)
-  finish_tick_with_pred[h, w](world, obs, dec, pred_rgb)
-}
-
-// Closed-loop sensorimotor tick:
-//   1. Render current `[h, w, 3]` RGB 3D camera + whisker + internal vitals observation.
-//   2. Pool into 48x64, settle DEQ attention + Predictive Coding cortex + surprise-gated Titans update.
-//   3. Update local transition model and local homeostatic outcome predictor.
-//   4. Select action via anytime iterative-deepening Homeostatic Active Inference.
-//   5. Imagine next `[h, w, 3]` observation via top-down `PatchPcTransformer` weights and step world.
-pub fn agent_step[h: Pos = 48, w: Pos = 64](
+// Closed-loop sensorimotor tick operating over generic `[a]f32` Motor Bus.
+pub fn agent_step[h: Pos = 48, w: Pos = 64, a: Pos = 2](
   world: WorldState,
   cortex: Cortex,
-  policy: Policy,
-) -> AgentTick[h, w] <Gpu> {
+  policy: Policy[a],
+) -> AgentTick[h, w, a] <Gpu> {
   obs: Obs[h, w] = observe[h, w](world)
   obs48: Obs[48, 64] = Obs(rgb: pool_to_48x64[h, w](obs.rgb), body: obs.body)
-  dec = decide_step(cortex, policy, obs48)
-  finish_tick[h, w](world, obs, dec)
+  c_step = perceive_and_learn_48(cortex, obs48)
+  (pol1, cur_s, px_err, tr_err, hm_err) = update_policy_online[a](c_step, policy, obs48)
+  choice = select_action_with_fe[48, 64, a](pol1, c_step.latent, obs48, c_step.free_energy)
+  (pol2, pred48, pred_toks) = finalize_decision[a](c_step, pol1, cur_s, obs48, choice)
+  pred_rgb: [h, w, 3]f32 = upsample_from_48x64_gpu[h, w](pred48.rgb)
+  finish_tick_with_pred[h, w, a](world, obs, c_step, pol2, choice, pred48.body, pred_toks, px_err, tr_err, hm_err, pred_rgb)
 }
 
-// GPU-capable closed-loop sensorimotor tick fusing `[h, w, 3]` observation rendering,
-// DEQ + PC cortex settling + local learning, anytime Active Inference, and `[h, w, 3]`
-// top-down dream upsampling into a single `device(gpu)` dispatch.
-pub fn agent_step_gpu[h: Pos = 48, w: Pos = 64](
+// GPU-capable closed-loop sensorimotor tick fusing `[h, w, 3]` observation
+// rendering, DEQ + PC cortex settling + local learning, anytime CEM/MPPI
+// planning, and `[h, w, 3]` top-down dream upsampling.
+pub fn agent_step_gpu[h: Pos = 48, w: Pos = 64, a: Pos = 2](
   world: WorldState,
   cortex: Cortex,
-  policy: Policy,
-) -> AgentTick[h, w] <Gpu> {
-  (obs, dec, pred_rgb) = device(gpu) {
+  policy: Policy[a],
+) -> AgentTick[h, w, a] <Gpu> {
+  (obs, c_step, pol2, choice, pred48_body, pred_toks, px_err, tr_err, hm_err, pred_rgb) = device(gpu) {
     o: Obs[h, w] = observe_pure[h, w](world)
     o48: Obs[48, 64] = Obs(rgb: pool_to_48x64[h, w](o.rgb), body: o.body)
-    d = decide_step(cortex, policy, o48)
-    p_rgb: [h, w, 3]f32 = upsample_from_48x64[h, w](d.predicted_next_obs48.rgb)
-    (o, d, p_rgb)
+    cs = perceive_and_learn_48(cortex, o48)
+    (p1, cur_s, pe, te, he) = update_policy_online[a](cs, policy, o48)
+    ch = select_action_with_fe[48, 64, a](p1, cs.latent, o48, cs.free_energy)
+    (p2, pred48, pt) = finalize_decision[a](cs, p1, cur_s, o48, ch)
+    p_rgb: [h, w, 3]f32 = upsample_from_48x64[h, w](pred48.rgb)
+    (o, cs, p2, ch, pred48.body, pt, pe, te, he, p_rgb)
   }
-  finish_tick_with_pred[h, w](world, obs, dec, pred_rgb)
+  finish_tick_with_pred[h, w, a](world, obs, c_step, pol2, choice, pred48_body, pred_toks, px_err, tr_err, hm_err, pred_rgb)
 }
 
 // Real-time wall-clock budgeted closed-loop sensorimotor tick taking a
-// pre-rendered observation `obs` so callers (such as `--profile`) can time
-// `render_obs` and `cortex_policy` stages separately.
-pub fn agent_step_framed_with_obs[h: Pos = 48, w: Pos = 64](
+// pre-rendered observation `obs`.
+pub fn agent_step_framed_with_obs[h: Pos = 48, w: Pos = 64, a: Pos = 2](
   world: WorldState,
   obs: Obs[h, w],
   cortex: Cortex,
-  policy: Policy,
+  policy: Policy[a],
   ai_start: Instant,
   ai_budget_ms: Nat,
   perception_cap_ms: Nat,
   plan_cap_ms: Nat,
-) -> AgentTick[h, w] <Gpu, Time> {
+) -> AgentTick[h, w, a] <Gpu, Time> {
   obs48: Obs[48, 64] = Obs(rgb: pool_to_48x64[h, w](obs.rgb), body: obs.body)
   used_0 = elapsed_ms(ai_start)
   rem_0: Nat = if used_0 < ai_budget_ms { ai_budget_ms - used_0 } else { 0 }
@@ -1719,61 +1589,79 @@ pub fn agent_step_framed_with_obs[h: Pos = 48, w: Pos = 64](
   used_1 = elapsed_ms(ai_start)
   rem_after_1: Nat = if used_1 < ai_budget_ms { ai_budget_ms - used_1 } else { 0 }
   rem_2: Nat = if rem_after_1 < plan_cap_ms { rem_after_1 } else { plan_cap_ms }
-  dec = decide_from_cortex_step_budgeted(c_step, policy, obs48, rem_2)
-  finish_tick[h, w](world, obs, dec)
+  (pol1, cur_s, px_err, tr_err, hm_err) = update_policy_online[a](c_step, policy, obs48)
+  choice = select_action_budgeted[48, 64, a](pol1, c_step.latent, obs48, c_step.free_energy, rem_2)
+  (pol2, pred48, pred_toks) = finalize_decision[a](c_step, pol1, cur_s, obs48, choice)
+  pred_rgb: [h, w, 3]f32 = upsample_from_48x64_gpu[h, w](pred48.rgb)
+  finish_tick_with_pred[h, w, a](world, obs, c_step, pol2, choice, pred48.body, pred_toks, px_err, tr_err, hm_err, pred_rgb)
 }
 
-// Real-time wall-clock budgeted closed-loop sensorimotor tick using `std.time.Time`
-// cascading remaining time from a single shared frame deadline (`ai_start`,
-// `ai_budget_ms`) across Stage 1 (DEQ + PC) and Stage 2 (Anytime Planner).
-pub fn agent_step_framed[h: Pos = 48, w: Pos = 64](
+// Real-time wall-clock budgeted closed-loop sensorimotor tick cascading a
+// shared frame deadline across DEQ + PC and Anytime CEM/MPPI Planning.
+pub fn agent_step_framed[h: Pos = 48, w: Pos = 64, a: Pos = 2](
   world: WorldState,
   cortex: Cortex,
-  policy: Policy,
+  policy: Policy[a],
   ai_start: Instant,
   ai_budget_ms: Nat,
   perception_cap_ms: Nat,
   plan_cap_ms: Nat,
-) -> AgentTick[h, w] <Gpu, Time> {
+) -> AgentTick[h, w, a] <Gpu, Time> {
   obs: Obs[h, w] = observe[h, w](world)
-  agent_step_framed_with_obs[h, w](world, obs, cortex, policy, ai_start, ai_budget_ms, perception_cap_ms, plan_cap_ms)
+  agent_step_framed_with_obs[h, w, a](world, obs, cortex, policy, ai_start, ai_budget_ms, perception_cap_ms, plan_cap_ms)
 }
 
 // Real-time wall-clock budgeted closed-loop sensorimotor tick sharing a single
-// `budget_ms` deadline across DEQ attention, PC settling, and anytime planning.
-pub fn agent_step_budgeted[h: Pos = 48, w: Pos = 64](
+// `budget_ms` deadline across DEQ attention, PC settling, and anytime CEM/MPPI planning.
+pub fn agent_step_budgeted[h: Pos = 48, w: Pos = 64, a: Pos = 2](
   world: WorldState,
   cortex: Cortex,
-  policy: Policy,
+  policy: Policy[a],
   budget_ms: Nat,
-) -> AgentTick[h, w] <Gpu, Time> {
+) -> AgentTick[h, w, a] <Gpu, Time> {
   t_start = now()
   obs: Obs[h, w] = observe[h, w](world)
   obs48: Obs[48, 64] = Obs(rgb: pool_to_48x64[h, w](obs.rgb), body: obs.body)
   c_step = perceive_and_learn_budgeted_48(cortex, obs48, budget_ms)
   used = elapsed_ms(t_start)
   rem_plan: Nat = if used < budget_ms { budget_ms - used } else { 0 }
-  dec = decide_from_cortex_step_budgeted(c_step, policy, obs48, rem_plan)
-  finish_tick[h, w](world, obs, dec)
+  (pol1, cur_s, px_err, tr_err, hm_err) = update_policy_online[a](c_step, policy, obs48)
+  choice = select_action_budgeted[48, 64, a](pol1, c_step.latent, obs48, c_step.free_energy, rem_plan)
+  (pol2, pred48, pred_toks) = finalize_decision[a](c_step, pol1, cur_s, obs48, choice)
+  pred_rgb: [h, w, 3]f32 = upsample_from_48x64_gpu[h, w](pred48.rgb)
+  finish_tick_with_pred[h, w, a](world, obs, c_step, pol2, choice, pred48.body, pred_toks, px_err, tr_err, hm_err, pred_rgb)
 }
 
-// Default 64x48 wrappers for standalone module checking and fixed-size callers.
+// Default 64x48, 2-channel wrappers for standalone module checking and fixed-size callers.
 pub fn agent_step_gpu_64x48(
   world: WorldState,
   cortex: Cortex,
-  policy: Policy,
-) -> AgentTick[48, 64] <Gpu> {
-  agent_step_gpu[48, 64](world, cortex, policy)
+  policy: Policy[2],
+) -> AgentTick[48, 64, 2] <Gpu> {
+  agent_step_gpu[48, 64, 2](world, cortex, policy)
 }
 
 pub fn agent_step_framed_64x48(
   world: WorldState,
   cortex: Cortex,
-  policy: Policy,
+  policy: Policy[2],
   ai_start: Instant,
   ai_budget_ms: Nat,
   perception_cap_ms: Nat,
   plan_cap_ms: Nat,
-) -> AgentTick[48, 64] <Gpu, Time> {
-  agent_step_framed[48, 64](world, cortex, policy, ai_start, ai_budget_ms, perception_cap_ms, plan_cap_ms)
+) -> AgentTick[48, 64, 2] <Gpu, Time> {
+  agent_step_framed[48, 64, 2](world, cortex, policy, ai_start, ai_budget_ms, perception_cap_ms, plan_cap_ms)
+}
+
+pub fn with_color_visits(policy: Policy[2], visits: [3]f32) -> Policy[2] {
+  mut p = policy
+  p.homeostasis.color_visits = visits
+  p
+}
+
+pub fn with_homeo_and_loom(policy: Policy[2], w_act_vis: [4, 2, 6]f32, w_loom: [2]f32) -> Policy[2] {
+  mut p = policy
+  p.homeostasis.w_act_vis = w_act_vis
+  p.sensory_transition.w_loom = w_loom
+  p
 }

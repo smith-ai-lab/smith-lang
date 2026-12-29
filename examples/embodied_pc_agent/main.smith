@@ -66,7 +66,7 @@ pub enum Resolution {
 struct PhaseOutcome {
   world: WorldState
   cortex: Cortex
-  policy: Policy
+  policy: Policy[2]
   summary: PhaseSummary
   onset_energy: f32
   onset_settle_steps: Nat
@@ -78,7 +78,7 @@ struct PhaseOutcome {
 fn run_phase[h: Pos, w: Pos](
   world: WorldState,
   cx: Cortex,
-  pol: Policy,
+  pol: Policy[2],
   phase: Nat,
   steps: Nat,
   seed: u64,
@@ -118,9 +118,9 @@ fn run_phase[h: Pos, w: Pos](
   loop i in 0..n {
     had_prev = cur_pol.has_prev
     tick = if use_gpu_device {
-      agent_step_gpu[h, w](cur_w, cur_cx, cur_pol)
+      agent_step_gpu[h, w, 2](cur_w, cur_cx, cur_pol)
     } else {
-      agent_step[h, w](cur_w, cur_cx, cur_pol)
+      agent_step[h, w, 2](cur_w, cur_cx, cur_pol)
     }
 
     if i < win {
@@ -249,7 +249,7 @@ fn run_lifetime[h: Pos, w: Pos](
 ) -> LifetimeReport <Gpu> {
   w0 = init_world(seed)
   cx0 = init_cortex(wrapping_add(seed, 101))
-  pol0: Policy = init_policy(wrapping_add(seed, 202))
+  pol0: Policy[2] = init_policy(wrapping_add(seed, 202))
 
   // Phase 1: static green food + patrolling red predator (zero backprop, zero hardcoded goal).
   p1 = run_phase[h, w](w0, cx0, pol0, 1, steps_per_phase, seed, use_gpu_device)
@@ -327,7 +327,7 @@ pub fn run_return_lifetime_cpu_res[h: Pos, w: Pos](
   } else {
     base_cx
   }
-  pol0: Policy = init_policy(wrapping_add(seed, 202))
+  pol0: Policy[2] = init_policy(wrapping_add(seed, 202))
 
   p1 = run_phase[h, w](w0, cx0, pol0, 1, steps_per_phase, seed, false)
   p3 = run_phase[h, w](p1.world, p1.cortex, p1.policy, 3, steps_per_phase, seed, false)

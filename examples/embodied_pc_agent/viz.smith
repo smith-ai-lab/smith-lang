@@ -1,7 +1,6 @@
 use cortex (Cortex, init_cortex)
 use flow (
   FlowDreamHead,
-  FlowTickResult,
   flow_train_step,
   flow_train_step_gpu,
   init_flow_head,
@@ -17,7 +16,7 @@ use std.int (wrapping_add, wrapping_mul)
 use std.list (push, with_capacity)
 use std.time (Instant, Time, elapsed_ms, ms, now, sleep)
 use std.window
-use world (Action, Obs, Res, WorldState, init_world, observe, reset_beacon, set_phase, uniform_obs, zero_action)
+use world (Obs, Res, WorldState, init_world, observe, reset_beacon, set_phase, uniform_obs, zero_motor)
 
 // 2D NDC vertex carrying position and linear RGB color for the live visualizer.
 pub struct VizVertex {
@@ -1126,61 +1125,53 @@ fn viz_fragment_shader(inter: VizInter, _u: VizUniforms) -> Vec4 {
 pub fn run_agent_tick[h: Pos = 48, w: Pos = 64](
   world: WorldState,
   cx: Cortex,
-  pol: Policy,
+  pol: Policy[2],
   use_gpu_device: bool,
   ai_start: Instant,
   ai_budget_ms: Nat,
-) -> AgentTick[h, w] <Gpu, Time> {
+) -> AgentTick[h, w, 2] <Gpu, Time> {
   if use_gpu_device {
-    agent_step_framed[h, w](world, cx, pol, ai_start, ai_budget_ms, 5, 3)
+    agent_step_framed[h, w, 2](world, cx, pol, ai_start, ai_budget_ms, 5, 3)
   } else {
     with gpu.cpu()
-    agent_step_framed[h, w](world, cx, pol, ai_start, ai_budget_ms, 5, 3)
+    agent_step_framed[h, w, 2](world, cx, pol, ai_start, ai_budget_ms, 5, 3)
   }
 }
 
 fn step_flow_fused[h: Pos, w: Pos](
-  head: FlowDreamHead,
+  head: FlowDreamHead[2],
   do_train: bool,
   prev_obs: Obs[h, w],
-  prev_action: Action,
+  prev_motor: [2]f32,
   prev_pred_obs: Obs[h, w],
   cur_obs: Obs[h, w],
-  cur_action: Action,
+  cur_motor: [2]f32,
   cur_pred_obs: Obs[h, w],
   surprise: f32,
   ode_budget_ms: Nat,
   sample_step: u64,
   use_gpu_device: bool,
-) -> FlowTickResult[h, w] <Gpu, Time> {
+) -> (FlowDreamHead[2], [h, w, 3]f32, Nat, [48]Nat) <Gpu, Time> {
   next_head = if do_train {
     if use_gpu_device {
-      flow_train_step_gpu[h, w](head, prev_obs, prev_action, prev_pred_obs, cur_obs).head
+      flow_train_step_gpu[h, w, 2](head, prev_obs, prev_motor, prev_pred_obs, cur_obs).head
     } else {
-      flow_train_step[h, w](head, prev_obs, prev_action, prev_pred_obs, cur_obs).head
+      flow_train_step[h, w, 2](head, prev_obs, prev_motor, prev_pred_obs, cur_obs).head
     }
   } else {
     head
   }
-  sampled = sample_flow_dream_device[h, w](
+  sampled = sample_flow_dream_device[h, w, 2](
     next_head,
     cur_obs,
-    cur_action,
+    cur_motor,
     cur_pred_obs,
     surprise,
     ode_budget_ms,
     sample_step,
     use_gpu_device,
   )
-  FlowTickResult(
-    head: next_head,
-    rgb: sampled.rgb,
-    velocity_mse: 0.0,
-    ode_steps: sampled.ode_steps,
-    patch_ode_steps: sampled.patch_ode_steps,
-    budget_hit: sampled.budget_hit,
-    curvature: sampled.curvature,
-  )
+  (next_head, sampled.rgb, sampled.ode_steps, sampled.patch_ode_steps)
 }
 
 fn pack_viz_vertices[n: Nat](verts: List[VizVertex]) -> [n]VizVertex {
@@ -1200,15 +1191,15 @@ fn build_chrome_mesh(
 ) -> Mesh[VizVertex] <Gpu> {
   with arena()
   verts = build_chrome_and_hud_vertices_core(w, h, world, match_pct, cur_dream_err, telem)
-  packed: [10240]VizVertex = pack_viz_vertices(verts)
-  gpu.mesh(packed)
+  packed: [10240]VizVertex = pack_viz_vertices[10240](verts)
+  gpu.mesh[10240](packed)
 }
 
 fn build_minimap_mesh(world: WorldState) -> Mesh[VizVertex] <Gpu> {
   with arena()
   verts = build_minimap_vertices(world)
-  packed: [256]VizVertex = pack_viz_vertices(verts)
-  gpu.mesh(packed)
+  packed: [256]VizVertex = pack_viz_vertices[256](verts)
+  gpu.mesh[256](packed)
 }
 
 fn render_scene_frame[h: Pos, w: Pos](
@@ -1267,10 +1258,10 @@ pub fn profile_frame_stages_res[h: Pos, w: Pos](
   ai_budget_ms: Nat = 10
   mut cur_w = init_world(seed)
   mut cur_cx = init_cortex(wrapping_add(seed, 101))
-  mut cur_pol: Policy = init_policy(wrapping_add(seed, 202))
-  mut cur_flow = init_flow_head(wrapping_add(seed, 303))
+  mut cur_pol: Policy[2] = init_policy(wrapping_add(seed, 202))
+  mut cur_flow: FlowDreamHead[2] = init_flow_head(wrapping_add(seed, 303))
   mut prev_obs: Obs[h, w] = uniform_obs[h, w](0.0)
-  mut prev_action = zero_action()
+  mut prev_motor: [2]f32 = zero_motor[2]()
   mut prev_mean_pred: Obs[h, w] = uniform_obs[h, w](0.5)
   mut has_prev_obs = false
   mut prev_flow_pred: Obs[h, w] = uniform_obs[h, w](0.5)
@@ -1297,31 +1288,31 @@ pub fn profile_frame_stages_res[h: Pos, w: Pos](
 
     t_cp = now()
     tick = if use_gpu_device {
-      agent_step_framed_with_obs[h, w](cur_w, obs, cur_cx, cur_pol, ai_start, ai_budget_ms, 5, 3)
+      agent_step_framed_with_obs[h, w, 2](cur_w, obs, cur_cx, cur_pol, ai_start, ai_budget_ms, 5, 3)
     } else {
       with gpu.cpu()
-      agent_step_framed_with_obs[h, w](cur_w, obs, cur_cx, cur_pol, ai_start, ai_budget_ms, 5, 3)
+      agent_step_framed_with_obs[h, w, 2](cur_w, obs, cur_cx, cur_pol, ai_start, ai_budget_ms, 5, 3)
     }
     cortex_policy_ms = wrapping_add(cortex_policy_ms, elapsed_ms(t_cp))
 
     t1 = now()
     rem_3 = remaining_budget_ms(ai_start, ai_budget_ms, ai_budget_ms, 1)
-    flow_out = step_flow_fused[h, w](
+    (f_head, f_rgb, f_ode_steps, f_patch_ode) = step_flow_fused[h, w](
       cur_flow,
       has_prev_obs,
       prev_obs,
-      prev_action,
+      prev_motor,
       prev_mean_pred,
       tick.obs,
-      tick.action,
+      tick.motor,
       tick.predicted_next_obs,
       tick.surprise,
       rem_3,
       i,
       use_gpu_device,
     )
-    cur_flow = flow_out.head
-    flow_pred: Obs[h, w] = Obs(rgb: flow_out.rgb, body: tick.predicted_next_obs.body)
+    cur_flow = f_head
+    flow_pred: Obs[h, w] = Obs(rgb: f_rgb, body: tick.predicted_next_obs.body)
     flow_ms = wrapping_add(flow_ms, elapsed_ms(t1))
     ai_elapsed = elapsed_ms(ai_start)
 
@@ -1346,9 +1337,9 @@ pub fn profile_frame_stages_res[h: Pos, w: Pos](
       show_surprise: false,
       show_compute_heatmap: false,
       use_flow_dream: true,
-      flow_ode_steps: flow_out.ode_steps,
+      flow_ode_steps: f_ode_steps,
       patch_deq_iters: tick.patch_deq_iters,
-      patch_ode_steps: flow_out.patch_ode_steps,
+      patch_ode_steps: f_patch_ode,
     )
 
     t2 = now()
@@ -1360,7 +1351,7 @@ pub fn profile_frame_stages_res[h: Pos, w: Pos](
     hud_upload_ms = wrapping_add(hud_upload_ms, elapsed_ms(t2))
 
     prev_obs = tick.obs
-    prev_action = tick.action
+    prev_motor = tick.motor
     prev_mean_pred = tick.predicted_next_obs
     has_prev_obs = true
     prev_flow_pred = flow_pred
@@ -1413,10 +1404,10 @@ pub fn run_window_res[h: Pos, w: Pos](
   ai_budget_ms: Nat = 10
   mut cur_w = init_world(seed)
   mut cur_cx = init_cortex(wrapping_add(seed, 101))
-  mut cur_pol: Policy = init_policy(wrapping_add(seed, 202))
-  mut cur_flow = init_flow_head(wrapping_add(seed, 303))
+  mut cur_pol: Policy[2] = init_policy(wrapping_add(seed, 202))
+  mut cur_flow: FlowDreamHead[2] = init_flow_head(wrapping_add(seed, 303))
   mut prev_obs: Obs[h, w] = uniform_obs[h, w](0.0)
-  mut prev_action = zero_action()
+  mut prev_motor: [2]f32 = zero_motor[2]()
   mut has_prev_obs = false
   mut cur_obs: Obs[h, w] = uniform_obs[h, w](0.0)
   mut cur_mean_pred: Obs[h, w] = uniform_obs[h, w](0.5)
@@ -1531,38 +1522,38 @@ pub fn run_window_res[h: Pos, w: Pos](
 
             if use_flow_dream {
               rem_3 = remaining_budget_ms(ai_start, ai_budget_ms, ai_budget_ms, 1)
-              flow_out = step_flow_fused[h, w](
+              (f_head, f_rgb, f_ode_steps, f_patch_ode) = step_flow_fused[h, w](
                 cur_flow,
                 has_prev_obs,
                 prev_obs,
-                prev_action,
+                prev_motor,
                 prev_mean_pred,
                 tick.obs,
-                tick.action,
+                tick.motor,
                 tick.predicted_next_obs,
                 tick.surprise,
                 rem_3,
                 step_idx,
                 use_gpu,
               )
-              cur_flow = flow_out.head
-              cur_flow_pred = Obs(rgb: flow_out.rgb, body: cur_mean_pred.body)
-              cur_ode_steps = flow_out.ode_steps
-              cur_patch_ode_steps = flow_out.patch_ode_steps
+              cur_flow = f_head
+              cur_flow_pred = Obs(rgb: f_rgb, body: cur_mean_pred.body)
+              cur_ode_steps = f_ode_steps
+              cur_patch_ode_steps = f_patch_ode
               flow_pred_fresh = true
             } else {
               if has_prev_obs {
                 cur_flow = if use_gpu {
-                  flow_train_step_gpu[h, w](cur_flow, prev_obs, prev_action, prev_mean_pred, tick.obs).head
+                  flow_train_step_gpu[h, w, 2](cur_flow, prev_obs, prev_motor, prev_mean_pred, tick.obs).head
                 } else {
-                  flow_train_step[h, w](cur_flow, prev_obs, prev_action, prev_mean_pred, tick.obs).head
+                  flow_train_step[h, w, 2](cur_flow, prev_obs, prev_motor, prev_mean_pred, tick.obs).head
                 }
               }
               flow_pred_fresh = false
             }
             cur_ai_ms = elapsed_ms(ai_start)
             prev_obs = tick.obs
-            prev_action = tick.action
+            prev_motor = tick.motor
             has_prev_obs = true
 
             has_prev_mean = had_prev_mean
@@ -1598,7 +1589,7 @@ pub fn run_window_res[h: Pos, w: Pos](
           }
           if use_flow_dream and not flow_pred_fresh and has_prev_obs {
             sample_budget = remaining_budget_ms(frame_start, ai_budget_ms, 4, 1)
-            sample = sample_flow_dream_device[h, w](cur_flow, cur_obs, prev_action, cur_mean_pred, cur_surprise, sample_budget, step_idx, use_gpu)
+            sample = sample_flow_dream_device[h, w, 2](cur_flow, cur_obs, prev_motor, cur_mean_pred, cur_surprise, sample_budget, step_idx, use_gpu)
             cur_flow_pred = Obs(rgb: sample.rgb, body: cur_mean_pred.body)
             cur_ode_steps = sample.ode_steps
             cur_patch_ode_steps = sample.patch_ode_steps
