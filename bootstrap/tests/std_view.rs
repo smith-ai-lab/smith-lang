@@ -1,0 +1,386 @@
+//! Tests for `std.view` (HTML/SVG parsing, Flexbox/Block CSS parsing, layout solver, hit-testing, and `std.html` interop).
+
+use smith::{lower, scalar};
+
+use crate::Test;
+use crate::targets::{runnable, runs_as};
+
+pub const ONCE: &[Test] = &[
+    (
+        "view_parses_html_svg_entities_void_tags_and_rejects_malformed",
+        view_parses_html_svg_entities_void_tags_and_rejects_malformed,
+    ),
+    (
+        "view_parses_flexbox_block_css_styles_and_colors",
+        view_parses_flexbox_block_css_styles_and_colors,
+    ),
+    (
+        "view_solves_flexbox_row_column_nested_wrapping_and_waveguide_viewport",
+        view_solves_flexbox_row_column_nested_wrapping_and_waveguide_viewport,
+    ),
+    (
+        "view_hit_tests_deepest_child_skips_hidden_and_returns_attrs",
+        view_hit_tests_deepest_child_skips_hidden_and_returns_attrs,
+    ),
+    (
+        "view_round_trips_std_html_render_layout_and_hit_test",
+        view_round_trips_std_html_render_layout_and_hit_test,
+    ),
+];
+
+pub const MACHINE: &[Test] = &[(
+    "view_native_matches_evaluator",
+    view_native_matches_evaluator,
+)];
+
+fn eval_stdout(source: &str) -> String {
+    let program = lower(source.as_bytes()).unwrap_or_else(|e| {
+        panic!(
+            "lower failed:\n{}",
+            smith::diag::render("test.smith", source.as_bytes(), &e)
+        )
+    });
+    let outcome = scalar::run(&scalar::passes(&program));
+    assert_eq!(
+        outcome.status,
+        0,
+        "status={} stdout={}",
+        outcome.status,
+        String::from_utf8_lossy(&outcome.stdout)
+    );
+    String::from_utf8(outcome.stdout).expect("utf-8 stdout")
+}
+
+fn view_parses_html_svg_entities_void_tags_and_rejects_malformed() {
+    let source = r##"use std.console (Console, print)
+use std.view
+
+fn main() <Console, Alloc> {
+  doc = "<!DOCTYPE html><!-- head --><section id=\"main\" data-swap=\"outer\" hx-get=\"/items\"><p>a &lt; b &amp; c &gt; d &quot;e&quot; &#39;f&#39;</p><br><hr><img src=\"/a.png\"><input type=\"text\" name=\"q\"><svg viewBox=\"0 0 40 20\"><rect x=\"0\" y=\"0\" width=\"40\" height=\"20\" fill=\"#000000\"></rect><circle cx=\"10\" cy=\"10\" r=\"5\" /><line x1=\"0\" y1=\"0\" x2=\"10\" y2=\"10\"><path d=\"M0 0 L10 10\"/></svg></section>"
+  match view.parse(doc) {
+    .ok(root) {
+      tag = match view.node_tag(root) {
+        .some(t) { t }
+        .none { "" }
+      }
+      id = match view.node_id(root) {
+        .some(v) { v }
+        .none { "" }
+      }
+      swap = match view.attr(root, "data-swap") {
+        .some(v) { v }
+        .none { "" }
+      }
+      hx = match view.attr(root, "hx-get") {
+        .some(v) { v }
+        .none { "" }
+      }
+      print("root:{tag}#{id}:{swap}:{hx}")
+      match root {
+        .element(el) {
+          print("children:{el.children.size}")
+          if el.children.size >= 6 {
+            match el.children[0] {
+              .element(pel) {
+                if pel.children.size > 0 {
+                  match pel.children[0] {
+                    .text(t) { print("ent:{t}") }
+                    .element(_) { }
+                  }
+                }
+              }
+              .text(_) { }
+            }
+            match el.children[5] {
+              .element(sel) {
+                print("svg_children:{sel.children.size}")
+              }
+              .text(_) { }
+            }
+          }
+        }
+        .text(_) { }
+      }
+    }
+    .err(e) { print("unexpected_err:{e}") }
+  }
+
+  // Malformed HTML cases
+  e1 = match view.parse("<div><span></div>") {
+    .ok(_) { "ok" }
+    .err(_) { "err" }
+  }
+  e2 = match view.parse("<div>") {
+    .ok(_) { "ok" }
+    .err(_) { "err" }
+  }
+  e3 = match view.parse("</div>") {
+    .ok(_) { "ok" }
+    .err(_) { "err" }
+  }
+  e4 = match view.parse("   ") {
+    .ok(_) { "ok" }
+    .err(_) { "err" }
+  }
+  print("errs:{e1}:{e2}:{e3}:{e4}")
+}
+"##;
+    let expected = concat!(
+        "root:section#main:outer:/items\n",
+        "children:6\n",
+        "ent:a < b & c > d \"e\" 'f'\n",
+        "svg_children:4\n",
+        "errs:err:err:err:err\n",
+    );
+    assert_eq!(eval_stdout(source), expected);
+}
+
+fn view_parses_flexbox_block_css_styles_and_colors() {
+    let source = r##"use std.console (Console, print)
+use std.view
+
+fn fmt_color(c: Option[view.Color]) -> str <Alloc> {
+  match c {
+    .some(v) { "{v.r},{v.g},{v.b},{v.a}" }
+    .none { "none" }
+  }
+}
+
+fn main() <Console, Alloc> {
+  s1 = view.parse_style("display: flex; flex-direction: column; justify-content: space-between; align-items: center; flex-grow: 2; flex-shrink: 0.5; gap: 12px; width: 320px; min-height: 40px; max-width: 640px; padding: 4px 8px 12px 16px; margin: 10px 20px; background: #000000; color: #0f8; border-width: 2px; border-color: white; font-size: 20px; opacity: 0.75")
+  print("disp:{s1.display}:{s1.flex_direction}:{s1.justify_content}:{s1.align_items}")
+  print("flex:{s1.flex_grow}:{s1.flex_shrink}:{s1.gap}")
+  print("pad:{s1.padding.top},{s1.padding.right},{s1.padding.bottom},{s1.padding.left}")
+  print("mar:{s1.margin.top},{s1.margin.right},{s1.margin.bottom},{s1.margin.left}")
+  print("col:bg={fmt_color(s1.background)} fg={fmt_color(s1.color)} bc={fmt_color(s1.border_color)}")
+  print("misc:bw={s1.border_width} fs={s1.font_size} op={s1.opacity}")
+
+  s2 = view.parse_style("display: none; padding: 8px; padding-left: 24px; margin: 5px; margin-bottom: 15px; background-color: #112233")
+  print("s2:{s2.display}:p={s2.padding.top},{s2.padding.left}:m={s2.margin.top},{s2.margin.bottom}:bg={fmt_color(s2.background)}")
+}
+"##;
+    let expected = concat!(
+        "disp:.flex:.column:.space_between:.center\n",
+        "flex:2.0:0.5:12.0\n",
+        "pad:4.0,8.0,12.0,16.0\n",
+        "mar:10.0,20.0,10.0,20.0\n",
+        "col:bg=0,0,0,255 fg=0,255,136,255 bc=255,255,255,255\n",
+        "misc:bw=2.0 fs=20.0 op=0.75\n",
+        "s2:.none:p=8.0,24.0:m=5.0,15.0:bg=17,34,51,255\n",
+    );
+    assert_eq!(eval_stdout(source), expected);
+}
+
+fn view_solves_flexbox_row_column_nested_wrapping_and_waveguide_viewport() {
+    let source = r##"use std.console (Console, print)
+use std.view
+
+fn main() <Console, Alloc> {
+  // 1. Flex row: flex-grow + gap + align-items: center
+  match view.parse("<div style=\"display: flex; gap: 20px; width: 320px; height: 100px; align-items: center\"><div id=\"a\" style=\"flex-grow: 1; height: 40px\"></div><div id=\"b\" style=\"flex-grow: 2; height: 60px\"></div></div>") {
+    .ok(root) {
+      b = view.layout(root, 640.0, 200.0)
+      if b.children.size >= 2 {
+        c0 = b.children[0].rect
+        c1 = b.children[1].rect
+        print("grow:a={c0.x},{c0.y},{c0.width},{c0.height} b={c1.x},{c1.y},{c1.width},{c1.height}")
+      }
+    }
+    .err(_) { }
+  }
+
+  // 2. Flex row: flex-shrink when overflowing
+  match view.parse("<div style=\"display: flex; width: 200px\"><div style=\"width: 200px; flex-shrink: 1; height: 20px\"></div><div style=\"width: 200px; flex-shrink: 1; height: 20px\"></div></div>") {
+    .ok(root) {
+      b = view.layout(root, 640.0, 200.0)
+      if b.children.size >= 2 {
+        print("shrink:{b.children[0].rect.width},{b.children[1].rect.width}")
+      }
+    }
+    .err(_) { }
+  }
+
+  // 3. Waveguide 640x200 viewport: justify-content space-between, center, end + display: none omitted
+  match view.parse("<div style=\"display: flex; flex-direction: column; width: 640px; height: 200px\"><div style=\"display: flex; justify-content: space-between; height: 50px\"><div style=\"width: 100px; height: 50px\"></div><div style=\"display: none; width: 100px; height: 50px\"></div><div style=\"width: 100px; height: 50px\"></div></div><div style=\"display: flex; justify-content: center; height: 50px\"><div style=\"width: 200px; height: 50px\"></div></div><div style=\"display: flex; justify-content: end; height: 50px\"><div style=\"width: 140px; height: 50px\"></div></div></div>") {
+    .ok(root) {
+      b = view.layout(root, 640.0, 200.0)
+      if b.children.size >= 3 {
+        r0 = b.children[0]
+        r1 = b.children[1]
+        r2 = b.children[2]
+        if r0.children.size >= 2 and r1.children.size >= 1 and r2.children.size >= 1 {
+          print("wg:sb={r0.children.size}:{r0.children[0].rect.x},{r0.children[1].rect.x} ctr={r1.children[0].rect.x} end={r2.children[0].rect.x}")
+        }
+      }
+    }
+    .err(_) { }
+  }
+
+  // 4. Nested flex-in-flex + stretch + text wrapping + inline SVG viewBox sizing
+  match view.parse("<div style=\"display: flex; padding: 10px; gap: 10px; width: 320px\"><div style=\"display: flex; flex-direction: column; width: 100px\"><p style=\"font-size: 16px\">Hello world this wraps across lines</p></div><svg viewBox=\"0 0 48 24\"><rect x=\"0\" y=\"0\" width=\"48\" height=\"24\"/></svg></div>") {
+    .ok(root) {
+      b = view.layout(root, 640.0, 200.0)
+      if b.children.size >= 2 {
+        col = b.children[0]
+        svg_b = b.children[1]
+        print("nested:col={col.rect.x},{col.rect.y},{col.rect.width},{col.rect.height} svg={svg_b.rect.x},{svg_b.rect.width}x{svg_b.rect.height}")
+      }
+    }
+    .err(_) { }
+  }
+}
+"##;
+    let expected = concat!(
+        "grow:a=0.0,30.0,100.0,40.0 b=120.0,20.0,200.0,60.0\n",
+        "shrink:100.0,100.0\n",
+        "wg:sb=2:0.0,540.0 ctr=220.0 end=500.0\n",
+        "nested:col=10.0,10.0,100.0,100.0 svg=120.0,48.0x24.0\n",
+    );
+    assert_eq!(eval_stdout(source), expected);
+}
+
+fn view_hit_tests_deepest_child_skips_hidden_and_returns_attrs() {
+    let source = r##"use std.console (Console, print)
+use std.view
+
+fn show_hit(box: view.LayoutBox, x: f32, y: f32) -> str <Alloc> {
+  match view.hit_test(box, x, y) {
+    .none { "miss" }
+    .some(h) {
+      act = match view.hit_attr(h, "data-smith-click") {
+        .some(v) { v }
+        .none {
+          match view.hit_attr(h, "data-on-click") {
+            .some(v) { v }
+            .none { "-" }
+          }
+        }
+      }
+      "{h.tag}#{h.id}:{act}"
+    }
+  }
+}
+
+fn main() <Console, Alloc> {
+  html = "<div id=\"outer\" style=\"display: flex; padding: 10px; gap: 10px; width: 300px; height: 80px\"><button id=\"save\" data-smith-click=\"/save\" style=\"width: 80px; height: 40px\">Save</button><button id=\"ghost\" data-on-click=\"/ghost\" style=\"display: none; width: 80px; height: 40px\">Hidden</button><a id=\"more\" href=\"/more\" data-on-click=\"/open\" style=\"width: 80px; height: 40px\">More</a></div>"
+  match view.parse(html) {
+    .ok(root) {
+      b = view.layout(root, 640.0, 200.0)
+      // Inside first button (including over its text child -> deepest element is button)
+      print("h1:{show_hit(b, 20.0, 20.0)}")
+      // In gap between buttons -> hits outer container
+      print("h2:{show_hit(b, 95.0, 20.0)}")
+      // Inside second visible child (since hidden button was skipped, starts at x=100)
+      print("h3:{show_hit(b, 110.0, 20.0)}")
+      // Outside viewport / root bounds -> miss
+      print("h4:{show_hit(b, 400.0, 20.0)}")
+    }
+    .err(_) { }
+  }
+}
+"##;
+    let expected = concat!(
+        "h1:button#save:/save\n",
+        "h2:div#outer:-\n",
+        "h3:a#more:/open\n",
+        "h4:miss\n",
+    );
+    assert_eq!(eval_stdout(source), expected);
+}
+
+fn view_round_trips_std_html_render_layout_and_hit_test() {
+    let source = r##"use std.console (Console, print)
+use std.html (a, attr as html_attr, button, div, h1, link, p, rect, render, svg, text)
+use std.view
+
+fn main() <Console, Alloc> {
+  page = render() {
+    div(id: "hud") {
+      h1 { text("Smith HUD") }
+      p { text("Safe & Fast") }
+      a(href: link("/docs"), id: "docs") { text("Docs") }
+      button(id: "go", attrs: [html_attr("data-smith-click", "/run"), html_attr("data-swap", "inner")]) {
+        text("Run")
+      }
+      svg(view_box: "0 0 32 32") {
+        rect(x: "0", y: "0", width: "32", height: "32", fill: "#00ff00")
+      }
+    }
+  }
+  match view.parse("{page}") {
+    .ok(root) {
+      b = view.layout(root, 640.0, 200.0)
+      print("tree:{b.tag}#{b.id}:{b.children.size}")
+      if b.children.size >= 5 {
+        btn_r = b.children[3].rect
+        svg_r = b.children[4].rect
+        print("svg:{svg_r.width}x{svg_r.height}")
+        match view.hit_test(b, btn_r.x + 2.0, btn_r.y + 2.0) {
+          .some(h) {
+            clk = match view.hit_attr(h, "data-smith-click") {
+              .some(v) { v }
+              .none { "" }
+            }
+            swp = match view.hit_attr(h, "data-swap") {
+              .some(v) { v }
+              .none { "" }
+            }
+            print("hit:{h.tag}#{h.id}:{clk}:{swp}")
+          }
+          .none { print("hit:miss") }
+        }
+      }
+    }
+    .err(e) { print("err:{e}") }
+  }
+}
+"##;
+    let expected = concat!(
+        "tree:div#hud:5\n",
+        "svg:32.0x32.0\n",
+        "hit:button#go:/run:inner\n",
+    );
+    assert_eq!(eval_stdout(source), expected);
+}
+
+fn view_native_matches_evaluator() {
+    let source = r#"use std.console (Console, print)
+use std.view
+
+fn main() <Console, Alloc> {
+  html = "<div id=\"root\" style=\"display: flex; gap: 10px; width: 300px\"><button id=\"ok\" data-smith-click=\"/ok\" style=\"flex-grow: 1; height: 32px\">OK &amp; Go</button><svg width=\"24\" height=\"24\"><rect x=\"0\" y=\"0\" width=\"24\" height=\"24\"/></svg></div>"
+  match view.parse(html) {
+    .ok(root) {
+      b = view.layout(root, 640.0, 200.0)
+      print("root:{b.rect.width}x{b.rect.height}")
+      match view.hit_test(b, 50.0, 10.0) {
+        .some(h) {
+          c = match view.hit_attr(h, "data-smith-click") {
+            .some(v) { v }
+            .none { "" }
+          }
+          print("hit:{h.tag}#{h.id}:{c}")
+        }
+        .none { print("miss") }
+      }
+    }
+    .err(e) { print("err:{e}") }
+  }
+}
+"#;
+    let program = lower(source.as_bytes()).unwrap_or_else(|e| {
+        panic!(
+            "lower failed:\n{}",
+            smith::diag::render("test.smith", source.as_bytes(), &e)
+        )
+    });
+    let outcome = scalar::run(&scalar::passes(&program));
+    assert_eq!(outcome.status, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&outcome.stdout),
+        "root:300.0x32.0\nhit:button#ok:/ok\n"
+    );
+    for target in runnable() {
+        runs_as(source.as_bytes(), target, &outcome);
+    }
+}
