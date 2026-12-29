@@ -93,17 +93,25 @@ pub fn zero_motor[a: Pos = 2]() -> [a]f32 {
   zeros()
 }
 
+fn safe_clamp(x: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+  if x != x or x < -1.0e30 or x > 1.0e30 {
+    fallback
+  } else {
+    clamp(x, lo, hi)
+  }
+}
+
 // Arena motor bus adapter: maps a generic continuous motor vector `[a]f32`
 // (values in `[-1, 1]`) to the arena's `(turn, thrust)` action, keeping the
 // brain completely agnostic to what each motor channel means.
 pub fn motor_to_action[a: Pos](motor: [a]f32) -> Action {
-  turn = clamp(motor[0], -1.0, 1.0)
-  thrust = if a >= 2 { clamp(motor[1], -1.0, 1.0) } else { 0.0 }
+  turn = safe_clamp(motor[0], -1.0, 1.0, 0.0)
+  thrust = if a >= 2 { safe_clamp(motor[1], -1.0, 1.0, 0.0) } else { 0.0 }
   Action(turn: turn, thrust: thrust)
 }
 
 pub fn action_to_motor(action: Action) -> [2]f32 {
-  [clamp(action.turn, -1.0, 1.0), clamp(action.thrust, -1.0, 1.0)]
+  [safe_clamp(action.turn, -1.0, 1.0, 0.0), safe_clamp(action.thrust, -1.0, 1.0, 0.0)]
 }
 
 pub fn step_world_motor[a: Pos](state: WorldState, motor: [a]f32) -> WorldState {
@@ -119,6 +127,9 @@ fn two_pi() -> f32 {
 }
 
 fn wrap_angle(angle: f32) -> f32 {
+  if angle != angle or angle < -1.0e6 or angle > 1.0e6 {
+    return 0.0
+  }
   mut a = angle
   if a > pi() {
     a = a - two_pi()
@@ -371,16 +382,18 @@ pub fn reached_goal(state: WorldState) -> bool {
 
 pub fn step_world(state: WorldState, action: Action) -> WorldState {
   dt: f32 = 0.22
-  turn_in = clamp(action.turn, -1.0, 1.0)
-  thrust_in = clamp(action.thrust, -1.0, 1.0)
+  turn_in = safe_clamp(action.turn, -1.0, 1.0, 0.0)
+  thrust_in = safe_clamp(action.thrust, -1.0, 1.0, 0.0)
   eff_turn = if state.steering_inverted { -turn_in } else { turn_in }
 
   next_heading = wrap_angle(state.heading + eff_turn * 0.42)
-  mut next_speed = clamp(state.speed * 0.78 + thrust_in * 0.58, -0.50, 1.60)
+  mut next_speed = safe_clamp(state.speed * 0.78 + thrust_in * 0.58, -0.50, 1.60, 0.0)
 
   limit = state.arena_half - agent_radius()
-  mut nx = clamp(state.x + cos(next_heading) * next_speed * dt, -limit, limit)
-  mut ny = clamp(state.y + sin(next_heading) * next_speed * dt, -limit, limit)
+  cur_x = safe_clamp(state.x, -limit, limit, 0.0)
+  cur_y = safe_clamp(state.y, -limit, limit, 0.0)
+  mut nx = safe_clamp(cur_x + cos(next_heading) * next_speed * dt, -limit, limit, cur_x)
+  mut ny = safe_clamp(cur_y + sin(next_heading) * next_speed * dt, -limit, limit, cur_y)
 
   if state.obstacle_active {
     (cx, cy, hit_obs) = push_out_of_pillar(
@@ -1292,13 +1305,16 @@ pub fn step_multi_world(state: MultiWorldState, motors: [4, 2]f32) -> MultiWorld
   loop i in 0..state.agent_count {
     ag = agents[i]
     act = motor_to_action[2](motors[i])
-    turn_in = clamp(act.turn, -1.0, 1.0)
-    thrust_in = clamp(act.thrust, -1.0, 1.0)
+    turn_in = safe_clamp(act.turn, -1.0, 1.0, 0.0)
+    thrust_in = safe_clamp(act.thrust, -1.0, 1.0, 0.0)
     eff_turn = if state.steering_inverted { -turn_in } else { turn_in }
     next_heading = wrap_angle(ag.heading + eff_turn * 0.42)
-    mut next_speed = clamp(ag.speed * 0.78 + thrust_in * 0.58, -0.50, 1.60)
-    mut nx = clamp(ag.x + cos(next_heading) * next_speed * dt, -limit, limit)
-    mut ny = clamp(ag.y + sin(next_heading) * next_speed * dt, -limit, limit)
+    cur_speed = safe_clamp(ag.speed, -0.50, 1.60, 0.0)
+    mut next_speed = safe_clamp(cur_speed * 0.78 + thrust_in * 0.58, -0.50, 1.60, 0.0)
+    cur_x = safe_clamp(ag.x, -limit, limit, 0.0)
+    cur_y = safe_clamp(ag.y, -limit, limit, 0.0)
+    mut nx = safe_clamp(cur_x + cos(next_heading) * next_speed * dt, -limit, limit, cur_x)
+    mut ny = safe_clamp(cur_y + sin(next_heading) * next_speed * dt, -limit, limit, cur_y)
 
     if state.obstacle_active {
       (cx, cy, hit_obs) = push_out_of_pillar(
@@ -1309,8 +1325,8 @@ pub fn step_multi_world(state: MultiWorldState, motors: [4, 2]f32) -> MultiWorld
         agent_radius() + obstacle_radius(),
         limit,
       )
-      nx = cx
-      ny = cy
+      nx = safe_clamp(cx, -limit, limit, cur_x)
+      ny = safe_clamp(cy, -limit, limit, cur_y)
       if hit_obs {
         next_speed = next_speed * 0.25
       }
@@ -1325,8 +1341,9 @@ pub fn step_multi_world(state: MultiWorldState, motors: [4, 2]f32) -> MultiWorld
       speed: next_speed,
       last_turn: turn_in,
       last_thrust: thrust_in,
-      energy: clamp(ag.energy - drain, 0.0, 1.0),
-      shock: clamp(ag.shock * 0.72, 0.0, 1.0),
+      energy: safe_clamp(ag.energy - drain, 0.0, 1.0, 0.5),
+      health: safe_clamp(ag.health, 0.0, 1.0, 1.0),
+      shock: safe_clamp(ag.shock * 0.72, 0.0, 1.0, 0.0),
     )
   }
 

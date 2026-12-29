@@ -233,6 +233,14 @@ pub fn query_continuum_memory(mem: ContinuumMemory, q: [20]f32) -> [20]f32 {
   }
 }
 
+fn safe_clamp(x: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+  if x != x or x < -1.0e30 or x > 1.0e30 {
+    fallback
+  } else {
+    clamp(x, lo, hi)
+  }
+}
+
 fn vec20_mse(a: [20]f32, b: [20]f32) -> f32 {
   mean(for k {
     d = a[k] - b[k]
@@ -279,9 +287,9 @@ fn update_continuum_memory(
     p_f = titans.query(mem.fast, key)
     p_m = titans.query(mem.medium, key)
     p_s = titans.query(mem.slow, key)
-    e_f = clamp(vec20_mse(p_f, value), 0.0, 4.0)
-    e_m = clamp(vec20_mse(p_m, value), 0.0, 4.0)
-    e_s = clamp(vec20_mse(p_s, value), 0.0, 4.0)
+    e_f = safe_clamp(vec20_mse(p_f, value), 0.0, 4.0, 1.0)
+    e_m = safe_clamp(vec20_mse(p_m, value), 0.0, 4.0, 1.0)
+    e_s = safe_clamp(vec20_mse(p_s, value), 0.0, 4.0, 1.0)
     pr_f = 0.72 + 0.20 * memory_gate
     pr_m = 0.18 - 0.12 * memory_gate
     pr_s = 0.10 - 0.08 * memory_gate
@@ -289,15 +297,15 @@ fn update_continuum_memory(
     s_m = pr_m * exp(-10.0 * e_m)
     s_s = pr_s * exp(-10.0 * e_s)
     inv_s = 1.0 / (s_f + s_m + s_s + 0.00001)
-    t0 = clamp(s_f * inv_s, 0.05, 0.90)
-    t1 = clamp(s_m * inv_s, 0.05, 0.90)
-    t2 = clamp(s_s * inv_s, 0.05, 0.90)
+    t0 = safe_clamp(s_f * inv_s, 0.05, 0.90, 0.78)
+    t1 = safe_clamp(s_m * inv_s, 0.05, 0.90, 0.14)
+    t2 = safe_clamp(s_s * inv_s, 0.05, 0.90, 0.08)
     t_sum = t0 + t1 + t2
-    a = clamp(mem.tier_lr, 0.0, 1.0)
+    a = safe_clamp(mem.tier_lr, 0.0, 1.0, 0.25)
     b = 1.0 - a
-    w0 = b * mem.tier_weights[0] + a * (t0 / t_sum)
-    w1 = b * mem.tier_weights[1] + a * (t1 / t_sum)
-    w2 = b * mem.tier_weights[2] + a * (t2 / t_sum)
+    w0 = safe_clamp(b * mem.tier_weights[0] + a * (t0 / t_sum), 0.05, 0.90, 0.78)
+    w1 = safe_clamp(b * mem.tier_weights[1] + a * (t1 / t_sum), 0.05, 0.90, 0.14)
+    w2 = safe_clamp(b * mem.tier_weights[2] + a * (t2 / t_sum), 0.05, 0.90, 0.08)
     w_tot = w0 + w1 + w2
     [w0 / w_tot, w1 / w_tot, w2 / w_tot]
   } else {
@@ -617,8 +625,10 @@ fn softmax_heads_masked(scores: [2, 48, 48]f32, active: [48]f32) -> [2, 48, 48]f
   for h, i, j {
     if active[i] <= 0.5 {
       0.0
+    } else if row_sum[h, i] > 0.000001 {
+      safe_clamp(exps[h, i, j] / row_sum[h, i], 0.0, 1.0, 0.0)
     } else {
-      exps[h, i, j] / row_sum[h, i]
+      1.0 / 48.0
     }
   }
 }

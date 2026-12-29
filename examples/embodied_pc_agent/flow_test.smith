@@ -1,6 +1,7 @@
-use cortex (init_cortex, perceive_and_learn, predict_observation)
+use cortex (init_cortex, perceive_and_learn, pool_to_48x64, predict_observation)
 use flow (
   FlowDreamHead,
+  advect_and_apply_residual,
   advect_frame,
   flow_train_and_sample,
   flow_train_and_sample_gpu,
@@ -10,6 +11,7 @@ use flow (
   init_flow_head_3,
   optical_flow_at,
   sample_flow_dream,
+  sample_flow_dream_fast,
   sample_flow_dream_gpu,
   sample_flow_noise,
 )
@@ -785,3 +787,67 @@ fn test_flow_advect_train_and_sample_at_160x120() -> Result[(), Failed] {
   try expect { bounded }
   expect { samp.ode_steps >= 1 and is_finite(samp.curvature) }
 }
+
+fn test_fast_high_res_single_pass_flow_and_nan_guards() -> Result[(), Failed] {
+  w0 = init_world(42)
+  mot: [2]f32 = [0.65, 0.40]
+  w1 = step_world_motor(w0, mot)
+  (obs0, obs1) = gpu.cpu { (observe_160x120(w0), observe_160x120(w1)) }
+  obs0_48 = make_obs(pool_to_48x64[120, 160](obs0.rgb), obs0.body)
+  obs1_48 = make_obs(pool_to_48x64[120, 160](obs1.rgb), obs1.body)
+
+  head0 = init_flow_head(303)
+  tr = flow_train_step[48, 64, 2](head0, obs0_48, mot, obs0_48, obs1_48)
+  try expect { is_finite(tr.velocity_mse) and tr.velocity_mse >= 0.0 }
+
+  (fast_cpu, fast_gpu_cpu) = Time(
+    now: { instant(0) },
+    sleep: fn(_d) {},
+    body: {
+      fc = gpu.cpu { sample_flow_dream_fast[120, 160, 2](tr.head, obs0, obs0_48, mot, obs1_48, 0.25, 10, 1, false) }
+      fg = gpu.cpu { sample_flow_dream_fast[120, 160, 2](tr.head, obs0, obs0_48, mot, obs1_48, 0.25, 10, 1, true) }
+      (fc, fg)
+    },
+  )
+  try expect { fast_cpu.ode_steps == fast_gpu_cpu.ode_steps }
+  mut max_diff: f32 = 0.0
+  mut bounded = true
+  loop r in 0..120 {
+    loop c in 0..160 {
+      loop ch in 0..3 {
+        a = fast_cpu.rgb[r, c, ch]
+        b = fast_gpu_cpu.rgb[r, c, ch]
+        if is_nan(a) or not is_finite(a) or a < 0.0 or a > 1.0 {
+          bounded = false
+        }
+        d = abs(a - b)
+        if d > max_diff {
+          max_diff = d
+        }
+      }
+    }
+  }
+  try expect { bounded }
+  try expect { max_diff < 0.0001 }
+
+  // NaN motor and NaN delta48 must be safely clamped to finite bounded RGB.
+  nan_val: f32 = 0.0 / 0.0
+  nan_mot: [2]f32 = [nan_val, nan_val]
+  (dx_nan, dy_nan) = optical_flow_at(tr.head, 0.0, 0.0, nan_mot)
+  try expect { is_finite(dx_nan) and is_finite(dy_nan) }
+  nan_delta: [48, 64, 3]f32 = for _r, _c, _ch { nan_val }
+  guarded = advect_and_apply_residual[120, 160, 2](tr.head.flow_x, tr.head.flow_y, tr.head.bias_x, tr.head.bias_y, obs0.rgb, nan_delta, nan_mot)
+  mut guarded_ok = true
+  loop r in 0..120 {
+    loop c in 0..160 {
+      loop ch in 0..3 {
+        v = guarded[r, c, ch]
+        if is_nan(v) or not is_finite(v) or v < 0.0 or v > 1.0 {
+          guarded_ok = false
+        }
+      }
+    }
+  }
+  expect { guarded_ok }
+}
+
