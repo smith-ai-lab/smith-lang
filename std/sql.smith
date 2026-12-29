@@ -2849,7 +2849,7 @@ pub fn open[T](path: str, body: fn() -> T <Sql>) -> Result[T, Error] <Fs, Alloc>
   .ok(take val)
 }
 
-fn empty_mem_state() -> DbState <Alloc> {
+fn empty_mem_state() -> DbState {
   DbState(
     tables: [],
     snapshots: [],
