@@ -16,6 +16,7 @@ built:
   - "`Caller`, the effect `Identity` with `caller()`, and `bearer(check)` of `std.http`, which guards the routes that follow under `with routes()` by checking the `Authorization` header (case-insensitive name) for `Bearer <token>` with a non-empty token that `check` accepts with `.some(c)`, answering 401 without running the route otherwise and answering `Identity` with `c` when accepted; routes before `with bearer(check)` do not require `Identity`, routes carrying `Identity` before a guard are refused at compile time, and `Routing`'s operations are `pub` so programs write their own guards over `Routing` and `Identity`"
   - "compile-time checking of route paths in `get`, `post`, `put`, `patch`, and `delete`: each requires a plain string literal path and checks that every `:name` part of the path matches a parameter of the function, refusing any missing parameter with one error at the path naming both the parameter and the function"
   - "`body_text(resp)` and `dispatch(method, path; query, headers, body) { ... }` of `std.http`, for reading a `Response` body as `str` (or `\"\"` when it has none or is not UTF-8) and dispatching a single in-memory HTTP request to an `Http`-handled block without sockets"
+  - "`Sse` (`sse_send`, `sse_comment`), `SseEvent`, `SseStatus`, `SseFrame`, `CapturedSse`, `format_sse_event`, `format_sse_comment`, `sse(path, handler)`, and `capture_sse(body; close_after)` of `std.http`, with CR/LF rejection in `event` and `id`, safe multi-line `data:` and comment splitting, `Last-Event-ID` header forwarding and 405 on non-GET under `with routes()`, synchronous chunked `text/event-stream` streaming in `listen` (with per-event `with arena()` safety and `.closed` on peer disconnect), and deterministic in-memory SSE capture with simulated disconnect"
   - "not the reading of a percent sign in a part"
 ---
 
@@ -265,6 +266,59 @@ try expect { status(resp) == 200 }
 try expect { contains(body_text(resp), "Hello") }
 ```
 
+## Server-Sent Events
+
+`sse` registers a streaming `text/event-stream` endpoint at a path under `with routes()`, and the `Sse` effect streams frames over the connection.
+
+```
+struct SseEvent {
+  event: Option[str]
+  id: Option[str]
+  data: str
+  retry_ms: Option[Nat]
+}
+
+enum SseStatus {
+  sent
+  closed
+}
+
+effect Sse {
+  fn sse_send(event: SseEvent) -> SseStatus
+  fn sse_comment(text: str) -> SseStatus
+}
+
+fn sse(path: str, handler: fn(last_event_id: Option[str])) <Routing, Alloc>
+fn format_sse_event(event: SseEvent) -> Result[str, str] <Alloc>
+fn format_sse_comment(text: str) -> str <Alloc>
+```
+
+- **Protocol safety by construction.** `format_sse_event` rejects any CR (`\r`) or LF (`\n`) in `event` or `id` so header or frame injection is impossible. Multi-line `data` is split on `\r\n`, `\n`, or `\r` into `data: <line>\n` lines and terminated by `\n\n`. `format_sse_comment` splits line breaks onto `: <line>\n` lines terminated by `\n\n`. Passing an invalid event to `sse_send` writes nothing and returns `.closed`.
+- **Routing and `Last-Event-ID`.** `sse(path, handler)` answers non-`GET` requests to `path` with `405`. For `GET`, it reads the `Last-Event-ID` header (case-insensitively) and calls `handler(last_event_id)`. Guards such as `with bearer(check)` apply to `sse` routes written after them just like other routes.
+- **Synchronous chunked streaming and per-event arena safety.** `listen` handles `Sse` alongside `Http`. On the first `sse_send` or `sse_comment`, `listen` writes `HTTP/1.1 200 OK` with `content-type: text/event-stream`, `cache-control: no-cache`, `transfer-encoding: chunked`, and `connection: close`, then writes each formatted frame immediately as an HTTP/1.1 chunk and writes the terminating `0\r\n\r\n` chunk when `handler` returns. Because each write completes synchronously without retaining pointers to the event, a long-lived handler can wrap each tick in `with arena()` so per-event memory is released immediately and memory stays O(1). When the peer disconnects, `sse_send` and `sse_comment` return `.closed` cleanly.
+- **Testing SSE without sockets.** `capture_sse` handles `Sse` in memory, recording every valid event, comment, ordered `SseFrame`, and formatted wire string into `CapturedSse[T]`, and accepts an optional `close_after: Option[Nat]` to simulate peer disconnect after `n` frames. Composing `capture_sse` around `dispatch` tests `sse` routes end to end with no sockets.
+
+```
+enum SseFrame {
+  event: SseEvent
+  comment: str
+}
+
+struct CapturedSse[T] {
+  value: T
+  events: List[SseEvent]
+  comments: List[str]
+  frames: List[SseFrame]
+  wire: List[str]
+  closed: bool
+}
+
+fn capture_sse[T](
+  body: fn() -> T <Sse>;
+  close_after: Option[Nat] = .none,
+) -> CapturedSse[T] <Alloc>
+```
+
 ## A header
 
 A header of a response is a name and a value, and each is a type that holds only what may be written, as [`std.message`](message.md#a-header) says: a `HeaderName` and a `HeaderValue`, made by `header_name` and `header_value` from texts written out and by `check_name` and `check_value` from texts known when the program runs.
@@ -301,5 +355,8 @@ A status is a `100..600`, so `HeadersOnly(status: 0, headers: [])` is refused wh
 | `with bearer(check)` | The routes after it, reached only with a token `check` accepts, with `Identity` answered for them |
 | `caller()` | Who sent the request, in a function that carries `Identity` |
 | `at("/mcp") { ... }` | What asks for messages, put at a path |
+| `sse("/events", handler)` | A `GET` Server-Sent Events route passing `Last-Event-ID` to `handler` |
+| `sse_send(event)`, `sse_comment(text)` | Sends an SSE event or comment through `Sse`, giving `.sent` or `.closed` |
+| `capture_sse(close_after: .some(n)) { ... }` | Handles `Sse` in memory without sockets, recording frames and optionally simulating disconnect |
 | `dispatch(.get, "/users/1") { app() }` | Dispatches an in-memory request and returns its `Response` |
 | `body_text(resp)` | Extracts a `Response` body as `str` (or `""`) |
