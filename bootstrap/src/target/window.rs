@@ -3262,6 +3262,11 @@ mod platform {
                                 MTL_PIXEL_FORMAT_BGRA8_UNORM,
                             );
                             libs.msg_void_bool(layer, libs.sel(c"setFramebufferOnly:"), 1);
+                            libs.msg_void_bool(
+                                layer,
+                                libs.sel(c"setAllowsNextDrawableTimeout:"),
+                                1,
+                            );
                             libs.msg_void_size(
                                 layer,
                                 libs.sel(c"setDrawableSize:"),
@@ -3617,8 +3622,10 @@ mod platform {
     impl Drop for NativeWindow {
         fn drop(&mut self) {
             let _pool = AutoreleasePool::new(&self.libs);
-            self.textures.clear();
+            // Flush and wait for any in-flight present command buffer before
+            // releasing textures and the `CAMetalLayer`.
             self.metal = None;
+            self.textures.clear();
             if !self.metal_layer.is_null() {
                 unsafe {
                     self.libs

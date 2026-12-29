@@ -830,6 +830,12 @@ mod imp {
         batch_cmd: Id,
         batch_enc: Id,
         batch_count: u32,
+        // Previously committed present command buffer (retained) and its transient
+        // vertex/uniform buffers, waited on and recycled before the next frame,
+        // texture update, offscreen render, flush, or Drop so `present_layer_drawable_ops`
+        // does not block the macOS main thread on `waitUntilCompleted`.
+        last_present_cmd: Id,
+        last_present_buffers: Vec<MetalBuffer>,
         // Size-matched MTLBuffer recycling pool (deferred while `batch_cmd != null`).
         buffer_pool: RefCell<MetalBufferPool>,
         // Cached 2-triangle textured quad render pipeline states (lazily compiled).
@@ -922,6 +928,8 @@ mod imp {
                 batch_cmd: ptr::null_mut(),
                 batch_enc: ptr::null_mut(),
                 batch_count: 0,
+                last_present_cmd: ptr::null_mut(),
+                last_present_buffers: Vec::new(),
                 buffer_pool: RefCell::new(MetalBufferPool::default()),
                 tex_quad_rps_rgba8: ptr::null_mut(),
                 tex_quad_rps_bgra8: ptr::null_mut(),
@@ -1056,22 +1064,17 @@ mod imp {
             Ok(buf)
         }
 
-        /// Flushes any pending batched compute dispatches, waits for completion,
-        /// and moves any pending-free buffers into the ready recycling pool.
-        pub fn flush(&mut self) -> Result<(), String> {
-            if self.batch_cmd.is_null() {
+        /// Waits for any previously committed present command buffer to
+        /// complete, checks its error status, releases it, and recycles its
+        /// transient vertex/uniform buffers.
+        fn wait_for_present(&mut self) -> Result<(), String> {
+            if self.last_present_cmd.is_null() {
                 return Ok(());
             }
-            let cmd = self.batch_cmd;
-            let enc = self.batch_enc;
-            self.batch_cmd = ptr::null_mut();
-            self.batch_enc = ptr::null_mut();
-            self.batch_count = 0;
+            let cmd = self.last_present_cmd;
+            self.last_present_cmd = ptr::null_mut();
 
             unsafe {
-                self.libs.msg_void(enc, self.sel_end_enc);
-                self.libs.release(enc);
-                self.libs.msg_void(cmd, self.sel_commit);
                 self.libs.msg_void(cmd, self.sel_wait);
             }
             let status = unsafe { self.libs.msg_usize(cmd, self.sel_status) };
@@ -1079,24 +1082,69 @@ mod imp {
                 let _pool = AutoreleasePool::new(&self.libs);
                 let err = unsafe { self.libs.msg_id(cmd, self.sel_error) };
                 Err(format!(
-                    "Metal command buffer execution failed: {}",
+                    "Metal present command buffer failed: {}",
                     self.libs.error_description(err)
                 ))
             } else {
                 Ok(())
             };
             unsafe { self.libs.release(cmd) };
-            // GPU has finished executing `cmd`, so deferred frees are now hazard-free.
-            let mut pool = self.buffer_pool.borrow_mut();
-            let pending: Vec<PooledMtlBuffer> = pool.pending_free.drain(..).collect();
-            for entry in pending {
-                if pool.ready.len() < MTL_POOL_CAP {
-                    pool.ready.push(entry);
-                } else {
-                    unsafe { self.libs.release(entry.buffer) };
-                }
+            // GPU has finished executing `cmd`, so its transient buffers are safe to recycle.
+            let buffers: Vec<MetalBuffer> = self.last_present_buffers.drain(..).collect();
+            for buf in buffers {
+                self.destroy_buffer(buf);
             }
             res
+        }
+
+        /// Flushes any pending batched compute dispatches and waits for any
+        /// in-flight present command buffer to complete, moving deferred
+        /// buffers into the ready recycling pool.
+        pub fn flush(&mut self) -> Result<(), String> {
+            let mut first_err: Option<String> = None;
+            if !self.batch_cmd.is_null() {
+                let cmd = self.batch_cmd;
+                let enc = self.batch_enc;
+                self.batch_cmd = ptr::null_mut();
+                self.batch_enc = ptr::null_mut();
+                self.batch_count = 0;
+
+                unsafe {
+                    self.libs.msg_void(enc, self.sel_end_enc);
+                    self.libs.release(enc);
+                    self.libs.msg_void(cmd, self.sel_commit);
+                    self.libs.msg_void(cmd, self.sel_wait);
+                }
+                let status = unsafe { self.libs.msg_usize(cmd, self.sel_status) };
+                if status == MTL_COMMAND_BUFFER_STATUS_ERROR {
+                    let _pool = AutoreleasePool::new(&self.libs);
+                    let err = unsafe { self.libs.msg_id(cmd, self.sel_error) };
+                    first_err = Some(format!(
+                        "Metal command buffer execution failed: {}",
+                        self.libs.error_description(err)
+                    ));
+                }
+                unsafe { self.libs.release(cmd) };
+                // GPU has finished executing `cmd`, so deferred frees are now hazard-free.
+                let mut pool = self.buffer_pool.borrow_mut();
+                let pending: Vec<PooledMtlBuffer> = pool.pending_free.drain(..).collect();
+                for entry in pending {
+                    if pool.ready.len() < MTL_POOL_CAP {
+                        pool.ready.push(entry);
+                    } else {
+                        unsafe { self.libs.release(entry.buffer) };
+                    }
+                }
+            }
+            if let Err(e) = self.wait_for_present()
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
         }
 
         /// Reads bytes out of a shared unified memory buffer, flushing any
@@ -1580,6 +1628,9 @@ mod imp {
                     tex.height
                 ));
             }
+            // Wait for any in-flight present or pending compute batch before
+            // overwriting shared texture memory from the CPU.
+            self.flush()?;
             let region = MtlRegion {
                 origin: MtlOrigin { x: 0, y: 0, z: 0 },
                 size: MtlSize {
@@ -1910,6 +1961,9 @@ mod imp {
             if width == 0 || height == 0 {
                 return Err(format!("invalid offscreen dimensions {width}x{height}"));
             }
+            // Flush any open compute batch (and any in-flight present) before
+            // allocating a new command buffer on the same FIFO `MTLCommandQueue`.
+            self.flush()?;
             let pool_libs = Arc::clone(&self.libs);
             let _pool = AutoreleasePool::new(&pool_libs);
 
@@ -2201,7 +2255,14 @@ mod imp {
 
         /// Acquires the next drawable from a `CAMetalLayer`, clears it to
         /// `clear_color`, executes ordered mesh and 2D textured-quad draws,
-        /// presents the drawable, and waits for completion.
+        /// and presents the drawable asynchronously (waiting on the previous
+        /// frame's command buffer before acquiring the next drawable so the
+        /// macOS main thread never stalls on `waitUntilCompleted` after
+        /// `presentDrawable:`).
+        ///
+        /// If `nextDrawable` returns `nil` (for example while the window is
+        /// occluded, minimized, or resizing), skips the frame cleanly with
+        /// `Ok(())`.
         ///
         /// # Safety
         /// `metal_layer` must be a valid `CAMetalLayer` pointer whose device
@@ -2215,6 +2276,11 @@ mod imp {
             if metal_layer.is_null() {
                 return Err("CAMetalLayer pointer is null".to_string());
             }
+            // Flush any open compute batch (preventing FIFO command-queue
+            // deadlock) and finish/recycle the previous frame's present
+            // command buffer before acquiring a new drawable.
+            self.flush()?;
+
             let pool_libs = Arc::clone(&self.libs);
             let _pool = AutoreleasePool::new(&pool_libs);
 
@@ -2223,7 +2289,9 @@ mod imp {
                     .msg_id(metal_layer, self.libs.sel(c"nextDrawable"))
             };
             if drawable.is_null() {
-                return Err("CAMetalLayer nextDrawable returned nil".to_string());
+                // Window is occluded, minimized, or drawable acquisition timed
+                // out; skip this frame gracefully instead of failing.
+                return Ok(());
             }
             let texture = unsafe { self.libs.msg_id(drawable, self.libs.sel(c"texture")) };
             if texture.is_null() {
@@ -2280,6 +2348,7 @@ mod imp {
                 vertex_count: usize,
             }
             let mut prepared: Vec<PreparedPresentOp> = Vec::with_capacity(ops.len());
+            let mut committed_cmd: Id = ptr::null_mut();
 
             let present_res: Result<(), String> = (|| {
                 for op in ops {
@@ -2326,10 +2395,7 @@ mod imp {
                     }
                 }
 
-                let cmd_buf = unsafe {
-                    self.libs
-                        .msg_id(self.command_queue, self.libs.sel(c"commandBuffer"))
-                };
+                let cmd_buf = unsafe { self.libs.msg_id(self.command_queue, self.sel_cmd_buf) };
                 if cmd_buf.is_null() {
                     return Err("MTLCommandQueue commandBuffer returned nil".to_string());
                 }
@@ -2379,30 +2445,32 @@ mod imp {
                             d.vertex_count,
                         );
                     }
-                    self.libs.msg_void(encoder, self.libs.sel(c"endEncoding"));
+                    self.libs.msg_void(encoder, self.sel_end_enc);
                     self.libs
                         .msg_void_id(cmd_buf, self.libs.sel(c"presentDrawable:"), drawable);
-                    self.libs.msg_void(cmd_buf, self.libs.sel(c"commit"));
-                    self.libs
-                        .msg_void(cmd_buf, self.libs.sel(c"waitUntilCompleted"));
+                    self.libs.msg_void(cmd_buf, self.sel_commit);
+                    let _ = self.libs.msg_id(cmd_buf, self.sel_retain);
                 }
-
-                let status = unsafe { self.libs.msg_usize(cmd_buf, self.libs.sel(c"status")) };
-                if status == MTL_COMMAND_BUFFER_STATUS_ERROR {
-                    let err = unsafe { self.libs.msg_id(cmd_buf, self.libs.sel(c"error")) };
-                    return Err(format!(
-                        "Metal present command buffer failed: {}",
-                        self.libs.error_description(err)
-                    ));
-                }
-
+                committed_cmd = cmd_buf;
                 self.stats.dispatches += 1;
                 Ok(())
             })();
 
-            for d in prepared {
-                drop(d.vertex_buf);
-                drop(d.uniform_buf);
+            if !committed_cmd.is_null() {
+                self.last_present_cmd = committed_cmd;
+                for d in prepared {
+                    self.last_present_buffers.push(d.vertex_buf);
+                    if let Some(ubo) = d.uniform_buf {
+                        self.last_present_buffers.push(ubo);
+                    }
+                }
+            } else {
+                for d in prepared {
+                    self.destroy_buffer(d.vertex_buf);
+                    if let Some(ubo) = d.uniform_buf {
+                        self.destroy_buffer(ubo);
+                    }
+                }
             }
 
             present_res
@@ -2412,6 +2480,7 @@ mod imp {
     impl Drop for MetalContext {
         fn drop(&mut self) {
             let _ = self.flush();
+            self.last_present_buffers.clear();
             // Release all pooled buffers and Metal objects BEFORE `self.libs`
             // (`Arc<MetalLibs>`) drops, guaranteeing `dlclose` never runs before `release`.
             let mut pool = self.buffer_pool.borrow_mut();
