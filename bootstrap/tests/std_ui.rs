@@ -1,5 +1,5 @@
-//! `std.ui`: declarative hypermedia and spatial helpers built on `std.html`,
-//! and the client `Ui` algebraic effect with its in-memory `capture` handler.
+//! `std.ui`: declarative hypermedia helpers built on `std.html`, and the
+//! client `Ui` algebraic effect with its in-memory `capture` handler.
 
 use smith::target::Target;
 use smith::{compile, lower, scalar};
@@ -14,10 +14,6 @@ pub const ONCE: &[Test] = &[
     (
         "ui_hypermedia_helpers_emit_expected_data_attributes",
         ui_hypermedia_helpers_emit_expected_data_attributes,
-    ),
-    (
-        "ui_anchor_emits_xr_attributes_with_defaults_and_custom_coords",
-        ui_anchor_emits_xr_attributes_with_defaults_and_custom_coords,
     ),
     (
         "ui_helpers_escape_attribute_values_and_ignore_calls_after_children",
@@ -169,38 +165,6 @@ fn main() <Console, Alloc> {
     );
 }
 
-fn ui_anchor_emits_xr_attributes_with_defaults_and_custom_coords() {
-    let source = r##"use std.console (Console, print)
-use std.html (article, div, render, text)
-use std.ui
-
-fn main() <Console, Alloc> {
-  p1 = render() {
-    div(class: "hud-card") {
-      ui.anchor(.hud)
-      text("Compass")
-    }
-  }
-  p2 = render() {
-    article(class: "note") {
-      ui.anchor(.world, x: 1.25, y: -0.5, z: -2.0)
-      text("Pinned")
-    }
-  }
-  print("{p1}")
-  print("{p2}")
-}
-"##;
-    let out = run_stdout(source);
-    assert_eq!(
-        out,
-        concat!(
-            "<div class=\"hud-card\" data-xr-anchor=\"hud\" data-xr-pos=\"0.0 0.0 -1.5\">Compass</div>\n",
-            "<article class=\"note\" data-xr-anchor=\"world\" data-xr-pos=\"1.25 -0.5 -2.0\">Pinned</article>\n",
-        )
-    );
-}
-
 fn ui_helpers_escape_attribute_values_and_ignore_calls_after_children() {
     let source = r##"use std.console (Console, print)
 use std.html (button, div, render, text)
@@ -242,7 +206,6 @@ use std.ui
 fn page() -> Html <Alloc> {
   render() {
     div(class: "panel") {
-      ui.anchor(.hud, x: 0.0, y: 0.1, z: -1.5)
       ui.sse("/stream", on: "update", swap: "inner")
       button {
         ui.on_click("ping")
