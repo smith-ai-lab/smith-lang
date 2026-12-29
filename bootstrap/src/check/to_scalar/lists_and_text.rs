@@ -792,6 +792,48 @@ impl<'a> Lowering<'a> {
         };
         if let Ty::DynArray(of, dims) = &array {
             let element = &of[0];
+            if self.in_gpu_kernel
+                && let Some(gpu_et) = self.gpu_element_type(element)
+            {
+                let gpu_stride = u64::from(gpu_et.byte_stride());
+                let address =
+                    self.dyn_element_address(out, values[0], gpu_stride, dims, index, env);
+                let k = match index {
+                    Expr::Tuple { items, .. } => items.len(),
+                    _ => 1,
+                };
+                if k == dims.len() {
+                    let loaded = out.emit(
+                        form::Op::Load {
+                            ty: gpu_et.scalar_type(),
+                            address,
+                        },
+                        vec![gpu_et.scalar_type()],
+                    )[0];
+                    let val = self.narrow_gpu_loaded_scalar(out, element, loaded);
+                    return (element.clone(), vec![val]);
+                }
+                let rem = &dims[k..];
+                let result_ty =
+                    super::super::for_arrays::with_any_array_shape(element.clone(), rem);
+                if matches!(result_ty, Ty::DynArray(..)) || self.is_boxed_array(&result_ty) {
+                    return (result_ty, vec![address]);
+                }
+                let (_, slice_elems) = result_ty.elements().expect("static sub-array");
+                let mut out_vals = Vec::with_capacity(slice_elems as usize);
+                for idx in 0..slice_elems {
+                    let elem_addr = out.moved(address, idx * gpu_stride);
+                    let loaded = out.emit(
+                        form::Op::Load {
+                            ty: gpu_et.scalar_type(),
+                            address: elem_addr,
+                        },
+                        vec![gpu_et.scalar_type()],
+                    )[0];
+                    out_vals.push(self.narrow_gpu_loaded_scalar(out, element, loaded));
+                }
+                return (result_ty, out_vals);
+            }
             let kinds = self.scalars(element);
             let (places, stride) = form::element(&kinds);
             let scalars: Vec<(form::Type, u64)> = kinds.into_iter().zip(places).collect();
@@ -828,6 +870,31 @@ impl<'a> Lowering<'a> {
             return (result_ty, Vec::new());
         }
         if secret_struct.is_none() && self.is_boxed_array(&array) {
+            if self.in_gpu_kernel
+                && let Some(gpu_et) = self.gpu_element_type(element)
+            {
+                let gpu_stride = u64::from(gpu_et.byte_stride());
+                let address = match self.constant_index(&array, index, env) {
+                    Some(at) => out.moved(values[0], at as u64 * gpu_stride),
+                    None => self.element_address(out, values[0], gpu_stride, (&array, index), env),
+                };
+                if slice_elems > 1 && self.is_boxed_array(&result_ty) {
+                    return (result_ty, vec![address]);
+                }
+                let mut out_vals = Vec::with_capacity(slice_elems as usize);
+                for idx in 0..slice_elems {
+                    let elem_addr = out.moved(address, idx * gpu_stride);
+                    let loaded = out.emit(
+                        form::Op::Load {
+                            ty: gpu_et.scalar_type(),
+                            address: elem_addr,
+                        },
+                        vec![gpu_et.scalar_type()],
+                    )[0];
+                    out_vals.push(self.narrow_gpu_loaded_scalar(out, element, loaded));
+                }
+                return (result_ty, out_vals);
+            }
             let kinds = self.scalars(element);
             let (places, stride) = form::element(&kinds);
             let scalars: Vec<(form::Type, u64)> = kinds.into_iter().zip(places).collect();
