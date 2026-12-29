@@ -46,56 +46,56 @@ fn ancestor_project_root_resolves_shared_modules_for_build_check_run_and_test() 
         "ancestor-root",
         &[
             (
-                "wasm/project.smith",
+                "apps/project.smith",
                 "use std.project (Package)\n\npackage = Package(name: \"apps\")\n",
             ),
             (
-                "wasm/a2ui/card.smith",
+                "apps/a2ui/card.smith",
                 "pub fn card(title: str) -> str <Alloc> { \"card:{title}\" }\n",
             ),
             (
-                "wasm/goals/main.smith",
+                "apps/goals/main.smith",
                 "use a2ui.card (card)\nuse std.console (Console, print)\n\npub fn label() -> str <Alloc> { card(\"goals\") }\n\nfn main() <Console, Alloc> {\n  print(label())\n}\n",
             ),
             (
-                "wasm/goals/main_test.smith",
+                "apps/goals/main_test.smith",
                 "use a2ui.card (card)\nuse goals.main (label)\nuse std.test (Failed, expect)\n\nfn test_goals_card() -> Result[(), Failed] <Alloc> {\n  expect { label() == card(\"goals\") }\n}\n",
             ),
             (
-                "wasm/groceries/main.smith",
+                "apps/groceries/main.smith",
                 "use a2ui.card (card)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  print(card(\"groceries\"))\n}\n",
             ),
             (
-                "wasm/groceries/main_test.smith",
+                "apps/groceries/main_test.smith",
                 "use a2ui.card (card)\nuse std.test (Failed, expect)\n\nfn test_groceries_card() -> Result[(), Failed] <Alloc> {\n  expect { card(\"groceries\") == \"card:groceries\" }\n}\n",
             ),
         ],
     );
 
     // From the parent repo root (no project.smith at repo root):
-    let built = smith(&repo, &["build", "wasm/goals/main.smith"]);
+    let built = smith(&repo, &["build", "apps/goals/main.smith"]);
     assert!(built.status.success(), "{}", stderr(&built));
 
-    let checked_file = smith(&repo, &["check", "wasm/goals/main.smith"]);
+    let checked_file = smith(&repo, &["check", "apps/goals/main.smith"]);
     assert!(checked_file.status.success(), "{}", stderr(&checked_file));
 
-    let checked_subdir = smith(&repo, &["check", "wasm/goals"]);
+    let checked_subdir = smith(&repo, &["check", "apps/goals"]);
     assert!(
         checked_subdir.status.success(),
         "{}",
         stderr(&checked_subdir)
     );
 
-    let checked_root = smith(&repo, &["check", "wasm/"]);
+    let checked_root = smith(&repo, &["check", "apps/"]);
     assert!(checked_root.status.success(), "{}", stderr(&checked_root));
 
     if Target::host().is_some() {
-        let ran = smith(&repo, &["run", "wasm/goals/main.smith"]);
+        let ran = smith(&repo, &["run", "apps/goals/main.smith"]);
         assert!(ran.status.success(), "{}", stderr(&ran));
         assert_eq!(stdout(&ran), "card:goals\n");
     }
 
-    let tested_subdir = smith(&repo, &["test", "wasm/goals"]);
+    let tested_subdir = smith(&repo, &["test", "apps/goals"]);
     assert!(
         tested_subdir.status.success(),
         "{}{}",
@@ -109,10 +109,10 @@ fn ancestor_project_root_resolves_shared_modules_for_build_check_run_and_test() 
     );
     assert!(
         !subdir_out.contains("groceries"),
-        "expected only wasm/goals tests:\n{subdir_out}"
+        "expected only apps/goals tests:\n{subdir_out}"
     );
 
-    let tested_file = smith(&repo, &["test", "wasm/goals/main_test.smith"]);
+    let tested_file = smith(&repo, &["test", "apps/goals/main_test.smith"]);
     assert!(
         tested_file.status.success(),
         "{}{}",
@@ -125,7 +125,7 @@ fn ancestor_project_root_resolves_shared_modules_for_build_check_run_and_test() 
         stdout(&tested_file)
     );
 
-    let tested_all = smith(&repo, &["test", "wasm/"]);
+    let tested_all = smith(&repo, &["test", "apps/"]);
     assert!(
         tested_all.status.success(),
         "{}{}",
@@ -142,8 +142,8 @@ fn ancestor_project_root_resolves_shared_modules_for_build_check_run_and_test() 
         "{all_out}"
     );
 
-    // From inside a nested subdirectory below wasm/project.smith:
-    let goals_dir = repo.join("wasm/goals");
+    // From inside a nested subdirectory below apps/project.smith:
+    let goals_dir = repo.join("apps/goals");
     let checked_here = smith(&goals_dir, &["check"]);
     assert!(checked_here.status.success(), "{}", stderr(&checked_here));
 
@@ -221,16 +221,16 @@ fn check_directory_reports_errors_and_refuses_empty_folder() {
         "check-dir-errors",
         &[
             (
-                "wasm/project.smith",
+                "apps/project.smith",
                 "use std.project (Package)\n\npackage = Package(name: \"apps\")\n",
             ),
             (
-                "wasm/bad/main.smith",
+                "apps/bad/main.smith",
                 "fn main() {\n  x: u64 = true\n  _ = x\n}\n",
             ),
         ],
     );
-    let checked = smith(&dir, &["check", "wasm/"]);
+    let checked = smith(&dir, &["check", "apps/"]);
     assert!(!checked.status.success());
     assert!(stderr(&checked).contains("bad/main.smith"), "{}", stderr(&checked));
 
