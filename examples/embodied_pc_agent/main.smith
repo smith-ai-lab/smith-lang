@@ -442,7 +442,7 @@ fn run_cli[h: Pos, w: Pos](
       with gpu.cpu()
       profile_frame_stages_res[h, w](res, 32, seed, false)
     }
-    print("embodied_pc_agent --profile | res={res_label} | device={device_label} | frames={rep.frames} | total={rep.total_ms}ms | avg={rep.avg_frame_ms}ms/frame | tick={rep.tick_ms}ms | flow={rep.flow_ms}ms | render={rep.render_ms}ms")
+    print("embodied_pc_agent --profile | res={res_label} | device={device_label} | frames={rep.frames} | total={rep.total_ms}ms | avg={rep.avg_frame_ms}ms/frame | render_obs={rep.render_obs_ms}ms | cortex_policy={rep.cortex_policy_ms}ms | flow={rep.flow_ms}ms | hud_upload={rep.hud_upload_ms}ms")
   } else if has_flag(args, "--return") {
     steps_per_phase: Nat = 64
     fast_only = has_flag(args, "--fast-only")

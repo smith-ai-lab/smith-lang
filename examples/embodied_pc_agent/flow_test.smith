@@ -10,6 +10,7 @@ use flow (
   optical_flow_at,
   sample_flow_dream,
   sample_flow_dream_gpu,
+  sample_flow_noise,
 )
 use policy (agent_step, init_policy)
 use std.float (abs, clamp, is_finite, is_nan)
@@ -689,19 +690,34 @@ fn test_patch_wise_ode_early_exit_background_vs_foreground_budget_and_gpu_parity
 }
 
 fn test_flow_advect_train_and_sample_at_160x120() -> Result[(), Failed] {
+  (tau, eps48) = sample_flow_noise(303, 0)
+  try expect { is_finite(tau) and tau >= 0.0 and tau <= 1.0 }
+  mut eps_ok = true
+  loop r in 0..48 {
+    loop c in 0..64 {
+      loop ch in 0..3 {
+        v = eps48[r, c, ch]
+        if is_nan(v) or not is_finite(v) or v < -0.061 or v > 0.061 {
+          eps_ok = false
+        }
+      }
+    }
+  }
+  try expect { eps_ok }
+
   w0 = init_world(42)
   act = Action(turn: 0.35, thrust: 0.45)
   w1 = step_world(w0, act)
   (obs0, obs1) = gpu.cpu { (observe_160x120(w0), observe_160x120(w1)) }
 
   head0 = init_flow_head(303)
-  tr = flow_train_step(head0, obs0, act, obs0, obs1)
+  tr = gpu.cpu { flow_train_step_gpu(head0, obs0, act, obs0, obs1) }
   try expect { is_finite(tr.velocity_mse) and tr.velocity_mse >= 0.0 }
 
   samp = Time(
     now: { instant(0) },
     sleep: fn(_d) {},
-    body: { sample_flow_dream(tr.head, obs0, act, obs1, 0.20, 10, 1) },
+    body: { gpu.cpu { sample_flow_dream_gpu(tr.head, obs0, act, obs1, 0.20, 10, 1) } },
   )
   mut bounded = true
   loop r in 0..120 {

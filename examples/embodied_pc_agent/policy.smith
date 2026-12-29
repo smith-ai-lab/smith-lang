@@ -1,4 +1,4 @@
-use cortex (Cortex, CortexStep, perceive_and_learn_48, perceive_and_learn_budgeted_48, pixel_mse, pool_to_48x64, predict_observation_with_tokens_48, upsample_from_48x64)
+use cortex (Cortex, CortexStep, perceive_and_learn_48, perceive_and_learn_budgeted_48, pixel_mse, pool_to_48x64, predict_observation_with_tokens_48, upsample_from_48x64, upsample_from_48x64_gpu)
 use std.float (abs, clamp)
 use std.int (wrapping_add)
 use std.random (seeded, split, uniform)
@@ -1590,7 +1590,12 @@ fn decide_step(
   decide_from_cortex_step(c_step, policy, obs48)
 }
 
-fn finish_tick[h: Pos, w: Pos](world: WorldState, obs: Obs[h, w], dec: StepDecision) -> AgentTick[h, w] {
+fn finish_tick_with_pred[h: Pos, w: Pos](
+  world: WorldState,
+  obs: Obs[h, w],
+  dec: StepDecision,
+  pred_rgb: [h, w, 3]f32,
+) -> AgentTick[h, w] {
   next_world = step_world(world, dec.action)
   foraged = next_world.foraged_count > world.foraged_count
   reached = foraged or reached_goal(next_world)
@@ -1599,7 +1604,7 @@ fn finish_tick[h: Pos, w: Pos](world: WorldState, obs: Obs[h, w], dec: StepDecis
   record_forage(mut pol, foraged)
   rate = rolling_forage_rate(pol)
   pred_obs: Obs[h, w] = Obs(
-    rgb: upsample_from_48x64[h, w](dec.predicted_next_obs48.rgb),
+    rgb: pred_rgb,
     body: dec.predicted_next_obs48.body,
   )
   AgentTick(
@@ -1630,6 +1635,11 @@ fn finish_tick[h: Pos, w: Pos](world: WorldState, obs: Obs[h, w], dec: StepDecis
   )
 }
 
+fn finish_tick[h: Pos, w: Pos](world: WorldState, obs: Obs[h, w], dec: StepDecision) -> AgentTick[h, w] <Gpu> {
+  pred_rgb: [h, w, 3]f32 = upsample_from_48x64_gpu[h, w](dec.predicted_next_obs48.rgb)
+  finish_tick_with_pred[h, w](world, obs, dec, pred_rgb)
+}
+
 // Closed-loop sensorimotor tick:
 //   1. Render current `[h, w, 3]` RGB 3D camera + whisker + internal vitals observation.
 //   2. Pool into 48x64, settle DEQ attention + Predictive Coding cortex + surprise-gated Titans update.
@@ -1648,18 +1658,47 @@ pub fn agent_step[h: Pos = 48, w: Pos = 64](
 }
 
 // GPU-capable closed-loop sensorimotor tick fusing `[h, w, 3]` observation rendering,
-// DEQ + PC cortex settling + local learning, and anytime Active Inference into
-// a single `device(gpu)` dispatch (eliminating an intermediate host round-trip).
+// DEQ + PC cortex settling + local learning, anytime Active Inference, and `[h, w, 3]`
+// top-down dream upsampling into a single `device(gpu)` dispatch.
 pub fn agent_step_gpu[h: Pos = 48, w: Pos = 64](
   world: WorldState,
   cortex: Cortex,
   policy: Policy,
 ) -> AgentTick[h, w] <Gpu> {
-  (obs, dec) = device(gpu) {
+  (obs, dec, pred_rgb) = device(gpu) {
     o: Obs[h, w] = observe_pure[h, w](world)
     o48: Obs[48, 64] = Obs(rgb: pool_to_48x64[h, w](o.rgb), body: o.body)
-    (o, decide_step(cortex, policy, o48))
+    d = decide_step(cortex, policy, o48)
+    p_rgb: [h, w, 3]f32 = upsample_from_48x64[h, w](d.predicted_next_obs48.rgb)
+    (o, d, p_rgb)
   }
+  finish_tick_with_pred[h, w](world, obs, dec, pred_rgb)
+}
+
+// Real-time wall-clock budgeted closed-loop sensorimotor tick taking a
+// pre-rendered observation `obs` so callers (such as `--profile`) can time
+// `render_obs` and `cortex_policy` stages separately.
+pub fn agent_step_framed_with_obs[h: Pos = 48, w: Pos = 64](
+  world: WorldState,
+  obs: Obs[h, w],
+  cortex: Cortex,
+  policy: Policy,
+  ai_start: Instant,
+  ai_budget_ms: Nat,
+  perception_cap_ms: Nat,
+  plan_cap_ms: Nat,
+) -> AgentTick[h, w] <Gpu, Time> {
+  obs48: Obs[48, 64] = Obs(rgb: pool_to_48x64[h, w](obs.rgb), body: obs.body)
+  used_0 = elapsed_ms(ai_start)
+  rem_0: Nat = if used_0 < ai_budget_ms { ai_budget_ms - used_0 } else { 0 }
+  rem_1_raw: Nat = if rem_0 < perception_cap_ms { rem_0 } else { perception_cap_ms }
+  rem_1: Nat = if rem_1_raw < 1 { 1 } else { rem_1_raw }
+  c_step = perceive_and_learn_budgeted_48(cortex, obs48, rem_1)
+
+  used_1 = elapsed_ms(ai_start)
+  rem_after_1: Nat = if used_1 < ai_budget_ms { ai_budget_ms - used_1 } else { 0 }
+  rem_2: Nat = if rem_after_1 < plan_cap_ms { rem_after_1 } else { plan_cap_ms }
+  dec = decide_from_cortex_step_budgeted(c_step, policy, obs48, rem_2)
   finish_tick[h, w](world, obs, dec)
 }
 
@@ -1676,18 +1715,7 @@ pub fn agent_step_framed[h: Pos = 48, w: Pos = 64](
   plan_cap_ms: Nat,
 ) -> AgentTick[h, w] <Gpu, Time> {
   obs: Obs[h, w] = observe[h, w](world)
-  obs48: Obs[48, 64] = Obs(rgb: pool_to_48x64[h, w](obs.rgb), body: obs.body)
-  used_0 = elapsed_ms(ai_start)
-  rem_0: Nat = if used_0 < ai_budget_ms { ai_budget_ms - used_0 } else { 0 }
-  rem_1_raw: Nat = if rem_0 < perception_cap_ms { rem_0 } else { perception_cap_ms }
-  rem_1: Nat = if rem_1_raw < 1 { 1 } else { rem_1_raw }
-  c_step = perceive_and_learn_budgeted_48(cortex, obs48, rem_1)
-
-  used_1 = elapsed_ms(ai_start)
-  rem_after_1: Nat = if used_1 < ai_budget_ms { ai_budget_ms - used_1 } else { 0 }
-  rem_2: Nat = if rem_after_1 < plan_cap_ms { rem_after_1 } else { plan_cap_ms }
-  dec = decide_from_cortex_step_budgeted(c_step, policy, obs48, rem_2)
-  finish_tick[h, w](world, obs, dec)
+  agent_step_framed_with_obs[h, w](world, obs, cortex, policy, ai_start, ai_budget_ms, perception_cap_ms, plan_cap_ms)
 }
 
 // Real-time wall-clock budgeted closed-loop sensorimotor tick sharing a single

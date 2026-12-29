@@ -142,6 +142,15 @@ fn map_index_64(i: 0..64, limit: Pos, den: Pos) -> 0..limit {
   clamp_idx(idx_u, limit)
 }
 
+fn map_to_grid(i: Nat, src_len: Pos, dst_len: Pos) -> 0..dst_len {
+  fi: f32 = float(i)
+  fs: f32 = float(src_len)
+  fd: f32 = float(dst_len)
+  idx_f: f32 = floor((fi * fd) / fs)
+  idx_u: u32 = int.clamp(idx_f)
+  clamp_idx(idx_u, dst_len)
+}
+
 fn patch_index(r: Nat, c: Nat, h: Pos, w: Pos) -> 0..48 {
   if h <= 1048576 and w <= 1048576 and r < h and c < w {
     pr_raw = (r * 6) / h
@@ -579,25 +588,28 @@ pub fn velocity_forward[h: Pos, w: Pos](
 }
 
 // Deterministically samples interpolation time `tau in [0, 1]` and small
-// zero-mean residual perturbation `eps` in `[-0.06, 0.06]` (`[h, w, 3]f32`).
-pub fn sample_flow_noise[h: Pos = 48, w: Pos = 64](seed: u64, step: u64) -> (f32, [h, w, 3]f32) {
+// zero-mean residual perturbation `eps` in `[-0.06, 0.06]` on the fixed
+// strided `48x64` training grid (`[48, 64, 3]f32`), matching the O(1)
+// strided LK/NLMS training budget independent of camera resolution.
+pub fn sample_flow_noise(seed: u64, step: u64) -> (f32, [48, 64, 3]f32) {
   s = wrapping_add(wrapping_mul(step, 2654435761), wrapping_add(seed, 17))
   (k_tau, k_noise) = split(seeded(s))
   (k_u0, k_u1) = split(take k_noise)
   u_tau: [1]f32 = uniform(take k_tau)
-  u0: [h, w, 3]f32 = uniform(take k_u0)
-  u1: [h, w, 3]f32 = uniform(take k_u1)
-  eps: [h, w, 3]f32 = for r, c, ch { (u0[r, c, ch] + u1[r, c, ch] - 1.0) * 0.06 }
+  u0: [48, 64, 3]f32 = uniform(take k_u0)
+  u1: [48, 64, 3]f32 = uniform(take k_u1)
+  eps: [48, 64, 3]f32 = for r, c, ch { (u0[r, c, ch] + u1[r, c, ch] - 1.0) * 0.06 }
   (u_tau[0], eps)
 }
 
 // Deterministically samples unit-range zero-mean triangular prior noise in
-// `[-1.0, 1.0]` (`[h, w, 3]f32`), scaled by surprise at inference time.
-pub fn sample_prior_noise[h: Pos = 48, w: Pos = 64](seed: u64, sample_step: u64) -> [h, w, 3]f32 {
+// `[-1.0, 1.0]` on the fixed `48x64` grid (`[48, 64, 3]f32`), scaled by
+// surprise at inference time so high-resolution frames avoid CPU RNG loops.
+pub fn sample_prior_noise(seed: u64, sample_step: u64) -> [48, 64, 3]f32 {
   s = wrapping_add(wrapping_mul(sample_step, 2246822519), wrapping_add(seed, 97))
   (k_u0, k_u1) = split(seeded(s))
-  u0: [h, w, 3]f32 = uniform(take k_u0)
-  u1: [h, w, 3]f32 = uniform(take k_u1)
+  u0: [48, 64, 3]f32 = uniform(take k_u0)
+  u1: [48, 64, 3]f32 = uniform(take k_u1)
   for r, c, ch { u0[r, c, ch] + u1[r, c, ch] - 1.0 }
 }
 
@@ -612,7 +624,7 @@ fn flow_train_step_with_noise[h: Pos, w: Pos](
   pred_next_obs: Obs[h, w],
   next_obs: Obs[h, w],
   tau: f32,
-  eps: [h, w, 3]f32,
+  eps: [48, 64, 3]f32,
 ) -> FlowTrainStep {
   x_t = prev_obs.rgb
   c_rgb = pred_next_obs.rgb
@@ -638,7 +650,11 @@ fn flow_train_step_with_noise[h: Pos, w: Pos](
   p3 = flow_lk_step_strided[h, w](p2.fx, p2.fy, x_warp, x_1, turn, thrust, 0.35, 0.01)
 
   // Residual Flow Matching bridge from advected `x_warp` toward `next_obs`.
-  x_0: [h, w, 3]f32 = for r, c, ch { clamp(x_warp[r, c, ch] + eps[r, c, ch], 0.0, 1.0) }
+  x_0: [h, w, 3]f32 = for r, c, ch {
+    r48 = map_to_grid(r, h, 48)
+    c64 = map_to_grid(c, w, 64)
+    clamp(x_warp[r, c, ch] + eps[r48, c64, ch], 0.0, 1.0)
+  }
   x_tau: [h, w, 3]f32 = for r, c, ch { (1.0 - tau) * x_0[r, c, ch] + tau * x_1[r, c, ch] }
   u: [h, w, 3]f32 = for r, c, ch { x_1[r, c, ch] - x_0[r, c, ch] }
   v = velocity_forward[h, w](head, x_tau, tau, x_warp, c_rgb, prev_action)
@@ -740,7 +756,7 @@ pub fn flow_train_step[h: Pos, w: Pos](
   pred_next_obs: Obs[h, w],
   next_obs: Obs[h, w],
 ) -> FlowTrainStep {
-  (tau, eps): (f32, [h, w, 3]f32) = sample_flow_noise[h, w](head.seed, head.step)
+  (tau, eps): (f32, [48, 64, 3]f32) = sample_flow_noise(head.seed, head.step)
   flow_train_step_with_noise[h, w](head, prev_obs, prev_action, pred_next_obs, next_obs, tau, eps)
 }
 
@@ -752,7 +768,7 @@ pub fn flow_train_step_gpu[h: Pos, w: Pos](
   pred_next_obs: Obs[h, w],
   next_obs: Obs[h, w],
 ) -> FlowTrainStep <Gpu> {
-  (tau, eps): (f32, [h, w, 3]f32) = sample_flow_noise[h, w](head.seed, head.step)
+  (tau, eps): (f32, [48, 64, 3]f32) = sample_flow_noise(head.seed, head.step)
   with device(gpu)
   flow_train_step_with_noise[h, w](head, prev_obs, prev_action, pred_next_obs, next_obs, tau, eps)
 }
@@ -927,23 +943,41 @@ fn run_adaptive_ode[h: Pos, w: Pos](
   pred_next_obs: Obs[h, w],
   surprise: f32,
   budget_ms: Nat,
-  eps: [h, w, 3]f32,
+  eps48: [48, 64, 3]f32,
   use_gpu_device: bool,
 ) -> FlowSample[h, w] <Gpu, Time> {
   start = now()
   x_t = cur_obs.rgb
   c_rgb = pred_next_obs.rgb
-  x_warp = if use_gpu_device {
-    device(gpu) { advect_frame[h, w](head.flow_x, head.flow_y, x_t, action) }
-  } else {
-    advect_frame[h, w](head.flow_x, head.flow_y, x_t, action)
-  }
   noise_scale = clamp((surprise - 0.35) * 0.04, 0.0, 0.03)
-  mut x: [h, w, 3]f32 = if noise_scale > 0.0 {
-    for r, c, ch { clamp(x_warp[r, c, ch] + noise_scale * eps[r, c, ch], 0.0, 1.0) }
+  (x_warp, x_init) = if use_gpu_device {
+    device(gpu) {
+      xw = advect_frame[h, w](head.flow_x, head.flow_y, x_t, action)
+      xi: [h, w, 3]f32 = if noise_scale > 0.0 {
+        for r, c, ch {
+          r48 = map_to_grid(r, h, 48)
+          c64 = map_to_grid(c, w, 64)
+          clamp(xw[r, c, ch] + noise_scale * eps48[r48, c64, ch], 0.0, 1.0)
+        }
+      } else {
+        xw
+      }
+      (xw, xi)
+    }
   } else {
-    x_warp
+    xw = advect_frame[h, w](head.flow_x, head.flow_y, x_t, action)
+    xi: [h, w, 3]f32 = if noise_scale > 0.0 {
+      for r, c, ch {
+        r48 = map_to_grid(r, h, 48)
+        c64 = map_to_grid(c, w, 64)
+        clamp(xw[r, c, ch] + noise_scale * eps48[r48, c64, ch], 0.0, 1.0)
+      }
+    } else {
+      xw
+    }
+    (xw, xi)
   }
+  mut x: [h, w, 3]f32 = x_init
   mut x_best: [h, w, 3]f32 = x
   mut v_prev: [h, w, 3]f32 = zeros()
 
@@ -1069,12 +1103,25 @@ fn run_adaptive_ode[h: Pos, w: Pos](
       rem_steps: Nat = if max_steps > 2 { max_steps - 2 } else { 1 }
       fine_dt = rem / float(rem_steps)
       cur_mask = active_mask
-      x = for r, c, ch {
-        p = patch_index(r, c, h, w)
-        if cur_mask[p] <= 0.5 {
-          x[r, c, ch]
-        } else {
-          clamp(x[r, c, ch] + fine_dt * (0.5 * v_prev[r, c, ch] + 0.5 * step_out.v[r, c, ch]), 0.0, 1.0)
+      x = if use_gpu_device {
+        device(gpu) {
+          for r, c, ch {
+            p = patch_index(r, c, h, w)
+            if cur_mask[p] <= 0.5 {
+              x[r, c, ch]
+            } else {
+              clamp(x[r, c, ch] + fine_dt * (0.5 * v_prev[r, c, ch] + 0.5 * step_out.v[r, c, ch]), 0.0, 1.0)
+            }
+          }
+        }
+      } else {
+        for r, c, ch {
+          p = patch_index(r, c, h, w)
+          if cur_mask[p] <= 0.5 {
+            x[r, c, ch]
+          } else {
+            clamp(x[r, c, ch] + fine_dt * (0.5 * v_prev[r, c, ch] + 0.5 * step_out.v[r, c, ch]), 0.0, 1.0)
+          }
         }
       }
       tau = tau + fine_dt
@@ -1106,20 +1153,16 @@ pub fn sample_flow_dream_device[h: Pos, w: Pos](
   sample_step: u64,
   use_gpu_device: bool,
 ) -> FlowSample[h, w] <Gpu, Time> {
-  eps: [h, w, 3]f32 = if surprise > 0.35 {
-    s = wrapping_add(wrapping_mul(sample_step, 2246822519), wrapping_add(head.seed, 97))
-    (k_u0, k_u1) = split(seeded(s))
-    u0: [h, w, 3]f32 = uniform(take k_u0)
-    u1: [h, w, 3]f32 = uniform(take k_u1)
-    for r, c, ch { u0[r, c, ch] + u1[r, c, ch] - 1.0 }
+  eps48: [48, 64, 3]f32 = if surprise > 0.35 {
+    sample_prior_noise(head.seed, sample_step)
   } else {
     zeros()
   }
   if use_gpu_device {
-    run_adaptive_ode[h, w](head, cur_obs, action, pred_next_obs, surprise, budget_ms, eps, true)
+    run_adaptive_ode[h, w](head, cur_obs, action, pred_next_obs, surprise, budget_ms, eps48, true)
   } else {
     with gpu.cpu()
-    run_adaptive_ode[h, w](head, cur_obs, action, pred_next_obs, surprise, budget_ms, eps, false)
+    run_adaptive_ode[h, w](head, cur_obs, action, pred_next_obs, surprise, budget_ms, eps48, false)
   }
 }
 
@@ -1192,8 +1235,9 @@ pub fn flow_train_and_sample[h: Pos, w: Pos](
   )
 }
 
-// Fuses optional online Flow Matching velocity training (strided CPU NLMS reduction)
-// with anytime patch-wise adaptive-step ODE Dream sampling using `device(gpu)` kernels.
+// Fuses optional online Flow Matching velocity training (`flow_train_step_gpu`
+// inside `device(gpu)`) with anytime patch-wise adaptive-step ODE Dream sampling
+// using `device(gpu)` kernels.
 pub fn flow_train_and_sample_gpu[h: Pos, w: Pos](
   head: FlowDreamHead,
   do_train: bool,
@@ -1208,7 +1252,7 @@ pub fn flow_train_and_sample_gpu[h: Pos, w: Pos](
   sample_step: u64,
 ) -> FlowTickResult[h, w] <Gpu, Time> {
   trained = if do_train {
-    flow_train_step[h, w](head, prev_obs, prev_action, prev_pred_obs, cur_obs)
+    flow_train_step_gpu[h, w](head, prev_obs, prev_action, prev_pred_obs, cur_obs)
   } else {
     FlowTrainStep(head: head, velocity_mse: 0.0, tau: 0.0)
   }

@@ -3,10 +3,11 @@ use flow (
   FlowDreamHead,
   FlowTickResult,
   flow_train_step,
+  flow_train_step_gpu,
   init_flow_head,
   sample_flow_dream_device,
 )
-use policy (AgentTick, Policy, agent_step_framed, init_policy)
+use policy (AgentTick, Policy, agent_step_framed, agent_step_framed_with_obs, init_policy)
 use std.alloc (arena)
 use std.bits (bit_and, shift_right)
 use std.console (Console, print)
@@ -16,7 +17,7 @@ use std.int (wrapping_add, wrapping_mul)
 use std.list (push, with_capacity)
 use std.time (Instant, Time, elapsed_ms, ms, now, sleep)
 use std.window
-use world (Action, Obs, Res, WorldState, init_world, reset_beacon, set_phase, uniform_obs, zero_action)
+use world (Action, Obs, Res, WorldState, init_world, observe, reset_beacon, set_phase, uniform_obs, zero_action)
 
 // 2D NDC vertex carrying position and linear RGB color for the live visualizer.
 pub struct VizVertex {
@@ -460,16 +461,28 @@ pub fn push_fixed_f32(
   cx
 }
 
-// Computes `(match_pct, mse)` over the `[h, w, 3]` RGB channels in a single
-// zero-allocation scalar pass when `has_prev` is true.
+fn viz_map_index_64(i: 0..64, limit: Pos, den: Pos) -> 0..limit {
+  if limit <= 1048576 {
+    idx = (i * limit) / den
+    if idx < limit { idx } else { limit - 1 }
+  } else {
+    0
+  }
+}
+
+// Computes `(match_pct, mse)` over the `[h, w, 3]` RGB channels on the fixed
+// strided `48x64` grid (exact full-frame identity at `48x64`, O(1) at `640x480`)
+// in a single zero-allocation scalar pass when `has_prev` is true.
 pub fn dream_metrics[h: Pos, w: Pos](obs: Obs[h, w], prev_pred_obs: Obs[h, w], has_prev: bool) -> (f32, f32) {
   if not has_prev {
     return (0.0, 0.0)
   }
   mut abs_sum: f32 = 0.0
   mut sq_sum: f32 = 0.0
-  loop r in 0..h {
-    loop c in 0..w {
+  loop r_s in 0..48 {
+    r = viz_map_index_64(r_s, h, 48)
+    loop c_s in 0..64 {
+      c = viz_map_index_64(c_s, w, 64)
       d0 = obs.rgb[r, c, 0] - prev_pred_obs.rgb[r, c, 0]
       d1 = obs.rgb[r, c, 1] - prev_pred_obs.rgb[r, c, 1]
       d2 = obs.rgb[r, c, 2] - prev_pred_obs.rgb[r, c, 2]
@@ -477,7 +490,7 @@ pub fn dream_metrics[h: Pos, w: Pos](obs: Obs[h, w], prev_pred_obs: Obs[h, w], h
       sq_sum = sq_sum + d0 * d0 + d1 * d1 + d2 * d2
     }
   }
-  inv_n: f32 = 1.0 / (float(h) * float(w) * 3.0)
+  inv_n: f32 = 1.0 / 9216.0
   mae = abs_sum * inv_n
   mse = sq_sum * inv_n
   (clamp((1.0 - mae) * 100.0, 0.0, 100.0), mse)
@@ -517,21 +530,20 @@ pub fn compose_compute_heatmap_rgb[h: Pos, w: Pos](
   patch_ode_steps: [48]Nat,
   use_flow_dream: bool,
 ) -> [h, w, 3]f32 {
-  patch_colors: [48]Vec3 = for p {
+  patch_colors: [48, 3]f32 = for p, ch {
     level = patch_compute_level(patch_deq_iters[p], patch_ode_steps[p], use_flow_dream)
-    compute_heat_color(level)
-  }
-  for r, c, ch {
-    p = viz_patch_index(r, c, h, w)
-    hc = patch_colors[p]
-    hc_ch = if ch == 0 {
+    hc = compute_heat_color(level)
+    if ch == 0 {
       hc.x
     } else if ch == 1 {
       hc.y
     } else {
       hc.z
     }
-    clamp(0.45 * rgb[r, c, ch] + 0.55 * hc_ch, 0.0, 1.0)
+  }
+  for r, c, ch {
+    p = viz_patch_index(r, c, h, w)
+    clamp(0.45 * rgb[r, c, ch] + 0.55 * patch_colors[p, ch], 0.0, 1.0)
   }
 }
 
@@ -1142,7 +1154,11 @@ fn step_flow_fused[h: Pos, w: Pos](
   use_gpu_device: bool,
 ) -> FlowTickResult[h, w] <Gpu, Time> {
   next_head = if do_train {
-    flow_train_step[h, w](head, prev_obs, prev_action, prev_pred_obs, cur_obs).head
+    if use_gpu_device {
+      flow_train_step_gpu[h, w](head, prev_obs, prev_action, prev_pred_obs, cur_obs).head
+    } else {
+      flow_train_step[h, w](head, prev_obs, prev_action, prev_pred_obs, cur_obs).head
+    }
   } else {
     head
   }
@@ -1228,16 +1244,19 @@ fn render_scene_frame[h: Pos, w: Pos](
 // Per-stage headless profiling report for `profile_frame_stages` and `--profile`.
 pub struct ProfileReport {
   pub frames: Nat
+  pub render_obs_ms: Nat
+  pub cortex_policy_ms: Nat
   pub tick_ms: Nat
   pub flow_ms: Nat
+  pub hud_upload_ms: Nat
   pub render_ms: Nat
   pub total_ms: Nat
   pub avg_frame_ms: f32
 }
 
 // Profiles `frames` iterations of the exact live-window per-frame pipeline at
-// resolution `[h, w]` (shared 10 ms AI budget across DEQ, PC, Planner, and
-// Flow ODE + persistent `gpu.Texture[h, w]` updates + lightweight HUD).
+// resolution `[h, w]` (shared 10 ms AI budget across `render_obs`, `cortex_policy`,
+// `flow`, and `hud_upload`).
 pub fn profile_frame_stages_res[h: Pos, w: Pos](
   _res: Res[h, w],
   frames: Nat,
@@ -1260,15 +1279,30 @@ pub fn profile_frame_stages_res[h: Pos, w: Pos](
   mut right_tex: Texture[h, w] = gpu.texture_rgb[h, w](prev_flow_pred.rgb)
   zero_ring: [64]f32 = for _ { 0.0 }
 
-  mut tick_ms: Nat = 0
+  mut render_obs_ms: Nat = 0
+  mut cortex_policy_ms: Nat = 0
   mut flow_ms: Nat = 0
-  mut render_ms: Nat = 0
+  mut hud_upload_ms: Nat = 0
   t_all = now()
 
   loop i in 0..n {
     ai_start = now()
-    tick = run_agent_tick[h, w](cur_w, cur_cx, cur_pol, use_gpu_device, ai_start, ai_budget_ms)
-    tick_ms = wrapping_add(tick_ms, elapsed_ms(ai_start))
+    obs: Obs[h, w] = if use_gpu_device {
+      observe[h, w](cur_w)
+    } else {
+      with gpu.cpu()
+      observe[h, w](cur_w)
+    }
+    render_obs_ms = wrapping_add(render_obs_ms, elapsed_ms(ai_start))
+
+    t_cp = now()
+    tick = if use_gpu_device {
+      agent_step_framed_with_obs[h, w](cur_w, obs, cur_cx, cur_pol, ai_start, ai_budget_ms, 5, 3)
+    } else {
+      with gpu.cpu()
+      agent_step_framed_with_obs[h, w](cur_w, obs, cur_cx, cur_pol, ai_start, ai_budget_ms, 5, 3)
+    }
+    cortex_policy_ms = wrapping_add(cortex_policy_ms, elapsed_ms(t_cp))
 
     t1 = now()
     rem_3 = remaining_budget_ms(ai_start, ai_budget_ms, ai_budget_ms, 1)
@@ -1323,7 +1357,7 @@ pub fn profile_frame_stages_res[h: Pos, w: Pos](
     (m_pct, d_err) = dream_metrics[h, w](tick.obs, prev_flow_pred, has_prev_flow)
     _chrome = build_chrome_and_hud_vertices_core(w, h, tick.world, m_pct, d_err, telem)
     _minimap = build_minimap_vertices(tick.world)
-    render_ms = wrapping_add(render_ms, elapsed_ms(t2))
+    hud_upload_ms = wrapping_add(hud_upload_ms, elapsed_ms(t2))
 
     prev_obs = tick.obs
     prev_action = tick.action
@@ -1337,11 +1371,15 @@ pub fn profile_frame_stages_res[h: Pos, w: Pos](
   }
 
   total_ms = elapsed_ms(t_all)
+  tick_ms = wrapping_add(render_obs_ms, cortex_policy_ms)
   ProfileReport(
     frames: n,
+    render_obs_ms: render_obs_ms,
+    cortex_policy_ms: cortex_policy_ms,
     tick_ms: tick_ms,
     flow_ms: flow_ms,
-    render_ms: render_ms,
+    hud_upload_ms: hud_upload_ms,
+    render_ms: hud_upload_ms,
     total_ms: total_ms,
     avg_frame_ms: float(total_ms) / float(n),
   )
@@ -1514,7 +1552,11 @@ pub fn run_window_res[h: Pos, w: Pos](
               flow_pred_fresh = true
             } else {
               if has_prev_obs {
-                cur_flow = flow_train_step[h, w](cur_flow, prev_obs, prev_action, prev_mean_pred, tick.obs).head
+                cur_flow = if use_gpu {
+                  flow_train_step_gpu[h, w](cur_flow, prev_obs, prev_action, prev_mean_pred, tick.obs).head
+                } else {
+                  flow_train_step[h, w](cur_flow, prev_obs, prev_action, prev_mean_pred, tick.obs).head
+                }
               }
               flow_pred_fresh = false
             }
@@ -1591,12 +1633,24 @@ pub fn run_window_res[h: Pos, w: Pos](
             patch_ode_steps: cur_patch_ode_steps,
           )
           left_rgb = if telem.show_compute_heatmap {
-            compose_compute_heatmap_rgb[h, w](cur_obs.rgb, telem.patch_deq_iters, telem.patch_ode_steps, telem.use_flow_dream)
+            if use_gpu {
+              device(gpu) {
+                compose_compute_heatmap_rgb[h, w](cur_obs.rgb, telem.patch_deq_iters, telem.patch_ode_steps, telem.use_flow_dream)
+              }
+            } else {
+              compose_compute_heatmap_rgb[h, w](cur_obs.rgb, telem.patch_deq_iters, telem.patch_ode_steps, telem.use_flow_dream)
+            }
           } else {
             cur_obs.rgb
           }
           right_rgb = if telem.show_surprise {
-            compose_surprise_rgb[h, w](cur_obs.rgb, active_prev_pred.rgb, active_has_prev)
+            if use_gpu {
+              device(gpu) {
+                compose_surprise_rgb[h, w](cur_obs.rgb, active_prev_pred.rgb, active_has_prev)
+              }
+            } else {
+              compose_surprise_rgb[h, w](cur_obs.rgb, active_prev_pred.rgb, active_has_prev)
+            }
           } else {
             display_pred.rgb
           }
