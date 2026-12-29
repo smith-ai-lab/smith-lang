@@ -1,5 +1,6 @@
-use cortex (init_cortex, pixel_mse, pixel_mse_gpu, upsample_from_48x64, upsample_from_48x64_gpu)
-use policy (init_policy)
+use cortex (AgentFastState, init_agent_fast_state, init_cortex, pixel_mse, pixel_mse_gpu, upsample_from_48x64, upsample_from_48x64_gpu)
+use flow (flow_train_step, init_flow_head, optical_flow_at, sample_flow_dream)
+use policy (AgentPolicyTrace, init_agent_policy_trace, init_policy, multi_agent_step_48)
 use std.console (capture)
 use std.float (abs, is_finite, is_nan)
 use std.gpu as gpu (Vec4, vec3)
@@ -36,7 +37,7 @@ use viz (
   run_window,
   run_window_agents,
 )
-use world (WorldState, init_multi_world, init_world, make_obs, res_160x120, set_phase, uniform_obs)
+use world (WorldState, init_multi_world, init_world, make_obs, multi_set_phase, observe_agent, res_160x120, set_phase, uniform_obs)
 
 fn vertices_valid(verts: List[VizVertex]) -> bool {
   if verts.size == 0 or verts.size % 3 != 0 {
@@ -990,6 +991,153 @@ fn test_multi_agent_minimap_hud_badge_and_tab_camera_switching_live_and_paused()
   try expect { captured.stdout.size == 1 }
   expect { closed }
 }
+
+fn test_window_redraw_stall_guard_on_resize_and_non_close_events() -> Result[(), Failed] <Alloc, Diverge> {
+  mut step: u64 = 0
+  mut rendered: u64 = 0
+  mut redraw_requests: u64 = 0
+  mut closed = false
+
+  captured = capture {
+    gpu.cpu {
+      window.Window(
+        create: fn(_title, _w, _h) { window.handle(1) },
+        close: fn(_win) { closed = true },
+        next_event: fn(_win: mut window.Win) -> window.Event {
+          s = step
+          step = wrapping_add(s, 1)
+          match s {
+            0 { .redraw }
+            1 { .pointer_move(window.Point(x: 12.0, y: 34.0)) }
+            2 { .resize(window.Size(width: 1024, height: 512)) }
+            3 { .key_down(.space) }
+            4 { .pointer_move(window.Point(x: 56.0, y: 78.0)) }
+            5 { .resize(window.Size(width: 1280, height: 560)) }
+            _ { .key_down(.escape) }
+          }
+        },
+        request_redraw: fn(_win: mut window.Win) {
+          redraw_requests = wrapping_add(redraw_requests, 1)
+        },
+        render: fn(_win: mut window.Win, _draw) {
+          rendered = wrapping_add(rendered, 1)
+        },
+        body: {
+          Time(
+            now: { instant(0) },
+            sleep: fn(_d) {},
+            body: { run_window_agents(42, 2) },
+          )
+        },
+      )
+    }
+  }
+
+  // Unpaused redraw (1) + unpaused pointer_move (1) + unpaused resize (1) + space (1) + paused resize (1) = 5.
+  // Paused pointer_move must NOT request a redraw.
+  try expect { rendered == 1 }
+  try expect { redraw_requests == 5 }
+  try expect { captured.stdout.size == 1 }
+  expect { closed }
+}
+
+fn test_long_200_step_multi_agent_rollout_stays_finite_and_never_freezes() -> Result[(), Failed] {
+  mut mw = init_multi_world(2, 42)
+  mut cx = init_cortex(143)
+  mut pol = init_policy(244)
+  mut fast: [4]AgentFastState = for _ { init_agent_fast_state(cx) }
+  mut traces: [4]AgentPolicyTrace = [
+    init_agent_policy_trace(244),
+    init_agent_policy_trace(255),
+    init_agent_policy_trace(266),
+    init_agent_policy_trace(277),
+  ]
+  mut head = init_flow_head(345)
+  mut prev_obs = uniform_obs[48, 64](0.0)
+  mut prev_pred = uniform_obs[48, 64](0.5)
+  mut prev_motor: [2]f32 = [0.0, 0.0]
+  mut has_prev = false
+
+  mut all_finite = true
+  mut late_move_a0: f32 = 0.0
+  mut late_move_a1: f32 = 0.0
+
+  with gpu.cpu()
+  loop step in 0..200 {
+    if step == 70 {
+      mw = multi_set_phase(mw, 2)
+    } else if step == 140 {
+      mw = multi_set_phase(mw, 3)
+    }
+
+    prev_a0 = mw.agents[0]
+    prev_a1 = mw.agents[1]
+    obs0 = observe_agent[48, 64](mw, 0)
+    tick = multi_agent_step_48(mw, cx, pol, fast, traces, 0)
+    mw = tick.world
+    cx = tick.cortex
+    pol = tick.policy
+    fast = tick.fast_states
+    traces = tick.policy_traces
+
+    if has_prev and (step % 4) == 0 {
+      tr = flow_train_step[48, 64, 2](head, prev_obs, prev_motor, prev_pred, obs0)
+      head = tr.head
+      if is_nan(tr.velocity_mse) or not is_finite(tr.velocity_mse) {
+        all_finite = false
+      }
+    }
+    prev_obs = obs0
+    prev_pred = tick.focal_pred48
+    prev_motor = [tick.motors[0, 0], tick.motors[0, 1]]
+    has_prev = true
+
+    loop i in 0..2 {
+      ag = mw.agents[i]
+      if is_nan(ag.x) or not is_finite(ag.x) or is_nan(ag.y) or not is_finite(ag.y) {
+        all_finite = false
+      }
+      if is_nan(ag.heading) or not is_finite(ag.heading) or is_nan(ag.speed) or not is_finite(ag.speed) {
+        all_finite = false
+      }
+      if is_nan(ag.energy) or not is_finite(ag.energy) or is_nan(ag.health) or not is_finite(ag.health) {
+        all_finite = false
+      }
+    }
+    if is_nan(tick.focal_free_energy) or not is_finite(tick.focal_free_energy) {
+      all_finite = false
+    }
+    if step >= 160 {
+      late_move_a0 = late_move_a0 + abs(mw.agents[0].x - prev_a0.x) + abs(mw.agents[0].y - prev_a0.y) + abs(mw.agents[0].heading - prev_a0.heading)
+      late_move_a1 = late_move_a1 + abs(mw.agents[1].x - prev_a1.x) + abs(mw.agents[1].y - prev_a1.y) + abs(mw.agents[1].heading - prev_a1.heading)
+    }
+  }
+
+  (dx, dy) = optical_flow_at(head, 0.25, -0.25, prev_motor)
+  samp = Time(
+    now: { instant(0) },
+    sleep: fn(_d) {},
+    body: { sample_flow_dream[48, 64, 2](head, prev_obs, prev_motor, prev_pred, 0.25, 10, 200) },
+  )
+  mut rgb_ok = true
+  loop r in 0..48 {
+    loop c in 0..64 {
+      loop ch in 0..3 {
+        v = samp.rgb[r, c, ch]
+        if is_nan(v) or not is_finite(v) or v < 0.0 or v > 1.0 {
+          rgb_ok = false
+        }
+      }
+    }
+  }
+
+  try expect { all_finite }
+  try expect { is_finite(dx) and is_finite(dy) }
+  try expect { rgb_ok }
+  try expect { late_move_a0 > 0.1 }
+  expect { late_move_a1 > 0.1 }
+}
+
 
 
 

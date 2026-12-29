@@ -226,6 +226,14 @@ pub fn init_policy_3(seed: Nat) -> Policy[3] {
   init_policy_n[3](seed)
 }
 
+fn safe_clamp(x: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+  if x != x or x < -1.0e30 or x > 1.0e30 {
+    fallback
+  } else {
+    clamp(x, lo, hi)
+  }
+}
+
 fn max2(a: f32, b: f32) -> f32 {
   if a > b { a } else { b }
 }
@@ -1222,7 +1230,8 @@ fn cem_iter_step[a: Pos](
     m1: [a]f32 = for m { cands[k, 0, m] }
     m2: [a]f32 = for m { cands[k, 1, m] }
     m3: [a]f32 = for m { cands[k, 2, m] }
-    e = expected_free_energy_traj_sensory[a](policy, s0, e0, h0, policy.prev_motor, m1, m2, m3)
+    e_raw = expected_free_energy_traj_sensory[a](policy, s0, e0, h0, policy.prev_motor, m1, m2, m3)
+    e = safe_clamp(e_raw, -1.0e6, 1.0e6, 1000.0)
     efes[k] = e
     if e < iter_min_efe {
       iter_min_efe = e
@@ -1232,17 +1241,17 @@ fn cem_iter_step[a: Pos](
 
   best_efe: f32 = if iter_min_efe < prev_best_efe { iter_min_efe } else { prev_best_efe }
   best_motor: [a]f32 = if iter_min_efe < prev_best_efe {
-    for m { cands[iter_best_k, 0, m] }
+    for m { safe_clamp(cands[iter_best_k, 0, m], -1.0, 1.0, 0.0) }
   } else {
-    prev_best_motor
+    for m { safe_clamp(prev_best_motor[m], -1.0, 1.0, 0.0) }
   }
 
   temp: f32 = 0.12
   mut weights: [24]f32 = zeros()
   mut w_sum: f32 = 0.0
   loop k in 0..24 {
-    diff = clamp((efes[k] - iter_min_efe) / temp, 0.0, 20.0)
-    wk = exp(-diff)
+    diff = safe_clamp((efes[k] - iter_min_efe) / temp, 0.0, 20.0, 20.0)
+    wk = safe_clamp(exp(-diff), 0.0, 1.0, 0.0)
     weights[k] = wk
     w_sum = w_sum + wk
   }
@@ -1253,7 +1262,7 @@ fn cem_iter_step[a: Pos](
     loop k in 0..24 {
       acc = acc + weights[k] * cands[k, t, m]
     }
-    clamp(acc * inv_w, -1.0, 1.0)
+    safe_clamp(acc * inv_w, -1.0, 1.0, 0.0)
   }
   new_sigma: [3, a]f32 = for t, m {
     mut var: f32 = 0.0
@@ -1261,7 +1270,7 @@ fn cem_iter_step[a: Pos](
       d = cands[k, t, m] - new_mu[t, m]
       var = var + weights[k] * d * d
     }
-    clamp(sqrt(var * inv_w) + 0.05, 0.06, 0.90)
+    safe_clamp(sqrt(safe_clamp(var * inv_w, 0.0, 4.0, 0.0)) + 0.05, 0.06, 0.90, 0.35)
   }
 
   mut max_shift: f32 = 0.0
@@ -1278,8 +1287,8 @@ fn cem_iter_step[a: Pos](
     }
   }
 
-  next_mu: [3, a]f32 = for t, m { clamp(0.25 * mu[t, m] + 0.75 * new_mu[t, m], -1.0, 1.0) }
-  next_sigma: [3, a]f32 = for t, m { clamp(0.25 * sigma[t, m] + 0.75 * new_sigma[t, m], 0.06, 0.90) }
+  next_mu: [3, a]f32 = for t, m { safe_clamp(0.25 * mu[t, m] + 0.75 * new_mu[t, m], -1.0, 1.0, 0.0) }
+  next_sigma: [3, a]f32 = for t, m { safe_clamp(0.25 * sigma[t, m] + 0.75 * new_sigma[t, m], 0.06, 0.90, 0.35) }
   (next_mu, next_sigma, best_motor, best_efe, max_shift, max_sig)
 }
 
@@ -1856,8 +1865,8 @@ pub fn multi_agent_step_48(
     cur_traces[i] = extract_agent_policy_trace(pol2)
     cur_pol = pol2
 
-    motors[i, 0] = choice.motor[0]
-    motors[i, 1] = choice.motor[1]
+    motors[i, 0] = safe_clamp(choice.motor[0], -1.0, 1.0, 0.0)
+    motors[i, 1] = safe_clamp(choice.motor[1], -1.0, 1.0, 0.0)
 
     fe_sum = fe_sum + c_step.free_energy
     tr_sum = tr_sum + tr_err
@@ -2022,8 +2031,8 @@ pub fn multi_agent_step_framed_48(
     cur_traces[i] = extract_agent_policy_trace(pol2)
     cur_pol = pol2
 
-    motors[i, 0] = choice.motor[0]
-    motors[i, 1] = choice.motor[1]
+    motors[i, 0] = safe_clamp(choice.motor[0], -1.0, 1.0, 0.0)
+    motors[i, 1] = safe_clamp(choice.motor[1], -1.0, 1.0, 0.0)
 
     fe_sum = fe_sum + c_step.free_energy
     tr_sum = tr_sum + tr_err

@@ -80,6 +80,14 @@ pub struct FlowTickResult[h: Pos, w: Pos, a: Pos = 2] {
 
 
 
+fn safe_clamp(x: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+  if x != x or x < -1.0e30 or x > 1.0e30 {
+    fallback
+  } else {
+    clamp(x, lo, hi)
+  }
+}
+
 fn clamp_idx(v: Nat, limit: Pos) -> 0..limit {
   if v < limit {
     v
@@ -131,6 +139,9 @@ fn out_idx(i: Nat, mid: Nat, limit: Pos) -> 0..limit {
 }
 
 fn map_index_64(i: 0..64, limit: Pos, den: Pos) -> 0..limit {
+  if limit == den {
+    return clamp_idx(i, limit)
+  }
   fi: f32 = float(i)
   fl: f32 = float(limit)
   fd: f32 = float(den)
@@ -201,12 +212,12 @@ pub fn optical_flow_dx[a: Pos](
   motor: [a]f32,
 ) -> f32 {
   u2_c = u * u - 0.33333334
-  mut dx: f32 = bias_x
+  mut dx: f32 = safe_clamp(bias_x, -4.0, 4.0, 0.0)
   loop m in 0..a {
-    um = clamp(motor[m], -1.0, 1.0)
+    um = safe_clamp(motor[m], -1.0, 1.0, 0.0)
     dx = dx + um * (flow_x[m, 0] + flow_x[m, 1] * u + flow_x[m, 2] * u2_c)
   }
-  clamp(dx, -28.0, 28.0)
+  safe_clamp(dx, -28.0, 28.0, 0.0)
 }
 
 // Evaluates vertical optical-flow displacement `dy` (in canonical 64x48 pixels) at
@@ -220,12 +231,12 @@ pub fn optical_flow_dy[a: Pos](
 ) -> f32 {
   uv = u * v
   vv = v * abs(v)
-  mut dy: f32 = bias_y
+  mut dy: f32 = safe_clamp(bias_y, -4.0, 4.0, 0.0)
   loop m in 0..a {
-    um = clamp(motor[m], -1.0, 1.0)
+    um = safe_clamp(motor[m], -1.0, 1.0, 0.0)
     dy = dy + um * (flow_y[m, 0] * v + flow_y[m, 1] * uv + flow_y[m, 2] * vv)
   }
-  clamp(dy, -16.0, 16.0)
+  safe_clamp(dy, -16.0, 16.0, 0.0)
 }
 
 // Evaluates the learned motor-conditioned 2D optical-flow displacement
@@ -266,8 +277,8 @@ pub fn advect_frame[h: Pos, w: Pos, a: Pos](
     v: f32 = (float(r) + 0.5 - half_h) / half_h
     dx = optical_flow_dx[a](flow_x, bias_x, u, motor) * scale_x
     dy = optical_flow_dy[a](flow_y, bias_y, u, v, motor) * scale_y
-    src_r = clamp(float(r) - dy, 0.0, max_r)
-    src_c = clamp(float(c) - dx, 0.0, max_c)
+    src_r = safe_clamp(float(r) - dy, 0.0, max_r, float(r))
+    src_c = safe_clamp(float(c) - dx, 0.0, max_c, float(c))
     r0_f = floor(src_r)
     c0_f = floor(src_c)
     fr = src_r - r0_f
@@ -280,7 +291,75 @@ pub fn advect_frame[h: Pos, w: Pos, a: Pos](
     c1 = clamp_idx(c0 + 1, w)
     top = (1.0 - fc) * x_t[r0, c0, ch] + fc * x_t[r0, c1, ch]
     bot = (1.0 - fc) * x_t[r1, c0, ch] + fc * x_t[r1, c1, ch]
-    clamp((1.0 - fr) * top + fr * bot, 0.0, 1.0)
+    safe_clamp((1.0 - fr) * top + fr * bot, 0.0, 1.0, 0.0)
+  }
+}
+
+// Single-pass fused high-resolution optical-flow advection + bilinearly
+// upsampled `48x64` ODE residual blend. Pure fixed-size tensor op shared
+// identically by CPU and `device(gpu)` so high-resolution dream sampling runs
+// in one GPU round-trip instead of per-ODE-step full-frame transfers.
+pub fn advect_and_apply_residual[h: Pos, w: Pos, a: Pos](
+  flow_x: [a, 3]f32,
+  flow_y: [a, 3]f32,
+  bias_x: f32,
+  bias_y: f32,
+  x_t: [h, w, 3]f32,
+  delta48: [48, 64, 3]f32,
+  motor: [a]f32,
+) -> [h, w, 3]f32 {
+  w_f: f32 = float(w)
+  h_f: f32 = float(h)
+  half_w = w_f * 0.5
+  half_h = h_f * 0.5
+  scale_x = w_f / 64.0
+  scale_y = h_f / 48.0
+  max_r: f32 = float(h - 1)
+  max_c: f32 = float(w - 1)
+  for r, c, ch {
+    u: f32 = (float(c) + 0.5 - half_w) / half_w
+    v: f32 = (float(r) + 0.5 - half_h) / half_h
+    dx = optical_flow_dx[a](flow_x, bias_x, u, motor) * scale_x
+    dy = optical_flow_dy[a](flow_y, bias_y, u, v, motor) * scale_y
+    src_r = safe_clamp(float(r) - dy, 0.0, max_r, float(r))
+    src_c = safe_clamp(float(c) - dx, 0.0, max_c, float(c))
+    r0_f = floor(src_r)
+    c0_f = floor(src_c)
+    fr = src_r - r0_f
+    fc = src_c - c0_f
+    r0_u: u32 = int.clamp(r0_f)
+    c0_u: u32 = int.clamp(c0_f)
+    r0 = clamp_idx(r0_u, h)
+    c0 = clamp_idx(c0_u, w)
+    r1 = clamp_idx(r0 + 1, h)
+    c1 = clamp_idx(c0 + 1, w)
+    top = (1.0 - fc) * x_t[r0, c0, ch] + fc * x_t[r0, c1, ch]
+    bot = (1.0 - fc) * x_t[r1, c0, ch] + fc * x_t[r1, c1, ch]
+    warped = (1.0 - fr) * top + fr * bot
+
+    dr = safe_clamp(((float(r) + 0.5) / h_f) * 48.0 - 0.5, 0.0, 47.0, 0.0)
+    dc = safe_clamp(((float(c) + 0.5) / w_f) * 64.0 - 0.5, 0.0, 63.0, 0.0)
+    dr0_f = floor(dr)
+    dc0_f = floor(dc)
+    dfr = dr - dr0_f
+    dfc = dc - dc0_f
+    dr0: 0..48 = int.clamp(dr0_f)
+    dc0: 0..64 = int.clamp(dc0_f)
+    dr1: 0..48 = if dr0 < 47 { dr0 + 1 } else { 47 }
+    dc1: 0..64 = if dc0 < 63 { dc0 + 1 } else { 63 }
+    d_top = (1.0 - dfc) * delta48[dr0, dc0, ch] + dfc * delta48[dr0, dc1, ch]
+    d_bot = (1.0 - dfc) * delta48[dr1, dc0, ch] + dfc * delta48[dr1, dc1, ch]
+    res = (1.0 - dfr) * d_top + dfr * d_bot
+
+    safe_clamp(warped + res, 0.0, 1.0, 0.0)
+  }
+}
+
+fn pool_rgb_to_48x64[h: Pos, w: Pos](rgb: [h, w, 3]f32) -> [48, 64, 3]f32 {
+  for r, c, ch {
+    rr = map_index_64(r, h, 48)
+    cc = map_index_64(c, w, 64)
+    safe_clamp(rgb[rr, cc, ch], 0.0, 1.0, 0.0)
   }
 }
 
@@ -327,24 +406,24 @@ fn apply_flow_stats[a: Pos](
   // stats_m row index: axis * 2 + kind (0: x-H, 1: x-g, 2: y-H, 3: y-g)
   next_fx: [a, 3]f32 = for m, k {
     if coarse_shift_only and k == 1 {
-      fx[m, k]
+      safe_clamp(fx[m, k], -24.0, 24.0, 0.0)
     } else {
-      step_c = clamp(stats_m[1, m, k] / (damping + stats_m[0, m, k]), -1.5, 1.5)
-      clamp(fx[m, k] + lr_act * scale * step_c, -24.0, 24.0)
+      step_c = safe_clamp(stats_m[1, m, k] / (damping + stats_m[0, m, k]), -1.5, 1.5, 0.0)
+      safe_clamp(fx[m, k] + lr_act * scale * step_c, -24.0, 24.0, safe_clamp(fx[m, k], -24.0, 24.0, 0.0))
     }
   }
   next_fy: [a, 3]f32 = for m, k {
     if coarse_shift_only and k != 1 {
-      fy[m, k]
+      safe_clamp(fy[m, k], -12.0, 12.0, 0.0)
     } else {
-      step_c = clamp(stats_m[3, m, k] / (damping + stats_m[2, m, k]), -1.5, 1.5)
-      clamp(fy[m, k] + lr_act * scale * step_c, -12.0, 12.0)
+      step_c = safe_clamp(stats_m[3, m, k] / (damping + stats_m[2, m, k]), -1.5, 1.5, 0.0)
+      safe_clamp(fy[m, k] + lr_act * scale * step_c, -12.0, 12.0, safe_clamp(fy[m, k], -12.0, 12.0, 0.0))
     }
   }
-  step_bx = clamp(stats_b[1, 0] / (damping + stats_b[0, 0]), -1.5, 1.5)
-  step_by = clamp(stats_b[1, 1] / (damping + stats_b[0, 1]), -1.5, 1.5)
-  next_bx = clamp(bx * bias_decay + lr_bias * scale * step_bx, -4.0, 4.0)
-  next_by = clamp(by * bias_decay + lr_bias * scale * step_by, -4.0, 4.0)
+  step_bx = safe_clamp(stats_b[1, 0] / (damping + stats_b[0, 0]), -1.5, 1.5, 0.0)
+  step_by = safe_clamp(stats_b[1, 1] / (damping + stats_b[0, 1]), -1.5, 1.5, 0.0)
+  next_bx = safe_clamp(bx * bias_decay + lr_bias * scale * step_bx, -4.0, 4.0, 0.0)
+  next_by = safe_clamp(by * bias_decay + lr_bias * scale * step_by, -4.0, 4.0, 0.0)
   (next_fx, next_fy, next_bx, next_by)
 }
 
@@ -537,11 +616,11 @@ pub fn velocity_forward[h: Pos, w: Pos, a: Pos](
 
     mut acc = head.w_base[ch, 0] * dx_t + head.w_base[ch, 1] * (t_c * dx_t) + head.w_base[ch, 2] * dc + head.w_base[ch, 3] * (t_c * dc) + head.w_base[ch, 4] * lap_s + head.w_base[ch, 5] * (xu - xd) + head.w_base[ch, 6] * h_diff1 + head.w_base[ch, 7] * 0.02
     loop m in 0..a {
-      um = clamp(motor[m], -1.0, 1.0)
+      um = safe_clamp(motor[m], -1.0, 1.0, 0.0)
       am = abs(um)
       acc = acc + head.w_motor[ch, m, 0] * (um * h_diff1) + head.w_motor[ch, m, 1] * (um * h_diff2) + head.w_motor[ch, m, 2] * (um * in_diff) + head.w_motor[ch, m, 3] * (um * out_diff) + head.w_motor[ch, m, 4] * (am * lap_m)
     }
-    clamp(acc, -2.0, 2.0)
+    safe_clamp(acc, -2.0, 2.0, 0.0)
   }
 }
 
@@ -814,12 +893,22 @@ fn flow_train_step_with_noise[h: Pos, w: Pos, a: Pos](
     ch_norm2[ch] = bn + mn
   }
   next_w_base: [3, 8]f32 = for ch, k {
-    step_w = head.lr / (0.15 + ch_norm2[ch])
-    clamp(head.w_base[ch, k] * 0.985 + step_w * base_stats[1, ch, k], -2.0, 2.0)
+    step_w = head.lr / (0.15 + safe_clamp(ch_norm2[ch], 0.0, 1.0e6, 0.0))
+    safe_clamp(
+      head.w_base[ch, k] * 0.985 + step_w * base_stats[1, ch, k],
+      -2.0,
+      2.0,
+      safe_clamp(head.w_base[ch, k], -2.0, 2.0, 0.0),
+    )
   }
   next_w_motor: [3, a, 5]f32 = for ch, m, k {
-    step_w = head.lr / (0.15 + ch_norm2[ch])
-    clamp(head.w_motor[ch, m, k] * 0.985 + step_w * motor_stats[3 + ch, m, k], -2.0, 2.0)
+    step_w = head.lr / (0.15 + safe_clamp(ch_norm2[ch], 0.0, 1.0e6, 0.0))
+    safe_clamp(
+      head.w_motor[ch, m, k] * 0.985 + step_w * motor_stats[3 + ch, m, k],
+      -2.0,
+      2.0,
+      safe_clamp(head.w_motor[ch, m, k], -2.0, 2.0, 0.0),
+    )
   }
 
   next_head: FlowDreamHead[a] = FlowDreamHead(
@@ -838,8 +927,8 @@ fn flow_train_step_with_noise[h: Pos, w: Pos, a: Pos](
 
   FlowTrainStep(
     head: next_head,
-    velocity_mse: mse,
-    tau: tau,
+    velocity_mse: safe_clamp(mse, 0.0, 100.0, 0.0),
+    tau: safe_clamp(tau, 0.0, 1.0, 0.5),
   )
 }
 
@@ -928,32 +1017,32 @@ fn ode_velocity_step[h: Pos, w: Pos, a: Pos](
 
       mut acc = head.w_base[ch, 0] * dx_t + head.w_base[ch, 1] * (t_c * dx_t) + head.w_base[ch, 2] * dc + head.w_base[ch, 3] * (t_c * dc) + head.w_base[ch, 4] * lap_s + head.w_base[ch, 5] * (xu - xd) + head.w_base[ch, 6] * h_diff1 + head.w_base[ch, 7] * 0.02
       loop m in 0..a {
-        um = clamp(motor[m], -1.0, 1.0)
+        um = safe_clamp(motor[m], -1.0, 1.0, 0.0)
         am = abs(um)
         acc = acc + head.w_motor[ch, m, 0] * (um * h_diff1) + head.w_motor[ch, m, 1] * (um * h_diff2) + head.w_motor[ch, m, 2] * (um * in_diff) + head.w_motor[ch, m, 3] * (um * out_diff) + head.w_motor[ch, m, 4] * (am * lap_m)
       }
-      clamp(acc, -2.0, 2.0)
+      safe_clamp(acc, -2.0, 2.0, 0.0)
     }
   }
-  rem = clamp(1.0 - tau, 0.0, 1.0)
+  rem = safe_clamp(1.0 - tau, 0.0, 1.0, 0.0)
   x_next: [h, w, 3]f32 = for r, c, ch {
     p = patch_index(r, c, h, w)
     if active_mask[p] <= 0.5 {
-      x[r, c, ch]
+      safe_clamp(x[r, c, ch], 0.0, 1.0, 0.0)
     } else if has_prev {
-      clamp(x[r, c, ch] + dt * (0.5 * v_prev[r, c, ch] + 0.5 * v[r, c, ch]), 0.0, 1.0)
+      safe_clamp(x[r, c, ch] + dt * (0.5 * v_prev[r, c, ch] + 0.5 * v[r, c, ch]), 0.0, 1.0, 0.0)
     } else {
-      clamp(x[r, c, ch] + dt * v[r, c, ch], 0.0, 1.0)
+      safe_clamp(x[r, c, ch] + dt * v[r, c, ch], 0.0, 1.0, 0.0)
     }
   }
   x_best: [h, w, 3]f32 = for r, c, ch {
     p = patch_index(r, c, h, w)
     if active_mask[p] <= 0.5 {
-      prev_x_best[r, c, ch]
+      safe_clamp(prev_x_best[r, c, ch], 0.0, 1.0, 0.0)
     } else if has_prev {
-      clamp(x[r, c, ch] + rem * (0.25 * v_prev[r, c, ch] + 0.75 * v[r, c, ch]), 0.0, 1.0)
+      safe_clamp(x[r, c, ch] + rem * (0.25 * v_prev[r, c, ch] + 0.75 * v[r, c, ch]), 0.0, 1.0, 0.0)
     } else {
-      clamp(x[r, c, ch] + rem * v[r, c, ch], 0.0, 1.0)
+      safe_clamp(x[r, c, ch] + rem * v[r, c, ch], 0.0, 1.0, 0.0)
     }
   }
   patch_curv: [48]f32 = for p {
@@ -975,10 +1064,10 @@ fn ode_velocity_step[h: Pos, w: Pos, a: Pos](
           sq = sq + d0 * d0 + d1 * d1 + d2 * d2
         }
       }
-      sqrt(sq / 192.0)
+      safe_clamp(sqrt(safe_clamp(sq / 192.0, 0.0, 100.0, 0.0)), 0.0, 10.0, 0.0)
     }
   }
-  curv = sqrt(mean(for p { patch_curv[p] * patch_curv[p] }))
+  curv = safe_clamp(sqrt(safe_clamp(mean(for p { patch_curv[p] * patch_curv[p] }), 0.0, 100.0, 0.0)), 0.0, 10.0, 0.0)
   (v, x_next, x_best, curv, patch_curv)
 }
 
@@ -991,7 +1080,7 @@ fn run_adaptive_ode[h: Pos, w: Pos, a: Pos](
   budget_ms: Nat,
   eps48: [48, 64, 3]f32,
   use_gpu_device: bool,
-) -> FlowSample[h, w] <Gpu, Time> {
+) -> (FlowSample[h, w], [h, w, 3]f32) <Gpu, Time> {
   start = now()
   x_t = cur_obs.rgb
   c_rgb = pred_next_obs.rgb
@@ -1210,13 +1299,73 @@ fn run_adaptive_ode[h: Pos, w: Pos, a: Pos](
     }
   }
 
-  FlowSample(
-    rgb: x_best,
-    ode_steps: steps_taken,
-    patch_ode_steps: patch_steps,
-    budget_hit: budget_hit,
-    curvature: last_curv,
+  (
+    FlowSample(
+      rgb: x_best,
+      ode_steps: steps_taken,
+      patch_ode_steps: patch_steps,
+      budget_hit: budget_hit,
+      curvature: last_curv,
+    ),
+    x_warp
   )
+}
+
+// Fast single-pass high-resolution Flow Matching Dream sampler.
+// Runs multi-step patch-wise adaptive ODE integration on the canonical `48x64`
+// pooled frames on CPU (zero per-step high-res GPU round-trips), then applies
+// the full-resolution optical-flow advection + upsampled `48x64` ODE residual
+// in ONE single fused `device(gpu)` pass when `h != 48` or `w != 64`.
+pub fn sample_flow_dream_fast[h: Pos, w: Pos, a: Pos](
+  head: FlowDreamHead[a],
+  cur_obs: Obs[h, w],
+  cur_obs48: Obs[48, 64],
+  motor: [a]f32,
+  pred_next_obs48: Obs[48, 64],
+  surprise: f32,
+  budget_ms: Nat,
+  sample_step: u64,
+  use_gpu_device: bool,
+) -> FlowSample[h, w] <Gpu, Time> {
+  surp = safe_clamp(surprise, 0.0, 10.0, 0.0)
+  eps48: [48, 64, 3]f32 = if surp > 0.35 {
+    sample_prior_noise(head.seed, sample_step)
+  } else {
+    zeros()
+  }
+  (samp48, x_warp48) = gpu.cpu {
+    run_adaptive_ode[48, 64, a](head, cur_obs48, motor, pred_next_obs48, surp, budget_ms, eps48, false)
+  }
+  if h == 48 and w == 64 {
+    rgb_same: [h, w, 3]f32 = for r, c, ch {
+      samp48.rgb[clamp_idx(r, 48), clamp_idx(c, 64), ch]
+    }
+    FlowSample(
+      rgb: rgb_same,
+      ode_steps: samp48.ode_steps,
+      patch_ode_steps: samp48.patch_ode_steps,
+      budget_hit: samp48.budget_hit,
+      curvature: samp48.curvature,
+    )
+  } else {
+    delta48: [48, 64, 3]f32 = for r, c, ch {
+      safe_clamp(samp48.rgb[r, c, ch] - x_warp48[r, c, ch], -1.0, 1.0, 0.0)
+    }
+    hi_rgb: [h, w, 3]f32 = if use_gpu_device {
+      device(gpu) {
+        advect_and_apply_residual[h, w, a](head.flow_x, head.flow_y, head.bias_x, head.bias_y, cur_obs.rgb, delta48, motor)
+      }
+    } else {
+      advect_and_apply_residual[h, w, a](head.flow_x, head.flow_y, head.bias_x, head.bias_y, cur_obs.rgb, delta48, motor)
+    }
+    FlowSample(
+      rgb: hi_rgb,
+      ode_steps: samp48.ode_steps,
+      patch_ode_steps: samp48.patch_ode_steps,
+      budget_hit: samp48.budget_hit,
+      curvature: samp48.curvature,
+    )
+  }
 }
 
 pub fn sample_flow_dream_device[h: Pos, w: Pos, a: Pos](
@@ -1229,16 +1378,24 @@ pub fn sample_flow_dream_device[h: Pos, w: Pos, a: Pos](
   sample_step: u64,
   use_gpu_device: bool,
 ) -> FlowSample[h, w] <Gpu, Time> {
-  eps48: [48, 64, 3]f32 = if surprise > 0.35 {
-    sample_prior_noise(head.seed, sample_step)
+  if h == 48 and w == 64 {
+    surp = safe_clamp(surprise, 0.0, 10.0, 0.0)
+    eps48: [48, 64, 3]f32 = if surp > 0.35 {
+      sample_prior_noise(head.seed, sample_step)
+    } else {
+      zeros()
+    }
+    (samp, _xw) = if use_gpu_device {
+      run_adaptive_ode[h, w, a](head, cur_obs, motor, pred_next_obs, surp, budget_ms, eps48, true)
+    } else {
+      with gpu.cpu()
+      run_adaptive_ode[h, w, a](head, cur_obs, motor, pred_next_obs, surp, budget_ms, eps48, false)
+    }
+    samp
   } else {
-    zeros()
-  }
-  if use_gpu_device {
-    run_adaptive_ode[h, w, a](head, cur_obs, motor, pred_next_obs, surprise, budget_ms, eps48, true)
-  } else {
-    with gpu.cpu()
-    run_adaptive_ode[h, w, a](head, cur_obs, motor, pred_next_obs, surprise, budget_ms, eps48, false)
+    cur_obs48: Obs[48, 64] = Obs(rgb: pool_rgb_to_48x64[h, w](cur_obs.rgb), body: cur_obs.body)
+    pred_obs48: Obs[48, 64] = Obs(rgb: pool_rgb_to_48x64[h, w](pred_next_obs.rgb), body: pred_next_obs.body)
+    sample_flow_dream_fast[h, w, a](head, cur_obs, cur_obs48, motor, pred_obs48, surprise, budget_ms, sample_step, use_gpu_device)
   }
 }
 
