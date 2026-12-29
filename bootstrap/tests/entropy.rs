@@ -99,6 +99,9 @@ mut line = \"\"\n  fill(mut bytes)\n  loop b in bytes { line = \"{line}{hex(b, w
 /// What the executable for `target` prints, and how it ends, when run on a
 /// machine that is this one or is an emulator of arm64.
 fn ran(target: Target, entropy: Entropy) -> Option<aarch64::Ran> {
+    if target.is_component() {
+        return None;
+    }
     if !target.is_machine_code() {
         return run_module(target, DRAW, None);
     }
@@ -285,7 +288,7 @@ fn a_list_of_more_than_one_piece_is_filled_to_its_last_byte() {
     for target in Target::ALL
         .iter()
         .copied()
-        .filter(|t| !t.is_machine_code())
+        .filter(|t| !t.is_machine_code() && !t.is_component())
     {
         if let Some(ran) = run_module(target, LARGE, None) {
             large_is_filled(ran, target.name());

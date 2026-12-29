@@ -415,10 +415,10 @@ pub fn compile_component(
 ) -> Result<target::wasm_component::CompiledComponent, Vec<diag::Error>> {
     let mut timings = Timings::new();
     let checked = checked_component_in(source, &check::Library::standard(), &mut timings)?;
-    let spec = checked
+    let mut spec = checked
         .component
         .unwrap_or_else(|| target::wasm_component::default_spec(&checked.program));
-    let program = optimize_component_program(checked.program, &mut timings);
+    let program = optimize_component_program(checked.program, &mut spec, &mut timings);
     Ok(target::wasm_component::emit_with_spec(&program, &spec))
 }
 
@@ -487,11 +487,25 @@ pub fn compile_timed(
     Ok(emit(program, target, false, timings)?.executable)
 }
 
-fn optimize_component_program(program: scalar::Program, timings: &mut Timings) -> scalar::Program {
-    // Preserve exported function indices and signatures: run tail-call
-    // conversion and per-function optimizations (which keep `functions` 1:1)
-    // and unfuse floats for Wasm.
-    let program = timings.stage("tail", || scalar::tail(program));
+fn optimize_component_program(
+    program: scalar::Program,
+    spec: &mut target::wasm_component::ComponentSpec,
+    timings: &mut Timings,
+) -> scalar::Program {
+    let single_main = spec.imports.is_empty()
+        && spec.exports.len() == 1
+        && spec.exports[0].smith_name == "main"
+        && spec.exports[0].params.is_empty()
+        && spec.exports[0].result.is_none();
+    let program = if single_main {
+        let program = timings.stage("inline", || scalar::inline(scalar::tail(program)));
+        let program = timings.stage("trim", || scalar::trim(program));
+        spec.exports[0].index = program.main;
+        program
+    } else {
+        // Preserve multi-entrypoint exported function indices and signatures.
+        timings.stage("tail", || scalar::tail(program))
+    };
     let program = scalar::optimize_per_function(program, |stage, elapsed| {
         timings.record(stage, elapsed);
     });
@@ -503,10 +517,10 @@ fn emit_component(
     map: bool,
     timings: &mut Timings,
 ) -> Result<Built, Vec<diag::Error>> {
-    let spec = checked
+    let mut spec = checked
         .component
         .unwrap_or_else(|| target::wasm_component::default_spec(&checked.program));
-    let program = optimize_component_program(checked.program, timings);
+    let program = optimize_component_program(checked.program, &mut spec, timings);
     Ok(timings.stage("emit", || {
         let uses_gpu = program.uses_gpu();
         let uses_window = program.uses_window();
