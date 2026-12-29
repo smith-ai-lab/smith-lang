@@ -421,44 +421,19 @@ fn example_embodied_pc_agent() {
             ][..],
         ),
         (
-            &["test", "cortex_test.smith", "--name", "test_online_free_energy_decreases_from_random_init"][..],
-            &["passed cortex_test.smith test_online_free_energy_decreases_from_random_init"][..],
-        ),
-        (
-            &["test", "cortex_test.smith", "--name", "test_variable_compute_and_surprise_gating_on_novel_pose_and_rule_shift"][..],
-            &["passed cortex_test.smith test_variable_compute_and_surprise_gating_on_novel_pose_and_rule_shift"][..],
-        ),
-        (
-            &["test", "cortex_test.smith", "--name", "test_cpu_and_gpu_paths_match"][..],
-            &["passed cortex_test.smith test_cpu_and_gpu_paths_match"][..],
-        ),
-        (
-            &["test", "cortex_test.smith", "--name", "test_top_down_predict_observation_reduces_pixel_mse_online"][..],
-            &["passed cortex_test.smith test_top_down_predict_observation_reduces_pixel_mse_online"][..],
-        ),
-        (
-            &["test", "cortex_test.smith", "--name", "test_settle_within_budget_early_convergence"][..],
-            &["passed cortex_test.smith test_settle_within_budget_early_convergence"][..],
-        ),
-        (
-            &["test", "cortex_test.smith", "--name", "test_settle_within_budget_deadline_expiration"][..],
-            &["passed cortex_test.smith test_settle_within_budget_deadline_expiration"][..],
-        ),
-        (
-            &["test", "cortex_test.smith", "--name", "test_perceive_and_learn_budgeted_decreases_free_energy_online"][..],
-            &["passed cortex_test.smith test_perceive_and_learn_budgeted_decreases_free_energy_online"][..],
-        ),
-        (
-            &["test", "cortex_test.smith", "--name", "test_spatial_attention_distant_patch_sensitivity"][..],
-            &["passed cortex_test.smith test_spatial_attention_distant_patch_sensitivity"][..],
-        ),
-        (
-            &["test", "cortex_test.smith", "--name", "test_patch_token_dream_decoding_bounded_and_cpu_gpu_parity"][..],
-            &["passed cortex_test.smith test_patch_token_dream_decoding_bounded_and_cpu_gpu_parity"][..],
-        ),
-        (
-            &["test", "cortex_test.smith", "--name", "test_deq_attention_converges_early_deepens_on_novelty_respects_budget_and_matches_gpu"][..],
-            &["passed cortex_test.smith test_deq_attention_converges_early_deepens_on_novelty_respects_budget_and_matches_gpu"][..],
+            &["test", "cortex_test.smith"][..],
+            &[
+                "passed cortex_test.smith test_online_free_energy_decreases_from_random_init",
+                "passed cortex_test.smith test_variable_compute_and_surprise_gating_on_novel_pose_and_rule_shift",
+                "passed cortex_test.smith test_cpu_and_gpu_paths_match",
+                "passed cortex_test.smith test_top_down_predict_observation_reduces_pixel_mse_online",
+                "passed cortex_test.smith test_settle_within_budget_early_convergence",
+                "passed cortex_test.smith test_settle_within_budget_deadline_expiration",
+                "passed cortex_test.smith test_perceive_and_learn_budgeted_decreases_free_energy_online",
+                "passed cortex_test.smith test_spatial_attention_distant_patch_sensitivity",
+                "passed cortex_test.smith test_patch_token_dream_decoding_bounded_and_cpu_gpu_parity",
+                "passed cortex_test.smith test_deq_attention_converges_early_deepens_on_novelty_respects_budget_and_matches_gpu",
+            ][..],
         ),
         (
             &["test", "policy_test.smith", "--name", "test_transition_model_prediction_error_decreases_online"][..],
@@ -513,24 +488,14 @@ fn example_embodied_pc_agent() {
             &["passed main_test.smith test_cpu_and_gpu_lifetime_reports_match"][..],
         ),
         (
-            &["test", "flow_test.smith", "--name", "test_spatial_flow_velocity_mse_decreases_and_beats_mean_dream"][..],
-            &["passed flow_test.smith test_spatial_flow_velocity_mse_decreases_and_beats_mean_dream"][..],
-        ),
-        (
-            &["test", "flow_test.smith", "--name", "test_spatial_flow_adaptive_ode_early_exit_high_surprise_and_budget"][..],
-            &["passed flow_test.smith test_spatial_flow_adaptive_ode_early_exit_high_surprise_and_budget"][..],
-        ),
-        (
-            &["test", "flow_test.smith", "--name", "test_spatial_flow_action_sensitivity_and_bounded_rgb"][..],
-            &["passed flow_test.smith test_spatial_flow_action_sensitivity_and_bounded_rgb"][..],
-        ),
-        (
-            &["test", "flow_test.smith", "--name", "test_spatial_flow_train_and_sample_cpu_gpu_parity"][..],
-            &["passed flow_test.smith test_spatial_flow_train_and_sample_cpu_gpu_parity"][..],
-        ),
-        (
-            &["test", "flow_test.smith", "--name", "test_fused_spatial_flow_train_and_sample_matches_separate_steps"][..],
-            &["passed flow_test.smith test_fused_spatial_flow_train_and_sample_matches_separate_steps"][..],
+            &["test", "flow_test.smith"][..],
+            &[
+                "passed flow_test.smith test_spatial_flow_velocity_mse_decreases_and_beats_mean_dream",
+                "passed flow_test.smith test_spatial_flow_adaptive_ode_early_exit_high_surprise_and_budget",
+                "passed flow_test.smith test_spatial_flow_action_sensitivity_and_bounded_rgb",
+                "passed flow_test.smith test_spatial_flow_train_and_sample_cpu_gpu_parity",
+                "passed flow_test.smith test_fused_spatial_flow_train_and_sample_matches_separate_steps",
+            ][..],
         ),
         (
             &["test", "viz_test.smith"][..],
