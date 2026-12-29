@@ -1,6 +1,6 @@
 use std.bits (bit_and, bit_or, bit_xor, shift_right)
 use std.deserialize (Deserialize, Problem, ReadError, Reader, read)
-use std.fs (Error as FsError, Fs, memory as fs_memory, read_all, write_all)
+use std.fs (Error as FsError, Fs, WriteFile, close_write, create_file, memory as fs_memory, read_all, write as fs_write, write_all)
 use std.int (narrow, wrapping_mul, wrapping_shift_left)
 use std.json (describe as describe_json, encode as encode_json, from_json)
 use std.list (freeze, push)
@@ -1270,15 +1270,27 @@ struct MemTable {
   rows: List[RowData]
 }
 
+enum WalOp {
+  insert: InsertPlan
+  delete: DeletePlan
+}
+
 struct Snapshot {
   id: Nat
   tables: List[MemTable]
+  pending_len: Nat
 }
 
 struct DbState {
   tables: List[MemTable]
   snapshots: List[Snapshot]
+  pending_ops: List[WalOp]
   next_tx: Nat
+  epoch: u32
+  has_base: bool
+  wal_has_header: bool
+  wal_offset: Nat
+  wal_frames: Nat
 }
 
 fn lookup_column(row: RowData, name: str) -> Value {
@@ -1420,16 +1432,41 @@ fn find_table(tables: List[MemTable], name: str) -> Option[Nat] {
   .none
 }
 
-// --- Binary persistence codec ("SMDB" v1 + FNV-1a checksum) ---
+// --- Binary persistence codec ("SMDB" v1 + "SMWL" v1 WAL + FNV-1a checksum) ---
 
-fn checksum32(bytes: List[Byte], count: Nat) -> u32 {
+fn checksum32_range(bytes: List[Byte], start: Nat, end: Nat) -> u32 {
   mut h: u32 = 2166136261
-  loop i in 0..bytes.size {
-    if i >= count { break }
-    b: u32 = bytes[i]
-    h = wrapping_mul(bit_xor(h, b), 16777619)
+  if start <= end and end <= bytes.size {
+    loop i in start..end {
+      if i < bytes.size {
+        b: u32 = bytes[i]
+        h = wrapping_mul(bit_xor(h, b), 16777619)
+      }
+    }
   }
   h
+}
+
+fn checksum32(bytes: List[Byte], count: Nat) -> u32 {
+  end = if count <= bytes.size { count } else { bytes.size }
+  checksum32_range(bytes, 0, end)
+}
+
+fn next_checkpoint_epoch(epoch: u32) -> u32 {
+  if epoch < 16777215 { epoch + 1 } else { 1 }
+}
+
+fn read_u24_le(bytes: List[Byte], at: Nat) -> u32 {
+  if bytes.size < 3 or at > bytes.size - 3 {
+    return 0
+  }
+  b0: u32 = bytes[at]
+  b1: u32 = bytes[at + 1]
+  b2: u32 = bytes[at + 2]
+  bit_or(
+    bit_or(b0, wrapping_shift_left(b1, 8)),
+    wrapping_shift_left(b2, 16),
+  )
 }
 
 fn push_len(buf: mut List[Byte], n: Nat) <Alloc> {
@@ -1497,29 +1534,139 @@ fn push_value(buf: mut List[Byte], v: Value) <Alloc> {
   }
 }
 
-fn encode_db(tables: List[MemTable]) -> List[Byte] <Alloc> {
+fn push_row(buf: mut List[Byte], row: RowData) <Alloc> {
+  cols = row.columns
+  push_len(mut buf, cols.size)
+  loop c in 0..cols.size {
+    push_str(mut buf, cols[c].name)
+    push_value(mut buf, cols[c].value)
+  }
+}
+
+fn push_compare_op(buf: mut List[Byte], op: CompareOp) <Alloc> {
+  match op {
+    .eq { push(mut buf, 0) }
+    .ne { push(mut buf, 1) }
+    .lt { push(mut buf, 2) }
+    .lte { push(mut buf, 3) }
+    .gt { push(mut buf, 4) }
+    .gte { push(mut buf, 5) }
+  }
+}
+
+fn push_expr(buf: mut List[Byte], e: Expr) <Alloc> {
+  match e {
+    .column(name) {
+      push(mut buf, 0)
+      push_str(mut buf, name)
+    }
+    .literal(v) {
+      push(mut buf, 1)
+      push_value(mut buf, v)
+    }
+    .param(v) {
+      push(mut buf, 2)
+      push_value(mut buf, v)
+    }
+    .compare(c) {
+      push(mut buf, 3)
+      push_compare_op(mut buf, c.op)
+      push_expr(mut buf, c.left)
+      push_expr(mut buf, c.right)
+    }
+    .both(p) {
+      push(mut buf, 4)
+      push_expr(mut buf, p.left)
+      push_expr(mut buf, p.right)
+    }
+    .either(p) {
+      push(mut buf, 5)
+      push_expr(mut buf, p.left)
+      push_expr(mut buf, p.right)
+    }
+    .negate(inner) {
+      push(mut buf, 6)
+      push_expr(mut buf, inner)
+    }
+  }
+}
+
+fn push_wal_op(buf: mut List[Byte], op: WalOp) <Alloc> {
+  match op {
+    .insert(plan) {
+      push(mut buf, 1)
+      push_str(mut buf, plan.table)
+      push_row(mut buf, plan.row)
+    }
+    .delete(plan) {
+      push(mut buf, 2)
+      push_str(mut buf, plan.table)
+      push_len(mut buf, plan.filters.size)
+      loop i in 0..plan.filters.size {
+        push_expr(mut buf, plan.filters[i])
+      }
+    }
+  }
+}
+
+fn wal_header_bytes(epoch: u32) -> List[Byte] <Alloc> {
   mut buf: List[Byte] = []
-  // Magic "SMDB", version 1, 3 reserved zero bytes
+  // Magic "SMWL", version 1, 24-bit checkpoint epoch (LE)
+  push(mut buf, 83)
+  push(mut buf, 77)
+  push(mut buf, 87)
+  push(mut buf, 76)
+  push(mut buf, 1)
+  push(mut buf, bit_and(epoch, 255))
+  push(mut buf, bit_and(shift_right(epoch, 8), 255))
+  push(mut buf, bit_and(shift_right(epoch, 16), 255))
+  buf
+}
+
+fn encode_wal_frame(ops: List[WalOp]) -> List[Byte] <Alloc> {
+  mut payload: List[Byte] = []
+  push_len(mut payload, ops.size)
+  loop i in 0..ops.size {
+    push_wal_op(mut payload, ops[i])
+  }
+  mut frame: List[Byte] = []
+  // Frame start magic "SMWF"
+  push(mut frame, 83)
+  push(mut frame, 77)
+  push(mut frame, 87)
+  push(mut frame, 70)
+  push_len(mut frame, payload.size)
+  loop i in 0..payload.size {
+    push(mut frame, payload[i])
+  }
+  crc = checksum32(frame, frame.size)
+  push_u32_le(mut frame, crc)
+  // Frame end sentinel "ENDF"
+  push(mut frame, 69)
+  push(mut frame, 78)
+  push(mut frame, 68)
+  push(mut frame, 70)
+  frame
+}
+
+fn encode_db_with_epoch(tables: List[MemTable], epoch: u32) -> List[Byte] <Alloc> {
+  mut buf: List[Byte] = []
+  // Magic "SMDB", version 1, 24-bit checkpoint epoch (LE, 0 for legacy v1 files)
   push(mut buf, 83)
   push(mut buf, 77)
   push(mut buf, 68)
   push(mut buf, 66)
   push(mut buf, 1)
-  push(mut buf, 0)
-  push(mut buf, 0)
-  push(mut buf, 0)
+  push(mut buf, bit_and(epoch, 255))
+  push(mut buf, bit_and(shift_right(epoch, 8), 255))
+  push(mut buf, bit_and(shift_right(epoch, 16), 255))
   push_len(mut buf, tables.size)
   loop t in 0..tables.size {
     push_str(mut buf, tables[t].name)
     rows = tables[t].rows
     push_len(mut buf, rows.size)
     loop r in 0..rows.size {
-      cols = rows[r].columns
-      push_len(mut buf, cols.size)
-      loop c in 0..cols.size {
-        push_str(mut buf, cols[c].name)
-        push_value(mut buf, cols[c].value)
-      }
+      push_row(mut buf, rows[r])
     }
   }
   crc = checksum32(buf, buf.size)
@@ -1693,7 +1840,331 @@ fn read_value(d: mut ByteDecoder) -> Result[Value, Error] <Alloc> {
   }
 }
 
-fn decode_db(bytes: take List[Byte]) -> Result[List[MemTable], Error] <Alloc> {
+fn read_row(d: mut ByteDecoder) -> Result[RowData, Error] <Alloc> {
+  cc_res = read_len(mut d)
+  col_count = match cc_res {
+    .ok(v) { v }
+    .err(e) { return .err(e) }
+  }
+  if col_count > remaining(d) {
+    return .err(.storage("corrupted column count in database file"))
+  }
+  mut cols: List[ColumnValue] = []
+  loop c in 0..col_count {
+    cname_res = read_str(mut d)
+    col_name = match cname_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    val_res = read_value(mut d)
+    val = match val_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    push(mut cols, ColumnValue(name: col_name, value: val))
+  }
+  .ok(RowData(columns: cols))
+}
+
+fn read_compare_op(d: mut ByteDecoder) -> Result[CompareOp, Error] {
+  tag_res = read_byte(mut d)
+  tag = match tag_res {
+    .ok(v) { v }
+    .err(e) { return .err(e) }
+  }
+  if tag == 0 {
+    .ok(.eq)
+  } else if tag == 1 {
+    .ok(.ne)
+  } else if tag == 2 {
+    .ok(.lt)
+  } else if tag == 3 {
+    .ok(.lte)
+  } else if tag == 4 {
+    .ok(.gt)
+  } else if tag == 5 {
+    .ok(.gte)
+  } else {
+    .err(.storage("unknown comparison operator in WAL"))
+  }
+}
+
+fn read_expr(d: mut ByteDecoder, fuel: Nat) -> Result[Expr, Error] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 {
+    return .err(.storage("expression nesting limit exceeded in WAL"))
+  }
+  tag_res = read_byte(mut d)
+  tag = match tag_res {
+    .ok(v) { v }
+    .err(e) { return .err(e) }
+  }
+  if tag == 0 {
+    name_res = read_str(mut d)
+    match name_res {
+      .ok(name) { .ok(.column(name)) }
+      .err(e) { .err(e) }
+    }
+  } else if tag == 1 {
+    v_res = read_value(mut d)
+    match v_res {
+      .ok(v) { .ok(.literal(v)) }
+      .err(e) { .err(e) }
+    }
+  } else if tag == 2 {
+    v_res = read_value(mut d)
+    match v_res {
+      .ok(v) { .ok(.param(v)) }
+      .err(e) { .err(e) }
+    }
+  } else if tag == 3 {
+    op_res = read_compare_op(mut d)
+    op = match op_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    left_res = read_expr(mut d, fuel - 1)
+    left = match left_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    right_res = read_expr(mut d, fuel - 1)
+    right = match right_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    .ok(.compare(CompareExpr(op: op, left: left, right: right)))
+  } else if tag == 4 {
+    left_res = read_expr(mut d, fuel - 1)
+    left = match left_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    right_res = read_expr(mut d, fuel - 1)
+    right = match right_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    .ok(.both(PairExpr(left: left, right: right)))
+  } else if tag == 5 {
+    left_res = read_expr(mut d, fuel - 1)
+    left = match left_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    right_res = read_expr(mut d, fuel - 1)
+    right = match right_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    .ok(.either(PairExpr(left: left, right: right)))
+  } else if tag == 6 {
+    inner_res = read_expr(mut d, fuel - 1)
+    match inner_res {
+      .ok(inner) { .ok(.negate(inner)) }
+      .err(e) { .err(e) }
+    }
+  } else {
+    .err(.storage("unknown expression tag in WAL"))
+  }
+}
+
+fn decode_wal_ops(bytes: List[Byte], start: Nat, end: Nat) -> Result[List[WalOp], Error] <Alloc> {
+  mut copy_bytes: List[Byte] = []
+  if start <= end and end <= bytes.size {
+    loop i in start..end {
+      if i < bytes.size {
+        push(mut copy_bytes, bytes[i])
+      }
+    }
+  } else {
+    return .err(.storage("invalid WAL frame bounds"))
+  }
+  payload_len = copy_bytes.size
+  mut d = ByteDecoder(bytes: copy_bytes, pos: 0, end: payload_len)
+  oc_res = read_len(mut d)
+  op_count = try oc_res
+  if op_count > remaining(d) {
+    return .err(.storage("corrupted op count in WAL frame"))
+  }
+  mut ops: List[WalOp] = []
+  loop _i in 0..op_count {
+    tag_res = read_byte(mut d)
+    tag = try tag_res
+    if tag == 1 {
+      table_res = read_str(mut d)
+      table = try table_res
+      row_res = read_row(mut d)
+      row = try row_res
+      push(mut ops, .insert(InsertPlan(table: table, row: row)))
+    } else if tag == 2 {
+      table_res = read_str(mut d)
+      table = try table_res
+      fc_res = read_len(mut d)
+      fcount = try fc_res
+      if fcount > remaining(d) {
+        return .err(.storage("corrupted filter count in WAL frame"))
+      }
+      mut filters: List[Expr] = []
+      loop _f in 0..fcount {
+        e_res = read_expr(mut d, 256)
+        e = try e_res
+        push(mut filters, e)
+      }
+      push(mut ops, .delete(DeletePlan(table: table, filters: filters)))
+    } else {
+      return .err(.storage("unknown WAL op tag"))
+    }
+  }
+  if d.pos != payload_len {
+    return .err(.storage("trailing bytes in WAL frame payload"))
+  }
+  .ok(ops)
+}
+
+fn apply_insert(tables: mut List[MemTable], plan: InsertPlan) <Alloc> {
+  match find_table(tables, plan.table) {
+    .some(idx) {
+      if idx < tables.size {
+        mut rows = clone_rows(tables[idx].rows)
+        push(mut rows, clone_row(plan.row))
+        tables[idx] = MemTable(name: tables[idx].name, rows: rows)
+      }
+    }
+    .none {
+      mut rows: List[RowData] = []
+      push(mut rows, clone_row(plan.row))
+      push(mut tables, MemTable(name: plan.table, rows: rows))
+    }
+  }
+}
+
+fn apply_delete(tables: mut List[MemTable], plan: DeletePlan) -> Nat <Alloc> {
+  match find_table(tables, plan.table) {
+    .none { 0 }
+    .some(idx) {
+      if idx >= tables.size {
+        return 0
+      }
+      mut kept: List[RowData] = []
+      mut removed: Nat = 0
+      source = tables[idx].rows
+      loop i in 0..source.size {
+        if matches_all(source[i], plan.filters) {
+          if removed < 1000000000 {
+            removed = removed + 1
+          }
+        } else {
+          push(mut kept, clone_row(source[i]))
+        }
+      }
+      tables[idx] = MemTable(name: tables[idx].name, rows: kept)
+      removed
+    }
+  }
+}
+
+fn apply_wal_ops(tables: mut List[MemTable], ops: List[WalOp]) <Alloc> {
+  loop i in 0..ops.size {
+    match ops[i] {
+      .insert(plan) { apply_insert(mut tables, plan) }
+      .delete(plan) { _ = apply_delete(mut tables, plan) }
+    }
+  }
+}
+
+fn replay_wal(
+  initial: List[MemTable],
+  base_epoch: u32,
+  wal_bytes: List[Byte],
+) -> (List[MemTable], Nat, bool) <Alloc> {
+  mut tables = clone_tables(initial)
+  if wal_bytes.size == 0 {
+    return (tables, 0, false)
+  }
+  if wal_bytes.size < 8 {
+    return (tables, 0, true)
+  }
+  // Check "SMWL" v1 header
+  if wal_bytes[0] != 83 or wal_bytes[1] != 77 or wal_bytes[2] != 87 or wal_bytes[3] != 76 or wal_bytes[4] != 1 {
+    return (tables, 0, true)
+  }
+  wal_epoch = read_u24_le(wal_bytes, 5)
+  if wal_epoch != base_epoch {
+    // Stale WAL from a previous checkpoint epoch; do not double-replay.
+    return (tables, 0, true)
+  }
+  mut pos: Nat = 8
+  mut frames: Nat = 0
+  mut had_tail = false
+  loop _step in 0..wal_bytes.size {
+    if pos >= wal_bytes.size {
+      break
+    }
+    if wal_bytes.size - pos < 16 {
+      had_tail = true
+      break
+    }
+    // Check frame magic "SMWF"
+    if wal_bytes[pos] != 83 or wal_bytes[pos + 1] != 77 or wal_bytes[pos + 2] != 87 or wal_bytes[pos + 3] != 70 {
+      had_tail = true
+      break
+    }
+    len_res = read_u32_le(wal_bytes, pos + 4)
+    payload_len_u32 = match len_res {
+      .ok(v) { v }
+      .err(_) {
+        had_tail = true
+        break
+      }
+    }
+    payload_len: Nat = payload_len_u32
+    avail = wal_bytes.size - pos - 16
+    if payload_len > avail {
+      had_tail = true
+      break
+    }
+    payload_start = pos + 8
+    payload_end = payload_start + payload_len
+    crc_pos = payload_end
+    end_pos = crc_pos + 4
+    next_pos = end_pos + 4
+    // Check frame end sentinel "ENDF"
+    if wal_bytes[end_pos] != 69 or wal_bytes[end_pos + 1] != 78 or wal_bytes[end_pos + 2] != 68 or wal_bytes[end_pos + 3] != 70 {
+      had_tail = true
+      break
+    }
+    expected_crc = match read_u32_le(wal_bytes, crc_pos) {
+      .ok(v) { v }
+      .err(_) {
+        had_tail = true
+        break
+      }
+    }
+    actual_crc = checksum32_range(wal_bytes, pos, payload_end)
+    if expected_crc != actual_crc {
+      had_tail = true
+      break
+    }
+    match decode_wal_ops(wal_bytes, payload_start, payload_end) {
+      .ok(ops) {
+        apply_wal_ops(mut tables, ops)
+        if frames < 1000000000 {
+          frames = frames + 1
+        }
+        pos = next_pos
+      }
+      .err(_) {
+        had_tail = true
+        break
+      }
+    }
+  }
+  (tables, frames, had_tail)
+}
+
+fn decode_db_with_epoch(bytes: take List[Byte]) -> Result[(List[MemTable], u32), Error] <Alloc> {
   // Minimum valid file: 8-byte header + 4-byte table_count + 4-byte checksum = 16 bytes
   if bytes.size < 16 {
     return .err(.storage("truncated database file"))
@@ -1701,9 +2172,10 @@ fn decode_db(bytes: take List[Byte]) -> Result[List[MemTable], Error] <Alloc> {
   if bytes[0] != 83 or bytes[1] != 77 or bytes[2] != 68 or bytes[3] != 66 {
     return .err(.storage("invalid database file header"))
   }
-  if bytes[4] != 1 or bytes[5] != 0 or bytes[6] != 0 or bytes[7] != 0 {
+  if bytes[4] != 1 {
     return .err(.storage("unsupported database file version"))
   }
+  epoch = read_u24_le(bytes, 5)
   payload_end = bytes.size - 4
   expected_crc = try read_u32_le(bytes, payload_end)
   actual_crc = checksum32(bytes, payload_end)
@@ -1728,27 +2200,16 @@ fn decode_db(bytes: take List[Byte]) -> Result[List[MemTable], Error] <Alloc> {
     }
     mut rows: List[RowData] = []
     loop r in 0..row_count {
-      cc_res = read_len(mut d)
-      col_count = try cc_res
-      if col_count > remaining(d) {
-        return .err(.storage("corrupted column count in database file"))
-      }
-      mut cols: List[ColumnValue] = []
-      loop c in 0..col_count {
-        cname_res = read_str(mut d)
-        col_name = try cname_res
-        val_res = read_value(mut d)
-        val = try val_res
-        push(mut cols, ColumnValue(name: col_name, value: val))
-      }
-      push(mut rows, RowData(columns: cols))
+      row_res = read_row(mut d)
+      row = try row_res
+      push(mut rows, take row)
     }
     push(mut tables, MemTable(name: table_name, rows: rows))
   }
   if d.pos != payload_end {
     return .err(.storage("trailing bytes in database file"))
   }
-  .ok(tables)
+  .ok((tables, epoch))
 }
 
 // --- Engine operations over `<Fs>` ---
@@ -1757,27 +2218,219 @@ fn fs_error_to_sql(e: FsError) -> Error <Alloc> {
   .storage("{e}")
 }
 
-fn engine_load(path: str) -> Result[DbState, Error] <Fs, Alloc> {
-  match read_all(path) {
+fn wal_path_for(path: str) -> str <Alloc> {
+  "{path}.wal"
+}
+
+fn ckpt_path_for(path: str) -> str <Alloc> {
+  "{path}.ckpt"
+}
+
+fn wal_checkpoint_frames() -> Nat {
+  64
+}
+
+fn wal_checkpoint_bytes() -> Nat {
+  65536
+}
+
+struct LoadedDb {
+  tables: List[MemTable]
+  epoch: u32
+  has_base: bool
+  wal_frames: Nat
+  wal_dirty: bool
+}
+
+fn try_load_ckpt(path: str) -> Option[(List[MemTable], u32)] <Fs, Alloc> {
+  match read_all(ckpt_path_for(path)) {
     .ok(bytes) {
-      tables = try decode_db(take bytes)
-      .ok(DbState(tables: tables, snapshots: [], next_tx: 1))
+      if bytes.size == 0 {
+        .none
+      } else {
+        match decode_db_with_epoch(take bytes) {
+          .ok(decoded) { .some(decoded) }
+          .err(_) { .none }
+        }
+      }
     }
-    .err(.missing(_)) {
-      .ok(DbState(tables: [], snapshots: [], next_tx: 1))
-    }
-    .err(e) {
-      .err(fs_error_to_sql(e))
-    }
+    .err(_) { .none }
   }
 }
 
-fn engine_save(path: str, tables: List[MemTable]) -> Result[(), Error] <Fs, Alloc> {
-  bytes = encode_db(tables)
-  match write_all(path, bytes) {
-    .ok(_) { .ok(()) }
-    .err(e) { .err(fs_error_to_sql(e)) }
+fn engine_load_raw(path: str) -> Result[LoadedDb, Error] <Fs, Alloc> {
+  mut tables: List[MemTable] = []
+  mut epoch: u32 = 0
+  mut has_base = false
+  mut wal_dirty = false
+
+  match read_all(path) {
+    .ok(bytes) {
+      match decode_db_with_epoch(take bytes) {
+        .ok((decoded_tables, decoded_epoch)) {
+          tables = decoded_tables
+          epoch = decoded_epoch
+          has_base = true
+        }
+        .err(base_err) {
+          match try_load_ckpt(path) {
+            .some((ckpt_tables, ckpt_epoch)) {
+              tables = ckpt_tables
+              epoch = ckpt_epoch
+              has_base = false
+              wal_dirty = true
+            }
+            .none {
+              return .err(base_err)
+            }
+          }
+        }
+      }
+    }
+    .err(.missing(_)) {
+      match try_load_ckpt(path) {
+        .some((ckpt_tables, ckpt_epoch)) {
+          tables = ckpt_tables
+          epoch = ckpt_epoch
+          has_base = false
+          wal_dirty = true
+        }
+        .none {}
+      }
+    }
+    .err(e) {
+      return .err(fs_error_to_sql(e))
+    }
   }
+
+  mut wal_frames: Nat = 0
+  match read_all(wal_path_for(path)) {
+    .ok(wal_bytes) {
+      (replayed, frames, had_tail) = replay_wal(tables, epoch, wal_bytes)
+      tables = replayed
+      wal_frames = frames
+      if had_tail {
+        wal_dirty = true
+      }
+    }
+    .err(.missing(_)) {}
+    .err(e) {
+      return .err(fs_error_to_sql(e))
+    }
+  }
+
+  .ok(LoadedDb(
+    tables: tables,
+    epoch: epoch,
+    has_base: has_base,
+    wal_frames: wal_frames,
+    wal_dirty: wal_dirty,
+  ))
+}
+
+fn engine_checkpoint_tables(path: str, tables: List[MemTable], epoch: u32) -> Result[u32, Error] <Fs, Alloc> {
+  next_epoch = next_checkpoint_epoch(epoch)
+  snap_bytes = encode_db_with_epoch(tables, next_epoch)
+  ckpt_path = ckpt_path_for(path)
+  wal_path = wal_path_for(path)
+
+  // Stage checksummed snapshot to `<path>.ckpt` before overwriting `<path>`,
+  // so a crash mid-write of `<path>` recovers intact from `<path>.ckpt`.
+  match write_all(ckpt_path, snap_bytes) {
+    .ok(_) {}
+    .err(e) { return .err(fs_error_to_sql(e)) }
+  }
+  match write_all(path, snap_bytes) {
+    .ok(_) {}
+    .err(e) { return .err(fs_error_to_sql(e)) }
+  }
+  // Truncate WAL and clear staging file; epoch bump prevents double-replay if
+  // a crash occurs before WAL truncation completes.
+  match write_all(wal_path, []) {
+    .ok(_) {}
+    .err(e) { return .err(fs_error_to_sql(e)) }
+  }
+  match write_all(ckpt_path, []) {
+    .ok(_) {}
+    .err(e) { return .err(fs_error_to_sql(e)) }
+  }
+  .ok(next_epoch)
+}
+
+// Compact `<path>.wal` into `<path>` atomically and clear the WAL file.
+pub fn checkpoint(path: str) -> Result[(), Error] <Fs, Alloc> {
+  loaded = try engine_load_raw(path)
+  _ = try engine_checkpoint_tables(path, loaded.tables, loaded.epoch)
+  .ok(())
+}
+
+fn engine_append_wal(
+  path: str,
+  wal_file: WriteFile,
+  tables: List[MemTable],
+  has_base_in: bool,
+  wal_has_header_in: bool,
+  wal_offset_in: Nat,
+  wal_frames_in: Nat,
+  epoch_in: u32,
+  ops: List[WalOp],
+) -> Result[(bool, bool, Nat, Nat, u32), Error] <Fs, Alloc> {
+  if ops.size == 0 {
+    return .ok((has_base_in, wal_has_header_in, wal_offset_in, wal_frames_in, epoch_in))
+  }
+  mut has_base = has_base_in
+  mut wal_has_header = wal_has_header_in
+  mut wal_offset = wal_offset_in
+  mut wal_frames = wal_frames_in
+  mut epoch = epoch_in
+
+  if not has_base {
+    init_bytes = encode_db_with_epoch([], epoch)
+    match write_all(path, init_bytes) {
+      .ok(_) { has_base = true }
+      .err(e) { return .err(fs_error_to_sql(e)) }
+    }
+  }
+
+  frame = encode_wal_frame(ops)
+  mut to_write: List[Byte] = []
+  mut write_at = wal_offset
+  if not wal_has_header {
+    header = wal_header_bytes(epoch)
+    loop i in 0..header.size {
+      push(mut to_write, header[i])
+    }
+    loop i in 0..frame.size {
+      push(mut to_write, frame[i])
+    }
+    write_at = 0
+  } else {
+    to_write = frame
+  }
+
+  match fs_write(wal_file, write_at, to_write) {
+    .ok(_) {}
+    .err(e) { return .err(fs_error_to_sql(e)) }
+  }
+
+  wal_has_header = true
+  if write_at <= 1000000000000 and to_write.size <= 1000000000000 {
+    wal_offset = write_at + to_write.size
+  }
+  if wal_frames < 1000000000 {
+    wal_frames = wal_frames + 1
+  }
+
+  if wal_frames >= wal_checkpoint_frames() or wal_offset >= wal_checkpoint_bytes() {
+    next_epoch = try engine_checkpoint_tables(path, tables, epoch)
+    epoch = next_epoch
+    has_base = true
+    wal_has_header = false
+    wal_offset = 0
+    wal_frames = 0
+  }
+
+  .ok((has_base, wal_has_header, wal_offset, wal_frames, epoch))
 }
 
 fn engine_query(state: DbState, stmt: Statement) -> Result[List[RowData], Error] <Alloc> {
@@ -1846,84 +2499,131 @@ fn engine_query(state: DbState, stmt: Statement) -> Result[List[RowData], Error]
   }
 }
 
-fn engine_execute(path: str, state: DbState, stmt: Statement) -> (DbState, Result[Nat, Error]) <Fs, Alloc> {
+fn clone_state_with(
+  tables: take List[MemTable],
+  snapshots: take List[Snapshot],
+  pending_ops: take List[WalOp],
+  state: DbState,
+) -> DbState {
+  DbState(
+    tables: tables,
+    snapshots: snapshots,
+    pending_ops: pending_ops,
+    next_tx: state.next_tx,
+    epoch: state.epoch,
+    has_base: state.has_base,
+    wal_has_header: state.wal_has_header,
+    wal_offset: state.wal_offset,
+    wal_frames: state.wal_frames,
+  )
+}
+
+fn engine_execute(
+  path: str,
+  wal_file: WriteFile,
+  state: DbState,
+  stmt: Statement,
+) -> (DbState, Result[Nat, Error]) <Fs, Alloc> {
   mut tables = clone_tables(state.tables)
   snapshots = clone_snapshots(state.snapshots)
+  mut pending_ops = clone_wal_ops(state.pending_ops)
   match stmt {
     .insert(plan) {
-      match find_table(tables, plan.table) {
-        .some(idx) {
-          if idx < tables.size {
-            mut rows = clone_rows(tables[idx].rows)
-            push(mut rows, clone_row(plan.row))
-            tables[idx] = MemTable(name: tables[idx].name, rows: rows)
-          }
-        }
-        .none {
-          mut rows: List[RowData] = []
-          push(mut rows, clone_row(plan.row))
-          push(mut tables, MemTable(name: plan.table, rows: rows))
-        }
-      }
+      apply_insert(mut tables, plan)
+      op: WalOp = .insert(InsertPlan(table: plan.table, row: clone_row(plan.row)))
       if snapshots.size == 0 {
-        match engine_save(path, tables) {
-          .ok(_) {}
-          .err(e) {
-            return (
-              DbState(tables: clone_tables(state.tables), snapshots: snapshots, next_tx: state.next_tx),
-              .err(e)
+        mut ops: List[WalOp] = []
+        push(mut ops, take op)
+        match engine_append_wal(
+          path,
+          wal_file,
+          tables,
+          state.has_base,
+          state.wal_has_header,
+          state.wal_offset,
+          state.wal_frames,
+          state.epoch,
+          ops,
+        ) {
+          .ok((has_base, wal_has_header, wal_offset, wal_frames, epoch)) {
+            (
+              DbState(
+                tables: tables,
+                snapshots: snapshots,
+                pending_ops: pending_ops,
+                next_tx: state.next_tx,
+                epoch: epoch,
+                has_base: has_base,
+                wal_has_header: wal_has_header,
+                wal_offset: wal_offset,
+                wal_frames: wal_frames,
+              ),
+              .ok(1)
             )
           }
+          .err(e) {
+            (clone_state_with(clone_tables(state.tables), take snapshots, take pending_ops, state), .err(e))
+          }
         }
+      } else {
+        push(mut pending_ops, take op)
+        (clone_state_with(take tables, take snapshots, take pending_ops, state), .ok(1))
       }
-      (DbState(tables: tables, snapshots: snapshots, next_tx: state.next_tx), .ok(1))
     }
     .delete(plan) {
-      match find_table(tables, plan.table) {
-        .none {
-          (DbState(tables: tables, snapshots: snapshots, next_tx: state.next_tx), .ok(0))
+      removed = apply_delete(mut tables, plan)
+      if removed == 0 {
+        return (clone_state_with(take tables, take snapshots, take pending_ops, state), .ok(0))
+      }
+      op: WalOp = .delete(DeletePlan(table: plan.table, filters: clone_exprs(plan.filters)))
+      if snapshots.size == 0 {
+        mut ops: List[WalOp] = []
+        push(mut ops, take op)
+        match engine_append_wal(
+          path,
+          wal_file,
+          tables,
+          state.has_base,
+          state.wal_has_header,
+          state.wal_offset,
+          state.wal_frames,
+          state.epoch,
+          ops,
+        ) {
+          .ok((has_base, wal_has_header, wal_offset, wal_frames, epoch)) {
+            (
+              DbState(
+                tables: tables,
+                snapshots: snapshots,
+                pending_ops: pending_ops,
+                next_tx: state.next_tx,
+                epoch: epoch,
+                has_base: has_base,
+                wal_has_header: wal_has_header,
+                wal_offset: wal_offset,
+                wal_frames: wal_frames,
+              ),
+              .ok(removed)
+            )
+          }
+          .err(e) {
+            (clone_state_with(clone_tables(state.tables), take snapshots, take pending_ops, state), .err(e))
+          }
         }
-        .some(idx) {
-          if idx >= tables.size {
-            return (DbState(tables: tables, snapshots: snapshots, next_tx: state.next_tx), .ok(0))
-          }
-          mut kept: List[RowData] = []
-          mut removed: Nat = 0
-          source = tables[idx].rows
-          loop i in 0..source.size {
-            if matches_all(source[i], plan.filters) {
-              if removed < 1000000000 {
-                removed = removed + 1
-              }
-            } else {
-              push(mut kept, clone_row(source[i]))
-            }
-          }
-          tables[idx] = MemTable(name: tables[idx].name, rows: kept)
-          if snapshots.size == 0 and removed > 0 {
-            match engine_save(path, tables) {
-              .ok(_) {}
-              .err(e) {
-                return (
-                  DbState(tables: clone_tables(state.tables), snapshots: snapshots, next_tx: state.next_tx),
-                  .err(e)
-                )
-              }
-            }
-          }
-          (DbState(tables: tables, snapshots: snapshots, next_tx: state.next_tx), .ok(removed))
-        }
+      } else {
+        push(mut pending_ops, take op)
+        (clone_state_with(take tables, take snapshots, take pending_ops, state), .ok(removed))
       }
     }
     .fragment(_) {
       (
-        DbState(tables: tables, snapshots: snapshots, next_tx: state.next_tx),
+        clone_state_with(take tables, take snapshots, take pending_ops, state),
         .err(.query("built-in SQL engine does not execute raw SQL fragments"))
       )
     }
     _ {
       (
-        DbState(tables: tables, snapshots: snapshots, next_tx: state.next_tx),
+        clone_state_with(take tables, take snapshots, take pending_ops, state),
         .err(.query("expected an INSERT or DELETE statement in execute"))
       )
     }
@@ -1933,9 +2633,22 @@ fn engine_execute(path: str, state: DbState, stmt: Statement) -> (DbState, Resul
 fn engine_begin(state: DbState) -> (DbState, Result[Tx, Error]) <Alloc> {
   id = state.next_tx
   mut snapshots = clone_snapshots(state.snapshots)
-  push(mut snapshots, Snapshot(id: id, tables: clone_tables(state.tables)))
+  push(mut snapshots, Snapshot(id: id, tables: clone_tables(state.tables), pending_len: state.pending_ops.size))
   next_id = if state.next_tx < 1000000000 { state.next_tx + 1 } else { state.next_tx }
-  (DbState(tables: clone_tables(state.tables), snapshots: snapshots, next_tx: next_id), .ok(make_tx(id)))
+  (
+    DbState(
+      tables: clone_tables(state.tables),
+      snapshots: snapshots,
+      pending_ops: clone_wal_ops(state.pending_ops),
+      next_tx: next_id,
+      epoch: state.epoch,
+      has_base: state.has_base,
+      wal_has_header: state.wal_has_header,
+      wal_offset: state.wal_offset,
+      wal_frames: state.wal_frames,
+    ),
+    .ok(make_tx(id))
+  )
 }
 
 fn pop_snapshot(snapshots: List[Snapshot]) -> Option[(List[Snapshot], Snapshot)] <Alloc> {
@@ -1945,47 +2658,83 @@ fn pop_snapshot(snapshots: List[Snapshot]) -> Option[(List[Snapshot], Snapshot)]
   last_idx = snapshots.size - 1
   mut rest: List[Snapshot] = []
   loop i in 0..last_idx {
-    push(mut rest, Snapshot(id: snapshots[i].id, tables: clone_tables(snapshots[i].tables)))
+    push(mut rest, Snapshot(id: snapshots[i].id, tables: clone_tables(snapshots[i].tables), pending_len: snapshots[i].pending_len))
   }
-  top = Snapshot(id: snapshots[last_idx].id, tables: clone_tables(snapshots[last_idx].tables))
+  top = Snapshot(id: snapshots[last_idx].id, tables: clone_tables(snapshots[last_idx].tables), pending_len: snapshots[last_idx].pending_len)
   .some((rest, top))
 }
 
-fn engine_commit_id(path: str, state: DbState, id: Nat) -> (DbState, Result[(), Error]) <Fs, Alloc> {
+fn engine_commit_id(
+  path: str,
+  wal_file: WriteFile,
+  state: DbState,
+  id: Nat,
+) -> (DbState, Result[(), Error]) <Fs, Alloc> {
   match pop_snapshot(state.snapshots) {
     .none {
       (
-        DbState(tables: clone_tables(state.tables), snapshots: clone_snapshots(state.snapshots), next_tx: state.next_tx),
+        clone_state_with(clone_tables(state.tables), clone_snapshots(state.snapshots), clone_wal_ops(state.pending_ops), state),
         .err(.transaction("no active transaction to commit"))
       )
     }
     .some((rest, top)) {
       if top.id != id {
         (
-          DbState(tables: clone_tables(state.tables), snapshots: clone_snapshots(state.snapshots), next_tx: state.next_tx),
+          clone_state_with(clone_tables(state.tables), clone_snapshots(state.snapshots), clone_wal_ops(state.pending_ops), state),
           .err(.transaction("mismatched transaction handle on commit"))
         )
       } else {
         if rest.size == 0 {
-          match engine_save(path, state.tables) {
-            .ok(_) {}
+          match engine_append_wal(
+            path,
+            wal_file,
+            state.tables,
+            state.has_base,
+            state.wal_has_header,
+            state.wal_offset,
+            state.wal_frames,
+            state.epoch,
+            state.pending_ops,
+          ) {
+            .ok((has_base, wal_has_header, wal_offset, wal_frames, epoch)) {
+              (
+                DbState(
+                  tables: clone_tables(state.tables),
+                  snapshots: rest,
+                  pending_ops: [],
+                  next_tx: state.next_tx,
+                  epoch: epoch,
+                  has_base: has_base,
+                  wal_has_header: wal_has_header,
+                  wal_offset: wal_offset,
+                  wal_frames: wal_frames,
+                ),
+                .ok(())
+              )
+            }
             .err(e) {
-              return (
-                DbState(tables: top.tables, snapshots: rest, next_tx: state.next_tx),
+              (
+                clone_state_with(take top.tables, take rest, [], state),
                 .err(e)
               )
             }
           }
+        } else {
+          (clone_state_with(clone_tables(state.tables), take rest, clone_wal_ops(state.pending_ops), state), .ok(()))
         }
-        (DbState(tables: clone_tables(state.tables), snapshots: rest, next_tx: state.next_tx), .ok(()))
       }
     }
   }
 }
 
-fn engine_commit(path: str, state: DbState, tx: take Tx) -> (DbState, Result[(), Error]) <Fs, Alloc> {
+fn engine_commit(
+  path: str,
+  wal_file: WriteFile,
+  state: DbState,
+  tx: take Tx,
+) -> (DbState, Result[(), Error]) <Fs, Alloc> {
   id = release_tx(take tx)
-  engine_commit_id(path, state, id)
+  engine_commit_id(path, wal_file, state, id)
 }
 
 fn engine_rollback(state: DbState, tx: take Tx) -> (DbState, Result[(), Error]) <Alloc> {
@@ -1993,18 +2742,19 @@ fn engine_rollback(state: DbState, tx: take Tx) -> (DbState, Result[(), Error]) 
   match pop_snapshot(state.snapshots) {
     .none {
       (
-        DbState(tables: clone_tables(state.tables), snapshots: clone_snapshots(state.snapshots), next_tx: state.next_tx),
+        clone_state_with(clone_tables(state.tables), clone_snapshots(state.snapshots), clone_wal_ops(state.pending_ops), state),
         .err(.transaction("no active transaction to roll back"))
       )
     }
     .some((rest, top)) {
       if top.id != id {
         (
-          DbState(tables: clone_tables(state.tables), snapshots: clone_snapshots(state.snapshots), next_tx: state.next_tx),
+          clone_state_with(clone_tables(state.tables), clone_snapshots(state.snapshots), clone_wal_ops(state.pending_ops), state),
           .err(.transaction("mismatched transaction handle on rollback"))
         )
       } else {
-        (DbState(tables: top.tables, snapshots: rest, next_tx: state.next_tx), .ok(()))
+        kept_ops = take_wal_ops_prefix(state.pending_ops, top.pending_len)
+        (clone_state_with(take top.tables, take rest, take kept_ops, state), .ok(()))
       }
     }
   }
@@ -2013,20 +2763,68 @@ fn engine_rollback(state: DbState, tx: take Tx) -> (DbState, Result[(), Error]) 
 fn clone_snapshots(xs: List[Snapshot]) -> List[Snapshot] <Alloc> {
   mut acc: List[Snapshot] = []
   loop i in 0..xs.size {
-    push(mut acc, Snapshot(id: xs[i].id, tables: clone_tables(xs[i].tables)))
+    push(mut acc, Snapshot(id: xs[i].id, tables: clone_tables(xs[i].tables), pending_len: xs[i].pending_len))
+  }
+  acc
+}
+
+fn clone_wal_op(op: WalOp) -> WalOp <Alloc> {
+  match op {
+    .insert(plan) { .insert(InsertPlan(table: plan.table, row: clone_row(plan.row))) }
+    .delete(plan) { .delete(DeletePlan(table: plan.table, filters: clone_exprs(plan.filters))) }
+  }
+}
+
+fn clone_wal_ops(xs: List[WalOp]) -> List[WalOp] <Alloc> {
+  mut acc: List[WalOp] = []
+  loop i in 0..xs.size {
+    push(mut acc, clone_wal_op(xs[i]))
+  }
+  acc
+}
+
+fn take_wal_ops_prefix(xs: List[WalOp], count: Nat) -> List[WalOp] <Alloc> {
+  mut acc: List[WalOp] = []
+  loop i in 0..xs.size {
+    if i >= count { break }
+    push(mut acc, clone_wal_op(xs[i]))
   }
   acc
 }
 
 // Open (or initialize) a database file at `path` over `<Fs>` and run `body`
-// with `<Sql>` handled. Standalone writes and outermost transaction commits
-// persist to `path`; rolled-back transactions do not.
+// with `<Sql>` handled. Committed writes append framed WAL entries to
+// `<path>.wal` in O(1) without rewriting `<path>`, auto-checkpointing into
+// `<path>` once the WAL reaches its threshold; rolled-back transactions do not
+// write to the WAL.
 pub fn open[T](path: str, body: fn() -> T <Sql>) -> Result[T, Error] <Fs, Alloc> {
-  mut state = try engine_load(path)
+  loaded = try engine_load_raw(path)
+  tables = loaded.tables
+  mut epoch = loaded.epoch
+  mut has_base = loaded.has_base
+  if loaded.wal_frames > 0 or loaded.wal_dirty {
+    epoch = try engine_checkpoint_tables(path, tables, epoch)
+    has_base = true
+  }
+  wal_file = match create_file(wal_path_for(path), mode: .plain) {
+    .ok(f) { f }
+    .err(e) { return .err(fs_error_to_sql(e)) }
+  }
+  mut state = DbState(
+    tables: tables,
+    snapshots: [],
+    pending_ops: [],
+    next_tx: 1,
+    epoch: epoch,
+    has_base: has_base,
+    wal_has_header: false,
+    wal_offset: 0,
+    wal_frames: 0,
+  )
   val = Sql(
     query: fn(stmt) { engine_query(state, stmt) },
     execute: fn(stmt) {
-      (next, ans) = engine_execute(path, state, stmt)
+      (next, ans) = engine_execute(path, wal_file, state, stmt)
       state = next
       ans
     },
@@ -2036,7 +2834,7 @@ pub fn open[T](path: str, body: fn() -> T <Sql>) -> Result[T, Error] <Fs, Alloc>
       ans
     },
     commit: fn(tx) {
-      (next, ans) = engine_commit(path, state, take tx)
+      (next, ans) = engine_commit(path, wal_file, state, take tx)
       state = next
       ans
     },
@@ -2047,26 +2845,69 @@ pub fn open[T](path: str, body: fn() -> T <Sql>) -> Result[T, Error] <Fs, Alloc>
     },
     body: body,
   )
+  close_write(take wal_file)
   .ok(take val)
 }
 
-fn private_load(path: str) -> DbState <Alloc> {
-  with fs_memory([])
-  match engine_load(path) {
-    .ok(s) { s }
-    .err(_) { DbState(tables: [], snapshots: [], next_tx: 1) }
+fn empty_mem_state() -> DbState <Alloc> {
+  DbState(
+    tables: [],
+    snapshots: [],
+    pending_ops: [],
+    next_tx: 1,
+    epoch: 0,
+    has_base: true,
+    wal_has_header: false,
+    wal_offset: 0,
+    wal_frames: 0,
+  )
+}
+
+fn reset_mem_wal(state: DbState) -> DbState <Alloc> {
+  DbState(
+    tables: clone_tables(state.tables),
+    snapshots: clone_snapshots(state.snapshots),
+    pending_ops: clone_wal_ops(state.pending_ops),
+    next_tx: state.next_tx,
+    epoch: state.epoch,
+    has_base: true,
+    wal_has_header: false,
+    wal_offset: 0,
+    wal_frames: 0,
+  )
+}
+
+fn run_execute_ephemeral(path: str, state: DbState, stmt: Statement) -> (DbState, Result[Nat, Error]) <Fs, Alloc> {
+  match create_file(wal_path_for(path), mode: .plain) {
+    .ok(wal_file) {
+      (next, ans) = engine_execute(path, wal_file, state, stmt)
+      close_write(take wal_file)
+      (reset_mem_wal(next), ans)
+    }
+    .err(e) { (reset_mem_wal(state), .err(fs_error_to_sql(e))) }
+  }
+}
+
+fn run_commit_ephemeral(path: str, state: DbState, id: Nat) -> (DbState, Result[(), Error]) <Fs, Alloc> {
+  match create_file(wal_path_for(path), mode: .plain) {
+    .ok(wal_file) {
+      (next, ans) = engine_commit_id(path, wal_file, state, id)
+      close_write(take wal_file)
+      (reset_mem_wal(next), ans)
+    }
+    .err(e) { (reset_mem_wal(state), .err(fs_error_to_sql(e))) }
   }
 }
 
 fn private_execute(path: str, state: DbState, stmt: Statement) -> (DbState, Result[Nat, Error]) <Alloc> {
   with fs_memory([])
-  engine_execute(path, state, stmt)
+  run_execute_ephemeral(path, state, stmt)
 }
 
 fn private_commit(path: str, state: DbState, tx: take Tx) -> (DbState, Result[(), Error]) <Alloc> {
   id = release_tx(take tx)
   with fs_memory([])
-  engine_commit_id(path, state, id)
+  run_commit_ephemeral(path, state, id)
 }
 
 // Run `body` against the `<Fs>`-backed SQL engine using a private in-memory
@@ -2074,7 +2915,7 @@ fn private_commit(path: str, state: DbState, tx: take Tx) -> (DbState, Result[()
 // still sees the caller's outer `<Fs>` untouched.
 pub fn memory[T](body: fn() -> T <Sql>) -> T <Alloc> {
   mem_path = "__sql_memory__"
-  mut state = private_load(mem_path)
+  mut state = empty_mem_state()
   Sql(
     query: fn(stmt) { engine_query(state, stmt) },
     execute: fn(stmt) {

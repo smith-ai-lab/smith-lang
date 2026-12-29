@@ -73,12 +73,30 @@ pub const ONCE: &[Test] = &[
         "property_max_next_id_is_strictly_increasing_and_unique",
         property_max_next_id_is_strictly_increasing_and_unique,
     ),
+    (
+        "wal_appends_incrementally_without_rewriting_base_and_skips_rollbacks",
+        wal_appends_incrementally_without_rewriting_base_and_skips_rollbacks,
+    ),
+    (
+        "wal_crash_recovery_ignores_truncated_and_corrupted_tail_frames",
+        wal_crash_recovery_ignores_truncated_and_corrupted_tail_frames,
+    ),
+    (
+        "wal_checkpoint_explicit_and_automatic_compaction",
+        wal_checkpoint_explicit_and_automatic_compaction,
+    ),
 ];
 
-pub const MACHINE: &[Test] = &[(
-    "open_persists_across_sessions_on_real_disk",
-    open_persists_across_sessions_on_real_disk,
-)];
+pub const MACHINE: &[Test] = &[
+    (
+        "open_persists_across_sessions_on_real_disk",
+        open_persists_across_sessions_on_real_disk,
+    ),
+    (
+        "wal_append_crash_recovery_and_checkpoint_on_real_disk",
+        wal_append_crash_recovery_and_checkpoint_on_real_disk,
+    ),
+];
 
 fn run_eval(source: &str) -> String {
     let program = lower(source.as_bytes())
@@ -1693,6 +1711,8 @@ fn main() <Console, Alloc, Fs> {{
         .collect();
     for target in runnable {
         let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{db_path_str}.wal"));
+        let _ = std::fs::remove_file(format!("{db_path_str}.ckpt"));
         let bytes = targets::build(source.as_bytes(), target)
             .unwrap_or_else(|e| panic!("{e:?} for {source}"));
         targets::record(target, &[&bytes]);
@@ -2124,5 +2144,498 @@ fn main() <Console, Alloc> {{
         },
     );
 }
+
+fn wal_appends_incrementally_without_rewriting_base_and_skips_rollbacks() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs (Fs, memory as fs_memory, read_all)
+use std.sql
+
+struct Entry {
+  id: Int
+  label: str
+}
+
+fn file_size(path: str) -> Nat <Fs, Alloc> {
+  match read_all(path) {
+    .ok(bs) { bs.size }
+    .err(_) { 0 }
+  }
+}
+
+fn main() <Console, Alloc> {
+  entries: sql.Table[Entry] = sql.table("entries")
+  with fs_memory([])
+
+  _ = sql.open("wal.smdb") {
+    // Commit 1 initializes 16-byte empty base and writes WAL header + frame 1
+    _ = sql.insert(entries, Entry(id: 1, label: "item_1"))
+    b1 = file_size("wal.smdb")
+    w1 = file_size("wal.smdb.wal")
+
+    // Commits 2..5 append O(1) WAL frames without rewriting base
+    _ = sql.insert(entries, Entry(id: 2, label: "item_2"))
+    b2 = file_size("wal.smdb")
+    w2 = file_size("wal.smdb.wal")
+
+    _ = sql.insert(entries, Entry(id: 3, label: "item_3"))
+    b3 = file_size("wal.smdb")
+    w3 = file_size("wal.smdb.wal")
+
+    _ = sql.insert(entries, Entry(id: 4, label: "item_4"))
+    b4 = file_size("wal.smdb")
+    w4 = file_size("wal.smdb.wal")
+
+    // Rolled-back transactions must NOT append any bytes to WAL
+    tx_rb1: Result[(), sql.Error] = sql.transaction {
+      try sql.insert(entries, Entry(id: 99, label: "ghost1"))
+      .err(.query("abort"))
+    }
+    _ = tx_rb1
+    w_after_rb1 = file_size("wal.smdb.wal")
+
+    match sql.begin() {
+      .ok(tx) {
+        _ = sql.insert(entries, Entry(id: 98, label: "ghost2"))
+        _ = sql.rollback(take tx)
+      }
+      .err(_) {}
+    }
+    w_after_rb2 = file_size("wal.smdb.wal")
+
+    // Multi-op committed transaction appends atomically and still leaves base untouched
+    tx_ok: Result[(), sql.Error] = sql.transaction {
+      try sql.insert(entries, Entry(id: 5, label: "item_5"))
+      del_res = sql.from(entries) |> sql.where { e -> e.id == 2 } |> sql.delete()
+      _ = try del_res
+      .ok(())
+    }
+    _ = tx_ok
+    b_end = file_size("wal.smdb")
+    w_end = file_size("wal.smdb.wal")
+
+    d2 = if w2 >= w1 { w2 - w1 } else { 0 }
+    d3 = if w3 >= w2 { w3 - w2 } else { 0 }
+    d4 = if w4 >= w3 { w4 - w3 } else { 0 }
+
+    print("base:{b1}:{b2}:{b3}:{b4}:{b_end}")
+    print("deltas:{d2 == d3}:{d3 == d4}:{d2 > 0}")
+    print("rb_clean:{w_after_rb1 == w4}:{w_after_rb2 == w4}")
+    print("tx_grew:{w_end > w4}")
+  }
+
+  // Verify WAL header magic "SMWL" before reopen
+  match read_all("wal.smdb.wal") {
+    .ok(bs) {
+      ok_magic = bs.size >= 4 and bs[0] == 83 and bs[1] == 77 and bs[2] == 87 and bs[3] == 76
+      print("wal_magic:{ok_magic}")
+    }
+    .err(_) { print("wal_magic:false") }
+  }
+
+  // Reopen and verify all committed inserts + delete recovered and rollbacks absent
+  _ = sql.open("wal.smdb") {
+    q = sql.from(entries) |> sql.order_by(.asc) { e -> e.id }
+    match sql.all(q) {
+      .ok(rows) {
+        print("recovered:{rows.size}")
+        loop i in 0..rows.size {
+          print("row:{rows[i].id}:{rows[i].label}")
+        }
+      }
+      .err(e) { print("err:{e}") }
+    }
+  }
+}
+"#;
+    let out = run_eval(source);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "base:16:16:16:16:16");
+    assert_eq!(lines[1], "deltas:true:true:true");
+    assert_eq!(lines[2], "rb_clean:true:true");
+    assert_eq!(lines[3], "tx_grew:true");
+    assert_eq!(lines[4], "wal_magic:true");
+    assert_eq!(lines[5], "recovered:4");
+    assert_eq!(lines[6], "row:1:item_1");
+    assert_eq!(lines[7], "row:3:item_3");
+    assert_eq!(lines[8], "row:4:item_4");
+    assert_eq!(lines[9], "row:5:item_5");
+}
+
+fn wal_crash_recovery_ignores_truncated_and_corrupted_tail_frames() {
+    let source = r#"
+use std.bits (bit_xor)
+use std.console (Console, print)
+use std.fs (Fs, memory as fs_memory, read_all, write_all)
+use std.list (push)
+use std.sql
+
+struct Item {
+  id: Int
+  name: str
+}
+
+fn dump_ids(tag: str, path: str, items: sql.Table[Item]) <Fs, Console, Alloc> {
+  res = sql.open(path) {
+    q = sql.from(items) |> sql.order_by(.asc) { x -> x.id }
+    match sql.all(q) {
+      .ok(rows) {
+        print("{tag}:count:{rows.size}")
+        loop i in 0..rows.size {
+          print("{tag}:row:{rows[i].id}:{rows[i].name}")
+        }
+      }
+      .err(e) { print("{tag}:query_err:{e}") }
+    }
+  }
+  match res {
+    .ok(_) {}
+    .err(e) { print("{tag}:open_err:{e}") }
+  }
+}
+
+fn main() <Console, Alloc> {
+  items: sql.Table[Item] = sql.table("items")
+  with fs_memory([])
+
+  // Produce base + 4 WAL frames (3 standalone + 1 atomic 2-row transaction)
+  _ = sql.open("src.smdb") {
+    _ = sql.insert(items, Item(id: 1, name: "a"))
+    _ = sql.insert(items, Item(id: 2, name: "b"))
+    _ = sql.insert(items, Item(id: 3, name: "c"))
+    tx: Result[(), sql.Error] = sql.transaction {
+      try sql.insert(items, Item(id: 4, name: "d"))
+      try sql.insert(items, Item(id: 5, name: "e"))
+      .ok(())
+    }
+    _ = tx
+  }
+
+  base_bytes = match read_all("src.smdb") {
+    .ok(bs) { bs }
+    .err(_) { [] }
+  }
+  wal_bytes = match read_all("src.smdb.wal") {
+    .ok(bs) { bs }
+    .err(_) { [] }
+  }
+
+  // 1. Truncated trailing frame: drops last 10 bytes (mid-write crash of 2-row tx)
+  // Neither row 4 nor row 5 may appear; rows 1..3 must all be intact.
+  mut trunc_wal: List[Byte] = []
+  if wal_bytes.size > 10 {
+    loop i in 0..(wal_bytes.size - 10) {
+      push(mut trunc_wal, wal_bytes[i])
+    }
+  }
+  _ = write_all("trunc.smdb", base_bytes)
+  _ = write_all("trunc.smdb.wal", trunc_wal)
+  dump_ids("trunc", "trunc.smdb", items)
+
+  // 2. Corrupted trailing frame checksum (bit-flip near end of last frame)
+  mut bad_crc_wal: List[Byte] = []
+  loop i in 0..wal_bytes.size {
+    if wal_bytes.size > 12 and i == wal_bytes.size - 12 {
+      push(mut bad_crc_wal, bit_xor(wal_bytes[i], 1))
+    } else {
+      push(mut bad_crc_wal, wal_bytes[i])
+    }
+  }
+  _ = write_all("crc.smdb", base_bytes)
+  _ = write_all("crc.smdb.wal", bad_crc_wal)
+  dump_ids("crc", "crc.smdb", items)
+
+  // 3. Garbage trailing bytes after valid frames -> all 5 rows recovered
+  mut garbage_wal: List[Byte] = []
+  loop i in 0..wal_bytes.size {
+    push(mut garbage_wal, wal_bytes[i])
+  }
+  push(mut garbage_wal, 99)
+  push(mut garbage_wal, 100)
+  push(mut garbage_wal, 101)
+  _ = write_all("garbage.smdb", base_bytes)
+  _ = write_all("garbage.smdb.wal", garbage_wal)
+  dump_ids("garbage", "garbage.smdb", items)
+
+  // 4. Mid-checkpoint crash: base file truncated while .ckpt holds valid snapshot
+  _ = sql.checkpoint("src.smdb")
+  ckpt_snap = match read_all("src.smdb") {
+    .ok(bs) { bs }
+    .err(_) { [] }
+  }
+  _ = write_all("mid.smdb", [83, 77])
+  _ = write_all("mid.smdb.ckpt", ckpt_snap)
+  dump_ids("mid_ckpt", "mid.smdb", items)
+
+  // 5. Stale epoch WAL left after checkpoint -> NOT double-replayed
+  _ = write_all("stale.smdb", ckpt_snap)
+  _ = write_all("stale.smdb.wal", wal_bytes)
+  dump_ids("stale", "stale.smdb", items)
+}
+"#;
+    let out = run_eval(source);
+    let expected = "\
+trunc:count:3
+trunc:row:1:a
+trunc:row:2:b
+trunc:row:3:c
+crc:count:3
+crc:row:1:a
+crc:row:2:b
+crc:row:3:c
+garbage:count:5
+garbage:row:1:a
+garbage:row:2:b
+garbage:row:3:c
+garbage:row:4:d
+garbage:row:5:e
+mid_ckpt:count:5
+mid_ckpt:row:1:a
+mid_ckpt:row:2:b
+mid_ckpt:row:3:c
+mid_ckpt:row:4:d
+mid_ckpt:row:5:e
+stale:count:5
+stale:row:1:a
+stale:row:2:b
+stale:row:3:c
+stale:row:4:d
+stale:row:5:e
+";
+    assert_eq!(out, expected);
+}
+
+fn wal_checkpoint_explicit_and_automatic_compaction() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs (Fs, memory as fs_memory, read_all)
+use std.sql
+
+struct Counter {
+  id: Int
+}
+
+fn file_size(path: str) -> Nat <Fs, Alloc> {
+  match read_all(path) {
+    .ok(bs) { bs.size }
+    .err(_) { 0 }
+  }
+}
+
+fn main() <Console, Alloc> {
+  counters: sql.Table[Counter] = sql.table("counters")
+  with fs_memory([])
+
+  // 1. Explicit sql.checkpoint(path)
+  _ = sql.open("exp.smdb") {
+    _ = sql.insert(counters, Counter(id: 1))
+    _ = sql.insert(counters, Counter(id: 2))
+    _ = sql.insert(counters, Counter(id: 3))
+    _ = sql.from(counters) |> sql.where { c -> c.id == 2 } |> sql.delete()
+  }
+  pre_base = file_size("exp.smdb")
+  pre_wal = file_size("exp.smdb.wal")
+
+  match sql.checkpoint("exp.smdb") {
+    .ok(_) { print("exp_ckpt:ok") }
+    .err(e) { print("exp_ckpt:err:{e}") }
+  }
+  post_base = file_size("exp.smdb")
+  post_wal = file_size("exp.smdb.wal")
+  print("exp_sizes:{pre_base == 16}:{pre_wal > 0}:{post_base > 16}:{post_wal == 0}")
+
+  // Reopen after checkpoint, append a new row, reopen again
+  _ = sql.open("exp.smdb") {
+    _ = sql.insert(counters, Counter(id: 4))
+  }
+  _ = sql.open("exp.smdb") {
+    q = sql.from(counters) |> sql.order_by(.asc) { c -> c.id }
+    match sql.all(q) {
+      .ok(rows) {
+        print("exp_rows:{rows.size}")
+        loop i in 0..rows.size {
+          print("exp_id:{rows[i].id}")
+        }
+      }
+      .err(e) { print("exp_err:{e}") }
+    }
+  }
+
+  // 2. Automatic checkpoint at 64 committed WAL frames
+  _ = sql.open("auto.smdb") {
+    loop i in 0..63 {
+      n: Int = i + 1
+      _ = sql.insert(counters, Counter(id: n))
+    }
+    b63 = file_size("auto.smdb")
+    w63 = file_size("auto.smdb.wal")
+
+    // 64th commit triggers automatic checkpoint
+    _ = sql.insert(counters, Counter(id: 64))
+    b64 = file_size("auto.smdb")
+    w64 = file_size("auto.smdb.wal")
+
+    // 65th commit appends a fresh WAL frame without rewriting base
+    _ = sql.insert(counters, Counter(id: 65))
+    b65 = file_size("auto.smdb")
+    w65 = file_size("auto.smdb.wal")
+
+    print("auto_63:{b63 == 16}:{w63 > 0}")
+    print("auto_64:{b64 > 16}:{w64 == 0}")
+    print("auto_65:{b65 == b64}:{w65 > 0}")
+  }
+
+  _ = sql.open("auto.smdb") {
+    match sql.from(counters) |> sql.all() {
+      .ok(rows) { print("auto_recovered:{rows.size}") }
+      .err(e) { print("auto_err:{e}") }
+    }
+    max_res = sql.from(counters) |> sql.max { c -> c.id }
+    match max_res {
+      .ok(.some(m)) { print("auto_max:{m}") }
+      .ok(.none) { print("auto_max:none") }
+      .err(e) { print("auto_max_err:{e}") }
+    }
+  }
+}
+"#;
+    let out = run_eval(source);
+    let expected = "\
+exp_ckpt:ok
+exp_sizes:true:true:true:true
+exp_rows:3
+exp_id:1
+exp_id:3
+exp_id:4
+auto_63:true:true
+auto_64:true:true
+auto_65:true:true
+auto_recovered:65
+auto_max:65
+";
+    assert_eq!(out, expected);
+}
+
+fn wal_append_crash_recovery_and_checkpoint_on_real_disk() {
+    let dir = crate::scratch::path("sql_wal");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("wal_disk.smdb");
+    let db_path_str = db_path.to_string_lossy().replace('\\', "/");
+
+    let source = format!(
+        r#"
+use std.console (Console, print)
+use std.fs (Fs, read_all, write_all)
+use std.list (push)
+use std.sql
+
+struct Note {{
+  id: Int
+  body: str
+}}
+
+fn file_size(path: str) -> Nat <Fs, Alloc> {{
+  match read_all(path) {{
+    .ok(bs) {{ bs.size }}
+    .err(_) {{ 0 }}
+  }}
+}}
+
+fn main() <Console, Alloc, Fs> {{
+  notes: sql.Table[Note] = sql.table("notes")
+  path = "{db_path_str}"
+  wal_path = "{db_path_str}.wal"
+
+  // Write 3 commits: base stays 16 bytes, WAL grows incrementally
+  _ = sql.open(path) {{
+    _ = sql.insert(notes, Note(id: 1, body: "one"))
+    b1 = file_size(path)
+    w1 = file_size(wal_path)
+    _ = sql.insert(notes, Note(id: 2, body: "two"))
+    b2 = file_size(path)
+    w2 = file_size(wal_path)
+    _ = sql.insert(notes, Note(id: 3, body: "three"))
+    b3 = file_size(path)
+    w3 = file_size(wal_path)
+    print("disk_base:{{b1}}:{{b2}}:{{b3}}")
+    print("disk_wal_grew:{{w2 > w1}}:{{w3 > w2}}")
+  }}
+
+  // Simulate mid-write crash by truncating the last 8 bytes of the WAL on disk
+  match read_all(wal_path) {{
+    .ok(bs) {{
+      mut trunc: List[Byte] = []
+      if bs.size > 8 {{
+        loop i in 0..(bs.size - 8) {{
+          push(mut trunc, bs[i])
+        }}
+      }}
+      _ = write_all(wal_path, trunc)
+    }}
+    .err(_) {{}}
+  }}
+
+  // Reopen recovers rows 1 and 2 cleanly and ignores the truncated 3rd frame
+  _ = sql.open(path) {{
+    q = sql.from(notes) |> sql.order_by(.asc) {{ n -> n.id }}
+    match sql.all(q) {{
+      .ok(rows) {{
+        print("recovered:{{rows.size}}")
+        loop i in 0..rows.size {{
+          print("row:{{rows[i].id}}:{{rows[i].body}}")
+        }}
+      }}
+      .err(e) {{ print("rec_err:{{e}}") }}
+    }}
+    _ = sql.insert(notes, Note(id: 4, body: "four"))
+  }}
+
+  // Explicit checkpoint compacts WAL into base and empties WAL on real disk
+  _ = sql.checkpoint(path)
+  post_base = file_size(path)
+  post_wal = file_size(wal_path)
+  print("ckpt:{{post_base > 16}}:{{post_wal == 0}}")
+
+  _ = sql.open(path) {{
+    q = sql.from(notes) |> sql.order_by(.asc) {{ n -> n.id }}
+    match sql.all(q) {{
+      .ok(rows) {{ print("final:{{rows.size}}") }}
+      .err(e) {{ print("final_err:{{e}}") }}
+    }}
+  }}
+}}
+"#
+    );
+
+    let runnable: Vec<Target> = targets::runnable()
+        .into_iter()
+        .filter(|t| builds_files(*t))
+        .collect();
+    for target in runnable {
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{db_path_str}.wal"));
+        let _ = std::fs::remove_file(format!("{db_path_str}.ckpt"));
+        let bytes = targets::build(source.as_bytes(), target)
+            .unwrap_or_else(|e| panic!("{e:?} for {source}"));
+        targets::record(target, &[&bytes]);
+        if targets::fingerprinting() {
+            continue;
+        }
+        let out = output_of(&bytes, &[]);
+        assert!(
+            out.status.success(),
+            "{} ended with {} and said {:?}",
+            target.name(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            stdout,
+            "disk_base:16:16:16\ndisk_wal_grew:true:true\nrecovered:2\nrow:1:one\nrow:2:two\nckpt:true:true\nfinal:3\n"
+        );
+    }
+}
+
 
 
