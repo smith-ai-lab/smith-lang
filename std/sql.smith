@@ -1,6 +1,6 @@
 use std.bits (bit_and, bit_or, bit_xor, shift_right)
 use std.deserialize (Deserialize, Problem, ReadError, Reader, read)
-use std.fs (Error as FsError, Fs, WriteFile, close_write, create_file, memory as fs_memory, read_all, write as fs_write, write_all)
+use std.fs (Error as FsError, Fs, WriteFile, close_write, create_file, read_all, write as fs_write, write_all)
 use std.int (narrow, wrapping_mul, wrapping_shift_left)
 use std.json (describe as describe_json, encode as encode_json, from_json)
 use std.list (freeze, push)
@@ -171,11 +171,19 @@ pub struct DeletePlan {
   pub filters: List[Expr]
 }
 
+pub struct IndexPlan {
+  pub table: str
+  pub name: str
+  pub columns: List[str]
+  pub unique: bool
+}
+
 pub enum Statement {
   select: SelectPlan
   max: MaxPlan
   insert: InsertPlan
   delete: DeletePlan
+  create_index: IndexPlan
   fragment: Fragment
 }
 
@@ -359,6 +367,108 @@ pub fn insert[Row: Serialize](t: Table[Row], row: Row) -> Result[(), Error] <Sql
 
 pub fn delete[Row](q: Query[Row]) -> Result[Nat, Error] <Sql, Alloc> {
   execute(.delete(DeletePlan(table: q.table, filters: clone_exprs(q.filters))))
+}
+
+// Create a secondary sorted B-tree index on a single column `{ u -> u.col }`
+// or composite column tuple `{ u -> (u.c1, u.c2) }`.
+pub fn create_index[Row: Discard, K](
+  t: Code[Table[Row]],
+  name: Code[str],
+  key: Code[fn(Row) -> K],
+) -> Code[Result[(), Error]] {
+  cols = lower_index_columns("sql.create_index", __code_cast(key))
+  code { create_index_columns(run(t), run(name), run(cols), false) }
+}
+
+// Create a unique secondary sorted B-tree index on a single column or
+// composite column tuple.
+pub fn create_unique_index[Row: Discard, K](
+  t: Code[Table[Row]],
+  name: Code[str],
+  key: Code[fn(Row) -> K],
+) -> Code[Result[(), Error]] {
+  cols = lower_index_columns("sql.create_unique_index", __code_cast(key))
+  code { create_index_columns(run(t), run(name), run(cols), true) }
+}
+
+// Create a primary (unique) sorted B-tree index on a single column or
+// composite column tuple.
+pub fn create_primary_index[Row: Discard, K](
+  t: Code[Table[Row]],
+  name: Code[str],
+  key: Code[fn(Row) -> K],
+) -> Code[Result[(), Error]] {
+  cols = lower_index_columns("sql.create_primary_index", __code_cast(key))
+  code { create_index_columns(run(t), run(name), run(cols), true) }
+}
+
+// Create an index from explicit column names and uniqueness flag.
+pub fn create_index_columns[Row](
+  t: Table[Row],
+  name: str,
+  columns: List[str],
+  unique: bool,
+) -> Result[(), Error] <Sql, Alloc> {
+  match execute(.create_index(IndexPlan(
+    table: t.name,
+    name: name,
+    columns: clone_strings(columns),
+    unique: unique,
+  ))) {
+    .ok(_) { .ok(()) }
+    .err(e) { .err(e) }
+  }
+}
+
+fn empty_index_cols() -> List[str] {
+  []
+}
+
+fn append_index_col(cols: List[str], col: str) -> List[str] <Alloc> {
+  mut acc = clone_strings(cols)
+  push(mut acc, col)
+  acc
+}
+
+fn lower_index_columns(fn_name: str, key: Code[()]) -> Code[List[str]] {
+  if __code_kind(key) != "fn" {
+    return __code_error("`{fn_name}` requires a column projection lambda written inline as `\{ u -> u.field \}` or `\{ u -> (u.a, u.b) \}`")
+  }
+  params = __code_fn_params(key)
+  if params.size != 1 {
+    return __code_error("`{fn_name}` projection lambda must take exactly one row parameter")
+  }
+  (param_name, _) = params[0]
+  body = __code_fn_body(key)
+  if __code_kind(body) == "field" {
+    args = __code_args(body)
+    if args.size != 1 or __code_kind(args[0]) != "name" or __code_label(args[0]) != param_name {
+      return __code_error("`{fn_name}` requires direct column projections `\{ u -> u.field \}` or `\{ u -> (u.a, u.b) \}`")
+    }
+    col: Code[str] = __code_cast(__code_label(body))
+    return code { append_index_col(empty_index_cols(), run(col)) }
+  }
+  if __code_kind(body) == "make" and __code_label(body) == "tuple" {
+    items = __code_args(body)
+    if items.size == 0 {
+      return __code_error("`{fn_name}` requires at least one column projection")
+    }
+    mut acc: Code[List[str]] = code { empty_index_cols() }
+    loop i in 0..items.size {
+      item = items[i]
+      if __code_kind(item) != "field" {
+        return __code_error("`{fn_name}` composite projection items must each be a direct column `u.field`")
+      }
+      iargs = __code_args(item)
+      if iargs.size != 1 or __code_kind(iargs[0]) != "name" or __code_label(iargs[0]) != param_name {
+        return __code_error("`{fn_name}` composite projection items must each be a direct column `u.field`")
+      }
+      col: Code[str] = __code_cast(__code_label(item))
+      acc = code { append_index_col(run(acc), run(col)) }
+    }
+    return acc
+  }
+  __code_error("`{fn_name}` requires a column projection `\{ u -> u.field \}` or composite tuple `\{ u -> (u.a, u.b) \}`")
 }
 
 // --- Parameterized fragment escape hatch ---
@@ -1227,6 +1337,24 @@ pub fn render_statement(dialect: Dialect, stmt: Statement) -> Rendered <Alloc> {
       append_ident(mut r, plan.table)
       render_filters(mut r, plan.filters)
     }
+    .create_index(plan) {
+      if plan.unique {
+        append(mut r.buf, "CREATE UNIQUE INDEX IF NOT EXISTS ")
+      } else {
+        append(mut r.buf, "CREATE INDEX IF NOT EXISTS ")
+      }
+      append_ident(mut r, plan.name)
+      append(mut r.buf, " ON ")
+      append_ident(mut r, plan.table)
+      append(mut r.buf, " (")
+      loop i in 0..plan.columns.size {
+        if i > 0 {
+          append(mut r.buf, ", ")
+        }
+        append_ident(mut r, plan.columns[i])
+      }
+      append(mut r.buf, ")")
+    }
     .fragment(frag) {
       loop i in 0..frag.parts.size {
         match frag.parts[i] {
@@ -1265,24 +1393,58 @@ pub fn render_fragment_postgres(f: Fragment) -> Rendered <Alloc> {
 
 // --- Pure-Smith `<Fs>`-backed SQL storage & query engine ---
 
-struct MemTable {
+struct IndexEntry {
+  key: List[Value]
+  row_id: Nat
+}
+
+struct BTreeNode {
+  is_leaf: bool
+  entries: List[IndexEntry]
+  keys: List[IndexEntry]
+  children: List[Nat]
+  prev_leaf: Option[Nat]
+  next_leaf: Option[Nat]
+}
+
+struct TableMeta {
   name: str
-  rows: List[RowData]
+  live_count: Nat
+}
+
+struct IndexMeta {
+  table_idx: Nat
+  name: str
+  columns: List[str]
+  unique: bool
+  root: Nat
+  first_leaf: Nat
+  last_leaf: Nat
+  size: Nat
+}
+
+struct DbData {
+  tables: List[TableMeta]
+  rows: List[Option[RowData]]
+  row_table: List[Nat]
+  indexes: List[IndexMeta]
+  nodes: List[BTreeNode]
 }
 
 enum WalOp {
   insert: InsertPlan
   delete: DeletePlan
+  create_index: IndexPlan
 }
 
 struct Snapshot {
   id: Nat
-  tables: List[MemTable]
+  data: DbData
   pending_len: Nat
 }
 
 struct DbState {
-  tables: List[MemTable]
+  data: DbData
   snapshots: List[Snapshot]
   pending_ops: List[WalOp]
   next_tx: Nat
@@ -1300,6 +1462,16 @@ fn lookup_column(row: RowData, name: str) -> Value {
     }
   }
   .null
+}
+
+fn value_rank(v: Value) -> Nat {
+  match v {
+    .null { 0 }
+    .boolean(_) { 1 }
+    .integer(_) { 2 }
+    .unsigned(_) { 2 }
+    .text(_) { 3 }
+  }
 }
 
 fn compare_values(a: Value, b: Value) -> Order {
@@ -1327,7 +1499,770 @@ fn compare_values(a: Value, b: Value) -> Order {
       }
     }
     (.text(x), .text(y)) { Ord.compare(x, y) }
-    _ { .equal }
+    _ { Ord.compare(value_rank(a), value_rank(b)) }
+  }
+}
+
+// --- Arena-allocated B+ tree sorted index (O(log N) lookup/insert/delete, O(log N + k) range scan) ---
+
+fn btree_max_entries() -> Nat {
+  32
+}
+
+fn btree_split_at() -> Nat {
+  16
+}
+
+fn extract_key(row: RowData, columns: List[str]) -> List[Value] <Alloc> {
+  mut key: List[Value] = []
+  loop i in 0..columns.size {
+    push(mut key, lookup_column(row, columns[i]))
+  }
+  key
+}
+
+fn key_has_null(key: List[Value]) -> bool {
+  loop i in 0..key.size {
+    match key[i] {
+      .null { return true }
+      _ {}
+    }
+  }
+  false
+}
+
+fn compare_key(a: List[Value], b: List[Value]) -> Order {
+  n = if a.size < b.size { a.size } else { b.size }
+  loop i in 0..n {
+    if i < a.size and i < b.size {
+      ord = compare_values(a[i], b[i])
+      if ord != .equal {
+        return ord
+      }
+    }
+  }
+  Ord.compare(a.size, b.size)
+}
+
+fn compare_entry(a: IndexEntry, b: IndexEntry) -> Order {
+  ord = compare_key(a.key, b.key)
+  if ord != .equal {
+    ord
+  } else {
+    Ord.compare(a.row_id, b.row_id)
+  }
+}
+
+fn compare_entry_prefix(e: IndexEntry, prefix: List[Value]) -> Order {
+  loop i in 0..prefix.size {
+    if i >= e.key.size {
+      return .less
+    }
+    ord = compare_values(e.key[i], prefix[i])
+    if ord != .equal {
+      return ord
+    }
+  }
+  .equal
+}
+
+fn prefix_key(key: List[Value], len: Nat) -> List[Value] <Alloc> {
+  mut acc: List[Value] = []
+  loop i in 0..len {
+    if i < key.size {
+      push(mut acc, key[i])
+    }
+  }
+  acc
+}
+
+fn clone_values(xs: List[Value]) -> List[Value] <Alloc> {
+  mut acc: List[Value] = []
+  loop i in 0..xs.size {
+    push(mut acc, xs[i])
+  }
+  acc
+}
+
+fn clone_entry(e: IndexEntry) -> IndexEntry <Alloc> {
+  IndexEntry(key: clone_values(e.key), row_id: e.row_id)
+}
+
+fn clone_entries(xs: List[IndexEntry]) -> List[IndexEntry] <Alloc> {
+  mut acc: List[IndexEntry] = []
+  loop i in 0..xs.size {
+    push(mut acc, clone_entry(xs[i]))
+  }
+  acc
+}
+
+fn clone_nats(xs: List[Nat]) -> List[Nat] <Alloc> {
+  mut acc: List[Nat] = []
+  loop i in 0..xs.size {
+    push(mut acc, xs[i])
+  }
+  acc
+}
+
+fn clone_btree_node(n: BTreeNode) -> BTreeNode <Alloc> {
+  BTreeNode(
+    is_leaf: n.is_leaf,
+    entries: clone_entries(n.entries),
+    keys: clone_entries(n.keys),
+    children: clone_nats(n.children),
+    prev_leaf: n.prev_leaf,
+    next_leaf: n.next_leaf,
+  )
+}
+
+fn empty_db_data() -> DbData {
+  DbData(
+    tables: [],
+    rows: [],
+    row_table: [],
+    indexes: [],
+    nodes: [],
+  )
+}
+
+fn clone_table_metas(xs: List[TableMeta]) -> List[TableMeta] <Alloc> {
+  mut acc: List[TableMeta] = []
+  loop i in 0..xs.size {
+    push(mut acc, xs[i])
+  }
+  acc
+}
+
+fn clone_index_meta(m: IndexMeta) -> IndexMeta <Alloc> {
+  IndexMeta(
+    table_idx: m.table_idx,
+    name: m.name,
+    columns: clone_strings(m.columns),
+    unique: m.unique,
+    root: m.root,
+    first_leaf: m.first_leaf,
+    last_leaf: m.last_leaf,
+    size: m.size,
+  )
+}
+
+fn clone_index_metas(xs: List[IndexMeta]) -> List[IndexMeta] <Alloc> {
+  mut acc: List[IndexMeta] = []
+  loop i in 0..xs.size {
+    push(mut acc, clone_index_meta(xs[i]))
+  }
+  acc
+}
+
+fn clone_btree_nodes(xs: List[BTreeNode]) -> List[BTreeNode] <Alloc> {
+  mut acc: List[BTreeNode] = []
+  loop i in 0..xs.size {
+    push(mut acc, clone_btree_node(xs[i]))
+  }
+  acc
+}
+
+fn clone_db_data(db: DbData) -> DbData <Alloc> {
+  DbData(
+    tables: clone_table_metas(db.tables),
+    rows: clone_opt_rows(db.rows),
+    row_table: clone_nats(db.row_table),
+    indexes: clone_index_metas(db.indexes),
+    nodes: clone_btree_nodes(db.nodes),
+  )
+}
+
+fn empty_leaf_node() -> BTreeNode {
+  BTreeNode(
+    is_leaf: true,
+    entries: [],
+    keys: [],
+    children: [],
+    prev_leaf: .none,
+    next_leaf: .none,
+  )
+}
+
+// First index `i` in `keys` where `target < keys[i]` (returns `keys.size` if none).
+fn search_internal_exact(keys: List[IndexEntry], target: IndexEntry) -> Nat {
+  mut lo: Nat = 0
+  mut hi: Nat = keys.size
+  loop _step in 0..16 {
+    if lo >= hi or hi > 1000000000 { break }
+    mid: Nat = lo + (hi - lo) / 2
+    if mid >= keys.size { break }
+    if compare_entry(target, keys[mid]) == .less {
+      hi = mid
+    } else {
+      lo = mid + 1
+    }
+  }
+  lo
+}
+
+// First index `i` in `entries` where `entries[i] >= target`.
+fn search_leaf_exact(entries: List[IndexEntry], target: IndexEntry) -> Nat {
+  mut lo: Nat = 0
+  mut hi: Nat = entries.size
+  loop _step in 0..16 {
+    if lo >= hi or hi > 1000000000 { break }
+    mid: Nat = lo + (hi - lo) / 2
+    if mid >= entries.size { break }
+    if compare_entry(entries[mid], target) == .less {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  lo
+}
+
+// First index `i` in `keys` where `compare_entry_prefix(keys[i], prefix) != .less`.
+fn search_internal_prefix_lb(keys: List[IndexEntry], prefix: List[Value]) -> Nat {
+  mut lo: Nat = 0
+  mut hi: Nat = keys.size
+  loop _step in 0..16 {
+    if lo >= hi or hi > 1000000000 { break }
+    mid: Nat = lo + (hi - lo) / 2
+    if mid >= keys.size { break }
+    if compare_entry_prefix(keys[mid], prefix) == .less {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  lo
+}
+
+// First index `i` in `keys` where `compare_entry_prefix(keys[i], prefix) == .greater`.
+fn search_internal_prefix_ub(keys: List[IndexEntry], prefix: List[Value]) -> Nat {
+  mut lo: Nat = 0
+  mut hi: Nat = keys.size
+  loop _step in 0..16 {
+    if lo >= hi or hi > 1000000000 { break }
+    mid: Nat = lo + (hi - lo) / 2
+    if mid >= keys.size { break }
+    if compare_entry_prefix(keys[mid], prefix) == .greater {
+      hi = mid
+    } else {
+      lo = mid + 1
+    }
+  }
+  lo
+}
+
+// First index `i` in `entries` where `compare_entry_prefix(entries[i], prefix) != .less`.
+fn search_leaf_prefix_lb(entries: List[IndexEntry], prefix: List[Value]) -> Nat {
+  mut lo: Nat = 0
+  mut hi: Nat = entries.size
+  loop _step in 0..16 {
+    if lo >= hi or hi > 1000000000 { break }
+    mid: Nat = lo + (hi - lo) / 2
+    if mid >= entries.size { break }
+    if compare_entry_prefix(entries[mid], prefix) == .less {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  lo
+}
+
+// First index `i` in `entries` where `compare_entry_prefix(entries[i], prefix) == .greater`.
+fn search_leaf_prefix_ub(entries: List[IndexEntry], prefix: List[Value]) -> Nat {
+  mut lo: Nat = 0
+  mut hi: Nat = entries.size
+  loop _step in 0..16 {
+    if lo >= hi or hi > 1000000000 { break }
+    mid: Nat = lo + (hi - lo) / 2
+    if mid >= entries.size { break }
+    if compare_entry_prefix(entries[mid], prefix) == .greater {
+      hi = mid
+    } else {
+      lo = mid + 1
+    }
+  }
+  lo
+}
+
+fn insert_entry_at(xs: List[IndexEntry], pos: Nat, item: IndexEntry) -> List[IndexEntry] <Alloc> {
+  mut acc: List[IndexEntry] = []
+  loop i in 0..xs.size {
+    if i == pos {
+      push(mut acc, clone_entry(item))
+    }
+    push(mut acc, clone_entry(xs[i]))
+  }
+  if pos >= xs.size {
+    push(mut acc, clone_entry(item))
+  }
+  acc
+}
+
+fn remove_entry_at(xs: List[IndexEntry], pos: Nat) -> List[IndexEntry] <Alloc> {
+  mut acc: List[IndexEntry] = []
+  loop i in 0..xs.size {
+    if i != pos {
+      push(mut acc, clone_entry(xs[i]))
+    }
+  }
+  acc
+}
+
+fn insert_nat_at(xs: List[Nat], pos: Nat, item: Nat) -> List[Nat] <Alloc> {
+  mut acc: List[Nat] = []
+  loop i in 0..xs.size {
+    if i == pos {
+      push(mut acc, item)
+    }
+    push(mut acc, xs[i])
+  }
+  if pos >= xs.size {
+    push(mut acc, item)
+  }
+  acc
+}
+
+fn slice_entries(xs: List[IndexEntry], start: Nat, end: Nat) -> List[IndexEntry] <Alloc> {
+  mut acc: List[IndexEntry] = []
+  if start <= end {
+    loop i in start..end {
+      if i < xs.size {
+        push(mut acc, clone_entry(xs[i]))
+      }
+    }
+  }
+  acc
+}
+
+fn slice_nats(xs: List[Nat], start: Nat, end: Nat) -> List[Nat] <Alloc> {
+  mut acc: List[Nat] = []
+  if start <= end {
+    loop i in start..end {
+      if i < xs.size {
+        push(mut acc, xs[i])
+      }
+    }
+  }
+  acc
+}
+
+fn set_index_header(
+  db: mut DbData,
+  idx_i: Nat,
+  root: Nat,
+  first_leaf: Nat,
+  last_leaf: Nat,
+  size: Nat,
+) <Alloc> {
+  if idx_i < db.indexes.size {
+    m = db.indexes[idx_i]
+    db.indexes[idx_i] = IndexMeta(
+      table_idx: m.table_idx,
+      name: m.name,
+      columns: clone_strings(m.columns),
+      unique: m.unique,
+      root: root,
+      first_leaf: first_leaf,
+      last_leaf: last_leaf,
+      size: size,
+    )
+  }
+}
+
+fn btree_insert(db: mut DbData, idx_i: Nat, entry: IndexEntry) <Alloc> {
+  if idx_i >= db.indexes.size {
+    return
+  }
+  mut root = db.indexes[idx_i].root
+  first_leaf = db.indexes[idx_i].first_leaf
+  mut last_leaf = db.indexes[idx_i].last_leaf
+  mut size = db.indexes[idx_i].size
+
+  // Descend from root to leaf, recording parent (node_id, child_pos) path.
+  mut path_nodes: List[Nat] = []
+  mut path_slots: List[Nat] = []
+  mut cur = root
+  loop _depth in 0..32 {
+    if cur >= db.nodes.size {
+      return
+    }
+    if db.nodes[cur].is_leaf {
+      break
+    }
+    slot = search_internal_exact(db.nodes[cur].keys, entry)
+    children = db.nodes[cur].children
+    if slot >= children.size {
+      return
+    }
+    push(mut path_nodes, cur)
+    push(mut path_slots, slot)
+    cur = children[slot]
+  }
+
+  if cur >= db.nodes.size {
+    return
+  }
+  pos = search_leaf_exact(db.nodes[cur].entries, entry)
+  new_entries = insert_entry_at(db.nodes[cur].entries, pos, entry)
+  old_prev = db.nodes[cur].prev_leaf
+  old_next = db.nodes[cur].next_leaf
+  if size < 1000000000 {
+    size = size + 1
+  }
+
+  if new_entries.size <= btree_max_entries() {
+    if cur < db.nodes.size {
+      db.nodes[cur] = BTreeNode(
+        is_leaf: true,
+        entries: new_entries,
+        keys: [],
+        children: [],
+        prev_leaf: old_prev,
+        next_leaf: old_next,
+      )
+    }
+    set_index_header(mut db, idx_i, root, first_leaf, last_leaf, size)
+    return
+  }
+
+  // Split overflowing leaf node into left + right and link doubly-linked leaf chain.
+  mid: Nat = 16
+  left_entries = slice_entries(new_entries, 0, mid)
+  right_entries = slice_entries(new_entries, mid, new_entries.size)
+  right_id = db.nodes.size
+  mut promo_key = if right_entries.size > 0 { clone_entry(right_entries[0]) } else { clone_entry(entry) }
+  mut promo_right = right_id
+
+  push(mut db.nodes, BTreeNode(
+    is_leaf: true,
+    entries: right_entries,
+    keys: [],
+    children: [],
+    prev_leaf: .some(cur),
+    next_leaf: old_next,
+  ))
+  if cur < db.nodes.size {
+    db.nodes[cur] = BTreeNode(
+      is_leaf: true,
+      entries: left_entries,
+      keys: [],
+      children: [],
+      prev_leaf: old_prev,
+      next_leaf: .some(right_id),
+    )
+  }
+  match old_next {
+    .some(next_id) {
+      if next_id < db.nodes.size {
+        db.nodes[next_id] = BTreeNode(
+          is_leaf: db.nodes[next_id].is_leaf,
+          entries: clone_entries(db.nodes[next_id].entries),
+          keys: clone_entries(db.nodes[next_id].keys),
+          children: clone_nats(db.nodes[next_id].children),
+          prev_leaf: .some(right_id),
+          next_leaf: db.nodes[next_id].next_leaf,
+        )
+      }
+    }
+    .none {
+      last_leaf = right_id
+    }
+  }
+
+  // Propagate split up internal ancestors.
+  mut level = path_nodes.size
+  loop _up in 0..32 {
+    if level == 0 {
+      // Split reached root: allocate a new root internal node.
+      old_root = root
+      new_root_id = db.nodes.size
+      mut root_keys: List[IndexEntry] = []
+      push(mut root_keys, clone_entry(promo_key))
+      mut root_children: List[Nat] = []
+      push(mut root_children, old_root)
+      push(mut root_children, promo_right)
+      push(mut db.nodes, BTreeNode(
+        is_leaf: false,
+        entries: [],
+        keys: root_keys,
+        children: root_children,
+        prev_leaf: .none,
+        next_leaf: .none,
+      ))
+      root = new_root_id
+      set_index_header(mut db, idx_i, root, first_leaf, last_leaf, size)
+      return
+    }
+    level = level - 1
+    if level >= path_nodes.size or level >= path_slots.size {
+      set_index_header(mut db, idx_i, root, first_leaf, last_leaf, size)
+      return
+    }
+    parent_id = path_nodes[level]
+    child_slot = path_slots[level]
+    if child_slot >= 1000000000 {
+      set_index_header(mut db, idx_i, root, first_leaf, last_leaf, size)
+      return
+    }
+    if parent_id >= db.nodes.size {
+      set_index_header(mut db, idx_i, root, first_leaf, last_leaf, size)
+      return
+    }
+    p_keys = if parent_id < db.nodes.size { db.nodes[parent_id].keys } else { [] }
+    p_children = if parent_id < db.nodes.size { db.nodes[parent_id].children } else { [] }
+    new_keys = insert_entry_at(p_keys, child_slot, promo_key)
+    new_children = insert_nat_at(p_children, child_slot + 1, promo_right)
+    if new_keys.size <= btree_max_entries() {
+      if parent_id < db.nodes.size {
+        db.nodes[parent_id] = BTreeNode(
+          is_leaf: false,
+          entries: [],
+          keys: new_keys,
+          children: new_children,
+          prev_leaf: .none,
+          next_leaf: .none,
+        )
+      }
+      set_index_header(mut db, idx_i, root, first_leaf, last_leaf, size)
+      return
+    }
+    // Split overflowing internal node.
+    imid: Nat = 16
+    sep = if imid < new_keys.size { clone_entry(new_keys[imid]) } else { clone_entry(promo_key) }
+    l_keys = slice_entries(new_keys, 0, imid)
+    l_children = slice_nats(new_children, 0, imid + 1)
+    r_keys = slice_entries(new_keys, imid + 1, new_keys.size)
+    r_children = slice_nats(new_children, imid + 1, new_children.size)
+    r_id = db.nodes.size
+    push(mut db.nodes, BTreeNode(
+      is_leaf: false,
+      entries: [],
+      keys: r_keys,
+      children: r_children,
+      prev_leaf: .none,
+      next_leaf: .none,
+    ))
+    if parent_id < db.nodes.size {
+      db.nodes[parent_id] = BTreeNode(
+        is_leaf: false,
+        entries: [],
+        keys: l_keys,
+        children: l_children,
+        prev_leaf: .none,
+        next_leaf: .none,
+      )
+    }
+    promo_key = sep
+    promo_right = r_id
+  }
+  set_index_header(mut db, idx_i, root, first_leaf, last_leaf, size)
+}
+
+fn btree_delete(db: mut DbData, idx_i: Nat, entry: IndexEntry) <Alloc> {
+  if idx_i >= db.indexes.size {
+    return
+  }
+  mut root = db.indexes[idx_i].root
+  mut first_leaf = db.indexes[idx_i].first_leaf
+  mut last_leaf = db.indexes[idx_i].last_leaf
+  mut size = db.indexes[idx_i].size
+  if size == 0 {
+    return
+  }
+  mut cur = root
+  loop _depth in 0..32 {
+    if cur >= db.nodes.size {
+      return
+    }
+    if db.nodes[cur].is_leaf {
+      break
+    }
+    slot = search_internal_exact(db.nodes[cur].keys, entry)
+    children = db.nodes[cur].children
+    if slot >= children.size {
+      return
+    }
+    cur = children[slot]
+  }
+  if cur >= db.nodes.size {
+    return
+  }
+  cur_entries = db.nodes[cur].entries
+  pos = search_leaf_exact(cur_entries, entry)
+  if pos < cur_entries.size and compare_entry(cur_entries[pos], entry) == .equal {
+    next_entries = remove_entry_at(cur_entries, pos)
+    if cur < db.nodes.size {
+      db.nodes[cur] = BTreeNode(
+        is_leaf: true,
+        entries: next_entries,
+        keys: [],
+        children: [],
+        prev_leaf: db.nodes[cur].prev_leaf,
+        next_leaf: db.nodes[cur].next_leaf,
+      )
+    }
+    if size > 0 {
+      size = size - 1
+    }
+    if size == 0 {
+      fresh_id = db.nodes.size
+      push(mut db.nodes, empty_leaf_node())
+      root = fresh_id
+      first_leaf = fresh_id
+      last_leaf = fresh_id
+    }
+    set_index_header(mut db, idx_i, root, first_leaf, last_leaf, size)
+  }
+}
+
+fn btree_next_non_empty_leaf(db: DbData, start_leaf: Option[Nat]) -> Option[(Nat, Nat)] {
+  mut cur = start_leaf
+  loop _step in 0..db.nodes.size {
+    match cur {
+      .none { return .none }
+      .some(lid) {
+        if lid >= db.nodes.size {
+          return .none
+        }
+        if db.nodes[lid].entries.size > 0 {
+          return .some((lid, 0))
+        }
+        cur = db.nodes[lid].next_leaf
+      }
+    }
+  }
+  .none
+}
+
+fn btree_prev_non_empty_leaf(db: DbData, start_leaf: Option[Nat]) -> Option[(Nat, Nat)] {
+  mut cur = start_leaf
+  loop _step in 0..db.nodes.size {
+    match cur {
+      .none { return .none }
+      .some(lid) {
+        if lid >= db.nodes.size {
+          return .none
+        }
+        sz = db.nodes[lid].entries.size
+        if sz > 0 {
+          return .some((lid, sz - 1))
+        }
+        cur = db.nodes[lid].prev_leaf
+      }
+    }
+  }
+  .none
+}
+
+fn btree_first_entry(db: DbData, idx_i: Nat) -> Option[(Nat, Nat)] {
+  if idx_i >= db.indexes.size or db.indexes[idx_i].size == 0 {
+    return .none
+  }
+  btree_next_non_empty_leaf(db, .some(db.indexes[idx_i].first_leaf))
+}
+
+fn btree_last_entry(db: DbData, idx_i: Nat) -> Option[(Nat, Nat)] {
+  if idx_i >= db.indexes.size or db.indexes[idx_i].size == 0 {
+    return .none
+  }
+  btree_prev_non_empty_leaf(db, .some(db.indexes[idx_i].last_leaf))
+}
+
+fn btree_step_next(db: DbData, leaf_id: Nat, pos: Nat) -> Option[(Nat, Nat)] {
+  if leaf_id >= db.nodes.size {
+    return .none
+  }
+  if pos + 1 < db.nodes[leaf_id].entries.size {
+    .some((leaf_id, pos + 1))
+  } else {
+    btree_next_non_empty_leaf(db, db.nodes[leaf_id].next_leaf)
+  }
+}
+
+fn btree_step_prev(db: DbData, leaf_id: Nat, pos: Nat) -> Option[(Nat, Nat)] {
+  if leaf_id >= db.nodes.size {
+    return .none
+  }
+  if pos > 0 {
+    .some((leaf_id, pos - 1))
+  } else {
+    btree_prev_non_empty_leaf(db, db.nodes[leaf_id].prev_leaf)
+  }
+}
+
+// First entry with `compare_entry_prefix(entry, prefix) != .less` (i.e. `>= prefix`).
+fn btree_lower_bound(db: DbData, idx_i: Nat, prefix: List[Value]) -> Option[(Nat, Nat)] {
+  if idx_i >= db.indexes.size or db.indexes[idx_i].size == 0 {
+    return .none
+  }
+  mut cur = db.indexes[idx_i].root
+  loop _depth in 0..32 {
+    if cur >= db.nodes.size {
+      return .none
+    }
+    if db.nodes[cur].is_leaf {
+      break
+    }
+    slot = search_internal_prefix_lb(db.nodes[cur].keys, prefix)
+    children = db.nodes[cur].children
+    if slot >= children.size {
+      return .none
+    }
+    cur = children[slot]
+  }
+  if cur >= db.nodes.size {
+    return .none
+  }
+  pos = search_leaf_prefix_lb(db.nodes[cur].entries, prefix)
+  if pos < db.nodes[cur].entries.size {
+    .some((cur, pos))
+  } else {
+    btree_next_non_empty_leaf(db, db.nodes[cur].next_leaf)
+  }
+}
+
+// First entry with `compare_entry_prefix(entry, prefix) == .greater` (i.e. `> prefix`).
+fn btree_upper_bound(db: DbData, idx_i: Nat, prefix: List[Value]) -> Option[(Nat, Nat)] {
+  if idx_i >= db.indexes.size or db.indexes[idx_i].size == 0 {
+    return .none
+  }
+  mut cur = db.indexes[idx_i].root
+  loop _depth in 0..32 {
+    if cur >= db.nodes.size {
+      return .none
+    }
+    if db.nodes[cur].is_leaf {
+      break
+    }
+    slot = search_internal_prefix_ub(db.nodes[cur].keys, prefix)
+    children = db.nodes[cur].children
+    if slot >= children.size {
+      return .none
+    }
+    cur = children[slot]
+  }
+  if cur >= db.nodes.size {
+    return .none
+  }
+  pos = search_leaf_prefix_ub(db.nodes[cur].entries, prefix)
+  if pos < db.nodes[cur].entries.size {
+    .some((cur, pos))
+  } else {
+    btree_next_non_empty_leaf(db, db.nodes[cur].next_leaf)
+  }
+}
+
+fn btree_has_key(db: DbData, idx_i: Nat, key: List[Value]) -> bool {
+  match btree_lower_bound(db, idx_i, key) {
+    .none { false }
+    .some((lid, pos)) {
+      if lid < db.nodes.size and pos < db.nodes[lid].entries.size {
+        compare_key(db.nodes[lid].entries[pos].key, key) == .equal
+      } else {
+        false
+      }
+    }
   }
 }
 
@@ -1423,13 +2358,658 @@ fn sort_rows(rows: List[RowData], orders: List[OrderBy]) -> List[RowData] <Alloc
   sorted
 }
 
-fn find_table(tables: List[MemTable], name: str) -> Option[Nat] {
+fn find_table(tables: List[TableMeta], name: str) -> Option[Nat] {
   loop i in 0..tables.size {
     if tables[i].name == name {
       return .some(i)
     }
   }
   .none
+}
+
+// --- Automatic query planner & O(log N + k) index scan executor ---
+
+struct ColPred {
+  column: str
+  op: CompareOp
+  value: Value
+}
+
+struct IndexScanPlan {
+  index_pos: Nat
+  has_lower: bool
+  lower_prefix: List[Value]
+  lower_inc: bool
+  has_upper: bool
+  upper_prefix: List[Value]
+  upper_inc: bool
+  order_matched: bool
+  scan_desc: bool
+  order_key_len: Nat
+  score: Nat
+}
+
+enum PlanChoice {
+  empty
+  index_scan: IndexScanPlan
+  full_scan
+}
+
+fn flip_compare_op(op: CompareOp) -> CompareOp {
+  match op {
+    .eq { .eq }
+    .ne { .ne }
+    .lt { .gt }
+    .lte { .gte }
+    .gt { .lt }
+    .gte { .lte }
+  }
+}
+
+fn flatten_expr(e: Expr, acc: mut List[Expr], fuel: Nat) <Alloc>
+  decreases fuel
+{
+  if fuel == 0 {
+    push(mut acc, clone_expr(e))
+    return
+  }
+  match e {
+    .both(p) {
+      flatten_expr(p.left, mut acc, fuel - 1)
+      flatten_expr(p.right, mut acc, fuel - 1)
+    }
+    _ {
+      push(mut acc, clone_expr(e))
+    }
+  }
+}
+
+fn flatten_conjuncts(filters: List[Expr]) -> List[Expr] <Alloc> {
+  mut acc: List[Expr] = []
+  loop i in 0..filters.size {
+    flatten_expr(filters[i], mut acc, 256)
+  }
+  acc
+}
+
+fn expr_const_value(e: Expr) -> Option[Value] {
+  match e {
+    .literal(v) { .some(v) }
+    .param(v) { .some(v) }
+    _ { .none }
+  }
+}
+
+fn extract_col_preds(conjuncts: List[Expr]) -> List[ColPred] <Alloc> {
+  mut preds: List[ColPred] = []
+  loop i in 0..conjuncts.size {
+    match conjuncts[i] {
+      .column(col) {
+        push(mut preds, ColPred(column: col, op: .eq, value: .boolean(true)))
+      }
+      .compare(c) {
+        match c.left {
+          .column(col) {
+            match expr_const_value(c.right) {
+              .some(v) { push(mut preds, ColPred(column: col, op: c.op, value: v)) }
+              .none {}
+            }
+          }
+          _ {
+            match c.right {
+              .column(col) {
+                match expr_const_value(c.left) {
+                  .some(v) { push(mut preds, ColPred(column: col, op: flip_compare_op(c.op), value: v)) }
+                  .none {}
+                }
+              }
+              _ {}
+            }
+          }
+        }
+      }
+      _ {}
+    }
+  }
+  preds
+}
+
+fn col_in_prefix(cols: List[str], prefix_len: Nat, target: str) -> bool {
+  loop i in 0..prefix_len {
+    if i < cols.size and cols[i] == target {
+      return true
+    }
+  }
+  false
+}
+
+fn check_index_order_match(
+  cols: List[str],
+  eq_len: Nat,
+  orders: List[OrderBy],
+) -> (bool, bool, Nat) {
+  if orders.size == 0 {
+    return (true, false, eq_len)
+  }
+  mut col_idx = eq_len
+  mut has_dir = false
+  mut is_desc = false
+  loop i in 0..orders.size {
+    col = orders[i].column
+    if col_in_prefix(cols, eq_len, col) {
+      // Column is fixed to a single value by equality predicate; order is trivial.
+    } else {
+      if col_idx >= cols.size or cols[col_idx] != col {
+        return (false, false, 0)
+      }
+      ord_desc = match orders[i].direction {
+        .asc { false }
+        .desc { true }
+      }
+      if not has_dir {
+        has_dir = true
+        is_desc = ord_desc
+      } else if is_desc != ord_desc {
+        return (false, false, 0)
+      }
+      col_idx = col_idx + 1
+    }
+  }
+  (true, is_desc, col_idx)
+}
+
+fn choose_index_plan(
+  db: DbData,
+  table_idx: Nat,
+  filters: List[Expr],
+  orders: List[OrderBy],
+  limit: Option[Nat],
+) -> PlanChoice <Alloc> {
+  if db.indexes.size == 0 {
+    return .full_scan
+  }
+  conjuncts = flatten_conjuncts(filters)
+  preds = extract_col_preds(conjuncts)
+  has_limit = match limit {
+    .some(_) { true }
+    .none { false }
+  }
+
+  mut has_best = false
+  mut best = IndexScanPlan(
+    index_pos: 0,
+    has_lower: false,
+    lower_prefix: [],
+    lower_inc: true,
+    has_upper: false,
+    upper_prefix: [],
+    upper_inc: true,
+    order_matched: false,
+    scan_desc: false,
+    order_key_len: 0,
+    score: 0,
+  )
+
+  loop idx_i in 0..db.indexes.size {
+    if db.indexes[idx_i].table_idx != table_idx {
+      // Index belongs to a different table.
+    } else {
+      cols = db.indexes[idx_i].columns
+      mut eq_prefix: List[Value] = []
+      loop k in 0..cols.size {
+        col = cols[k]
+        mut found_eq = false
+        mut eq_val: Value = .null
+        loop p in 0..preds.size {
+          if preds[p].column == col {
+            match preds[p].op {
+              .eq {
+                if not found_eq {
+                  found_eq = true
+                  eq_val = preds[p].value
+                } else if compare_values(eq_val, preds[p].value) != .equal {
+                  return .empty
+                }
+              }
+              _ {}
+            }
+          }
+        }
+        if found_eq {
+          push(mut eq_prefix, eq_val)
+        } else {
+          break
+        }
+      }
+
+      mut has_range_lower = false
+      mut range_lower: Value = .null
+      mut range_lower_inc = true
+      mut has_range_upper = false
+      mut range_upper: Value = .null
+      mut range_upper_inc = true
+
+      if eq_prefix.size < cols.size {
+        rcol = cols[eq_prefix.size]
+        loop p in 0..preds.size {
+          if preds[p].column == rcol {
+            v = preds[p].value
+            match preds[p].op {
+              .gte {
+                if not has_range_lower {
+                  has_range_lower = true
+                  range_lower = v
+                  range_lower_inc = true
+                } else {
+                  ord = compare_values(v, range_lower)
+                  if ord == .greater {
+                    range_lower = v
+                    range_lower_inc = true
+                  }
+                }
+              }
+              .gt {
+                if not has_range_lower {
+                  has_range_lower = true
+                  range_lower = v
+                  range_lower_inc = false
+                } else {
+                  ord = compare_values(v, range_lower)
+                  if ord == .greater or ord == .equal {
+                    range_lower = v
+                    range_lower_inc = false
+                  }
+                }
+              }
+              .lte {
+                if not has_range_upper {
+                  has_range_upper = true
+                  range_upper = v
+                  range_upper_inc = true
+                } else {
+                  ord = compare_values(v, range_upper)
+                  if ord == .less {
+                    range_upper = v
+                    range_upper_inc = true
+                  }
+                }
+              }
+              .lt {
+                if not has_range_upper {
+                  has_range_upper = true
+                  range_upper = v
+                  range_upper_inc = false
+                } else {
+                  ord = compare_values(v, range_upper)
+                  if ord == .less or ord == .equal {
+                    range_upper = v
+                    range_upper_inc = false
+                  }
+                }
+              }
+              _ {}
+            }
+          }
+        }
+        if has_range_lower and has_range_upper {
+          ord = compare_values(range_lower, range_upper)
+          if ord == .greater or (ord == .equal and not (range_lower_inc and range_upper_inc)) {
+            return .empty
+          }
+        }
+      }
+
+      (order_matched, scan_desc, order_key_len) = check_index_order_match(cols, eq_prefix.size, orders)
+      useful = eq_prefix.size > 0 or has_range_lower or has_range_upper or (order_matched and orders.size > 0)
+      if useful {
+        mut has_lower = false
+        mut lower_prefix: List[Value] = []
+        mut lower_inc = true
+        if has_range_lower {
+          has_lower = true
+          lower_prefix = clone_values(eq_prefix)
+          push(mut lower_prefix, range_lower)
+          lower_inc = range_lower_inc
+        } else if eq_prefix.size > 0 {
+          has_lower = true
+          lower_prefix = clone_values(eq_prefix)
+          lower_inc = true
+        }
+
+        mut has_upper = false
+        mut upper_prefix: List[Value] = []
+        mut upper_inc = true
+        if has_range_upper {
+          has_upper = true
+          upper_prefix = clone_values(eq_prefix)
+          push(mut upper_prefix, range_upper)
+          upper_inc = range_upper_inc
+        } else if eq_prefix.size > 0 {
+          has_upper = true
+          upper_prefix = clone_values(eq_prefix)
+          upper_inc = true
+        }
+
+        mut score: Nat = 0
+        if eq_prefix.size < 1000 {
+          score = eq_prefix.size * 100
+        }
+        if db.indexes[idx_i].unique and eq_prefix.size == cols.size {
+          score = score + 1000
+        }
+        if has_range_lower {
+          score = score + 30
+        }
+        if has_range_upper {
+          score = score + 30
+        }
+        if order_matched and orders.size > 0 {
+          score = score + 25
+          if has_limit {
+            score = score + 40
+          }
+        }
+
+        if not has_best or score > best.score {
+          has_best = true
+          best = IndexScanPlan(
+            index_pos: idx_i,
+            has_lower: has_lower,
+            lower_prefix: lower_prefix,
+            lower_inc: lower_inc,
+            has_upper: has_upper,
+            upper_prefix: upper_prefix,
+            upper_inc: upper_inc,
+            order_matched: order_matched,
+            scan_desc: scan_desc,
+            order_key_len: order_key_len,
+            score: score,
+          )
+        }
+      }
+    }
+  }
+
+  if has_best {
+    .index_scan(best)
+  } else {
+    .full_scan
+  }
+}
+
+fn entry_passes_lower(entry: IndexEntry, has_lower: bool, lower_prefix: List[Value], lower_inc: bool) -> bool {
+  if not has_lower {
+    return true
+  }
+  ord = compare_entry_prefix(entry, lower_prefix)
+  if ord == .less {
+    false
+  } else if ord == .equal and not lower_inc {
+    false
+  } else {
+    true
+  }
+}
+
+fn entry_passes_upper(entry: IndexEntry, has_upper: bool, upper_prefix: List[Value], upper_inc: bool) -> bool {
+  if not has_upper {
+    return true
+  }
+  ord = compare_entry_prefix(entry, upper_prefix)
+  if ord == .greater {
+    false
+  } else if ord == .equal and not upper_inc {
+    false
+  } else {
+    true
+  }
+}
+
+fn same_key_prefix(a: List[Value], b: List[Value], len: Nat) -> bool {
+  loop i in 0..len {
+    if i >= a.size or i >= b.size {
+      return false
+    }
+    if compare_values(a[i], b[i]) != .equal {
+      return false
+    }
+  }
+  true
+}
+
+fn limit_rows(rows: take List[RowData], limit: Option[Nat]) -> List[RowData] <Alloc> {
+  match limit {
+    .none { rows }
+    .some(n) {
+      mut limited: List[RowData] = []
+      loop i in 0..rows.size {
+        if i >= n { break }
+        push(mut limited, clone_row(rows[i]))
+      }
+      limited
+    }
+  }
+}
+
+fn execute_index_select(db: DbData, plan: SelectPlan, scan: IndexScanPlan) -> List[RowData] <Alloc> {
+  match plan.limit {
+    .some(0) { return [] }
+    _ {}
+  }
+  idx_i = scan.index_pos
+  if idx_i >= db.indexes.size {
+    return []
+  }
+  tree_size = db.indexes[idx_i].size
+  if tree_size == 0 {
+    return []
+  }
+
+  mut matched: List[RowData] = []
+
+  if scan.order_matched and scan.scan_desc {
+    // Backward scan in O(log N + k), preserving ascending row_id order within
+    // duplicate-key runs so output matches stable `sort_rows` identically.
+    mut cursor = if scan.has_upper {
+      after = if scan.upper_inc {
+        btree_upper_bound(db, idx_i, scan.upper_prefix)
+      } else {
+        btree_lower_bound(db, idx_i, scan.upper_prefix)
+      }
+      match after {
+        .some((alid, apos)) { btree_step_prev(db, alid, apos) }
+        .none { btree_last_entry(db, idx_i) }
+      }
+    } else {
+      btree_last_entry(db, idx_i)
+    }
+
+    loop _step in 0..tree_size {
+      match cursor {
+        .none { break }
+        .some((lid, pos)) {
+          if lid >= db.nodes.size or pos >= db.nodes[lid].entries.size {
+            break
+          }
+          entry = db.nodes[lid].entries[pos]
+          if not entry_passes_lower(entry, scan.has_lower, scan.lower_prefix, scan.lower_inc) {
+            break
+          }
+          prev = btree_step_prev(db, lid, pos)
+          has_tie = match prev {
+            .none { false }
+            .some((plid, ppos)) {
+              if plid < db.nodes.size and ppos < db.nodes[plid].entries.size {
+                same_key_prefix(db.nodes[plid].entries[ppos].key, entry.key, scan.order_key_len)
+              } else {
+                false
+              }
+            }
+          }
+          if not has_tie {
+            rid = entry.row_id
+            if rid < db.rows.size {
+              match db.rows[rid] {
+                .some(row) {
+                  if matches_all(row, plan.filters) {
+                    push(mut matched, clone_row(row))
+                    match plan.limit {
+                      .some(lim) {
+                        if matched.size >= lim {
+                          return matched
+                        }
+                      }
+                      .none {}
+                    }
+                  }
+                }
+                .none {}
+              }
+            }
+            cursor = prev
+          } else {
+            group_prefix = prefix_key(entry.key, scan.order_key_len)
+            run_start = btree_lower_bound(db, idx_i, group_prefix)
+            mut fc = run_start
+            loop _fstep in 0..tree_size {
+              match fc {
+                .none { break }
+                .some((flid, fpos)) {
+                  if flid >= db.nodes.size or fpos >= db.nodes[flid].entries.size {
+                    break
+                  }
+                  fe = db.nodes[flid].entries[fpos]
+                  if entry_passes_lower(fe, scan.has_lower, scan.lower_prefix, scan.lower_inc) {
+                    rid = fe.row_id
+                    if rid < db.rows.size {
+                      match db.rows[rid] {
+                        .some(row) {
+                          if matches_all(row, plan.filters) {
+                            push(mut matched, clone_row(row))
+                            match plan.limit {
+                              .some(lim) {
+                                if matched.size >= lim {
+                                  return matched
+                                }
+                              }
+                              .none {}
+                            }
+                          }
+                        }
+                        .none {}
+                      }
+                    }
+                  }
+                  if flid == lid and fpos == pos {
+                    break
+                  }
+                  fc = btree_step_next(db, flid, fpos)
+                }
+              }
+            }
+            cursor = match run_start {
+              .some((slid, spos)) { btree_step_prev(db, slid, spos) }
+              .none { .none }
+            }
+          }
+        }
+      }
+    }
+    return matched
+  }
+
+  // Forward scan in O(log N + k).
+  mut cursor = if scan.has_lower {
+    if scan.lower_inc {
+      btree_lower_bound(db, idx_i, scan.lower_prefix)
+    } else {
+      btree_upper_bound(db, idx_i, scan.lower_prefix)
+    }
+  } else {
+    btree_first_entry(db, idx_i)
+  }
+
+  loop _step in 0..tree_size {
+    match cursor {
+      .none { break }
+      .some((lid, pos)) {
+        if lid >= db.nodes.size or pos >= db.nodes[lid].entries.size {
+          break
+        }
+        entry = db.nodes[lid].entries[pos]
+        if not entry_passes_upper(entry, scan.has_upper, scan.upper_prefix, scan.upper_inc) {
+          break
+        }
+        rid = entry.row_id
+        if rid < db.rows.size {
+          match db.rows[rid] {
+            .some(row) {
+              if matches_all(row, plan.filters) {
+                push(mut matched, clone_row(row))
+                if scan.order_matched {
+                  match plan.limit {
+                    .some(lim) {
+                      if matched.size >= lim {
+                        return matched
+                      }
+                    }
+                    .none {}
+                  }
+                }
+              }
+            }
+            .none {}
+          }
+        }
+        cursor = btree_step_next(db, lid, pos)
+      }
+    }
+  }
+
+  if scan.order_matched {
+    matched
+  } else {
+    ordered = sort_rows(matched, plan.orders)
+    limit_rows(take ordered, plan.limit)
+  }
+}
+
+fn collect_index_candidate_row_ids(db: DbData, scan: IndexScanPlan) -> List[Nat] <Alloc> {
+  mut ids: List[Nat] = []
+  idx_i = scan.index_pos
+  if idx_i >= db.indexes.size {
+    return ids
+  }
+  tree_size = db.indexes[idx_i].size
+  if tree_size == 0 {
+    return ids
+  }
+  mut cursor = if scan.has_lower {
+    if scan.lower_inc {
+      btree_lower_bound(db, idx_i, scan.lower_prefix)
+    } else {
+      btree_upper_bound(db, idx_i, scan.lower_prefix)
+    }
+  } else {
+    btree_first_entry(db, idx_i)
+  }
+  loop _step in 0..tree_size {
+    match cursor {
+      .none { break }
+      .some((lid, pos)) {
+        if lid >= db.nodes.size or pos >= db.nodes[lid].entries.size {
+          break
+        }
+        entry = db.nodes[lid].entries[pos]
+        if not entry_passes_upper(entry, scan.has_upper, scan.upper_prefix, scan.upper_inc) {
+          break
+        }
+        push(mut ids, entry.row_id)
+        cursor = btree_step_next(db, lid, pos)
+      }
+    }
+  }
+  ids
 }
 
 // --- Binary persistence codec ("SMDB" v1 + "SMWL" v1 WAL + FNV-1a checksum) ---
@@ -1606,6 +3186,16 @@ fn push_wal_op(buf: mut List[Byte], op: WalOp) <Alloc> {
         push_expr(mut buf, plan.filters[i])
       }
     }
+    .create_index(plan) {
+      push(mut buf, 3)
+      push_str(mut buf, plan.table)
+      push_str(mut buf, plan.name)
+      push(mut buf, if plan.unique { 1 } else { 0 })
+      push_len(mut buf, plan.columns.size)
+      loop i in 0..plan.columns.size {
+        push_str(mut buf, plan.columns[i])
+      }
+    }
   }
 }
 
@@ -1649,7 +3239,7 @@ fn encode_wal_frame(ops: List[WalOp]) -> List[Byte] <Alloc> {
   frame
 }
 
-fn encode_db_with_epoch(tables: List[MemTable], epoch: u32) -> List[Byte] <Alloc> {
+fn encode_db_with_epoch(db: DbData, epoch: u32) -> List[Byte] <Alloc> {
   mut buf: List[Byte] = []
   // Magic "SMDB", version 1, 24-bit checkpoint epoch (LE, 0 for legacy v1 files)
   push(mut buf, 83)
@@ -1660,13 +3250,37 @@ fn encode_db_with_epoch(tables: List[MemTable], epoch: u32) -> List[Byte] <Alloc
   push(mut buf, bit_and(epoch, 255))
   push(mut buf, bit_and(shift_right(epoch, 8), 255))
   push(mut buf, bit_and(shift_right(epoch, 16), 255))
-  push_len(mut buf, tables.size)
-  loop t in 0..tables.size {
-    push_str(mut buf, tables[t].name)
-    rows = tables[t].rows
-    push_len(mut buf, rows.size)
-    loop r in 0..rows.size {
-      push_row(mut buf, rows[r])
+  push_len(mut buf, db.tables.size)
+  loop t in 0..db.tables.size {
+    push_str(mut buf, db.tables[t].name)
+    push_len(mut buf, db.tables[t].live_count)
+    loop r in 0..db.rows.size {
+      if r < db.row_table.size and db.row_table[r] == t {
+        match db.rows[r] {
+          .some(row) { push_row(mut buf, row) }
+          .none {}
+        }
+      }
+    }
+  }
+  if db.indexes.size > 0 {
+    // Optional index definitions section magic "SMIX"
+    push(mut buf, 83)
+    push(mut buf, 77)
+    push(mut buf, 73)
+    push(mut buf, 88)
+    push_len(mut buf, db.indexes.size)
+    loop k in 0..db.indexes.size {
+      tidx = db.indexes[k].table_idx
+      tname = if tidx < db.tables.size { db.tables[tidx].name } else { "" }
+      push_str(mut buf, tname)
+      push_str(mut buf, db.indexes[k].name)
+      push(mut buf, if db.indexes[k].unique { 1 } else { 0 })
+      cols = db.indexes[k].columns
+      push_len(mut buf, cols.size)
+      loop c in 0..cols.size {
+        push_str(mut buf, cols[c])
+      }
     }
   }
   crc = checksum32(buf, buf.size)
@@ -2013,6 +3627,32 @@ fn decode_wal_ops(bytes: List[Byte], start: Nat, end: Nat) -> Result[List[WalOp]
         push(mut filters, e)
       }
       push(mut ops, .delete(DeletePlan(table: table, filters: filters)))
+    } else if tag == 3 {
+      table_res = read_str(mut d)
+      table = try table_res
+      name_res = read_str(mut d)
+      name = try name_res
+      ub_res = read_byte(mut d)
+      ub = try ub_res
+      unique = if ub == 1 {
+        true
+      } else if ub == 0 {
+        false
+      } else {
+        return .err(.storage("invalid unique flag in WAL frame"))
+      }
+      cc_res = read_len(mut d)
+      ccount = try cc_res
+      if ccount > remaining(d) {
+        return .err(.storage("corrupted column count in WAL frame"))
+      }
+      mut cols: List[str] = []
+      loop _c in 0..ccount {
+        c_res = read_str(mut d)
+        c = try c_res
+        push(mut cols, c)
+      }
+      push(mut ops, .create_index(IndexPlan(table: table, name: name, columns: cols, unique: unique)))
     } else {
       return .err(.storage("unknown WAL op tag"))
     }
@@ -2023,77 +3663,223 @@ fn decode_wal_ops(bytes: List[Byte], start: Nat, end: Nat) -> Result[List[WalOp]
   .ok(ops)
 }
 
-fn apply_insert(tables: mut List[MemTable], plan: InsertPlan) <Alloc> {
-  match find_table(tables, plan.table) {
-    .some(idx) {
-      if idx < tables.size {
-        mut rows = clone_rows(tables[idx].rows)
-        push(mut rows, clone_row(plan.row))
-        tables[idx] = MemTable(name: tables[idx].name, rows: rows)
-      }
+fn strings_equal(a: List[str], b: List[str]) -> bool {
+  if a.size != b.size {
+    return false
+  }
+  loop i in 0..a.size {
+    if a[i] != b[i] {
+      return false
     }
+  }
+  true
+}
+
+fn ensure_table(db: mut DbData, name: str) -> Nat <Alloc> {
+  match find_table(db.tables, name) {
+    .some(idx) { idx }
     .none {
-      mut rows: List[RowData] = []
-      push(mut rows, clone_row(plan.row))
-      push(mut tables, MemTable(name: plan.table, rows: rows))
+      idx = db.tables.size
+      push(mut db.tables, TableMeta(name: name, live_count: 0))
+      idx
     }
   }
 }
 
-fn apply_delete(tables: mut List[MemTable], plan: DeletePlan) -> Nat <Alloc> {
-  match find_table(tables, plan.table) {
-    .none { 0 }
-    .some(idx) {
-      if idx >= tables.size {
-        return 0
+fn pop_last_index(xs: List[IndexMeta]) -> List[IndexMeta] <Alloc> {
+  mut acc: List[IndexMeta] = []
+  if xs.size > 0 {
+    last = xs.size - 1
+    loop i in 0..last {
+      push(mut acc, clone_index_meta(xs[i]))
+    }
+  }
+  acc
+}
+
+fn apply_create_index(db: mut DbData, plan: IndexPlan) -> Result[bool, Error] <Alloc> {
+  if plan.columns.size == 0 {
+    return .err(.query("index '{plan.name}' must specify at least one column"))
+  }
+  table_idx = ensure_table(mut db, plan.table)
+  // Idempotent when an identical index already exists; refuse conflicting redefinition.
+  loop i in 0..db.indexes.size {
+    if db.indexes[i].table_idx == table_idx and db.indexes[i].name == plan.name {
+      if db.indexes[i].unique == plan.unique and strings_equal(db.indexes[i].columns, plan.columns) {
+        return .ok(false)
+      } else {
+        return .err(.query("index '{plan.name}' already exists on table '{plan.table}' with a different definition"))
       }
-      mut kept: List[RowData] = []
-      mut removed: Nat = 0
-      source = tables[idx].rows
-      loop i in 0..source.size {
-        if matches_all(source[i], plan.filters) {
+    }
+  }
+  leaf_id = db.nodes.size
+  push(mut db.nodes, empty_leaf_node())
+  idx_i = db.indexes.size
+  push(mut db.indexes, IndexMeta(
+    table_idx: table_idx,
+    name: plan.name,
+    columns: clone_strings(plan.columns),
+    unique: plan.unique,
+    root: leaf_id,
+    first_leaf: leaf_id,
+    last_leaf: leaf_id,
+    size: 0,
+  ))
+  row_count = db.rows.size
+  loop rid in 0..row_count {
+    if rid < db.rows.size and rid < db.row_table.size and db.row_table[rid] == table_idx {
+      match db.rows[rid] {
+        .some(row) {
+          key = extract_key(row, plan.columns)
+          if plan.unique and not key_has_null(key) and btree_has_key(db, idx_i, key) {
+            db.indexes = pop_last_index(db.indexes)
+            return .err(.query("unique index '{plan.name}' violation on table '{plan.table}'"))
+          }
+          btree_insert(mut db, idx_i, IndexEntry(key: key, row_id: rid))
+        }
+        .none {}
+      }
+    }
+  }
+  .ok(true)
+}
+
+fn apply_insert(db: mut DbData, plan: InsertPlan) -> Result[(), Error] <Alloc> {
+  table_idx = ensure_table(mut db, plan.table)
+  // Check unique index constraints before mutating any state.
+  loop k in 0..db.indexes.size {
+    if db.indexes[k].table_idx == table_idx and db.indexes[k].unique {
+      key = extract_key(plan.row, db.indexes[k].columns)
+      if not key_has_null(key) and btree_has_key(db, k, key) {
+        return .err(.query("unique index '{db.indexes[k].name}' violation on table '{plan.table}'"))
+      }
+    }
+  }
+  row_id = db.rows.size
+  push(mut db.rows, .some(clone_row(plan.row)))
+  push(mut db.row_table, table_idx)
+  if table_idx < db.tables.size {
+    old_live = db.tables[table_idx].live_count
+    next_live = if old_live < 1000000000 { old_live + 1 } else { old_live }
+    db.tables[table_idx] = TableMeta(name: db.tables[table_idx].name, live_count: next_live)
+  }
+  idx_count = db.indexes.size
+  loop k in 0..idx_count {
+    if k < db.indexes.size and db.indexes[k].table_idx == table_idx {
+      key = extract_key(plan.row, db.indexes[k].columns)
+      btree_insert(mut db, k, IndexEntry(key: key, row_id: row_id))
+    }
+  }
+  .ok(())
+}
+
+fn apply_delete(db: mut DbData, plan: DeletePlan) -> Nat <Alloc> {
+  table_idx = match find_table(db.tables, plan.table) {
+    .none { return 0 }
+    .some(idx) { idx }
+  }
+  mut to_delete: List[Nat] = []
+  match choose_index_plan(db, table_idx, plan.filters, [], .none) {
+    .empty { return 0 }
+    .index_scan(scan) {
+      candidates = collect_index_candidate_row_ids(db, scan)
+      loop i in 0..candidates.size {
+        rid = candidates[i]
+        if rid < db.rows.size and rid < db.row_table.size and db.row_table[rid] == table_idx {
+          match db.rows[rid] {
+            .some(row) {
+              if matches_all(row, plan.filters) {
+                push(mut to_delete, rid)
+              }
+            }
+            .none {}
+          }
+        }
+      }
+    }
+    .full_scan {
+      loop rid in 0..db.rows.size {
+        if rid < db.row_table.size and db.row_table[rid] == table_idx {
+          match db.rows[rid] {
+            .some(row) {
+              if matches_all(row, plan.filters) {
+                push(mut to_delete, rid)
+              }
+            }
+            .none {}
+          }
+        }
+      }
+    }
+  }
+
+  mut removed: Nat = 0
+  idx_count = db.indexes.size
+  loop i in 0..to_delete.size {
+    rid = to_delete[i]
+    if rid < db.rows.size {
+      match db.rows[rid] {
+        .some(row) {
+          saved = clone_row(row)
+          loop k in 0..idx_count {
+            if k < db.indexes.size and db.indexes[k].table_idx == table_idx {
+              key = extract_key(saved, db.indexes[k].columns)
+              btree_delete(mut db, k, IndexEntry(key: key, row_id: rid))
+            }
+          }
+          if rid < db.rows.size {
+            db.rows[rid] = .none
+          }
+          if table_idx < db.tables.size {
+            old_live = db.tables[table_idx].live_count
+            if old_live > 0 {
+              db.tables[table_idx] = TableMeta(
+                name: db.tables[table_idx].name,
+                live_count: old_live - 1,
+              )
+            }
+          }
           if removed < 1000000000 {
             removed = removed + 1
           }
-        } else {
-          push(mut kept, clone_row(source[i]))
         }
+        .none {}
       }
-      tables[idx] = MemTable(name: tables[idx].name, rows: kept)
-      removed
     }
   }
+  removed
 }
 
-fn apply_wal_ops(tables: mut List[MemTable], ops: List[WalOp]) <Alloc> {
+fn apply_wal_ops(db: mut DbData, ops: List[WalOp]) <Alloc> {
   loop i in 0..ops.size {
     match ops[i] {
-      .insert(plan) { apply_insert(mut tables, plan) }
-      .delete(plan) { _ = apply_delete(mut tables, plan) }
+      .insert(plan) { _ = apply_insert(mut db, plan) }
+      .delete(plan) { _ = apply_delete(mut db, plan) }
+      .create_index(plan) { _ = apply_create_index(mut db, plan) }
     }
   }
 }
 
 fn replay_wal(
-  initial: List[MemTable],
+  initial: DbData,
   base_epoch: u32,
   wal_bytes: List[Byte],
-) -> (List[MemTable], Nat, bool) <Alloc> {
-  mut tables = clone_tables(initial)
+) -> (DbData, Nat, bool) <Alloc> {
+  mut db = clone_db_data(initial)
   if wal_bytes.size == 0 {
-    return (tables, 0, false)
+    return (db, 0, false)
   }
   if wal_bytes.size < 8 {
-    return (tables, 0, true)
+    return (db, 0, true)
   }
   // Check "SMWL" v1 header
   if wal_bytes[0] != 83 or wal_bytes[1] != 77 or wal_bytes[2] != 87 or wal_bytes[3] != 76 or wal_bytes[4] != 1 {
-    return (tables, 0, true)
+    return (db, 0, true)
   }
   wal_epoch = read_u24_le(wal_bytes, 5)
   if wal_epoch != base_epoch {
     // Stale WAL from a previous checkpoint epoch; do not double-replay.
-    return (tables, 0, true)
+    return (db, 0, true)
   }
   mut pos: Nat = 8
   mut frames: Nat = 0
@@ -2149,7 +3935,7 @@ fn replay_wal(
     }
     match decode_wal_ops(wal_bytes, payload_start, payload_end) {
       .ok(ops) {
-        apply_wal_ops(mut tables, ops)
+        apply_wal_ops(mut db, ops)
         if frames < 1000000000 {
           frames = frames + 1
         }
@@ -2161,10 +3947,10 @@ fn replay_wal(
       }
     }
   }
-  (tables, frames, had_tail)
+  (db, frames, had_tail)
 }
 
-fn decode_db_with_epoch(bytes: take List[Byte]) -> Result[(List[MemTable], u32), Error] <Alloc> {
+fn decode_db_with_epoch(bytes: take List[Byte]) -> Result[(DbData, u32), Error] <Alloc> {
   // Minimum valid file: 8-byte header + 4-byte table_count + 4-byte checksum = 16 bytes
   if bytes.size < 16 {
     return .err(.storage("truncated database file"))
@@ -2189,7 +3975,7 @@ fn decode_db_with_epoch(bytes: take List[Byte]) -> Result[(List[MemTable], u32),
   if table_count > remaining(d) {
     return .err(.storage("corrupted table count in database file"))
   }
-  mut tables: List[MemTable] = []
+  mut db = empty_db_data()
   loop t in 0..table_count {
     tname_res = read_str(mut d)
     table_name = try tname_res
@@ -2198,18 +3984,69 @@ fn decode_db_with_epoch(bytes: take List[Byte]) -> Result[(List[MemTable], u32),
     if row_count > remaining(d) {
       return .err(.storage("corrupted row count in database file"))
     }
-    mut rows: List[RowData] = []
-    loop r in 0..row_count {
+    tidx = db.tables.size
+    push(mut db.tables, TableMeta(name: table_name, live_count: row_count))
+    loop _r in 0..row_count {
       row_res = read_row(mut d)
       row = try row_res
-      push(mut rows, take row)
+      push(mut db.rows, .some(take row))
+      push(mut db.row_table, tidx)
     }
-    push(mut tables, MemTable(name: table_name, rows: rows))
+  }
+  if d.pos < payload_end {
+    // Check optional "SMIX" index metadata section
+    if remaining(d) < 4 {
+      return .err(.storage("trailing bytes in database file"))
+    }
+    m0_res = read_byte(mut d)
+    m0 = try m0_res
+    m1_res = read_byte(mut d)
+    m1 = try m1_res
+    m2_res = read_byte(mut d)
+    m2 = try m2_res
+    m3_res = read_byte(mut d)
+    m3 = try m3_res
+    if m0 != 83 or m1 != 77 or m2 != 73 or m3 != 88 {
+      return .err(.storage("trailing bytes in database file"))
+    }
+    ic_res = read_len(mut d)
+    index_count = try ic_res
+    if index_count > remaining(d) {
+      return .err(.storage("corrupted index count in database file"))
+    }
+    loop _idx in 0..index_count {
+      tname_res = read_str(mut d)
+      tname = try tname_res
+      iname_res = read_str(mut d)
+      iname = try iname_res
+      ub_res = read_byte(mut d)
+      ub = try ub_res
+      unique = if ub == 1 {
+        true
+      } else if ub == 0 {
+        false
+      } else {
+        return .err(.storage("invalid unique flag in database file"))
+      }
+      cc_res = read_len(mut d)
+      ccount = try cc_res
+      if ccount > remaining(d) {
+        return .err(.storage("corrupted index column count in database file"))
+      }
+      mut cols: List[str] = []
+      loop _c in 0..ccount {
+        c_res = read_str(mut d)
+        c = try c_res
+        push(mut cols, c)
+      }
+      ci_res = apply_create_index(mut db, IndexPlan(table: tname, name: iname, columns: cols, unique: unique))
+      _ = try ci_res
+    }
   }
   if d.pos != payload_end {
     return .err(.storage("trailing bytes in database file"))
   }
-  .ok((tables, epoch))
+  .ok((db, epoch))
 }
 
 // --- Engine operations over `<Fs>` ---
@@ -2235,14 +4072,14 @@ fn wal_checkpoint_bytes() -> Nat {
 }
 
 struct LoadedDb {
-  tables: List[MemTable]
+  data: DbData
   epoch: u32
   has_base: bool
   wal_frames: Nat
   wal_dirty: bool
 }
 
-fn try_load_ckpt(path: str) -> Option[(List[MemTable], u32)] <Fs, Alloc> {
+fn try_load_ckpt(path: str) -> Option[(DbData, u32)] <Fs, Alloc> {
   match read_all(ckpt_path_for(path)) {
     .ok(bytes) {
       if bytes.size == 0 {
@@ -2259,7 +4096,7 @@ fn try_load_ckpt(path: str) -> Option[(List[MemTable], u32)] <Fs, Alloc> {
 }
 
 fn engine_load_raw(path: str) -> Result[LoadedDb, Error] <Fs, Alloc> {
-  mut tables: List[MemTable] = []
+  mut data = empty_db_data()
   mut epoch: u32 = 0
   mut has_base = false
   mut wal_dirty = false
@@ -2267,15 +4104,15 @@ fn engine_load_raw(path: str) -> Result[LoadedDb, Error] <Fs, Alloc> {
   match read_all(path) {
     .ok(bytes) {
       match decode_db_with_epoch(take bytes) {
-        .ok((decoded_tables, decoded_epoch)) {
-          tables = decoded_tables
+        .ok((decoded_data, decoded_epoch)) {
+          data = decoded_data
           epoch = decoded_epoch
           has_base = true
         }
         .err(base_err) {
           match try_load_ckpt(path) {
-            .some((ckpt_tables, ckpt_epoch)) {
-              tables = ckpt_tables
+            .some((ckpt_data, ckpt_epoch)) {
+              data = ckpt_data
               epoch = ckpt_epoch
               has_base = false
               wal_dirty = true
@@ -2289,8 +4126,8 @@ fn engine_load_raw(path: str) -> Result[LoadedDb, Error] <Fs, Alloc> {
     }
     .err(.missing(_)) {
       match try_load_ckpt(path) {
-        .some((ckpt_tables, ckpt_epoch)) {
-          tables = ckpt_tables
+        .some((ckpt_data, ckpt_epoch)) {
+          data = ckpt_data
           epoch = ckpt_epoch
           has_base = false
           wal_dirty = true
@@ -2306,8 +4143,8 @@ fn engine_load_raw(path: str) -> Result[LoadedDb, Error] <Fs, Alloc> {
   mut wal_frames: Nat = 0
   match read_all(wal_path_for(path)) {
     .ok(wal_bytes) {
-      (replayed, frames, had_tail) = replay_wal(tables, epoch, wal_bytes)
-      tables = replayed
+      (replayed, frames, had_tail) = replay_wal(data, epoch, wal_bytes)
+      data = replayed
       wal_frames = frames
       if had_tail {
         wal_dirty = true
@@ -2320,7 +4157,7 @@ fn engine_load_raw(path: str) -> Result[LoadedDb, Error] <Fs, Alloc> {
   }
 
   .ok(LoadedDb(
-    tables: tables,
+    data: data,
     epoch: epoch,
     has_base: has_base,
     wal_frames: wal_frames,
@@ -2328,9 +4165,9 @@ fn engine_load_raw(path: str) -> Result[LoadedDb, Error] <Fs, Alloc> {
   ))
 }
 
-fn engine_checkpoint_tables(path: str, tables: List[MemTable], epoch: u32) -> Result[u32, Error] <Fs, Alloc> {
+fn engine_checkpoint_tables(path: str, data: DbData, epoch: u32) -> Result[u32, Error] <Fs, Alloc> {
   next_epoch = next_checkpoint_epoch(epoch)
-  snap_bytes = encode_db_with_epoch(tables, next_epoch)
+  snap_bytes = encode_db_with_epoch(data, next_epoch)
   ckpt_path = ckpt_path_for(path)
   wal_path = wal_path_for(path)
 
@@ -2360,14 +4197,14 @@ fn engine_checkpoint_tables(path: str, tables: List[MemTable], epoch: u32) -> Re
 // Compact `<path>.wal` into `<path>` atomically and clear the WAL file.
 pub fn checkpoint(path: str) -> Result[(), Error] <Fs, Alloc> {
   loaded = try engine_load_raw(path)
-  _ = try engine_checkpoint_tables(path, loaded.tables, loaded.epoch)
+  _ = try engine_checkpoint_tables(path, loaded.data, loaded.epoch)
   .ok(())
 }
 
 fn engine_append_wal(
   path: str,
   wal_file: WriteFile,
-  tables: List[MemTable],
+  data: DbData,
   has_base_in: bool,
   wal_has_header_in: bool,
   wal_offset_in: Nat,
@@ -2385,7 +4222,7 @@ fn engine_append_wal(
   mut epoch = epoch_in
 
   if not has_base {
-    init_bytes = encode_db_with_epoch([], epoch)
+    init_bytes = encode_db_with_epoch(empty_db_data(), epoch)
     match write_all(path, init_bytes) {
       .ok(_) { has_base = true }
       .err(e) { return .err(fs_error_to_sql(e)) }
@@ -2422,7 +4259,7 @@ fn engine_append_wal(
   }
 
   if wal_frames >= wal_checkpoint_frames() or wal_offset >= wal_checkpoint_bytes() {
-    next_epoch = try engine_checkpoint_tables(path, tables, epoch)
+    next_epoch = try engine_checkpoint_tables(path, data, epoch)
     epoch = next_epoch
     has_base = true
     wal_has_header = false
@@ -2436,57 +4273,65 @@ fn engine_append_wal(
 fn engine_query(state: DbState, stmt: Statement) -> Result[List[RowData], Error] <Alloc> {
   match stmt {
     .select(plan) {
-      match find_table(state.tables, plan.table) {
+      match find_table(state.data.tables, plan.table) {
         .none { .ok([]) }
         .some(idx) {
-          if idx >= state.tables.size {
+          if idx >= state.data.tables.size {
             return .ok([])
           }
-          mut matched: List[RowData] = []
-          source = state.tables[idx].rows
-          loop i in 0..source.size {
-            if matches_all(source[i], plan.filters) {
-              push(mut matched, clone_row(source[i]))
-            }
-          }
-          ordered = sort_rows(matched, plan.orders)
-          match plan.limit {
-            .none { .ok(ordered) }
-            .some(n) {
-              mut limited: List[RowData] = []
-              loop i in 0..ordered.size {
-                if i >= n { break }
-                push(mut limited, clone_row(ordered[i]))
+          match choose_index_plan(state.data, idx, plan.filters, plan.orders, plan.limit) {
+            .empty { .ok([]) }
+            .index_scan(scan) { .ok(execute_index_select(state.data, plan, scan)) }
+            .full_scan {
+              mut matched: List[RowData] = []
+              loop i in 0..state.data.rows.size {
+                if i < state.data.row_table.size and state.data.row_table[i] == idx {
+                  match state.data.rows[i] {
+                    .some(row) {
+                      if matches_all(row, plan.filters) {
+                        push(mut matched, clone_row(row))
+                      }
+                    }
+                    .none {}
+                  }
+                }
               }
-              .ok(limited)
+              ordered = sort_rows(matched, plan.orders)
+              .ok(limit_rows(take ordered, plan.limit))
             }
           }
         }
       }
     }
     .max(plan) {
-      match find_table(state.tables, plan.table) {
+      match find_table(state.data.tables, plan.table) {
         .none {
           .ok([RowData(columns: [ColumnValue(name: "max", value: .null)])])
         }
         .some(idx) {
-          if idx >= state.tables.size {
+          if idx >= state.data.tables.size {
             return .ok([RowData(columns: [ColumnValue(name: "max", value: .null)])])
           }
-          source = state.tables[idx].rows
           mut best: Value = .null
           mut has_best = false
-          loop i in 0..source.size {
-            if matches_all(source[i], plan.filters) {
-              v = lookup_column(source[i], plan.column)
-              match v {
-                .null {}
-                _ {
-                  if not has_best or compare_values(v, best) == .greater {
-                    best = v
-                    has_best = true
+          loop i in 0..state.data.rows.size {
+            if i < state.data.row_table.size and state.data.row_table[i] == idx {
+              match state.data.rows[i] {
+                .some(row) {
+                  if matches_all(row, plan.filters) {
+                    v = lookup_column(row, plan.column)
+                    match v {
+                      .null {}
+                      _ {
+                        if not has_best or compare_values(v, best) == .greater {
+                          best = v
+                          has_best = true
+                        }
+                      }
+                    }
                   }
                 }
+                .none {}
               }
             }
           }
@@ -2499,45 +4344,27 @@ fn engine_query(state: DbState, stmt: Statement) -> Result[List[RowData], Error]
   }
 }
 
-fn clone_state_with(
-  tables: take List[MemTable],
-  snapshots: take List[Snapshot],
-  pending_ops: take List[WalOp],
-  state: DbState,
-) -> DbState {
-  DbState(
-    tables: tables,
-    snapshots: snapshots,
-    pending_ops: pending_ops,
-    next_tx: state.next_tx,
-    epoch: state.epoch,
-    has_base: state.has_base,
-    wal_has_header: state.wal_has_header,
-    wal_offset: state.wal_offset,
-    wal_frames: state.wal_frames,
-  )
-}
-
 fn engine_execute(
   path: str,
   wal_file: WriteFile,
-  state: DbState,
+  state: mut DbState,
   stmt: Statement,
-) -> (DbState, Result[Nat, Error]) <Fs, Alloc> {
-  mut tables = clone_tables(state.tables)
-  snapshots = clone_snapshots(state.snapshots)
-  mut pending_ops = clone_wal_ops(state.pending_ops)
+) -> Result[Nat, Error] <Fs, Alloc> {
   match stmt {
     .insert(plan) {
-      apply_insert(mut tables, plan)
+      ins_res = apply_insert(mut state.data, plan)
+      match ins_res {
+        .err(e) { return .err(e) }
+        .ok(_) {}
+      }
       op: WalOp = .insert(InsertPlan(table: plan.table, row: clone_row(plan.row)))
-      if snapshots.size == 0 {
+      if state.snapshots.size == 0 {
         mut ops: List[WalOp] = []
         push(mut ops, take op)
         match engine_append_wal(
           path,
           wal_file,
-          tables,
+          state.data,
           state.has_base,
           state.wal_has_header,
           state.wal_offset,
@@ -2546,43 +4373,33 @@ fn engine_execute(
           ops,
         ) {
           .ok((has_base, wal_has_header, wal_offset, wal_frames, epoch)) {
-            (
-              DbState(
-                tables: tables,
-                snapshots: snapshots,
-                pending_ops: pending_ops,
-                next_tx: state.next_tx,
-                epoch: epoch,
-                has_base: has_base,
-                wal_has_header: wal_has_header,
-                wal_offset: wal_offset,
-                wal_frames: wal_frames,
-              ),
-              .ok(1)
-            )
+            state.has_base = has_base
+            state.wal_has_header = wal_has_header
+            state.wal_offset = wal_offset
+            state.wal_frames = wal_frames
+            state.epoch = epoch
+            .ok(1)
           }
-          .err(e) {
-            (clone_state_with(clone_tables(state.tables), take snapshots, take pending_ops, state), .err(e))
-          }
+          .err(e) { .err(e) }
         }
       } else {
-        push(mut pending_ops, take op)
-        (clone_state_with(take tables, take snapshots, take pending_ops, state), .ok(1))
+        push(mut state.pending_ops, take op)
+        .ok(1)
       }
     }
     .delete(plan) {
-      removed = apply_delete(mut tables, plan)
+      removed = apply_delete(mut state.data, plan)
       if removed == 0 {
-        return (clone_state_with(take tables, take snapshots, take pending_ops, state), .ok(0))
+        return .ok(0)
       }
       op: WalOp = .delete(DeletePlan(table: plan.table, filters: clone_exprs(plan.filters)))
-      if snapshots.size == 0 {
+      if state.snapshots.size == 0 {
         mut ops: List[WalOp] = []
         push(mut ops, take op)
         match engine_append_wal(
           path,
           wal_file,
-          tables,
+          state.data,
           state.has_base,
           state.wal_has_header,
           state.wal_offset,
@@ -2591,64 +4408,80 @@ fn engine_execute(
           ops,
         ) {
           .ok((has_base, wal_has_header, wal_offset, wal_frames, epoch)) {
-            (
-              DbState(
-                tables: tables,
-                snapshots: snapshots,
-                pending_ops: pending_ops,
-                next_tx: state.next_tx,
-                epoch: epoch,
-                has_base: has_base,
-                wal_has_header: wal_has_header,
-                wal_offset: wal_offset,
-                wal_frames: wal_frames,
-              ),
-              .ok(removed)
-            )
+            state.has_base = has_base
+            state.wal_has_header = wal_has_header
+            state.wal_offset = wal_offset
+            state.wal_frames = wal_frames
+            state.epoch = epoch
+            .ok(removed)
           }
-          .err(e) {
-            (clone_state_with(clone_tables(state.tables), take snapshots, take pending_ops, state), .err(e))
-          }
+          .err(e) { .err(e) }
         }
       } else {
-        push(mut pending_ops, take op)
-        (clone_state_with(take tables, take snapshots, take pending_ops, state), .ok(removed))
+        push(mut state.pending_ops, take op)
+        .ok(removed)
+      }
+    }
+    .create_index(plan) {
+      ci_res = apply_create_index(mut state.data, plan)
+      created = match ci_res {
+        .ok(c) { c }
+        .err(e) { return .err(e) }
+      }
+      if not created {
+        return .ok(0)
+      }
+      op: WalOp = .create_index(IndexPlan(
+        table: plan.table,
+        name: plan.name,
+        columns: clone_strings(plan.columns),
+        unique: plan.unique,
+      ))
+      if state.snapshots.size == 0 {
+        mut ops: List[WalOp] = []
+        push(mut ops, take op)
+        match engine_append_wal(
+          path,
+          wal_file,
+          state.data,
+          state.has_base,
+          state.wal_has_header,
+          state.wal_offset,
+          state.wal_frames,
+          state.epoch,
+          ops,
+        ) {
+          .ok((has_base, wal_has_header, wal_offset, wal_frames, epoch)) {
+            state.has_base = has_base
+            state.wal_has_header = wal_has_header
+            state.wal_offset = wal_offset
+            state.wal_frames = wal_frames
+            state.epoch = epoch
+            .ok(0)
+          }
+          .err(e) { .err(e) }
+        }
+      } else {
+        push(mut state.pending_ops, take op)
+        .ok(0)
       }
     }
     .fragment(_) {
-      (
-        clone_state_with(take tables, take snapshots, take pending_ops, state),
-        .err(.query("built-in SQL engine does not execute raw SQL fragments"))
-      )
+      .err(.query("built-in SQL engine does not execute raw SQL fragments"))
     }
     _ {
-      (
-        clone_state_with(take tables, take snapshots, take pending_ops, state),
-        .err(.query("expected an INSERT or DELETE statement in execute"))
-      )
+      .err(.query("expected an INSERT, DELETE, or CREATE INDEX statement in execute"))
     }
   }
 }
 
-fn engine_begin(state: DbState) -> (DbState, Result[Tx, Error]) <Alloc> {
+fn engine_begin(state: mut DbState) -> Result[Tx, Error] <Alloc> {
   id = state.next_tx
-  mut snapshots = clone_snapshots(state.snapshots)
-  push(mut snapshots, Snapshot(id: id, tables: clone_tables(state.tables), pending_len: state.pending_ops.size))
-  next_id = if state.next_tx < 1000000000 { state.next_tx + 1 } else { state.next_tx }
-  (
-    DbState(
-      tables: clone_tables(state.tables),
-      snapshots: snapshots,
-      pending_ops: clone_wal_ops(state.pending_ops),
-      next_tx: next_id,
-      epoch: state.epoch,
-      has_base: state.has_base,
-      wal_has_header: state.wal_has_header,
-      wal_offset: state.wal_offset,
-      wal_frames: state.wal_frames,
-    ),
-    .ok(make_tx(id))
-  )
+  push(mut state.snapshots, Snapshot(id: id, data: clone_db_data(state.data), pending_len: state.pending_ops.size))
+  if state.next_tx < 1000000000 {
+    state.next_tx = state.next_tx + 1
+  }
+  .ok(make_tx(id))
 }
 
 fn pop_snapshot(snapshots: List[Snapshot]) -> Option[(List[Snapshot], Snapshot)] <Alloc> {
@@ -2658,37 +4491,31 @@ fn pop_snapshot(snapshots: List[Snapshot]) -> Option[(List[Snapshot], Snapshot)]
   last_idx = snapshots.size - 1
   mut rest: List[Snapshot] = []
   loop i in 0..last_idx {
-    push(mut rest, Snapshot(id: snapshots[i].id, tables: clone_tables(snapshots[i].tables), pending_len: snapshots[i].pending_len))
+    push(mut rest, Snapshot(id: snapshots[i].id, data: clone_db_data(snapshots[i].data), pending_len: snapshots[i].pending_len))
   }
-  top = Snapshot(id: snapshots[last_idx].id, tables: clone_tables(snapshots[last_idx].tables), pending_len: snapshots[last_idx].pending_len)
+  top = Snapshot(id: snapshots[last_idx].id, data: clone_db_data(snapshots[last_idx].data), pending_len: snapshots[last_idx].pending_len)
   .some((rest, top))
 }
 
 fn engine_commit_id(
   path: str,
   wal_file: WriteFile,
-  state: DbState,
+  state: mut DbState,
   id: Nat,
-) -> (DbState, Result[(), Error]) <Fs, Alloc> {
+) -> Result[(), Error] <Fs, Alloc> {
   match pop_snapshot(state.snapshots) {
     .none {
-      (
-        clone_state_with(clone_tables(state.tables), clone_snapshots(state.snapshots), clone_wal_ops(state.pending_ops), state),
-        .err(.transaction("no active transaction to commit"))
-      )
+      .err(.transaction("no active transaction to commit"))
     }
     .some((rest, top)) {
       if top.id != id {
-        (
-          clone_state_with(clone_tables(state.tables), clone_snapshots(state.snapshots), clone_wal_ops(state.pending_ops), state),
-          .err(.transaction("mismatched transaction handle on commit"))
-        )
+        .err(.transaction("mismatched transaction handle on commit"))
       } else {
         if rest.size == 0 {
           match engine_append_wal(
             path,
             wal_file,
-            state.tables,
+            state.data,
             state.has_base,
             state.wal_has_header,
             state.wal_offset,
@@ -2697,30 +4524,25 @@ fn engine_commit_id(
             state.pending_ops,
           ) {
             .ok((has_base, wal_has_header, wal_offset, wal_frames, epoch)) {
-              (
-                DbState(
-                  tables: clone_tables(state.tables),
-                  snapshots: rest,
-                  pending_ops: [],
-                  next_tx: state.next_tx,
-                  epoch: epoch,
-                  has_base: has_base,
-                  wal_has_header: wal_has_header,
-                  wal_offset: wal_offset,
-                  wal_frames: wal_frames,
-                ),
-                .ok(())
-              )
+              state.snapshots = rest
+              state.pending_ops = []
+              state.epoch = epoch
+              state.has_base = has_base
+              state.wal_has_header = wal_has_header
+              state.wal_offset = wal_offset
+              state.wal_frames = wal_frames
+              .ok(())
             }
             .err(e) {
-              (
-                clone_state_with(take top.tables, take rest, [], state),
-                .err(e)
-              )
+              state.data = top.data
+              state.snapshots = rest
+              state.pending_ops = []
+              .err(e)
             }
           }
         } else {
-          (clone_state_with(clone_tables(state.tables), take rest, clone_wal_ops(state.pending_ops), state), .ok(()))
+          state.snapshots = rest
+          .ok(())
         }
       }
     }
@@ -2730,57 +4552,47 @@ fn engine_commit_id(
 fn engine_commit(
   path: str,
   wal_file: WriteFile,
-  state: DbState,
+  state: mut DbState,
   tx: take Tx,
-) -> (DbState, Result[(), Error]) <Fs, Alloc> {
+) -> Result[(), Error] <Fs, Alloc> {
   id = release_tx(take tx)
-  engine_commit_id(path, wal_file, state, id)
+  ans = engine_commit_id(path, wal_file, mut state, id)
+  ans
 }
 
-fn engine_rollback(state: DbState, tx: take Tx) -> (DbState, Result[(), Error]) <Alloc> {
+fn engine_rollback(state: mut DbState, tx: take Tx) -> Result[(), Error] <Alloc> {
   id = release_tx(take tx)
   match pop_snapshot(state.snapshots) {
     .none {
-      (
-        clone_state_with(clone_tables(state.tables), clone_snapshots(state.snapshots), clone_wal_ops(state.pending_ops), state),
-        .err(.transaction("no active transaction to roll back"))
-      )
+      .err(.transaction("no active transaction to roll back"))
     }
     .some((rest, top)) {
       if top.id != id {
-        (
-          clone_state_with(clone_tables(state.tables), clone_snapshots(state.snapshots), clone_wal_ops(state.pending_ops), state),
-          .err(.transaction("mismatched transaction handle on rollback"))
-        )
+        .err(.transaction("mismatched transaction handle on rollback"))
       } else {
         kept_ops = take_wal_ops_prefix(state.pending_ops, top.pending_len)
-        (clone_state_with(take top.tables, take rest, take kept_ops, state), .ok(()))
+        state.data = top.data
+        state.snapshots = rest
+        state.pending_ops = kept_ops
+        .ok(())
       }
     }
   }
-}
-
-fn clone_snapshots(xs: List[Snapshot]) -> List[Snapshot] <Alloc> {
-  mut acc: List[Snapshot] = []
-  loop i in 0..xs.size {
-    push(mut acc, Snapshot(id: xs[i].id, tables: clone_tables(xs[i].tables), pending_len: xs[i].pending_len))
-  }
-  acc
 }
 
 fn clone_wal_op(op: WalOp) -> WalOp <Alloc> {
   match op {
     .insert(plan) { .insert(InsertPlan(table: plan.table, row: clone_row(plan.row))) }
     .delete(plan) { .delete(DeletePlan(table: plan.table, filters: clone_exprs(plan.filters))) }
+    .create_index(plan) {
+      .create_index(IndexPlan(
+        table: plan.table,
+        name: plan.name,
+        columns: clone_strings(plan.columns),
+        unique: plan.unique,
+      ))
+    }
   }
-}
-
-fn clone_wal_ops(xs: List[WalOp]) -> List[WalOp] <Alloc> {
-  mut acc: List[WalOp] = []
-  loop i in 0..xs.size {
-    push(mut acc, clone_wal_op(xs[i]))
-  }
-  acc
 }
 
 fn take_wal_ops_prefix(xs: List[WalOp], count: Nat) -> List[WalOp] <Alloc> {
@@ -2792,6 +4604,40 @@ fn take_wal_ops_prefix(xs: List[WalOp], count: Nat) -> List[WalOp] <Alloc> {
   acc
 }
 
+fn engine_execute_step(
+  path: str,
+  wal_file: WriteFile,
+  state_in: take DbState,
+  stmt: Statement,
+) -> (DbState, Result[Nat, Error]) <Fs, Alloc> {
+  mut state = state_in
+  ans = engine_execute(path, wal_file, mut state, stmt)
+  (state, ans)
+}
+
+fn engine_begin_step(state_in: take DbState) -> (DbState, Result[Tx, Error]) <Alloc> {
+  mut state = state_in
+  ans = engine_begin(mut state)
+  (state, ans)
+}
+
+fn engine_commit_step(
+  path: str,
+  wal_file: WriteFile,
+  state_in: take DbState,
+  tx: take Tx,
+) -> (DbState, Result[(), Error]) <Fs, Alloc> {
+  mut state = state_in
+  ans = engine_commit(path, wal_file, mut state, take tx)
+  (state, ans)
+}
+
+fn engine_rollback_step(state_in: take DbState, tx: take Tx) -> (DbState, Result[(), Error]) <Alloc> {
+  mut state = state_in
+  ans = engine_rollback(mut state, take tx)
+  (state, ans)
+}
+
 // Open (or initialize) a database file at `path` over `<Fs>` and run `body`
 // with `<Sql>` handled. Committed writes append framed WAL entries to
 // `<path>.wal` in O(1) without rewriting `<path>`, auto-checkpointing into
@@ -2799,11 +4645,11 @@ fn take_wal_ops_prefix(xs: List[WalOp], count: Nat) -> List[WalOp] <Alloc> {
 // write to the WAL.
 pub fn open[T](path: str, body: fn() -> T <Sql>) -> Result[T, Error] <Fs, Alloc> {
   loaded = try engine_load_raw(path)
-  tables = loaded.tables
+  data = loaded.data
   mut epoch = loaded.epoch
   mut has_base = loaded.has_base
   if loaded.wal_frames > 0 or loaded.wal_dirty {
-    epoch = try engine_checkpoint_tables(path, tables, epoch)
+    epoch = try engine_checkpoint_tables(path, data, epoch)
     has_base = true
   }
   wal_file = match create_file(wal_path_for(path), mode: .plain) {
@@ -2811,7 +4657,7 @@ pub fn open[T](path: str, body: fn() -> T <Sql>) -> Result[T, Error] <Fs, Alloc>
     .err(e) { return .err(fs_error_to_sql(e)) }
   }
   mut state = DbState(
-    tables: tables,
+    data: data,
     snapshots: [],
     pending_ops: [],
     next_tx: 1,
@@ -2824,22 +4670,22 @@ pub fn open[T](path: str, body: fn() -> T <Sql>) -> Result[T, Error] <Fs, Alloc>
   val = Sql(
     query: fn(stmt) { engine_query(state, stmt) },
     execute: fn(stmt) {
-      (next, ans) = engine_execute(path, wal_file, state, stmt)
+      (next, ans) = engine_execute_step(path, wal_file, take state, stmt)
       state = next
       ans
     },
     begin: {
-      (next, ans) = engine_begin(state)
+      (next, ans) = engine_begin_step(take state)
       state = next
       ans
     },
     commit: fn(tx) {
-      (next, ans) = engine_commit(path, wal_file, state, take tx)
+      (next, ans) = engine_commit_step(path, wal_file, take state, take tx)
       state = next
       ans
     },
     rollback: fn(tx) {
-      (next, ans) = engine_rollback(state, take tx)
+      (next, ans) = engine_rollback_step(take state, take tx)
       state = next
       ans
     },
@@ -2851,7 +4697,7 @@ pub fn open[T](path: str, body: fn() -> T <Sql>) -> Result[T, Error] <Fs, Alloc>
 
 fn empty_mem_state() -> DbState {
   DbState(
-    tables: [],
+    data: empty_db_data(),
     snapshots: [],
     pending_ops: [],
     next_tx: 1,
@@ -2863,78 +4709,80 @@ fn empty_mem_state() -> DbState {
   )
 }
 
-fn reset_mem_wal(state: DbState) -> DbState <Alloc> {
-  DbState(
-    tables: clone_tables(state.tables),
-    snapshots: clone_snapshots(state.snapshots),
-    pending_ops: clone_wal_ops(state.pending_ops),
-    next_tx: state.next_tx,
-    epoch: state.epoch,
-    has_base: true,
-    wal_has_header: false,
-    wal_offset: 0,
-    wal_frames: 0,
-  )
-}
-
-fn run_execute_ephemeral(path: str, state: DbState, stmt: Statement) -> (DbState, Result[Nat, Error]) <Fs, Alloc> {
-  match create_file(wal_path_for(path), mode: .plain) {
-    .ok(wal_file) {
-      (next, ans) = engine_execute(path, wal_file, state, stmt)
-      close_write(take wal_file)
-      (reset_mem_wal(next), ans)
+fn mem_execute_step(state_in: take DbState, stmt: Statement) -> (DbState, Result[Nat, Error]) <Alloc> {
+  mut state = state_in
+  ans: Result[Nat, Error] = match stmt {
+    .insert(plan) {
+      ins_res = apply_insert(mut state.data, plan)
+      match ins_res {
+        .ok(_) { .ok(1) }
+        .err(e) { .err(e) }
+      }
     }
-    .err(e) { (reset_mem_wal(state), .err(fs_error_to_sql(e))) }
-  }
-}
-
-fn run_commit_ephemeral(path: str, state: DbState, id: Nat) -> (DbState, Result[(), Error]) <Fs, Alloc> {
-  match create_file(wal_path_for(path), mode: .plain) {
-    .ok(wal_file) {
-      (next, ans) = engine_commit_id(path, wal_file, state, id)
-      close_write(take wal_file)
-      (reset_mem_wal(next), ans)
+    .delete(plan) {
+      removed = apply_delete(mut state.data, plan)
+      .ok(removed)
     }
-    .err(e) { (reset_mem_wal(state), .err(fs_error_to_sql(e))) }
+    .create_index(plan) {
+      ci_res = apply_create_index(mut state.data, plan)
+      match ci_res {
+        .ok(_) { .ok(0) }
+        .err(e) { .err(e) }
+      }
+    }
+    .fragment(_) {
+      .err(.query("built-in SQL engine does not execute raw SQL fragments"))
+    }
+    _ {
+      .err(.query("expected an INSERT, DELETE, or CREATE INDEX statement in execute"))
+    }
   }
+  (state, ans)
 }
 
-fn private_execute(path: str, state: DbState, stmt: Statement) -> (DbState, Result[Nat, Error]) <Alloc> {
-  with fs_memory([])
-  run_execute_ephemeral(path, state, stmt)
-}
-
-fn private_commit(path: str, state: DbState, tx: take Tx) -> (DbState, Result[(), Error]) <Alloc> {
+fn mem_commit_step(state_in: take DbState, tx: take Tx) -> (DbState, Result[(), Error]) <Alloc> {
   id = release_tx(take tx)
-  with fs_memory([])
-  run_commit_ephemeral(path, state, id)
+  mut state = state_in
+  ans: Result[(), Error] = match pop_snapshot(state.snapshots) {
+    .none { .err(.transaction("no active transaction to commit")) }
+    .some((rest, top)) {
+      if top.id != id {
+        .err(.transaction("mismatched transaction handle on commit"))
+      } else {
+        state.snapshots = rest
+        if state.snapshots.size == 0 {
+          state.pending_ops = []
+        }
+        .ok(())
+      }
+    }
+  }
+  (state, ans)
 }
 
-// Run `body` against the `<Fs>`-backed SQL engine using a private in-memory
-// filesystem scoped strictly inside the `<Sql>` handler operations, so `body`
-// still sees the caller's outer `<Fs>` untouched.
+// Run `body` against the in-memory SQL engine without intercepting the
+// caller's outer `<Fs>`.
 pub fn memory[T](body: fn() -> T <Sql>) -> T <Alloc> {
-  mem_path = "__sql_memory__"
   mut state = empty_mem_state()
   Sql(
     query: fn(stmt) { engine_query(state, stmt) },
     execute: fn(stmt) {
-      (next, ans) = private_execute(mem_path, state, stmt)
+      (next, ans) = mem_execute_step(take state, stmt)
       state = next
       ans
     },
     begin: {
-      (next, ans) = engine_begin(state)
+      (next, ans) = engine_begin_step(take state)
       state = next
       ans
     },
     commit: fn(tx) {
-      (next, ans) = private_commit(mem_path, state, take tx)
+      (next, ans) = mem_commit_step(take state, take tx)
       state = next
       ans
     },
     rollback: fn(tx) {
-      (next, ans) = engine_rollback(state, take tx)
+      (next, ans) = engine_rollback_step(take state, take tx)
       state = next
       ans
     },
@@ -3116,6 +4964,14 @@ fn clone_columns(xs: List[ColumnValue]) -> List[ColumnValue] <Alloc> {
   acc
 }
 
+fn clone_strings(xs: List[str]) -> List[str] <Alloc> {
+  mut acc: List[str] = []
+  loop i in 0..xs.size {
+    push(mut acc, xs[i])
+  }
+  acc
+}
+
 fn clone_row(r: RowData) -> RowData <Alloc> {
   RowData(columns: clone_columns(r.columns))
 }
@@ -3128,10 +4984,13 @@ fn clone_rows(xs: List[RowData]) -> List[RowData] <Alloc> {
   acc
 }
 
-fn clone_tables(xs: List[MemTable]) -> List[MemTable] <Alloc> {
-  mut acc: List[MemTable] = []
+fn clone_opt_rows(xs: List[Option[RowData]]) -> List[Option[RowData]] <Alloc> {
+  mut acc: List[Option[RowData]] = []
   loop i in 0..xs.size {
-    push(mut acc, MemTable(name: xs[i].name, rows: clone_rows(xs[i].rows)))
+    match xs[i] {
+      .some(r) { push(mut acc, .some(clone_row(r))) }
+      .none { push(mut acc, .none) }
+    }
   }
   acc
 }

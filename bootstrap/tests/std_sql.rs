@@ -85,6 +85,22 @@ pub const ONCE: &[Test] = &[
         "wal_checkpoint_explicit_and_automatic_compaction",
         wal_checkpoint_explicit_and_automatic_compaction,
     ),
+    (
+        "index_primary_unique_composite_rendering_and_compile_time_refusals",
+        index_primary_unique_composite_rendering_and_compile_time_refusals,
+    ),
+    (
+        "index_property_parity_with_full_scan_across_mutations_rollbacks_and_wal_checkpoint",
+        index_property_parity_with_full_scan_across_mutations_rollbacks_and_wal_checkpoint,
+    ),
+    (
+        "index_wal_and_checkpoint_persist_and_recover_indexes",
+        index_wal_and_checkpoint_persist_and_recover_indexes,
+    ),
+    (
+        "index_sublinear_scaling_beats_full_table_scan",
+        index_sublinear_scaling_beats_full_table_scan,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -95,6 +111,10 @@ pub const MACHINE: &[Test] = &[
     (
         "wal_append_crash_recovery_and_checkpoint_on_real_disk",
         wal_append_crash_recovery_and_checkpoint_on_real_disk,
+    ),
+    (
+        "index_sublinear_scaling_multi_thousand_rows_native",
+        index_sublinear_scaling_multi_thousand_rows_native,
     ),
 ];
 
@@ -2633,6 +2653,772 @@ fn main() <Console, Alloc, Fs> {{
         assert_eq!(
             stdout,
             "disk_base:16:16:16\ndisk_wal_grew:true:true\nrecovered:2\nrow:1:one\nrow:2:two\nckpt:true:true\nfinal:3\n"
+        );
+    }
+}
+
+fn index_primary_unique_composite_rendering_and_compile_time_refusals() {
+    let source = r#"
+use std.console (Console, print)
+use std.sql
+use std.sql (Sql)
+
+struct User {
+  id: Int
+  dept: str
+  age: Int
+  email: Option[str]
+}
+
+fn capture_sqlite(body: fn() -> Result[(), sql.Error] <Sql>) -> str <Alloc> {
+  mut last_sql = ""
+  _ = sql.Sql(
+    query: fn(stmt) {
+      last_sql = sql.render_sqlite(stmt).sql
+      .ok([])
+    },
+    execute: fn(stmt) {
+      last_sql = sql.render_sqlite(stmt).sql
+      .ok(0)
+    },
+    begin: { .ok(sql.make_tx(1)) },
+    commit: fn(tx) {
+      _ = sql.release_tx(take tx)
+      .ok(())
+    },
+    rollback: fn(tx) {
+      _ = sql.release_tx(take tx)
+      .ok(())
+    },
+    body: body,
+  )
+  last_sql
+}
+
+fn capture_postgres(body: fn() -> Result[(), sql.Error] <Sql>) -> str <Alloc> {
+  mut last_sql = ""
+  _ = sql.Sql(
+    query: fn(stmt) {
+      last_sql = sql.render_postgres(stmt).sql
+      .ok([])
+    },
+    execute: fn(stmt) {
+      last_sql = sql.render_postgres(stmt).sql
+      .ok(0)
+    },
+    begin: { .ok(sql.make_tx(1)) },
+    commit: fn(tx) {
+      _ = sql.release_tx(take tx)
+      .ok(())
+    },
+    rollback: fn(tx) {
+      _ = sql.release_tx(take tx)
+      .ok(())
+    },
+    body: body,
+  )
+  last_sql
+}
+
+fn main() <Console, Alloc> {
+  users: sql.Table[User] = sql.table("users")
+
+  // 1. Dialect rendering for primary, unique, and composite indexes
+  s_pk = capture_sqlite { sql.create_primary_index(users, "pk_users") { u -> u.id } }
+  p_comp = capture_postgres { sql.create_index(users, "idx_dept_age") { u -> (u.dept, u.age) } }
+  s_uniq = capture_sqlite { sql.create_unique_index(users, "idx_email") { u -> u.email } }
+  print("s_pk:{s_pk}")
+  print("p_comp:{p_comp}")
+  print("s_uniq:{s_uniq}")
+
+  // 2. Runtime uniqueness enforcement, NULL handling, idempotency, and conflicting redefinition
+  sql.memory {
+    _ = sql.create_primary_index(users, "pk_users") { u -> u.id }
+    _ = sql.create_unique_index(users, "idx_email") { u -> u.email }
+    _ = sql.create_index(users, "idx_dept_age") { u -> (u.dept, u.age) }
+
+    // Idempotent re-creation succeeds
+    r_idem = sql.create_primary_index(users, "pk_users") { u -> u.id }
+    match r_idem {
+      .ok(_) { print("idem:ok") }
+      .err(e) { print("idem:err:{e}") }
+    }
+
+    // Conflicting redefinition on same index name is refused
+    r_conf = sql.create_index(users, "pk_users") { u -> u.age }
+    match r_conf {
+      .err(.query(_)) { print("conflict:rejected") }
+      _ { print("conflict:unexpected") }
+    }
+
+    _ = sql.insert(users, User(id: 1, dept: "eng", age: 30, email: .some("a@x")))
+    _ = sql.insert(users, User(id: 2, dept: "eng", age: 25, email: .none))
+    // Multiple NULLs allowed in unique secondary index
+    match sql.insert(users, User(id: 3, dept: "ops", age: 40, email: .none)) {
+      .ok(_) { print("multi_null:ok") }
+      .err(e) { print("multi_null:err:{e}") }
+    }
+
+    // Duplicate primary key rejected
+    match sql.insert(users, User(id: 1, dept: "ops", age: 20, email: .some("b@x"))) {
+      .err(.query(_)) { print("dup_pk:rejected") }
+      _ { print("dup_pk:unexpected") }
+    }
+
+    // Duplicate non-null unique secondary key rejected
+    match sql.insert(users, User(id: 4, dept: "ops", age: 20, email: .some("a@x"))) {
+      .err(.query(_)) { print("dup_email:rejected") }
+      _ { print("dup_email:unexpected") }
+    }
+
+    // Creating a unique index over existing duplicates is rejected cleanly
+    r_dup_ex = sql.create_unique_index(users, "idx_dept_uniq") { u -> u.dept }
+    match r_dup_ex {
+      .err(.query(_)) { print("dup_existing:rejected") }
+      _ { print("dup_existing:unexpected") }
+    }
+
+    // Composite prefix + range query
+    q = sql.from(users)
+      |> sql.where { u -> u.dept == "eng" and u.age >= 25 }
+      |> sql.order_by(.desc) { u -> u.age }
+      |> sql.limit(1)
+    match sql.all(q) {
+      .ok(rows) {
+        if rows.size == 1 {
+          print("comp_top:{rows[0].id}:{rows[0].age}")
+        } else {
+          print("comp_top:bad:{rows.size}")
+        }
+      }
+      .err(e) { print("comp_top:err:{e}") }
+    }
+  }
+}
+"#;
+    let out = run_eval(source);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines[0],
+        "s_pk:CREATE UNIQUE INDEX IF NOT EXISTS \"pk_users\" ON \"users\" (\"id\")"
+    );
+    assert_eq!(
+        lines[1],
+        "p_comp:CREATE INDEX IF NOT EXISTS \"idx_dept_age\" ON \"users\" (\"dept\", \"age\")"
+    );
+    assert_eq!(
+        lines[2],
+        "s_uniq:CREATE UNIQUE INDEX IF NOT EXISTS \"idx_email\" ON \"users\" (\"email\")"
+    );
+    assert_eq!(lines[3], "idem:ok");
+    assert_eq!(lines[4], "conflict:rejected");
+    assert_eq!(lines[5], "multi_null:ok");
+    assert_eq!(lines[6], "dup_pk:rejected");
+    assert_eq!(lines[7], "dup_email:rejected");
+    assert_eq!(lines[8], "dup_existing:rejected");
+    assert_eq!(lines[9], "comp_top:1:30");
+
+    // Compile-time refusal of unknown column in create_index
+    let bad_field = r#"
+use std.sql
+use std.sql (Sql)
+
+struct User {
+  id: Int
+}
+
+fn bad(users: sql.Table[User]) -> Result[(), sql.Error] <Sql, Alloc> {
+  sql.create_index(users, "idx_bad") { u -> u.missing }
+}
+
+fn main() <Alloc> {
+  t: sql.Table[User] = sql.table("users")
+  sql.memory { _ = bad(t) }
+}
+"#;
+    check_refused(bad_field, &["missing"]);
+
+    // Compile-time refusal of function call in composite projection
+    let bad_composite = r#"
+use std.sql
+use std.sql (Sql)
+
+struct User {
+  id: Int
+  age: Int
+}
+
+fn helper(x: Int) -> Int { x }
+
+fn bad(users: sql.Table[User]) -> Result[(), sql.Error] <Sql, Alloc> {
+  sql.create_index(users, "idx_bad") { u -> (u.id, helper(u.age)) }
+}
+
+fn main() <Alloc> {
+  t: sql.Table[User] = sql.table("users")
+  sql.memory { _ = bad(t) }
+}
+"#;
+    check_refused(bad_composite, &["create_index"]);
+}
+
+#[derive(Clone, Debug)]
+struct IdxPropRow {
+    id: i64,
+    dept: String,
+    score: i64,
+    active: bool,
+    tag: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+enum IdxPropOp {
+    Insert(IdxPropRow),
+    DeleteById(i64),
+    DeleteBelowScore(i64),
+    CommitTx(IdxPropRow),
+    RollbackTx(IdxPropRow),
+    NestedRollbackInner(IdxPropRow, IdxPropRow),
+}
+
+fn gen_idx_prop_row(g: &mut Gen, id: i64) -> IdxPropRow {
+    let depts = ["eng", "ops", "sales"];
+    let dept = depts[g.below(depts.len())].to_string();
+    // Deliberately narrow score domain to generate frequent duplicate keys & ties
+    let score = (g.below(9) as i64) - 4;
+    let active = g.one_in(2);
+    let tag = if g.one_in(3) {
+        None
+    } else {
+        Some(g.pick(&["a", "b", "café"]).to_string())
+    };
+    IdxPropRow {
+        id,
+        dept,
+        score,
+        active,
+        tag,
+    }
+}
+
+fn fmt_idx_row(r: &IdxPropRow) -> String {
+    let tag = match &r.tag {
+        Some(s) => format!(".some({s:?})"),
+        None => ".none".to_string(),
+    };
+    format!(
+        "Rec(id: {}, dept: {:?}, score: {}, active: {}, tag: {})",
+        r.id, r.dept, r.score, r.active, tag
+    )
+}
+
+fn index_property_parity_with_full_scan_across_mutations_rollbacks_and_wal_checkpoint() {
+    generate::check(
+        1859,
+        2,
+        |g| {
+            let mut next_id: i64 = 1;
+            let mut ops = Vec::new();
+            for _ in 0..14 {
+                let kind = g.below(6);
+                let op = match kind {
+                    0 | 1 => {
+                        let r = gen_idx_prop_row(g, next_id);
+                        next_id += 1;
+                        IdxPropOp::Insert(r)
+                    }
+                    2 => {
+                        let target = if next_id > 1 {
+                            1 + g.below((next_id - 1) as usize) as i64
+                        } else {
+                            1
+                        };
+                        IdxPropOp::DeleteById(target)
+                    }
+                    3 => {
+                        let thresh = (g.below(7) as i64) - 3;
+                        IdxPropOp::DeleteBelowScore(thresh)
+                    }
+                    4 => {
+                        let r = gen_idx_prop_row(g, next_id);
+                        next_id += 1;
+                        IdxPropOp::CommitTx(r)
+                    }
+                    _ => {
+                        if g.one_in(2) {
+                            let r = gen_idx_prop_row(g, next_id);
+                            next_id += 1;
+                            IdxPropOp::RollbackTx(r)
+                        } else {
+                            let r1 = gen_idx_prop_row(g, next_id);
+                            let r2 = gen_idx_prop_row(g, next_id + 1);
+                            next_id += 2;
+                            IdxPropOp::NestedRollbackInner(r1, r2)
+                        }
+                    }
+                };
+                ops.push(op);
+            }
+            ops
+        },
+        |ops| {
+            let mut op_code = String::new();
+            for (i, op) in ops.iter().enumerate() {
+                match op {
+                    IdxPropOp::Insert(r) => {
+                        let rs = fmt_idx_row(r);
+                        op_code.push_str(&format!(
+                            "    _ = sql.insert(plain, {rs})\n    _ = sql.insert(indexed, {rs})\n"
+                        ));
+                    }
+                    IdxPropOp::DeleteById(id) => {
+                        op_code.push_str(&format!(
+                            "    del_id_{i}: Int = {id}\n    _ = sql.from(plain) |> sql.where {{ r -> r.id == del_id_{i} }} |> sql.delete()\n    _ = sql.from(indexed) |> sql.where {{ r -> r.id == del_id_{i} }} |> sql.delete()\n"
+                        ));
+                    }
+                    IdxPropOp::DeleteBelowScore(thresh) => {
+                        op_code.push_str(&format!(
+                            "    del_sc_{i}: Int = {thresh}\n    _ = sql.from(plain) |> sql.where {{ r -> r.score < del_sc_{i} }} |> sql.delete()\n    _ = sql.from(indexed) |> sql.where {{ r -> r.score < del_sc_{i} }} |> sql.delete()\n"
+                        ));
+                    }
+                    IdxPropOp::CommitTx(r) => {
+                        let rs = fmt_idx_row(r);
+                        op_code.push_str(&format!(
+                            "    tc_{i}: Result[(), sql.Error] = sql.transaction {{\n      try sql.insert(plain, {rs})\n      try sql.insert(indexed, {rs})\n      .ok(())\n    }}\n    _ = tc_{i}\n"
+                        ));
+                    }
+                    IdxPropOp::RollbackTx(r) => {
+                        let rs = fmt_idx_row(r);
+                        op_code.push_str(&format!(
+                            "    tr_{i}: Result[(), sql.Error] = sql.transaction {{\n      try sql.insert(plain, {rs})\n      try sql.insert(indexed, {rs})\n      .err(.query(\"abort\"))\n    }}\n    _ = tr_{i}\n"
+                        ));
+                    }
+                    IdxPropOp::NestedRollbackInner(outer_r, inner_r) => {
+                        let os = fmt_idx_row(outer_r);
+                        let is = fmt_idx_row(inner_r);
+                        op_code.push_str(&format!(
+                            "    tn_{i}: Result[(), sql.Error] = sql.transaction {{\n      try sql.insert(plain, {os})\n      try sql.insert(indexed, {os})\n      inner_{i}: Result[(), sql.Error] = sql.transaction {{\n        try sql.insert(plain, {is})\n        try sql.insert(indexed, {is})\n        .err(.query(\"inner_rb\"))\n      }}\n      _ = inner_{i}\n      .ok(())\n    }}\n    _ = tn_{i}\n"
+                        ));
+                    }
+                }
+            }
+
+            let source = format!(
+                r#"
+use std.console (Console, print)
+use std.fs (memory as fs_memory)
+use std.sql
+use std.sql (Sql)
+
+struct Rec {{
+  id: Int
+  dept: str
+  score: Int
+  active: bool
+  tag: Option[str]
+}}
+
+fn encode_rows(rows: List[Rec]) -> str <Alloc> {{
+  mut acc = "{{rows.size}}:"
+  loop i in 0..rows.size {{
+    r = rows[i]
+    t = match r.tag {{
+      .some(s) {{ s }}
+      .none {{ "-" }}
+    }}
+    acc = "{{acc}}[{{r.id}},{{r.dept}},{{r.score}},{{r.active}},{{t}}]"
+  }}
+  acc
+}}
+
+fn assert_same(label: str, a: Result[List[Rec], sql.Error], b: Result[List[Rec], sql.Error]) <Console, Alloc> {{
+  sa = match a {{
+    .ok(rs) {{ encode_rows(rs) }}
+    .err(e) {{ "ERR:{{e}}" }}
+  }}
+  sb = match b {{
+    .ok(rs) {{ encode_rows(rs) }}
+    .err(e) {{ "ERR:{{e}}" }}
+  }}
+  if sa != sb {{
+    print("MISMATCH:{{label}}:plain={{sa}}:idx={{sb}}")
+  }}
+}}
+
+fn check_all_queries(phase: str, plain: sql.Table[Rec], indexed: sql.Table[Rec]) <Sql, Console, Alloc> {{
+  // 1. Primary equality
+  assert_same("{{phase}}:eq_id",
+    sql.from(plain) |> sql.where {{ r -> r.id == 3 }} |> sql.all(),
+    sql.from(indexed) |> sql.where {{ r -> r.id == 3 }} |> sql.all(),
+  )
+  // 2. Secondary equality with duplicates + residual filter
+  assert_same("{{phase}}:eq_score_active",
+    sql.from(plain) |> sql.where {{ r -> r.score == 0 and r.active }} |> sql.order_by(.asc) {{ r -> r.id }} |> sql.all(),
+    sql.from(indexed) |> sql.where {{ r -> r.score == 0 and r.active }} |> sql.order_by(.asc) {{ r -> r.id }} |> sql.all(),
+  )
+  // 3. Single-column range (>= and <=) ordered ASC
+  assert_same("{{phase}}:range_asc",
+    sql.from(plain) |> sql.where {{ r -> r.score >= -2 and r.score <= 2 }} |> sql.order_by(.asc) {{ r -> r.score }} |> sql.all(),
+    sql.from(indexed) |> sql.where {{ r -> r.score >= -2 and r.score <= 2 }} |> sql.order_by(.asc) {{ r -> r.score }} |> sql.all(),
+  )
+  // 4. Strict range (> and <) ordered DESC with LIMIT
+  assert_same("{{phase}}:range_desc_lim",
+    sql.from(plain) |> sql.where {{ r -> r.score > -3 and r.score < 3 }} |> sql.order_by(.desc) {{ r -> r.score }} |> sql.limit(4) |> sql.all(),
+    sql.from(indexed) |> sql.where {{ r -> r.score > -3 and r.score < 3 }} |> sql.order_by(.desc) {{ r -> r.score }} |> sql.limit(4) |> sql.all(),
+  )
+  // 5. Composite prefix equality + range + DESC LIMIT
+  assert_same("{{phase}}:comp_prefix_range",
+    sql.from(plain) |> sql.where {{ r -> r.dept == "eng" and r.score >= -1 }} |> sql.order_by(.desc) {{ r -> r.score }} |> sql.limit(3) |> sql.all(),
+    sql.from(indexed) |> sql.where {{ r -> r.dept == "eng" and r.score >= -1 }} |> sql.order_by(.desc) {{ r -> r.score }} |> sql.limit(3) |> sql.all(),
+  )
+  // 6. Sorted LIMIT without WHERE (ASC & DESC with duplicate keys!)
+  assert_same("{{phase}}:order_asc_lim",
+    sql.from(plain) |> sql.order_by(.asc) {{ r -> r.score }} |> sql.limit(5) |> sql.all(),
+    sql.from(indexed) |> sql.order_by(.asc) {{ r -> r.score }} |> sql.limit(5) |> sql.all(),
+  )
+  assert_same("{{phase}}:order_desc_lim",
+    sql.from(plain) |> sql.order_by(.desc) {{ r -> r.score }} |> sql.limit(5) |> sql.all(),
+    sql.from(indexed) |> sql.order_by(.desc) {{ r -> r.score }} |> sql.limit(5) |> sql.all(),
+  )
+  // 7. Residual filter + ORDER BY DESC LIMIT
+  assert_same("{{phase}}:active_desc_lim",
+    sql.from(plain) |> sql.where {{ r -> r.active }} |> sql.order_by(.desc) {{ r -> r.score }} |> sql.limit(4) |> sql.all(),
+    sql.from(indexed) |> sql.where {{ r -> r.active }} |> sql.order_by(.desc) {{ r -> r.score }} |> sql.limit(4) |> sql.all(),
+  )
+  // 8. NULL equality & non-null equality on secondary index
+  assert_same("{{phase}}:null_eq",
+    sql.from(plain) |> sql.where {{ r -> r.tag == .none }} |> sql.order_by(.asc) {{ r -> r.id }} |> sql.all(),
+    sql.from(indexed) |> sql.where {{ r -> r.tag == .none }} |> sql.order_by(.asc) {{ r -> r.id }} |> sql.all(),
+  )
+  assert_same("{{phase}}:tag_order_asc",
+    sql.from(plain) |> sql.order_by(.asc) {{ r -> r.tag }} |> sql.limit(6) |> sql.all(),
+    sql.from(indexed) |> sql.order_by(.asc) {{ r -> r.tag }} |> sql.limit(6) |> sql.all(),
+  )
+}}
+
+fn main() <Console, Alloc> {{
+  plain: sql.Table[Rec] = sql.table("plain")
+  indexed: sql.Table[Rec] = sql.table("indexed")
+  with fs_memory([])
+
+  // Session 1: create indexes, apply all mutations & rollbacks, verify parity
+  _ = sql.open("parity.smdb") {{
+    _ = sql.create_primary_index(indexed, "pk_id") {{ r -> r.id }}
+    _ = sql.create_index(indexed, "idx_score") {{ r -> r.score }}
+    _ = sql.create_index(indexed, "idx_dept_score") {{ r -> (r.dept, r.score) }}
+    _ = sql.create_index(indexed, "idx_tag") {{ r -> r.tag }}
+{op_code}
+    check_all_queries("s1", plain, indexed)
+  }}
+
+  // Session 2: reopen from WAL (triggers WAL replay + checkpoint), verify parity
+  _ = sql.open("parity.smdb") {{
+    check_all_queries("s2_wal", plain, indexed)
+  }}
+
+  // Explicit checkpoint + Session 3 reopen from SMDB + SMIX, verify parity
+  _ = sql.checkpoint("parity.smdb")
+  _ = sql.open("parity.smdb") {{
+    check_all_queries("s3_ckpt", plain, indexed)
+  }}
+  print("PARITY_OK")
+}}
+"#
+            );
+
+            let out = run_eval(&source);
+            assert_eq!(
+                out, "PARITY_OK\n",
+                "indexed vs full-scan parity failed:\n{out}"
+            );
+        },
+    );
+}
+
+fn index_wal_and_checkpoint_persist_and_recover_indexes() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs (memory as fs_memory)
+use std.sql
+
+struct Item {
+  id: Int
+  group: str
+  val: Int
+}
+
+fn main() <Console, Alloc> {
+  items: sql.Table[Item] = sql.table("items")
+  with fs_memory([])
+
+  // Session 1: create primary + composite index, insert committed rows,
+  // and roll back a transaction that creates another unique index + inserts a row.
+  _ = sql.open("idx_wal.smdb") {
+    _ = sql.create_primary_index(items, "pk_items") { x -> x.id }
+    _ = sql.create_index(items, "idx_group_val") { x -> (x.group, x.val) }
+    _ = sql.insert(items, Item(id: 1, group: "a", val: 10))
+    _ = sql.insert(items, Item(id: 2, group: "a", val: 20))
+
+    rb: Result[(), sql.Error] = sql.transaction {
+      try sql.create_unique_index(items, "uniq_group") { x -> x.group }
+      try sql.insert(items, Item(id: 99, group: "z", val: 999))
+      .err(.query("rollback"))
+    }
+    _ = rb
+  }
+
+  // Session 2: reopen from WAL -> primary index still enforces uniqueness,
+  // rolled-back unique index on `group` does NOT exist (duplicate group allowed).
+  _ = sql.open("idx_wal.smdb") {
+    match sql.insert(items, Item(id: 1, group: "b", val: 5)) {
+      .err(.query(_)) { print("wal_pk:enforced") }
+      _ { print("wal_pk:missing") }
+    }
+    match sql.insert(items, Item(id: 3, group: "a", val: 30)) {
+      .ok(_) { print("wal_rb_idx:absent") }
+      .err(e) { print("wal_rb_idx:err:{e}") }
+    }
+  }
+
+  // Explicit checkpoint compacts rows + SMIX index definitions into base file
+  match sql.checkpoint("idx_wal.smdb") {
+    .ok(_) { print("ckpt:ok") }
+    .err(e) { print("ckpt:err:{e}") }
+  }
+
+  // Session 3: reopen after checkpoint -> SMIX rebuilds B-tree indexes cleanly
+  _ = sql.open("idx_wal.smdb") {
+    match sql.insert(items, Item(id: 2, group: "c", val: 1)) {
+      .err(.query(_)) { print("ckpt_pk:enforced") }
+      _ { print("ckpt_pk:missing") }
+    }
+    q = sql.from(items)
+      |> sql.where { x -> x.group == "a" and x.val >= 20 }
+      |> sql.order_by(.desc) { x -> x.val }
+      |> sql.limit(2)
+    match sql.all(q) {
+      .ok(rows) {
+        print("ckpt_q:{rows.size}")
+        loop i in 0..rows.size {
+          print("row:{rows[i].id}:{rows[i].val}")
+        }
+      }
+      .err(e) { print("ckpt_q_err:{e}") }
+    }
+  }
+}
+"#;
+    let out = run_eval(source);
+    assert_eq!(
+        out,
+        "wal_pk:enforced\nwal_rb_idx:absent\nckpt:ok\nckpt_pk:enforced\nckpt_q:2\nrow:3:30\nrow:2:20\n"
+    );
+}
+
+fn index_sublinear_scaling_beats_full_table_scan() {
+    let build_program = |indexed: bool| -> String {
+        let create_idx = if indexed {
+            r#"
+    _ = sql.create_primary_index(rows, "pk_id") { r -> r.id }
+    _ = sql.create_index(rows, "idx_score") { r -> r.score }
+"#
+        } else {
+            ""
+        };
+        format!(
+            r#"
+use std.console (Console, print)
+use std.sql
+
+struct Row {{
+  id: Int
+  score: Int
+}}
+
+fn main() <Console, Alloc> {{
+  rows: sql.Table[Row] = sql.table("rows")
+  sql.memory {{
+{create_idx}
+    // Insert 70 rows in non-monotonic score order (splits B+ tree into multiple leaves)
+    loop i in 0..70 {{
+      n: Int = i
+      sc: Int = (n * 37 + 19) % 70
+      _ = sql.insert(rows, Row(id: n, score: sc))
+    }}
+
+    // Run 18 point lookups, range queries, and ORDER BY ... LIMIT 5 queries
+    mut total: Int = 0
+    loop q in 0..6 {{
+      target: Int = q * 11 + 3
+      q_pk = sql.from(rows) |> sql.where {{ r -> r.id == target }}
+      match sql.one(q_pk) {{
+        .ok(r) {{
+          if total < 1000000000 and total > -1000000000 and r.score < 1000000000 and r.score > -1000000000 {{
+            total = total + r.score
+          }}
+        }}
+        .err(_) {{}}
+      }}
+      lo: Int = q * 10
+      hi: Int = lo + 4
+      q_rng = sql.from(rows) |> sql.where {{ r -> r.score >= lo and r.score <= hi }}
+      match sql.all(q_rng) {{
+        .ok(rs) {{
+          if rs.size < 1000000 and total < 1000000000 and total > -1000000000 {{
+            sz: Int = rs.size
+            total = total + sz
+          }}
+        }}
+        .err(_) {{}}
+      }}
+      q_top = sql.from(rows) |> sql.order_by(.desc) {{ r -> r.score }} |> sql.limit(5)
+      match sql.all(q_top) {{
+        .ok(rs) {{
+          loop k in 0..rs.size {{
+            v = rs[k].score
+            if total < 1000000000 and total > -1000000000 and v < 1000000000 and v > -1000000000 {{
+              total = total + v
+            }}
+          }}
+        }}
+        .err(_) {{}}
+      }}
+    }}
+    print("total:{{total}}")
+  }}
+}}
+"#
+        )
+    };
+
+    let prog_plain = lower(build_program(false).as_bytes()).unwrap();
+    let s0 = smith::work::steps();
+    let out_plain = scalar::run(&prog_plain);
+    let plain_steps = smith::work::steps() - s0;
+    assert_eq!(out_plain.status, 0);
+
+    let prog_idx = lower(build_program(true).as_bytes()).unwrap();
+    let s1 = smith::work::steps();
+    let out_idx = scalar::run(&prog_idx);
+    let idx_steps = smith::work::steps() - s1;
+    assert_eq!(out_idx.status, 0);
+
+    assert_eq!(
+        String::from_utf8(out_plain.stdout).unwrap(),
+        String::from_utf8(out_idx.stdout).unwrap(),
+        "indexed and unindexed totals must match identically"
+    );
+    // Indexed execution (including B-tree construction for 70 rows + 18 queries)
+    // must take dramatically fewer steps than unindexed full-table scan + sort.
+    assert!(
+        idx_steps * 2 < plain_steps,
+        "expected indexed steps ({idx_steps}) to be >2x faster than unindexed full scan ({plain_steps})"
+    );
+}
+
+fn index_sublinear_scaling_multi_thousand_rows_native() {
+    let source = r#"
+use std.console (Console, print)
+use std.sql
+
+struct Item {
+  id: Int
+  bucket: Int
+  score: Int
+}
+
+fn main() <Console, Alloc> {
+  items: sql.Table[Item] = sql.table("items")
+  sql.memory {
+    _ = sql.create_primary_index(items, "pk_id") { x -> x.id }
+    _ = sql.create_index(items, "idx_score") { x -> x.score }
+    _ = sql.create_index(items, "idx_bucket_score") { x -> (x.bucket, x.score) }
+
+    // Insert 2,500 rows with 3 active B+ tree indexes
+    loop i in 0..2500 {
+      n: Int = i
+      b: Int = n % 25
+      sc: Int = (n * 997 + 13) % 2500
+      _ = sql.insert(items, Item(id: n, bucket: b, score: sc))
+    }
+
+    // 200 primary key O(log N) point lookups
+    mut pk_hits: Nat = 0
+    loop q in 0..200 {
+      target: Int = q * 11 + 5
+      q_pk = sql.from(items) |> sql.where { x -> x.id == target }
+      match sql.one(q_pk) {
+        .ok(row) {
+          if row.id == target and pk_hits < 1000000 {
+            pk_hits = pk_hits + 1
+          }
+        }
+        .err(_) {}
+      }
+    }
+
+    // 100 composite prefix + range queries
+    mut range_count: Nat = 0
+    loop q in 0..100 {
+      b: Int = q % 25
+      lo: Int = (q * 17) % 2000
+      hi: Int = lo + 50
+      q_rng = sql.from(items) |> sql.where { x -> x.bucket == b and x.score >= lo and x.score <= hi }
+      match sql.all(q_rng) {
+        .ok(rs) {
+          if range_count < 10000000 and rs.size < 10000000 {
+            range_count = range_count + rs.size
+          }
+        }
+        .err(_) {}
+      }
+    }
+
+    // 100 sorted ORDER BY ... DESC LIMIT 5 queries (each reads only top 5 from B+ tree)
+    mut top_sum: Int = 0
+    loop _q in 0..100 {
+      q_top = sql.from(items) |> sql.order_by(.desc) { x -> x.score } |> sql.limit(5)
+      match sql.all(q_top) {
+        .ok(rs) {
+          loop k in 0..rs.size {
+            v = rs[k].score
+            if top_sum < 1000000000 and top_sum > -1000000000 and v < 1000000000 and v > -1000000000 {
+              top_sum = top_sum + v
+            }
+          }
+        }
+        .err(_) {}
+      }
+    }
+
+    // Top 5 scores of 0..2499 are 2499 + 2498 + 2497 + 2496 + 2495 = 12485; * 100 = 1248500
+    print("pk_hits:{pk_hits}")
+    print("range_positive:{range_count > 0}")
+    print("top_sum:{top_sum}")
+  }
+}
+"#;
+
+    let runnable: Vec<Target> = targets::runnable();
+    for target in runnable {
+        let bytes = targets::build(source.as_bytes(), target)
+            .unwrap_or_else(|e| panic!("{e:?} for {source}"));
+        targets::record(target, &[&bytes]);
+        if targets::fingerprinting() {
+            continue;
+        }
+        let out = output_of(&bytes, &[]);
+        assert!(
+            out.status.success(),
+            "{} ended with {} and said {:?}",
+            target.name(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            stdout,
+            "pk_hits:200\nrange_positive:true\ntop_sum:1248500\n"
         );
     }
 }
