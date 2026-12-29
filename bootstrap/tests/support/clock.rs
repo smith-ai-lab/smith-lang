@@ -117,7 +117,18 @@ pub fn output_within(
     command: &mut std::process::Command,
     with_stderr: bool,
 ) -> std::io::Result<std::process::Output> {
-    run(command, None, with_stderr)
+    run(command, None, hang(), with_stderr)
+}
+
+/// Like `output_within`, but with an explicit wall-clock `limit`. While waiting
+/// on a command whose limit exceeds `hang()`, the test's hang watchdog is kept
+/// alive so long debug compilations do not trip the shorter test-level limit.
+pub fn output_within_limit(
+    command: &mut std::process::Command,
+    limit: Duration,
+    with_stderr: bool,
+) -> std::io::Result<std::process::Output> {
+    run(command, None, limit, with_stderr)
 }
 
 /// `output_within` for a command that reads its standard input: the command
@@ -128,12 +139,13 @@ pub fn output_within_given(
     input: &[u8],
     with_stderr: bool,
 ) -> std::io::Result<std::process::Output> {
-    run(command, Some(input), with_stderr)
+    run(command, Some(input), hang(), with_stderr)
 }
 
 fn run(
     command: &mut std::process::Command,
     input: Option<&[u8]>,
+    limit: Duration,
     with_stderr: bool,
 ) -> std::io::Result<std::process::Output> {
     use std::process::Stdio;
@@ -147,6 +159,7 @@ fn run(
     // it makes it in the folder of the run, which goes when the run ends.
     command.env("TMPDIR", crate::scratch::for_programs());
     let begin = Instant::now();
+    let mut last_heartbeat = begin;
     progressed();
     match input {
         Some(bytes) => {
@@ -183,10 +196,14 @@ fn run(
         if let Some(status) = child.try_wait().unwrap() {
             break Some(status);
         }
-        if begin.elapsed() > hang() {
+        if begin.elapsed() > limit {
             child.kill().unwrap();
             child.wait().unwrap();
             break None;
+        }
+        if limit > hang() && last_heartbeat.elapsed() >= Duration::from_secs(1) {
+            progressed();
+            last_heartbeat = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(1));
     };
@@ -211,7 +228,7 @@ fn run(
     Ok(output.unwrap_or_else(|| {
         panic!(
             "the program never ends: it ran for more than {} ms",
-            hang().as_millis()
+            limit.as_millis()
         )
     }))
 }
