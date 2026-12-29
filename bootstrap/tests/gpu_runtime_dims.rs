@@ -156,6 +156,12 @@ fn msl_and_spirv_parameterized_and_static_gemm() {
             .unwrap_or_else(|e| panic!("SPIR-V invalid for {}: {e}", spv.spec.name));
         let summary = validate_msl(msl.source())
             .unwrap_or_else(|e| panic!("MSL invalid for {}: {e}\n{}", msl.spec.name, msl.source()));
+        assert!(
+            !msl.source().contains("ulong*") && !msl.source().contains("long*"),
+            "Metal forbids 64-bit integer buffer pointee types in {}:\n{}",
+            msl.spec.name,
+            msl.source()
+        );
 
         if spv.spec.dynamic_total_binding.is_some() {
             assert_eq!(spv.spec.total_elements, 0);

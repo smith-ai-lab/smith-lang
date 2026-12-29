@@ -174,6 +174,17 @@ fn elem_msl_type(et: ElementType) -> Result<&'static str, String> {
     }
 }
 
+/// MSL pointee type for `device [const] T* [[buffer(N)]]` parameters.
+/// Metal forbids 64-bit integer pointee types (`long*`/`ulong*`) in `[[buffer]]`
+/// arguments, so 64-bit integer buffers are bound as `uint*` and accessed as
+/// little-endian `(lo, hi)` `uint` word pairs.
+fn buf_elem_msl_type(et: ElementType) -> Result<&'static str, String> {
+    match et {
+        ElementType::I64 | ElementType::U64 => Ok("uint"),
+        _ => elem_msl_type(et),
+    }
+}
+
 fn elem_zero_literal(et: ElementType) -> Result<&'static str, String> {
     match et {
         ElementType::F16 | ElementType::F32 => Ok("0.0f"),
@@ -1306,7 +1317,7 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledMslKernel, String> {
 
     let _ = writeln!(src, "kernel void {entry_point}(");
     for (i, buf) in all_buffers.iter().enumerate() {
-        let ty_str = elem_msl_type(buf.element)?;
+        let ty_str = buf_elem_msl_type(buf.element)?;
         let qualifier = if buf.writable {
             "device"
         } else {
@@ -1363,6 +1374,9 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledMslKernel, String> {
         )?;
         if out_elem == ElementType::F16 {
             src.push_str("    out_buf[gid] = half(result_val);\n");
+        } else if matches!(out_elem, ElementType::I64 | ElementType::U64) {
+            src.push_str("    out_buf[gid * 2u] = uint(ulong(result_val) & 0xfffffffful);\n");
+            src.push_str("    out_buf[gid * 2u + 1u] = uint(ulong(result_val) >> 32ul);\n");
         } else {
             src.push_str("    out_buf[gid] = result_val;\n");
         }
@@ -1434,8 +1448,8 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledMslKernel, String> {
         src.push_str("        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
         src.push_str("    }\n");
         src.push_str("    if (tid == 0u) {\n");
-        let out_idx_expr = if is_multi_reduction { "wg_id" } else { "0" };
-        if spec.reduction == ReductionKind::Mean
+        let out_idx_expr = if is_multi_reduction { "wg_id" } else { "0u" };
+        let final_expr = if spec.reduction == ReductionKind::Mean
             && (spec.dynamic_total_binding.is_some() || spec.total_elements > 0)
         {
             let denom = if spec.dynamic_total_binding.is_some() {
@@ -1460,24 +1474,24 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledMslKernel, String> {
                     ElementType::F64 => unreachable!(),
                 }
             };
-            if out_elem == ElementType::F16 {
-                let _ = writeln!(
-                    src,
-                    "        out_buf[{out_idx_expr}] = half(shared_acc[0] / {denom});"
-                );
-            } else {
-                let _ = writeln!(
-                    src,
-                    "        out_buf[{out_idx_expr}] = shared_acc[0] / {denom};"
-                );
-            }
-        } else if out_elem == ElementType::F16 {
+            format!("(shared_acc[0] / {denom})")
+        } else {
+            "shared_acc[0]".to_string()
+        };
+        if out_elem == ElementType::F16 {
+            let _ = writeln!(src, "        out_buf[{out_idx_expr}] = half({final_expr});");
+        } else if matches!(out_elem, ElementType::I64 | ElementType::U64) {
+            let _ = writeln!(src, "        const ulong final_u64 = ulong({final_expr});");
             let _ = writeln!(
                 src,
-                "        out_buf[{out_idx_expr}] = half(shared_acc[0]);"
+                "        out_buf[({out_idx_expr}) * 2u] = uint(final_u64 & 0xfffffffful);"
+            );
+            let _ = writeln!(
+                src,
+                "        out_buf[({out_idx_expr}) * 2u + 1u] = uint(final_u64 >> 32ul);"
             );
         } else {
-            let _ = writeln!(src, "        out_buf[{out_idx_expr}] = shared_acc[0];");
+            let _ = writeln!(src, "        out_buf[{out_idx_expr}] = {final_expr};");
         }
         src.push_str("    }\n");
     }
@@ -2840,8 +2854,12 @@ fn emit_scalar_inst(
                 ElementType::F32 => (MslTy::F32, format!("{buf_name}[{elem_idx_expr}]")),
                 ElementType::U32 => (MslTy::U32, format!("{buf_name}[{elem_idx_expr}]")),
                 ElementType::I32 => (MslTy::U32, format!("uint({buf_name}[{elem_idx_expr}])")),
-                ElementType::U64 => (MslTy::U64, format!("{buf_name}[{elem_idx_expr}]")),
-                ElementType::I64 => (MslTy::U64, format!("ulong({buf_name}[{elem_idx_expr}])")),
+                ElementType::U64 | ElementType::I64 => (
+                    MslTy::U64,
+                    format!(
+                        "(ulong({buf_name}[({elem_idx_expr}) * 2u]) | (ulong({buf_name}[({elem_idx_expr}) * 2u + 1u]) << 32ul))"
+                    ),
+                ),
                 ElementType::F64 => {
                     return Err(
                         "f64 / double is not supported in Metal Shading Language compute kernels"
