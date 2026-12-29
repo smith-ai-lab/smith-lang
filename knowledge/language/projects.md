@@ -5,7 +5,7 @@ description: A folder as a project, its root and entry, the names of its modules
 status: partial
 built:
   - "the entry, `main.smith` or a named file, and the name of the executable"
-  - "the folder the command ran in as the root, whose files are the modules, named by their paths; not a `project.smith` above it, which only a task finds"
+  - "the nearest folder holding `project.smith` at or above the target file, folder, or working directory as the root for `smith build`, `smith run`, `smith check`, `smith hole`, `smith test`, and tasks, falling back to the working directory when there is none"
   - "`project.smith` with `package = Package(name: \"calc\")` (or `package: Package = Package(name: \"calc\")`), whose name the executable of a task takes, and whose public functions are the tasks"
   - "`smith new [--web | --mcp | --native | --cli | --ml | --os] <dir>`, creating `project.smith`, `main.smith`, and `main_test.smith` in a new or empty folder"
   - "`*_test.smith` and `project.smith` importing `pub` items from `main.smith`"
