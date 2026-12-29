@@ -10,12 +10,6 @@ pub enum SwapMode {
   delete
 }
 
-// Where an element is anchored in spatial (AR/XR) space.
-pub enum AnchorSpace {
-  hud
-  world
-}
-
 // Arguments recorded for a `Ui.swap` operation.
 pub struct SwapOp {
   pub target: str
@@ -103,15 +97,4 @@ pub fn sse(url: str; on: str = "", swap: str = "") <Markup> {
   if swap.size > 0 {
     put_attr(attr("data-swap", swap))
   }
-}
-
-// Emits declarative spatial anchor attributes (`data-xr-anchor` and
-// `data-xr-pos`) for AR/XR shells; harmlessly ignored in 2D browsers.
-pub fn anchor(space: AnchorSpace; x: f64 = 0.0, y: f64 = 0.0, z: f64 = -1.5) <Markup, Alloc> {
-  space_name = match space {
-    .hud { "hud" }
-    .world { "world" }
-  }
-  put_attr(attr("data-xr-anchor", space_name))
-  put_attr(attr("data-xr-pos", "{x} {y} {z}"))
 }
