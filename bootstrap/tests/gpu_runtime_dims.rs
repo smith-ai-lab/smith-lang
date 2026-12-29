@@ -30,6 +30,10 @@ pub const ONCE: &[Test] = &[
         "gpu_runtime_dims_evaluator_parity",
         evaluator_parity_seeded_shapes,
     ),
+    (
+        "gpu_runtime_dims_edge_cases_spirv_msl_and_evaluator",
+        edge_cases_spirv_msl_and_evaluator,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -44,6 +48,10 @@ pub const MACHINE: &[Test] = &[
     (
         "gpu_runtime_dims_smith_test_parity",
         smith_test_parity,
+    ),
+    (
+        "gpu_runtime_dims_edge_cases_native_parity",
+        edge_cases_native_parity,
     ),
 ];
 
@@ -412,3 +420,156 @@ fn smith_test_parity() {
         String::from_utf8_lossy(&test_out.stderr)
     );
 }
+
+const EDGE_CASES_BODY: &str = r#"use std.console (Console, print)
+use std.gpu
+
+fn zero_len_ops(n: Nat, gain: f32, bias: f32) -> f32 <Gpu, Alloc> {
+  with device(gpu)
+  a: [n]f32 = for i { float(i) * 0.5 + 1.0 }
+  b: [n]f32 = for i { float(i) * 0.25 }
+  c = a + b
+  d = map({ x -> x * gain + bias }, c)
+  sum(d)
+}
+
+fn narrow_u8_ops(h: Pos, w: Pos, img: [h, w, 3]u8) -> [h, w, 3]u8 <Gpu, Alloc> {
+  with device(gpu)
+  bumped: [h, w, 3]u8 = for y, x, c {
+    v = img[y, x, c]
+    if v < 200 { v + 5 } else { v }
+  }
+  map({ px -> if px < 220 { px + 3 } else { px } }, bumped)
+}
+
+fn narrow_bool_ops(h: Pos, w: Pos, mask: [h, w]bool) -> [h, w]bool <Gpu, Alloc> {
+  with device(gpu)
+  for y, x { not mask[y, x] }
+}
+
+fn narrow_i16_ops(h: Pos, w: Pos, grid: [h, w]i16) -> [h, w]i16 <Gpu, Alloc> {
+  with device(gpu)
+  for y, x {
+    v = grid[y, x]
+    if v > -1000 and v < 1000 { v - 7 } else { v }
+  }
+}
+
+fn run_edge_cases() -> (f32, f32, u8, u8, bool, bool, i16, i16) <Gpu, Alloc> {
+  z0 = zero_len_ops(0, 2.0, 1.5)
+  z7 = zero_len_ops(7, 2.0, 1.5)
+  h: Pos = 4
+  w: Pos = 7
+  img: [h, w, 3]u8 = for y, x, c {
+    if (y + x + c) % 3 == 0 { 10 } else if (y + x + c) % 3 == 1 { 50 } else { 210 }
+  }
+  img_out = narrow_u8_ops(h, w, img)
+  mask: [h, w]bool = for y, x { (y + x) % 2 == 0 }
+  mask_out = narrow_bool_ops(h, w, mask)
+  grid: [h, w]i16 = for y, x {
+    if (y + x) % 2 == 0 { 12 } else { -20 }
+  }
+  grid_out = narrow_i16_ops(h, w, grid)
+  (z0, z7, img_out[0, 0, 0], img_out[h - 1, w - 1, 2], mask_out[0, 0], mask_out[h - 1, w - 1], grid_out[0, 0], grid_out[h - 1, w - 1])
+}
+"#;
+
+/// Validates SPIR-V & MSL emission and evaluator execution for:
+/// - runtime zero-length dimensions (`n = 0`) across `for`, `a + b`, `map`, `sum`
+/// - `map` with a capturing lambda (`{ x -> x * gain + bias }`)
+/// - narrow-element runtime-dimensioned arrays (`[h, w, 3]u8`, `[h, w]bool`, `[h, w]i16`)
+fn edge_cases_spirv_msl_and_evaluator() {
+    let src = format!(
+        "{EDGE_CASES_BODY}\n\
+         fn main() <Console, Alloc> {{\n\
+         \x20 with gpu.cpu()\n\
+         \x20 (z0, z7, u0, u1, b0, b1, s0, s1) = run_edge_cases()\n\
+         \x20 print(\"{{z0}} {{z7}} {{u0}} {{u1}} {{b0}} {{b1}} {{s0}} {{s1}}\")\n\
+         }}\n"
+    );
+
+    let spirv_kernels =
+        emit_gpu_kernels(src.as_bytes()).expect("emit SPIR-V kernels for edge cases");
+    assert!(
+        spirv_kernels.len() >= 8,
+        "expected >= 8 GPU kernels across edge cases, got {}",
+        spirv_kernels.len()
+    );
+    for spv in &spirv_kernels {
+        validate_spirv(&spv.words)
+            .unwrap_or_else(|e| panic!("invalid SPIR-V for `{}`: {e}", spv.spec.name));
+    }
+
+    let msl_kernels =
+        emit_gpu_msl_kernels(src.as_bytes()).expect("emit MSL kernels for edge cases");
+    assert_eq!(msl_kernels.len(), spirv_kernels.len());
+    for msl in &msl_kernels {
+        validate_msl(msl.source())
+            .unwrap_or_else(|e| panic!("invalid MSL for `{}`: {e}\n{}", msl.spec.name, msl.source()));
+    }
+
+    let program = lower(src.as_bytes()).expect("lower edge cases");
+    let out = scalar::run(&program);
+    assert_eq!(out.status, 0, "evaluator exited with status {}", out.status);
+    let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+    let line = stdout.trim();
+    // z0 = 0.0
+    // z7 = sum_{i=0..6} ((0.75*i + 1.0) * 2.0 + 1.5) = sum_{i=0..6} (1.5*i + 3.5) = 1.5*21 + 24.5 = 56.0
+    // img[0,0,0] = 10 -> +5 -> +3 = 18
+    // img[3,6,2]: (3+6+2)%3 == 2 -> 210 -> 210 -> +3 = 213
+    // mask[0,0] = true -> false; mask[3,6] = false -> true
+    // grid[0,0] = 12 -> 5; grid[3,6] = -20 -> -27
+    assert_eq!(line, "0.0 56.0 18 213 false true 5 -27");
+}
+
+/// Live GPU (`with device(gpu)`) vs `with gpu.cpu()` parity for runtime
+/// zero-length dimensions (`n = 0`), capturing `map` lambdas, and narrow
+/// element runtime-dimensioned arrays (`u8`, `bool`, `i16`).
+fn edge_cases_native_parity() {
+    let Some(target) = Target::host() else {
+        eprintln!("skipping gpu_runtime_dims_edge_cases_native_parity: unknown host");
+        return;
+    };
+    let src = format!(
+        "{EDGE_CASES_BODY}\n\
+         fn run_cpu() -> (f32, f32, u8, u8, bool, bool, i16, i16) <Alloc> {{\n\
+         \x20 with gpu.cpu()\n\
+         \x20 run_edge_cases()\n\
+         }}\n\
+         fn main() <Console, Gpu, Alloc> {{\n\
+         \x20 (cz0, cz7, cu0, cu1, cb0, cb1, cs0, cs1) = run_cpu()\n\
+         \x20 print(\"{{cz0}} {{cz7}} {{cu0}} {{cu1}} {{cb0}} {{cb1}} {{cs0}} {{cs1}}\")\n\
+         \x20 if gpu.available() {{\n\
+         \x20   (gz0, gz7, gu0, gu1, gb0, gb1, gs0, gs1) = run_edge_cases()\n\
+         \x20   print(\"{{gz0}} {{gz7}} {{gu0}} {{gu1}} {{gb0}} {{gb1}} {{gs0}} {{gs1}}\")\n\
+         \x20 }}\n\
+         }}\n"
+    );
+
+    let bin = compile(src.as_bytes(), target).expect("compile edge cases native executable");
+    let exe_path = scratch::path("gpu_runtime_dims_edge_cases_native");
+    executable::write(&exe_path, &bin);
+    let mut cmd = Command::new(&exe_path);
+    let out = output_within(&mut cmd, true).expect("run edge cases native executable");
+    assert!(
+        out.status.success(),
+        "edge cases native executable failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(
+        lines.len() == 1 || lines.len() == 2,
+        "expected 1 (CPU-only) or 2 (CPU + GPU) lines, got {lines:?}"
+    );
+    assert_eq!(lines[0].trim(), "0.0 56.0 18 213 false true 5 -27");
+    if lines.len() == 2 {
+        assert_eq!(
+            lines[1].trim(),
+            lines[0].trim(),
+            "GPU output diverged from CPU output"
+        );
+    }
+}
+

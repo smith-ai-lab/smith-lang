@@ -4959,7 +4959,7 @@ impl<'a> Lowering<'a> {
 
     /// Maps a fixed-size scalar Smith type (float, integer, or fieldless enum such as `bool`)
     /// to its GPU storage buffer [`ElementType`].
-    fn gpu_element_type(&self, ty: &Ty) -> Option<ElementType> {
+    pub(super) fn gpu_element_type(&self, ty: &Ty) -> Option<ElementType> {
         if let Some(et) = element_type_of(ty) {
             return Some(et);
         }
@@ -4977,7 +4977,7 @@ impl<'a> Lowering<'a> {
 
     /// Narrows a 32-bit loaded GPU storage scalar to its native narrower integer/enum
     /// width when `ty` lowers to an integer narrower than 32 bits (e.g. `u8`, `u16`, `bool`).
-    fn narrow_gpu_loaded_scalar(
+    pub(super) fn narrow_gpu_loaded_scalar(
         &self,
         kout: &mut Out<'a>,
         ty: &Ty,
@@ -9677,7 +9677,23 @@ impl<'a> Lowering<'a> {
                 held.len()
             ));
         }
-        kout.blocks[kout.current].end = form::End::Return(held);
+        let mut res_val = held[0];
+        let want_ty = out_et.scalar_type();
+        if kout.types[res_val.0] != want_ty
+            && let (form::Type::Int(src_bits), form::Type::Int(dst_bits)) =
+                (kout.types[res_val.0], want_ty)
+            && src_bits.count() < dst_bits.count()
+        {
+            let signed = matches!(out_et, ElementType::I32 | ElementType::I64);
+            res_val = kout.emit(
+                form::Op::Widen {
+                    signed,
+                    value: res_val,
+                },
+                vec![want_ty],
+            )[0];
+        }
+        kout.blocks[kout.current].end = form::End::Return(vec![res_val]);
 
         let kind_tag = match reduction {
             ReductionKind::None => "dyn_for",
@@ -10981,114 +10997,10 @@ impl<'a> Lowering<'a> {
         let callee = self.resolve_map_callee(out, call, fn_arg, env);
 
         if self.in_device > 0 && !self.in_comptime && !self.in_gpu_kernel {
-            if let (Some(in_et), Some(out_et)) = (
-                self.gpu_element_type(in_elem),
-                self.gpu_element_type(out_elem),
-            ) {
-                let saved_len = out.names().len();
-                out.define("__gpu_dyn_map_in", arr_ty.clone(), vec![src_ptr]);
-                let mut kout = Out::new();
-                kout.place = out.place;
-                kout.written = out.written;
-                let gid = add_kernel_param(&mut kout, form::Type::Int(form::Bits::B32));
-                let in_base = add_kernel_param(&mut kout, form::Type::Address);
-                let _total_addr = add_kernel_param(&mut kout, form::Type::Address);
-                let stride_c = kout.int(form::Bits::B32, i128::from(in_et.byte_stride()));
-                let byte_off = kout.binary(form::Binary::Mul, gid, stride_c);
-                let in_addr = kout.binary(form::Binary::Add, in_base, byte_off);
-                let loaded = kout.emit(
-                    form::Op::Load {
-                        ty: in_et.scalar_type(),
-                        address: in_addr,
-                    },
-                    vec![in_et.scalar_type()],
-                )[0];
-                let in_val = self.narrow_gpu_loaded_scalar(&mut kout, in_elem, loaded);
-
-                let saved_kernels = self.gpu_kernels.take();
-                let prev_in_gpu_kernel = self.in_gpu_kernel;
-                self.in_gpu_kernel = true;
-                let res_vals = match &callee {
-                    Func::Named(instance) => {
-                        let prepared = self.copy_for(&mut kout, instance);
-                        self.finish_call(&mut kout, prepared, vec![in_val], out_elem)
-                    }
-                    Func::Lambda(lambda, _, lenv) => {
-                        let ls = kout.names().len();
-                        kout.define(&lambda.params[0].0, in_elem.clone(), vec![in_val]);
-                        let gives = self.block(&mut kout, &lambda.body, lenv);
-                        kout.names_mut().truncate(ls);
-                        if let Some(Stmt::Expr(last_expr)) = lambda.body.last() {
-                            let given = self.typed.type_of(last_expr, lenv);
-                            self.held_as(&mut kout, &given, out_elem, gives)
-                        } else {
-                            gives
-                        }
-                    }
-                    Func::Each(..) => unreachable!("checked map callee"),
-                };
-                self.in_gpu_kernel = prev_in_gpu_kernel;
-                self.gpu_kernels = saved_kernels;
-
-                if res_vals.len() == 1 {
-                    let want_ty = out_et.scalar_type();
-                    let out_v = if kout.types[res_vals[0].0] == want_ty {
-                        res_vals[0]
-                    } else {
-                        let signed = matches!(out_et, ElementType::I32 | ElementType::I64);
-                        kout.emit(
-                            form::Op::Widen {
-                                value: res_vals[0],
-                                signed,
-                            },
-                            vec![want_ty],
-                        )[0]
-                    };
-                    kout.blocks[kout.current].end = form::End::Return(vec![out_v]);
-                    let kernel_index = self.gpu_kernels.as_ref().map_or(0, Vec::len);
-                    let name = format!("gpu_dyn_map_{kernel_index}");
-                    let spec = KernelSpec {
-                        name: name.clone(),
-                        shape: Vec::new(),
-                        total_elements: 0,
-                        dynamic_total_binding: Some(1),
-                        local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
-                        inputs: vec![
-                            BufferBinding {
-                                binding: 0,
-                                name: "__gpu_dyn_map_in".to_string(),
-                                element: in_et,
-                                len: 0,
-                                shape: Vec::new(),
-                                writable: false,
-                            },
-                            BufferBinding {
-                                binding: 1,
-                                name: "__gpu_total_elements".to_string(),
-                                element: ElementType::U32,
-                                len: 1,
-                                shape: vec![1],
-                                writable: false,
-                            },
-                        ],
-                        output: BufferBinding {
-                            binding: 2,
-                            name: "out".to_string(),
-                            element: out_et,
-                            len: 0,
-                            shape: Vec::new(),
-                            writable: true,
-                        },
-                        reduction: ReductionKind::None,
-                        gemm: None,
-                        body: form::Function {
-                            types: kout.types,
-                            results: vec![want_ty],
-                            blocks: kout.blocks,
-                            cold: false,
-                            name,
-                        },
-                    };
+            match self.extract_dyn_map_kernel(out, in_elem, out_elem, &callee) {
+                Ok(spec) => {
+                    let saved_len = out.names().len();
+                    out.define("__gpu_dyn_map_in", arr_ty.clone(), vec![src_ptr]);
                     let res = self.dispatch_dyn_elementwise_gpu_or_cpu(
                         out,
                         expr.pos(),
@@ -11111,12 +11023,15 @@ impl<'a> Lowering<'a> {
                     out.names_mut().truncate(saved_len);
                     return res;
                 }
-                out.names_mut().truncate(saved_len);
+                Err(reason) => {
+                    self.errors.push(Error::new(
+                        expr.pos(),
+                        format!(
+                            "cannot compile `map` over runtime-dimensioned array to GPU kernel: {reason}"
+                        ),
+                    ));
+                }
             }
-            self.errors.push(Error::new(
-                expr.pos(),
-                "cannot compile `map` over runtime-dimensioned array to GPU kernel".to_string(),
-            ));
         }
 
         let (dst, total_elems, out_scalars, dst_stride) = self.alloc_dyn_array(out, out_elem, dims);
@@ -11130,6 +11045,296 @@ impl<'a> Lowering<'a> {
             &callee,
         );
         (ty.clone(), vec![dst])
+    }
+
+    fn extract_dyn_map_kernel(
+        &mut self,
+        out: &mut Out<'a>,
+        in_elem: &Ty,
+        out_elem: &Ty,
+        callee: &Func<'a>,
+    ) -> Result<KernelSpec, String> {
+        let Some(in_et) = self.gpu_element_type(in_elem) else {
+            let desc = self.typed.defs.describe(in_elem, &Scope::default());
+            return Err(format!("unsupported GPU input element type `{desc}`"));
+        };
+        let Some(out_et) = self.gpu_element_type(out_elem) else {
+            let desc = self.typed.defs.describe(out_elem, &Scope::default());
+            return Err(format!("unsupported GPU output element type `{desc}`"));
+        };
+
+        let mut kout = Out::new();
+        kout.place = out.place;
+        kout.written = out.written;
+        let gid = add_kernel_param(&mut kout, form::Type::Int(form::Bits::B32));
+
+        let mut inputs = vec![BufferBinding {
+            binding: 0,
+            name: "__gpu_dyn_map_in".to_string(),
+            element: in_et,
+            len: 0,
+            shape: Vec::new(),
+            writable: false,
+        }];
+        let in_base = add_kernel_param(&mut kout, form::Type::Address);
+
+        // Bind any free variables captured by a lambda callee before appending
+        // the runtime `__gpu_total_elements` buffer so parameter indices align
+        // 1-to-1 with `inputs`.
+        if let Func::Lambda(lambda, _, _) = callee {
+            let param_name = &lambda.params[0].0;
+            let mut referenced: HashSet<String> = used_names(&lambda.body)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            referenced.remove(param_name);
+            let mut used_paths: HashSet<(String, Vec<String>)> = HashSet::new();
+            let mut bare_names: HashSet<String> = HashSet::new();
+            collect_field_uses(&lambda.body, &mut used_paths, &mut bare_names);
+            let mut extra_dim_roots = Vec::new();
+            for b in out.frames[out.at].iter().rev() {
+                if referenced.contains(&b.name) {
+                    Self::collect_ty_dyn_dim_roots(&b.ty, &mut extra_dim_roots);
+                }
+            }
+            for root in extra_dim_roots {
+                referenced.insert(root.clone());
+                bare_names.insert(root);
+            }
+
+            let mut seen_names = HashSet::new();
+            let mut captured: Vec<Bound<'a>> = Vec::new();
+            for b in out.frames[out.at].iter().rev() {
+                if referenced.contains(&b.name) && seen_names.insert(b.name.clone()) {
+                    captured.push(b.clone());
+                }
+            }
+            captured.reverse();
+
+            for b in captured {
+                if let Ty::DynArray(of, _) = &b.ty
+                    && let Some(cap_et) = self.gpu_element_type(&of[0])
+                {
+                    let binding = inputs.len() as u32;
+                    inputs.push(BufferBinding {
+                        binding,
+                        name: b.name.clone(),
+                        element: cap_et,
+                        len: 0,
+                        shape: Vec::new(),
+                        writable: false,
+                    });
+                    let buf_addr = add_kernel_param(&mut kout, form::Type::Address);
+                    kout.names_mut().push(Bound {
+                        name: b.name,
+                        ty: b.ty,
+                        values: vec![buf_addr],
+                        func: None,
+                        home: None,
+                        comptime: None,
+                    });
+                } else if let Some((cap_elem, in_size)) = b.ty.elements()
+                    && in_size > 0
+                    && let Some(cap_et) = self.gpu_element_type(cap_elem)
+                {
+                    let in_shape = match &b.ty {
+                        Ty::Matrix(_, s) => s.iter().map(|&n| n as u32).collect(),
+                        _ => vec![in_size as u32],
+                    };
+                    let binding = inputs.len() as u32;
+                    inputs.push(BufferBinding {
+                        binding,
+                        name: b.name.clone(),
+                        element: cap_et,
+                        len: in_size as u32,
+                        shape: in_shape,
+                        writable: false,
+                    });
+                    let buf_addr = add_kernel_param(&mut kout, form::Type::Address);
+                    let home = Home {
+                        frame: buf_addr,
+                        scalars: vec![(cap_et.scalar_type(), 0)],
+                        stride: u64::from(cap_et.byte_stride()),
+                        size: in_size,
+                    };
+                    kout.names_mut().push(Bound {
+                        name: b.name,
+                        values: if self.is_boxed_array(&b.ty) {
+                            vec![buf_addr]
+                        } else {
+                            Vec::new()
+                        },
+                        ty: b.ty,
+                        func: None,
+                        home: Some(home),
+                        comptime: None,
+                    });
+                } else if let Some(cap_et) = self.gpu_element_type(&b.ty) {
+                    let binding = inputs.len() as u32;
+                    inputs.push(BufferBinding {
+                        binding,
+                        name: b.name.clone(),
+                        element: cap_et,
+                        len: 1,
+                        shape: vec![1],
+                        writable: false,
+                    });
+                    let buf_addr = add_kernel_param(&mut kout, form::Type::Address);
+                    let loaded = kout.emit(
+                        form::Op::Load {
+                            ty: cap_et.scalar_type(),
+                            address: buf_addr,
+                        },
+                        vec![cap_et.scalar_type()],
+                    )[0];
+                    let val = self.narrow_gpu_loaded_scalar(&mut kout, &b.ty, loaded);
+                    kout.names_mut().push(Bound {
+                        name: b.name,
+                        ty: b.ty,
+                        values: vec![val],
+                        func: None,
+                        home: None,
+                        comptime: None,
+                    });
+                } else if matches!(b.ty, Ty::Struct(..) | Ty::Tuple(..)) {
+                    let bind_all = bare_names.contains(&b.name);
+                    let mut path = Vec::new();
+                    let vals = self.bind_gpu_capture_ty(
+                        &mut kout,
+                        &mut inputs,
+                        &b.name,
+                        &mut path,
+                        &b.ty,
+                        &used_paths,
+                        bind_all,
+                    )?;
+                    kout.names_mut().push(Bound {
+                        name: b.name,
+                        ty: b.ty,
+                        values: vals,
+                        func: None,
+                        home: None,
+                        comptime: None,
+                    });
+                } else if self.size(&b.ty) == 0 {
+                    kout.names_mut().push(Bound {
+                        name: b.name,
+                        ty: b.ty,
+                        values: Vec::new(),
+                        func: None,
+                        home: None,
+                        comptime: None,
+                    });
+                } else {
+                    let desc = self.typed.defs.describe(&b.ty, &Scope::default());
+                    return Err(format!(
+                        "captured variable `{}` has unsupported GPU type `{desc}`",
+                        b.name
+                    ));
+                }
+            }
+        }
+
+        let dyn_total_bind = inputs.len() as u32;
+        inputs.push(BufferBinding {
+            binding: dyn_total_bind,
+            name: "__gpu_total_elements".to_string(),
+            element: ElementType::U32,
+            len: 1,
+            shape: vec![1],
+            writable: false,
+        });
+        let _total_addr = add_kernel_param(&mut kout, form::Type::Address);
+
+        let stride_c = kout.int(form::Bits::B32, i128::from(in_et.byte_stride()));
+        let byte_off = kout.binary(form::Binary::Mul, gid, stride_c);
+        let in_addr = kout.binary(form::Binary::Add, in_base, byte_off);
+        let loaded = kout.emit(
+            form::Op::Load {
+                ty: in_et.scalar_type(),
+                address: in_addr,
+            },
+            vec![in_et.scalar_type()],
+        )[0];
+        let in_val = self.narrow_gpu_loaded_scalar(&mut kout, in_elem, loaded);
+
+        let saved_kernels = self.gpu_kernels.take();
+        let prev_in_gpu_kernel = self.in_gpu_kernel;
+        self.in_gpu_kernel = true;
+        let res_vals = match callee {
+            Func::Named(instance) => {
+                let prepared = self.copy_for(&mut kout, instance);
+                self.finish_call(&mut kout, prepared, vec![in_val], out_elem)
+            }
+            Func::Lambda(lambda, _, lenv) => {
+                let ls = kout.names().len();
+                kout.define(&lambda.params[0].0, in_elem.clone(), vec![in_val]);
+                let gives = self.block(&mut kout, &lambda.body, lenv);
+                kout.names_mut().truncate(ls);
+                if let Some(Stmt::Expr(last_expr)) = lambda.body.last() {
+                    let given = self.typed.type_of(last_expr, lenv);
+                    self.held_as(&mut kout, &given, out_elem, gives)
+                } else {
+                    gives
+                }
+            }
+            Func::Each(..) => unreachable!("checked map callee"),
+        };
+        self.in_gpu_kernel = prev_in_gpu_kernel;
+        self.gpu_kernels = saved_kernels;
+
+        if res_vals.len() != 1 {
+            return Err(format!(
+                "GPU `map` kernel must produce a single scalar value, got {}",
+                res_vals.len()
+            ));
+        }
+        let mut out_v = res_vals[0];
+        let want_ty = out_et.scalar_type();
+        if kout.types[out_v.0] != want_ty
+            && let (form::Type::Int(src_bits), form::Type::Int(dst_bits)) =
+                (kout.types[out_v.0], want_ty)
+            && src_bits.count() < dst_bits.count()
+        {
+            let signed = matches!(out_et, ElementType::I32 | ElementType::I64);
+            out_v = kout.emit(
+                form::Op::Widen {
+                    value: out_v,
+                    signed,
+                },
+                vec![want_ty],
+            )[0];
+        }
+        kout.blocks[kout.current].end = form::End::Return(vec![out_v]);
+
+        let out_binding = inputs.len() as u32;
+        let kernel_index = self.gpu_kernels.as_ref().map_or(0, Vec::len);
+        let name = format!("gpu_dyn_map_{kernel_index}");
+        Ok(KernelSpec {
+            name: name.clone(),
+            shape: Vec::new(),
+            total_elements: 0,
+            dynamic_total_binding: Some(dyn_total_bind),
+            local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
+            inputs,
+            output: BufferBinding {
+                binding: out_binding,
+                name: "out".to_string(),
+                element: out_et,
+                len: 0,
+                shape: Vec::new(),
+                writable: true,
+            },
+            reduction: ReductionKind::None,
+            gemm: None,
+            body: form::Function {
+                types: kout.types,
+                results: vec![want_ty],
+                blocks: kout.blocks,
+                cold: false,
+                name,
+            },
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
