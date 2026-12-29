@@ -592,3 +592,145 @@ fn test_anytime_planner_exits_early_when_calm_deepens_on_threat_and_respects_bud
   expect { abs(ca.efe - cb.efe) < 0.0001 }
 }
 
+fn signed_angle_diff(a: f32, b: f32) -> f32 {
+  mut d = a - b
+  if d > 3.14159265 {
+    d = d - 6.2831853
+  }
+  if d < -3.14159265 {
+    d = d + 6.2831853
+  }
+  d
+}
+
+fn permute_rgb_gbr(rgb: [48, 64, 3]f32) -> [48, 64, 3]f32 {
+  for r, c, ch {
+    if ch == 0 {
+      rgb[r, c, 1]
+    } else if ch == 1 {
+      rgb[r, c, 2]
+    } else {
+      rgb[r, c, 0]
+    }
+  }
+}
+
+fn permute_rgb_brg(rgb: [48, 64, 3]f32) -> [48, 64, 3]f32 {
+  for r, c, ch {
+    if ch == 0 {
+      rgb[r, c, 2]
+    } else if ch == 1 {
+      rgb[r, c, 0]
+    } else {
+      rgb[r, c, 1]
+    }
+  }
+}
+
+fn test_epistemic_corner_escape_heading_persistence_and_rgb_symmetry() -> Result[(), Failed] {
+  // Start facing directly into a blank (+x, +y) corner with the food orb and
+  // predator behind the agent (outside the 82-degree FOV). Verify that:
+  // 1. Neutral heading breaks left/right symmetry away from the closer side whisker.
+  // 2. Action selection is 100% RGB-symmetric under R<->G<->B channel permutations.
+  // 3. Closed-loop rollout commits to a consistent turn direction without
+  //    oscillating, sweeps its heading cleanly away from the corner, and
+  //    reduces front whisker proximity within 8 steps.
+  pol0 = init_policy(311)
+  zero_z: [20]f32 = for _ { 0.0 }
+
+  // Closer to left wall (+y wall at +0.55 rad): must turn right (turn < 0).
+  w_left_close = WorldState(
+    ..init_world(42),
+    x: 3.1,
+    y: 3.55,
+    heading: 0.785,
+    bx: -1.5,
+    by: -1.5,
+    px: -2.6,
+    py: -2.2,
+    last_turn: 0.0,
+    last_thrust: 0.0,
+  )
+  obs_lc = gpu.cpu { observe(w_left_close) }
+  try expect { obs_lc.body[0] > obs_lc.body[2] + 0.05 }
+  c_lc = select_action(pol0, zero_z, obs_lc)
+  try expect { c_lc.action.turn < -0.5 }
+
+  // Closer to right wall (+x wall at -0.55 rad): must turn left (turn > 0).
+  w_right_close = WorldState(
+    ..init_world(42),
+    x: 3.55,
+    y: 3.1,
+    heading: 0.785,
+    bx: -1.5,
+    by: -1.5,
+    px: -2.6,
+    py: -2.2,
+    last_turn: 0.0,
+    last_thrust: 0.0,
+  )
+  obs_rc = gpu.cpu { observe(w_right_close) }
+  try expect { obs_rc.body[2] > obs_rc.body[0] + 0.05 }
+  c_rc = select_action(pol0, zero_z, obs_rc)
+  try expect { c_rc.action.turn > 0.5 }
+
+  // Exact symmetric blank corner with food orb directly behind agent.
+  mut w = WorldState(
+    ..init_world(42),
+    x: 3.4,
+    y: 3.4,
+    heading: 0.785,
+    bx: -1.5,
+    by: -1.5,
+    px: -2.6,
+    py: -2.2,
+    last_turn: 0.0,
+    last_thrust: 0.0,
+  )
+  obs0 = gpu.cpu { observe(w) }
+  init_w_center = obs0.body[1]
+  try expect { init_w_center > 0.70 }
+
+  // 100% RGB symmetry under cyclic R->G->B and R->B->G channel permutations.
+  obs0_gbr = make_obs(permute_rgb_gbr(obs0.rgb), obs0.body)
+  obs0_brg = make_obs(permute_rgb_brg(obs0.rgb), obs0.body)
+  c0 = select_action(pol0, zero_z, obs0)
+  c0_gbr = select_action(pol0, zero_z, obs0_gbr)
+  c0_brg = select_action(pol0, zero_z, obs0_brg)
+  try expect { c0.idx == c0_gbr.idx and c0.idx == c0_brg.idx }
+  try expect { abs(c0.action.turn - c0_gbr.action.turn) < 0.0001 }
+  try expect { abs(c0.action.turn - c0_brg.action.turn) < 0.0001 }
+  try expect { abs(c0.efe - c0_gbr.efe) < 0.0001 }
+  try expect { abs(c0.efe - c0_brg.efe) < 0.0001 }
+
+  // Bounded 8-step closed-loop corner escape with heading persistence.
+  mut cx = init_cortex(149)
+  mut pol = pol0
+  mut signed_sweep: f32 = 0.0
+  mut first_turn_sign: f32 = 0.0
+  mut oscillated = false
+
+  loop _ in 0..8 {
+    prev_h = w.heading
+    tick = gpu.cpu { agent_step(w, cx, pol) }
+    dh = signed_angle_diff(tick.world.heading, prev_h)
+    signed_sweep = signed_sweep + dh
+    if abs(tick.action.turn) > 0.1 {
+      cur_sign: f32 = if tick.action.turn > 0.0 { 1.0 } else { -1.0 }
+      if first_turn_sign == 0.0 {
+        first_turn_sign = cur_sign
+      } else if cur_sign * first_turn_sign < 0.0 {
+        oscillated = true
+      }
+    }
+    w = tick.world
+    cx = tick.cortex
+    pol = tick.policy
+  }
+
+  obs_final = gpu.cpu { observe(w) }
+  final_w_center = obs_final.body[1]
+  try expect { not oscillated }
+  try expect { abs(signed_sweep) >= 1.5 }
+  expect { final_w_center < init_w_center - 0.35 }
+}

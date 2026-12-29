@@ -890,22 +890,43 @@ fn epistemic_curiosity_sensory(
   unc_b = (nf[5] + 0.8 * nf[8]) / (1.0 + 4.0 * cv[2])
   visual_epistemic = 0.55 * hunger_drive * (unc_r + unc_g + unc_b)
 
-  // Active visual search when no salient object is centered: cruise in a wide
-  // sweeping arc across open space (using internal motor efference copy
-  // `obs[198]`), turning sharply when a wall/pillar is ahead. Driven by
-  // internal hunger so low energy accelerates search instead of freezing.
+  // Active visual search and corner-escape heading persistence: when visual
+  // chromatic salience is low (no salient object in FOV) or front wall
+  // whiskers are high, break left/right symmetry by persisting in the current
+  // turn direction (via motor efference copy `obs.body[6]`), or—when neutral—
+  // turning away from the closer side whisker until salience rises or the wall
+  // clears. 100% RGB-symmetric.
   cur_f = homeostatic_features_sensory(sensory, action)
   ctr_sal = max3(cur_f[3], cur_f[4], cur_f[5])
+  fov_sal = max2(ctr_sal, max3(cur_f[0], cur_f[1], cur_f[2]))
   empty_scene = clamp(1.0 - 4.0 * ctr_sal, 0.0, 1.0)
+  blank_fov = clamp(1.0 - 6.0 * fov_sal, 0.0, 1.0)
+  w_left = sensory[12]
   w_center = sensory[13]
+  w_right = sensory[14]
   open_ahead = clamp(1.0 - w_center, 0.0, 1.0)
+  wall_blocked = clamp((w_center - 0.35) * 2.0, 0.0, 1.0)
+  wall_jam = clamp((w_center - 0.65) * 3.0, 0.0, 1.0)
+  escape_gate = max2(blank_fov * wall_blocked, wall_jam)
   thrust_pos = clamp(action.thrust, 0.0, 1.0)
-  prev_turn_dir: f32 = if prev_turn_norm < 0.475 { -1.0 } else { 1.0 }
-  same_dir = clamp(action.turn * prev_turn_dir, 0.0, 1.0)
+  turn_dir: f32 = if prev_turn_norm < 0.45 {
+    -1.0
+  } else if prev_turn_norm > 0.55 {
+    1.0
+  } else if w_left > w_right + 0.01 {
+    -1.0
+  } else {
+    1.0
+  }
+  same_dir = clamp(action.turn * turn_dir, 0.0, 1.0)
+  opp_dir = clamp(-action.turn * turn_dir, 0.0, 1.0)
+  no_wall_push = clamp(1.0 - wall_blocked * thrust_pos, 0.0, 1.0)
   sweep_drive = 0.35 * same_dir + 0.65 * thrust_pos * open_ahead
   spatial_epistemic = 0.12 * hunger_drive * empty_scene * sweep_drive
+  corner_escape = 0.25 * escape_gate * same_dir * no_wall_push
+  heading_persist = -0.18 * max2(blank_fov, wall_blocked) * opp_dir
 
-  motor_epistemic + visual_epistemic + spatial_epistemic
+  motor_epistemic + visual_epistemic + spatial_epistemic + corner_escape + heading_persist
 }
 
 // Epistemic curiosity (predicted information gain) for taking `action`.
