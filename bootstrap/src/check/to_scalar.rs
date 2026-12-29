@@ -440,13 +440,26 @@ pub(super) fn lower_component(
     } else {
         program
     });
+    let collector = lowering.component_imports.take().unwrap_or_default();
+    let single_main = collector.entries.is_empty()
+        && exports.len() == 1
+        && exports[0].smith_name == "main"
+        && exports[0].params.is_empty()
+        && exports[0].result.is_none();
     let program = match form::suspend_frames(form::recur(program), &frames) {
+        Ok(suspended) if single_main => {
+            let roots: Vec<(usize, u64)> = (suspended.tasks.iter())
+                .filter_map(|t| t.stack_at.map(|at| (t.poll, at)))
+                .collect();
+            let installed = form::handler::install_tasks(suspended.program, &roots);
+            exports[0].index = installed.main;
+            installed
+        }
         Ok(suspended) => suspended.program,
         Err(message) => return Err(vec![Error::new(Pos { line: 1, col: 1 }, message)]),
     };
 
     // Group collected component imports by effect index into WIT interfaces.
-    let collector = lowering.component_imports.take().unwrap_or_default();
     let mut iface_order: Vec<usize> = Vec::new();
     let mut iface_funcs: Map<usize, Vec<WitFunc>> = Map::default();
     for (eff_idx, wf) in collector.entries {
