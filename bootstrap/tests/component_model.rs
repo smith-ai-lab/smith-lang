@@ -42,6 +42,10 @@ pub const ONCE: &[Test] = &[
         "component_exporting_pub_fn_status_does_not_collide_with_internal_status",
         component_exporting_pub_fn_status_does_not_collide_with_internal_status,
     ),
+    (
+        "component_std_telemetry_host_emits_wit_and_runs_in_node",
+        component_std_telemetry_host_emits_wit_and_runs_in_node,
+    ),
 ];
 
 fn component_target() -> Target {
@@ -621,3 +625,110 @@ console.log("ok");
         assert_eq!(out.trim(), "ok");
     }
 }
+
+fn component_std_telemetry_host_emits_wit_and_runs_in_node() {
+    let source = br#"
+use std.telemetry (Log, Trace)
+use std.telemetry
+
+fn work(id: str) -> i32 <Log, Trace, Alloc> {
+  telemetry.span("work", [telemetry.attr("item.id", id)]) {
+    telemetry.info("running", [telemetry.attr("item.id", id)])
+    7
+  }
+}
+
+pub fn run(id: str) -> i32 <Alloc> {
+  telemetry.host { work(id) }
+}
+"#;
+    let compiled = compile_component(source).unwrap_or_else(|e| panic!("{e:?}"));
+
+    assert!(compiled.bytes.starts_with(&COMPONENT_HEADER));
+    assert!(
+        compiled.wit.contains("interface telemetry {"),
+        "WIT missing interface telemetry:\n{}",
+        compiled.wit
+    );
+    assert!(
+        compiled.wit.contains("emit: func(ptr: u32, len: u32);"),
+        "WIT missing telemetry.emit:\n{}",
+        compiled.wit
+    );
+    assert!(
+        compiled
+            .wit
+            .contains("span-enter: func(ptr: u32, len: u32) -> s32;"),
+        "WIT missing telemetry.span-enter:\n{}",
+        compiled.wit
+    );
+    assert!(
+        compiled.wit.contains("span-exit: func(span-id: u32);"),
+        "WIT missing telemetry.span-exit:\n{}",
+        compiled.wit
+    );
+    assert!(
+        compiled.wit.contains("import telemetry;"),
+        "WIT missing import telemetry:\n{}",
+        compiled.wit
+    );
+    assert!(
+        compiled
+            .wit
+            .contains("export run: func(id: string) -> s32;"),
+        "WIT missing export run:\n{}",
+        compiled.wit
+    );
+
+    let validated = validate_component(&compiled.bytes).expect("valid component binary");
+    assert_eq!(validated.imports, vec!["telemetry"]);
+    assert_eq!(validated.exports, vec!["run"]);
+    assert_eq!(validated.canon_lowers, 3);
+    assert_eq!(validated.canon_lifts, 1);
+
+    if node() {
+        let dir = folder("component_std_telemetry");
+        std::fs::write(dir.join("core.bin"), &compiled.core_bytes).unwrap();
+        let out = run_node_script(
+            &dir,
+            r#"
+const fs = require("fs");
+const mod = new WebAssembly.Module(fs.readFileSync("core.bin"));
+let memory;
+const dec = new TextDecoder("utf-8");
+const enc = new TextEncoder();
+let nextSpan = 10;
+const events = [];
+const inst = new WebAssembly.Instance(mod, {
+  telemetry: {
+    emit(ptr, len) {
+      const payload = JSON.parse(dec.decode(new Uint8Array(memory.buffer, ptr, len)));
+      events.push({ kind: "emit", message: payload.message, item: payload.attributes["item.id"] });
+    },
+    span_enter(ptr, len) {
+      const payload = JSON.parse(dec.decode(new Uint8Array(memory.buffer, ptr, len)));
+      const id = nextSpan++;
+      events.push({ kind: "enter", id, name: payload.name, item: payload.attributes["item.id"] });
+      return id;
+    },
+    span_exit(id) {
+      events.push({ kind: "exit", id });
+    },
+  },
+});
+memory = inst.exports.memory;
+const bytes = enc.encode("42");
+const ptr = inst.exports.cabi_realloc(0, 0, 1, bytes.length);
+new Uint8Array(memory.buffer, ptr, bytes.length).set(bytes);
+const got = inst.exports.run(ptr, bytes.length);
+if (got !== 7) throw new Error("expected 7, got " + got);
+console.log(JSON.stringify(events));
+"#,
+        );
+        assert_eq!(
+            out.trim(),
+            r#"[{"kind":"enter","id":10,"name":"work","item":"42"},{"kind":"emit","message":"running","item":"42"},{"kind":"exit","id":10}]"#
+        );
+    }
+}
+

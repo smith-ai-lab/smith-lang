@@ -650,6 +650,38 @@ pub(super) fn build_core_for_component(
         );
         sql = Some((send, take));
     }
+    let mut telemetry_emit = None;
+    if imports.telemetry_emit {
+        let emit = module.import(
+            "telemetry",
+            "emit",
+            Signature {
+                params: vec![Kind::I32; 2],
+                results: vec![],
+            },
+        );
+        telemetry_emit = Some(emit);
+    }
+    let mut telemetry_span = None;
+    if imports.telemetry_span {
+        let enter = module.import(
+            "telemetry",
+            "span_enter",
+            Signature {
+                params: vec![Kind::I32; 2],
+                results: vec![Kind::I32],
+            },
+        );
+        let exit = module.import(
+            "telemetry",
+            "span_exit",
+            Signature {
+                params: vec![Kind::I32],
+                results: vec![],
+            },
+        );
+        telemetry_span = Some((enter, exit));
+    }
     let mut component_core_imports = Vec::with_capacity(extra_imports.len());
     for (mod_name, field_name, sig) in extra_imports {
         component_core_imports.push(module.import(mod_name, field_name, sig.clone()));
@@ -705,6 +737,8 @@ pub(super) fn build_core_for_component(
         + u32::from(imports.entropy)
         + 2 * u32::from(imports.fetch)
         + 2 * u32::from(imports.sql)
+        + u32::from(imports.telemetry_emit)
+        + 2 * u32::from(imports.telemetry_span)
         + extra_imports.len() as u32;
     let ends = first + functions.len() as u32;
     // Bridge functions will be emitted right after:
@@ -720,6 +754,8 @@ pub(super) fn build_core_for_component(
         entropy,
         fetch,
         sql,
+        telemetry_emit,
+        telemetry_span,
         high_unsigned: first + program.functions.len() as u32,
         high_signed: first + program.functions.len() as u32 + 1,
         allocate: ends,
