@@ -6456,8 +6456,8 @@ fn watched_http() -> &'static str {
                 "use std.net (Connection, Listener, Net, NetError, accept, close, kept_connection, listen_on, read, stop, write)\n",
             ),
             (
-                "fn serve_connection[T](c: Connection, body: fn() -> T <Http>) <Net, Alloc, Diverge>\n  requires Discard[T]\n{\n  loop {\n    if not serve_round(c, body) { break }\n  }\n}\n",
-                "fn serve_connection[T](c: take Connection, body: fn() -> T <Http>) <Net, Alloc, Diverge>\n  requires Discard[T]\n{\n  if not serve_round(c, body) {\n    close(take c)\n    return\n  }\n  kept = kept_connection(take c)\n  loop {\n    if not serve_round(kept, body) { break }\n  }\n  close(take kept)\n}\n",
+                "fn serve_connection[T](c: Connection, body: fn() -> T <Http, Sse>) <Net, Alloc, Diverge>\n  requires Discard[T]\n{\n  loop {\n    if not serve_round(c, body) { break }\n  }\n}\n",
+                "fn serve_connection[T](c: take Connection, body: fn() -> T <Http, Sse>) <Net, Alloc, Diverge>\n  requires Discard[T]\n{\n  if not serve_round(c, body) {\n    close(take c)\n    return\n  }\n  kept = kept_connection(take c)\n  loop {\n    if not serve_round(kept, body) { break }\n  }\n  close(take kept)\n}\n",
             ),
             (
                 "        _ = spawn {\n          serve_connection(c, body)\n          close(take c)\n        }\n",
