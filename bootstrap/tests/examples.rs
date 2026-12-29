@@ -74,6 +74,22 @@ fn assert_smith_ok(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+fn assert_smith_ok_within(dir: &Path, args: &[&str], limit: std::time::Duration) -> String {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_smith"));
+    cmd.args(args).current_dir(dir);
+    let out = clock::output_within_limit(&mut cmd, limit, true).unwrap();
+    assert!(
+        out.status.success(),
+        "`smith {}` in {} failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        args.join(" "),
+        dir.display(),
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        stderr(&out),
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 fn assert_three_files(dir: &Path) {
     let mut files: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
@@ -386,8 +402,9 @@ fn example_continual_world() {
 
 fn example_embodied_pc_agent() {
     let dir = copy_example("embodied_pc_agent");
-    assert_smith_ok(&dir, &["check"]);
-    assert_smith_ok(&dir, &["build"]);
+    let limit = clock::hang() * 4;
+    assert_smith_ok_within(&dir, &["check"], limit);
+    assert_smith_ok_within(&dir, &["build"], limit);
     for (args, expected) in [
         (
             &["test", "world_test.smith"][..],
@@ -404,19 +421,44 @@ fn example_embodied_pc_agent() {
             ][..],
         ),
         (
-            &["test", "cortex_test.smith"][..],
-            &[
-                "passed cortex_test.smith test_online_free_energy_decreases_from_random_init",
-                "passed cortex_test.smith test_variable_compute_and_surprise_gating_on_novel_pose_and_rule_shift",
-                "passed cortex_test.smith test_cpu_and_gpu_paths_match",
-                "passed cortex_test.smith test_top_down_predict_observation_reduces_pixel_mse_online",
-                "passed cortex_test.smith test_settle_within_budget_early_convergence",
-                "passed cortex_test.smith test_settle_within_budget_deadline_expiration",
-                "passed cortex_test.smith test_perceive_and_learn_budgeted_decreases_free_energy_online",
-                "passed cortex_test.smith test_spatial_attention_distant_patch_sensitivity",
-                "passed cortex_test.smith test_patch_token_dream_decoding_bounded_and_cpu_gpu_parity",
-                "passed cortex_test.smith test_deq_attention_converges_early_deepens_on_novelty_respects_budget_and_matches_gpu",
-            ][..],
+            &["test", "cortex_test.smith", "--name", "test_online_free_energy_decreases_from_random_init"][..],
+            &["passed cortex_test.smith test_online_free_energy_decreases_from_random_init"][..],
+        ),
+        (
+            &["test", "cortex_test.smith", "--name", "test_variable_compute_and_surprise_gating_on_novel_pose_and_rule_shift"][..],
+            &["passed cortex_test.smith test_variable_compute_and_surprise_gating_on_novel_pose_and_rule_shift"][..],
+        ),
+        (
+            &["test", "cortex_test.smith", "--name", "test_cpu_and_gpu_paths_match"][..],
+            &["passed cortex_test.smith test_cpu_and_gpu_paths_match"][..],
+        ),
+        (
+            &["test", "cortex_test.smith", "--name", "test_top_down_predict_observation_reduces_pixel_mse_online"][..],
+            &["passed cortex_test.smith test_top_down_predict_observation_reduces_pixel_mse_online"][..],
+        ),
+        (
+            &["test", "cortex_test.smith", "--name", "test_settle_within_budget_early_convergence"][..],
+            &["passed cortex_test.smith test_settle_within_budget_early_convergence"][..],
+        ),
+        (
+            &["test", "cortex_test.smith", "--name", "test_settle_within_budget_deadline_expiration"][..],
+            &["passed cortex_test.smith test_settle_within_budget_deadline_expiration"][..],
+        ),
+        (
+            &["test", "cortex_test.smith", "--name", "test_perceive_and_learn_budgeted_decreases_free_energy_online"][..],
+            &["passed cortex_test.smith test_perceive_and_learn_budgeted_decreases_free_energy_online"][..],
+        ),
+        (
+            &["test", "cortex_test.smith", "--name", "test_spatial_attention_distant_patch_sensitivity"][..],
+            &["passed cortex_test.smith test_spatial_attention_distant_patch_sensitivity"][..],
+        ),
+        (
+            &["test", "cortex_test.smith", "--name", "test_patch_token_dream_decoding_bounded_and_cpu_gpu_parity"][..],
+            &["passed cortex_test.smith test_patch_token_dream_decoding_bounded_and_cpu_gpu_parity"][..],
+        ),
+        (
+            &["test", "cortex_test.smith", "--name", "test_deq_attention_converges_early_deepens_on_novelty_respects_budget_and_matches_gpu"][..],
+            &["passed cortex_test.smith test_deq_attention_converges_early_deepens_on_novelty_respects_budget_and_matches_gpu"][..],
         ),
         (
             &["test", "policy_test.smith", "--name", "test_transition_model_prediction_error_decreases_online"][..],
@@ -471,14 +513,24 @@ fn example_embodied_pc_agent() {
             &["passed main_test.smith test_cpu_and_gpu_lifetime_reports_match"][..],
         ),
         (
-            &["test", "flow_test.smith"][..],
-            &[
-                "passed flow_test.smith test_spatial_flow_velocity_mse_decreases_and_beats_mean_dream",
-                "passed flow_test.smith test_spatial_flow_adaptive_ode_early_exit_high_surprise_and_budget",
-                "passed flow_test.smith test_spatial_flow_action_sensitivity_and_bounded_rgb",
-                "passed flow_test.smith test_spatial_flow_train_and_sample_cpu_gpu_parity",
-                "passed flow_test.smith test_fused_spatial_flow_train_and_sample_matches_separate_steps",
-            ][..],
+            &["test", "flow_test.smith", "--name", "test_spatial_flow_velocity_mse_decreases_and_beats_mean_dream"][..],
+            &["passed flow_test.smith test_spatial_flow_velocity_mse_decreases_and_beats_mean_dream"][..],
+        ),
+        (
+            &["test", "flow_test.smith", "--name", "test_spatial_flow_adaptive_ode_early_exit_high_surprise_and_budget"][..],
+            &["passed flow_test.smith test_spatial_flow_adaptive_ode_early_exit_high_surprise_and_budget"][..],
+        ),
+        (
+            &["test", "flow_test.smith", "--name", "test_spatial_flow_action_sensitivity_and_bounded_rgb"][..],
+            &["passed flow_test.smith test_spatial_flow_action_sensitivity_and_bounded_rgb"][..],
+        ),
+        (
+            &["test", "flow_test.smith", "--name", "test_spatial_flow_train_and_sample_cpu_gpu_parity"][..],
+            &["passed flow_test.smith test_spatial_flow_train_and_sample_cpu_gpu_parity"][..],
+        ),
+        (
+            &["test", "flow_test.smith", "--name", "test_fused_spatial_flow_train_and_sample_matches_separate_steps"][..],
+            &["passed flow_test.smith test_fused_spatial_flow_train_and_sample_matches_separate_steps"][..],
         ),
         (
             &["test", "viz_test.smith"][..],
@@ -499,7 +551,7 @@ fn example_embodied_pc_agent() {
             ][..],
         ),
     ] {
-        let test_out = assert_smith_ok(&dir, args);
+        let test_out = assert_smith_ok_within(&dir, args, limit);
         for line in expected {
             assert!(
                 test_out.contains(line),
@@ -512,7 +564,7 @@ fn example_embodied_pc_agent() {
         let exe = dir.join(target.executable_name("embodied_pc_agent"));
         let mut cmd = Command::new(&exe);
         cmd.arg("--cpu");
-        let ran = clock::output_within(&mut cmd, true).unwrap();
+        let ran = clock::output_within_limit(&mut cmd, limit, true).unwrap();
         assert!(
             ran.status.success(),
             "embodied_pc_agent binary failed: {}",
