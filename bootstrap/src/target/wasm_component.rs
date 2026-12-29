@@ -671,7 +671,7 @@ pub fn wit_from_spec(spec: &ComponentSpec) -> String {
         out.push_str("}\n");
     }
 
-    // Built-in core effects (console, entropy, fetch, sql) when present.
+    // Built-in core effects (console, entropy, fetch, sql, telemetry) when present.
     let mut builtin_groups: BTreeMap<&'static str, Vec<&'static str>> = BTreeMap::new();
     for &(eff, op) in &spec.builtin_imports {
         builtin_groups.entry(eff).or_default().push(op);
@@ -701,6 +701,15 @@ pub fn wit_from_spec(spec: &ComponentSpec) -> String {
                 }
                 ("sql", "take") => {
                     out.push_str("  take: func(ptr: u32, len: u32);\n");
+                }
+                ("telemetry", "emit") => {
+                    out.push_str("  emit: func(ptr: u32, len: u32);\n");
+                }
+                ("telemetry", "span_enter") => {
+                    out.push_str("  span-enter: func(ptr: u32, len: u32) -> s32;\n");
+                }
+                ("telemetry", "span_exit") => {
+                    out.push_str("  span-exit: func(span-id: u32);\n");
                 }
                 _ => {
                     out.push_str(&format!("  {op}: func();\n"));
@@ -2789,6 +2798,33 @@ fn encode_component(
                     result: None,
                     index: 0,
                 },
+                ("telemetry", "emit") => WitFunc {
+                    smith_name: "emit".to_string(),
+                    wit_name: "emit".to_string(),
+                    params: vec![
+                        ("ptr".to_string(), WitType::U32),
+                        ("len".to_string(), WitType::U32),
+                    ],
+                    result: None,
+                    index: 0,
+                },
+                ("telemetry", "span_enter") => WitFunc {
+                    smith_name: "span_enter".to_string(),
+                    wit_name: "span-enter".to_string(),
+                    params: vec![
+                        ("ptr".to_string(), WitType::U32),
+                        ("len".to_string(), WitType::U32),
+                    ],
+                    result: Some(WitType::S32),
+                    index: 0,
+                },
+                ("telemetry", "span_exit") => WitFunc {
+                    smith_name: "span_exit".to_string(),
+                    wit_name: "span-exit".to_string(),
+                    params: vec![("span-id".to_string(), WitType::U32)],
+                    result: None,
+                    index: 0,
+                },
                 _ => WitFunc {
                     smith_name: op.to_string(),
                     wit_name: to_kebab_case(op),
@@ -2805,22 +2841,31 @@ fn encode_component(
         });
     }
 
-    let all_ifaces: Vec<&WitInterface> = spec.imports.iter().chain(builtin_ifaces.iter()).collect();
-
     // Import each WIT interface as a component instance and alias its functions.
     struct ImportedEntry<'a> {
         iface_name: &'a str,
+        core_field_name: &'a str,
         func: &'a WitFunc,
         comp_func_idx: u32,
     }
     let mut imported_entries: Vec<ImportedEntry<'_>> = Vec::new();
-    for iface in &all_ifaces {
+    for (iface, is_builtin) in spec
+        .imports
+        .iter()
+        .map(|i| (i, false))
+        .chain(builtin_ifaces.iter().map(|i| (i, true)))
+    {
         let inst_ty = cw.define_interface_instance_type(&iface.funcs);
         let inst_idx = cw.import_instance(&iface.wit_name, inst_ty);
         for f in &iface.funcs {
             let comp_fn = cw.alias_instance_func(inst_idx, &f.wit_name);
             imported_entries.push(ImportedEntry {
                 iface_name: &iface.wit_name,
+                core_field_name: if is_builtin {
+                    &f.smith_name
+                } else {
+                    &f.wit_name
+                },
                 func: f,
                 comp_func_idx: comp_fn,
             });
@@ -2836,7 +2881,7 @@ fn encode_component(
         for entry in &imported_entries {
             let lowered = cw.canon_lower(entry.comp_func_idx, None, None, false);
             by_iface.entry(entry.iface_name).or_default().push((
-                entry.func.wit_name.clone(),
+                entry.core_field_name.to_string(),
                 0x00,
                 lowered,
             ));
@@ -2870,7 +2915,7 @@ fn encode_component(
         for (i, entry) in imported_entries.iter().enumerate() {
             let stub_fn = cw.alias_core_export(0x00, shim_inst, &i.to_string());
             by_iface.entry(entry.iface_name).or_default().push((
-                entry.func.wit_name.clone(),
+                entry.core_field_name.to_string(),
                 0x00,
                 stub_fn,
             ));
