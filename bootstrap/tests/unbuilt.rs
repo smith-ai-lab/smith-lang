@@ -61,11 +61,6 @@ const UNBUILT: &[Unbuilt] = &[
         parsed: true,
     },
     Unbuilt {
-        declares: "fn u{i}(n: Int) -> Int {\n  mut y = n\n  y @+= 1\n  wrapping_add(y, 1)\n}\n",
-        call: "u{i}(1)",
-        parsed: true,
-    },
-    Unbuilt {
         declares: "fn u{i}() -> Int { (1)@(2) }\n",
         call: "u{i}()",
         parsed: true,
