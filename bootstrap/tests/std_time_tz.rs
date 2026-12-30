@@ -28,6 +28,14 @@ pub const ONCE: &[Test] = &[
         "time_tz_compiles_for_all_targets",
         time_tz_compiles_for_all_targets,
     ),
+    (
+        "time_tz_add_months_clamping_and_rollovers",
+        time_tz_add_months_clamping_and_rollovers,
+    ),
+    (
+        "time_tz_rfc3339_utc_format_and_parse",
+        time_tz_rfc3339_utc_format_and_parse,
+    ),
 ];
 
 fn run_stdout(source: &str) -> String {
@@ -387,4 +395,129 @@ fn main() <Console, Alloc> {
         }
     }
     assert!(built > 0, "expected at least one target in Target::ALL");
+}
+
+fn time_tz_add_months_clamping_and_rollovers() {
+    let source = r#"use std.console (Console, print)
+use std.time (CivilDate, DateError, add_months, format_date)
+
+fn show(r: Result[CivilDate, DateError]) -> str <Alloc> {
+  match r {
+    .ok(d) { format_date(d) }
+    .err(.out_of_range) { "range" }
+    .err(_) { "other" }
+  }
+}
+
+fn main() <Console, Alloc> {
+  // Zero, positive, and negative without clamping
+  d_mid = CivilDate(year: 2026, month: 6, day: 15)
+  print("{show(add_months(d_mid, 0))} {show(add_months(d_mid, 1))} {show(add_months(d_mid, -1))} {show(add_months(d_mid, 7))} {show(add_months(d_mid, -6))}")
+
+  // End-of-month clamping: Jan 31 -> Feb 28 (non-leap) & Feb 29 (leap), May 31 -> Jun 30
+  jan31_2026 = CivilDate(year: 2026, month: 1, day: 31)
+  jan31_2024 = CivilDate(year: 2024, month: 1, day: 31)
+  may31_2026 = CivilDate(year: 2026, month: 5, day: 31)
+  print("{show(add_months(jan31_2026, 1))} {show(add_months(jan31_2024, 1))} {show(add_months(may31_2026, 1))}")
+
+  // Backward clamping: Mar 31 - 1 -> Feb 28 (non-leap) & Feb 29 (leap)
+  mar31_2026 = CivilDate(year: 2026, month: 3, day: 31)
+  mar31_2024 = CivilDate(year: 2024, month: 3, day: 31)
+  print("{show(add_months(mar31_2026, -1))} {show(add_months(mar31_2024, -1))}")
+
+  // Multi-year rollovers forward and backward with clamping
+  jan31_2023 = CivilDate(year: 2023, month: 1, day: 31)
+  print("{show(add_months(jan31_2023, 13))} {show(add_months(jan31_2024, 13))} {show(add_months(mar31_2026, -25))} {show(add_months(jan31_2026, -13))}")
+
+  // Leap day + 12 months (non-leap) and + 48 months (next leap)
+  feb29_2024 = CivilDate(year: 2024, month: 2, day: 29)
+  print("{show(add_months(feb29_2024, 12))} {show(add_months(feb29_2024, 48))} {show(add_months(feb29_2024, -48))}")
+
+  // Bounds and out-of-range errors
+  epoch = CivilDate(year: 1970, month: 1, day: 15)
+  max_d = CivilDate(year: 9999, month: 12, day: 15)
+  print("{show(add_months(epoch, 0))} {show(add_months(epoch, -1))} {show(add_months(max_d, 0))} {show(add_months(max_d, 1))} {show(add_months(d_mid, -100000))} {show(add_months(d_mid, 100000))}")
+}
+"#;
+    let out = run_stdout(source);
+    assert_eq!(
+        out,
+        concat!(
+            "2026-06-15 2026-07-15 2026-05-15 2027-01-15 2025-12-15\n",
+            "2026-02-28 2024-02-29 2026-06-30\n",
+            "2026-02-28 2024-02-29\n",
+            "2024-02-29 2025-02-28 2024-02-29 2024-12-31\n",
+            "2025-02-28 2028-02-29 2020-02-29\n",
+            "1970-01-15 range 9999-12-15 range range range\n",
+        )
+    );
+}
+
+fn time_tz_rfc3339_utc_format_and_parse() {
+    let source = r#"use std.console (Console, print)
+use std.time (
+  DateError, Instant,
+  format_rfc3339_utc, instant, parse_rfc3339_utc, since_1970
+)
+
+fn show_parse(s: str) -> str <Alloc> {
+  match parse_rfc3339_utc(s) {
+    .ok(at) { "{format_rfc3339_utc(at)}@{since_1970(at)}" }
+    .err(.invalid_year) { "year" }
+    .err(.invalid_month) { "month" }
+    .err(.invalid_day) { "day" }
+    .err(.invalid_time) { "time" }
+    .err(.invalid_format) { "format" }
+    .err(.out_of_range) { "range" }
+  }
+}
+
+fn round_trip_ok(at: Instant) -> bool <Alloc> {
+  s = format_rfc3339_utc(at)
+  match parse_rfc3339_utc(s) {
+    .ok(parsed) { parsed == at }
+    .err(_) { false }
+  }
+}
+
+fn main() <Console, Alloc> {
+  // Epoch, modern date, leap day, and end of supported range
+  print("{format_rfc3339_utc(instant(0))} {show_parse("1970-01-01T00:00:00Z")}")
+  print("{show_parse("2026-12-30T21:42:00Z")} {show_parse("2024-02-29T23:59:59Z")}")
+  print("{show_parse("9999-12-31T23:59:59Z")}")
+
+  // Lowercase t/z, +00:00/-00:00, and fractional seconds
+  print("{show_parse("1970-01-01t00:00:01z")} {show_parse("1970-01-01T00:00:01+00:00")} {show_parse("1970-01-01T00:00:01-00:00")}")
+  print("{show_parse("1970-01-01T00:00:00.5Z")} {show_parse("1970-01-01T00:00:00.05Z")} {show_parse("1970-01-01T00:00:00.123Z")} {show_parse("1970-01-01T00:00:00.123999Z")}")
+
+  // Round-trip property for whole-second instants
+  rt0 = round_trip_ok(instant(0))
+  rt1 = round_trip_ok(instant(1798666920000))
+  rt2 = round_trip_ok(instant(1709251199000))
+  rt3 = round_trip_ok(instant(253402300799000))
+  print("{rt0} {rt1} {rt2} {rt3}")
+
+  // Invalid inputs: length, separators, non-digits, suffix, fractional, non-UTC offsets
+  print("{show_parse("")} {show_parse("2026-01-01")} {show_parse("2026-01-01T00:00:00")} {show_parse("2026/01/01T00:00:00Z")} {show_parse("2026-01-01 00:00:00Z")} {show_parse("2026-01-01T00-00-00Z")} {show_parse("202a-01-01T00:00:00Z")}")
+  print("{show_parse("2026-01-01T00:00:00X")} {show_parse("2026-01-01T00:00:00Z ")} {show_parse("2026-01-01T00:00:00+01:00")} {show_parse("2026-01-01T00:00:00-05:00")} {show_parse("2026-01-01T00:00:00.Z")} {show_parse("2026-01-01T00:00:00.1aZ")}")
+
+  // Invalid calendar dates and times (including pre-epoch and non-leap Feb 29)
+  print("{show_parse("1969-12-31T23:59:59Z")} {show_parse("2026-00-01T00:00:00Z")} {show_parse("2026-13-01T00:00:00Z")} {show_parse("2026-02-29T00:00:00Z")} {show_parse("2026-04-31T00:00:00Z")} {show_parse("2026-01-01T24:00:00Z")} {show_parse("2026-01-01T12:60:00Z")} {show_parse("2026-01-01T12:00:60Z")}")
+}
+"#;
+    let out = run_stdout(source);
+    assert_eq!(
+        out,
+        concat!(
+            "1970-01-01T00:00:00Z 1970-01-01T00:00:00Z@0\n",
+            "2026-12-30T21:42:00Z@1798666920000 2024-02-29T23:59:59Z@1709251199000\n",
+            "9999-12-31T23:59:59Z@253402300799000\n",
+            "1970-01-01T00:00:01Z@1000 1970-01-01T00:00:01Z@1000 1970-01-01T00:00:01Z@1000\n",
+            "1970-01-01T00:00:00Z@500 1970-01-01T00:00:00Z@50 1970-01-01T00:00:00Z@123 1970-01-01T00:00:00Z@123\n",
+            "true true true true\n",
+            "format format format format format format format\n",
+            "format format format format format format\n",
+            "year month month day day time time time\n",
+        )
+    );
 }

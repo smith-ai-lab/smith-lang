@@ -327,6 +327,19 @@ pub fn add_days(d: CivilDate, n: Int) -> Result[CivilDate, DateError] {
   .ok(civil_from_days(target))
 }
 
+pub fn add_months(d: CivilDate, months: Int) -> Result[CivilDate, DateError] {
+  base: Int = (d.year - 1970) * 12 + (d.month - 1)
+  if months < -base or months > 96359 - base {
+    return .err(.out_of_range)
+  }
+  total: 0..96360 = base + months
+  year: 1970..10000 = 1970 + total / 12
+  month: 1..13 = (total % 12) + 1
+  dim = days_in_month(year, month)
+  day: 1..32 = if d.day > dim { dim } else { d.day }
+  .ok(CivilDate(year: year, month: month, day: day))
+}
+
 pub fn start_of_week(d: CivilDate, first: Weekday) -> Result[CivilDate, DateError] {
   cur = dow_of_weekday(weekday_of(d))
   fst = dow_of_weekday(first)
@@ -340,6 +353,18 @@ pub fn start_of_month(d: CivilDate) -> CivilDate {
 
 fn parse_digit(b: Byte) -> Option[0..10] {
   if b >= '0' and b <= '9' { .some(b - '0') } else { .none }
+}
+
+fn parse_two_digits(b0: Byte, b1: Byte) -> Option[0..100] {
+  d0 = match parse_digit(b0) {
+    .some(d) { d }
+    .none { return .none }
+  }
+  d1 = match parse_digit(b1) {
+    .some(d) { d }
+    .none { return .none }
+  }
+  .some(d0 * 10 + d1)
 }
 
 pub fn parse_date(s: str) -> Result[CivilDate, DateError] {
@@ -404,6 +429,133 @@ pub fn format_date(d: CivilDate) -> str <Alloc> {
   push(mut buf, 48 + d0)
   push(mut buf, 48 + d1)
   __finish(take buf)
+}
+
+pub fn format_rfc3339_utc(at: Instant) -> str <Alloc> {
+  z = in_zone(at, utc())
+  d = z.date
+  t = z.time
+  y0: 0..10 = d.year / 1000
+  y1: 0..10 = (d.year / 100) % 10
+  y2: 0..10 = (d.year / 10) % 10
+  y3: 0..10 = d.year % 10
+  m0: 0..10 = d.month / 10
+  m1: 0..10 = d.month % 10
+  d0: 0..10 = d.day / 10
+  d1: 0..10 = d.day % 10
+  h0: 0..10 = t.hour / 10
+  h1: 0..10 = t.hour % 10
+  min0: 0..10 = t.minute / 10
+  min1: 0..10 = t.minute % 10
+  s0: 0..10 = t.second / 10
+  s1: 0..10 = t.second % 10
+  mut buf: List[Byte] = __reserve(20)
+  push(mut buf, 48 + y0)
+  push(mut buf, 48 + y1)
+  push(mut buf, 48 + y2)
+  push(mut buf, 48 + y3)
+  push(mut buf, 45)
+  push(mut buf, 48 + m0)
+  push(mut buf, 48 + m1)
+  push(mut buf, 45)
+  push(mut buf, 48 + d0)
+  push(mut buf, 48 + d1)
+  push(mut buf, 84)
+  push(mut buf, 48 + h0)
+  push(mut buf, 48 + h1)
+  push(mut buf, 58)
+  push(mut buf, 48 + min0)
+  push(mut buf, 48 + min1)
+  push(mut buf, 58)
+  push(mut buf, 48 + s0)
+  push(mut buf, 48 + s1)
+  push(mut buf, 90)
+  __finish(take buf)
+}
+
+pub fn parse_rfc3339_utc(s: str) -> Result[Instant, DateError] {
+  if s.size < 20 { return .err(.invalid_format) }
+  if s[4] != '-' or s[7] != '-' { return .err(.invalid_format) }
+  if s[10] != 'T' and s[10] != 't' { return .err(.invalid_format) }
+  if s[13] != ':' or s[16] != ':' { return .err(.invalid_format) }
+  y_hi = match parse_two_digits(s[0], s[1]) {
+    .some(v) { v }
+    .none { return .err(.invalid_format) }
+  }
+  y_lo = match parse_two_digits(s[2], s[3]) {
+    .some(v) { v }
+    .none { return .err(.invalid_format) }
+  }
+  month = match parse_two_digits(s[5], s[6]) {
+    .some(v) { v }
+    .none { return .err(.invalid_format) }
+  }
+  day = match parse_two_digits(s[8], s[9]) {
+    .some(v) { v }
+    .none { return .err(.invalid_format) }
+  }
+  hour = match parse_two_digits(s[11], s[12]) {
+    .some(v) { v }
+    .none { return .err(.invalid_format) }
+  }
+  minute = match parse_two_digits(s[14], s[15]) {
+    .some(v) { v }
+    .none { return .err(.invalid_format) }
+  }
+  second = match parse_two_digits(s[17], s[18]) {
+    .some(v) { v }
+    .none { return .err(.invalid_format) }
+  }
+  mut idx: Nat = 19
+  mut f0: 0..10 = 0
+  mut f1: 0..10 = 0
+  mut f2: 0..10 = 0
+  if s[19] == '.' {
+    mut pos: Nat = 20
+    loop i in 20..s.size {
+      match parse_digit(s[i]) {
+        .some(d) {
+          if i == 20 {
+            f0 = d
+          } else if i == 21 {
+            f1 = d
+          } else if i == 22 {
+            f2 = d
+          }
+          pos = i + 1
+        }
+        .none {
+          break
+        }
+      }
+    }
+    if pos == 20 { return .err(.invalid_format) }
+    idx = pos
+  }
+  if idx > s.size { return .err(.invalid_format) }
+  rem = s.size - idx
+  if rem == 1 {
+    if s[idx] != 'Z' and s[idx] != 'z' { return .err(.invalid_format) }
+  } else if rem == 6 {
+    if (s[idx] != '+' and s[idx] != '-') or s[idx + 1] != '0' or s[idx + 2] != '0' or s[idx + 3] != ':' or s[idx + 4] != '0' or s[idx + 5] != '0' {
+      return .err(.invalid_format)
+    }
+  } else {
+    return .err(.invalid_format)
+  }
+  year: Int = y_hi * 100 + y_lo
+  d = match civil_date(year, month, day) {
+    .ok(v) { v }
+    .err(e) { return .err(e) }
+  }
+  t = match civil_time(hour, minute, second) {
+    .ok(v) { v }
+    .err(e) { return .err(e) }
+  }
+  utc_sec: Int = days_from_civil(d.year, d.month, d.day) * 86400 + t.hour * 3600 + t.minute * 60 + t.second
+  frac_ms: 0..1000 = f0 * 100 + f1 * 10 + f2
+  ms_val: 0..4611686018427387904 = utc_sec * 1000 + frac_ms
+  .ok(instant(ms_val))
 }
 
 // ---------------------------------------------------------------------------
