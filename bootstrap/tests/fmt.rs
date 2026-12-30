@@ -11,6 +11,10 @@ pub const ONCE: &[Test] = &[
         fmt_canonical_indentation_spacing_and_comments,
     ),
     (
+        "fmt_effect_lists_and_contract_continuations",
+        fmt_effect_lists_and_contract_continuations,
+    ),
+    (
         "fmt_preserves_strings_raw_strings_and_interpolation",
         fmt_preserves_strings_raw_strings_and_interpolation,
     ),
@@ -139,6 +143,69 @@ fn fmt_canonical_indentation_spacing_and_comments() {
     // Strict idempotence.
     let twice = smith::fmt::format(formatted.as_bytes()).expect("formatted source is valid");
     assert_eq!(twice, formatted);
+}
+
+fn fmt_effect_lists_and_contract_continuations() {
+    let messy = concat!(
+        "fn apply(f:fn()<Console>;x:i32)<Console>{\n",
+        "  _=x\n",
+        "  f()\n",
+        "}\n",
+        "\n",
+        "fn bounded()->0..10<Console>{\n",
+        "  0\n",
+        "}\n",
+        "\n",
+        "fn runner(g:fn(fn()<Console>)->()<Console>)<Console>{\n",
+        "  g({f:fn()<Console>->f()})\n",
+        "}\n",
+        "\n",
+        "fn countdown(n:Nat)->Nat\n",
+        "decreases n\n",
+        "{\n",
+        "  mut i:Nat=0\n",
+        "  loop k in 0..n\n",
+        "  invariant i<=k\n",
+        "  {\n",
+        "    i=k\n",
+        "  }\n",
+        "  i\n",
+        "}\n",
+    );
+
+    let expected = concat!(
+        "fn apply(f: fn() <Console>; x: i32) <Console> {\n",
+        "  _ = x\n",
+        "  f()\n",
+        "}\n",
+        "\n",
+        "fn bounded() -> 0..10 <Console> {\n",
+        "  0\n",
+        "}\n",
+        "\n",
+        "fn runner(g: fn(fn() <Console>) -> () <Console>) <Console> {\n",
+        "  g({ f: fn() <Console> -> f() })\n",
+        "}\n",
+        "\n",
+        "fn countdown(n: Nat) -> Nat\n",
+        "  decreases n\n",
+        "{\n",
+        "  mut i: Nat = 0\n",
+        "  loop k in 0..n\n",
+        "    invariant i <= k\n",
+        "  {\n",
+        "    i = k\n",
+        "  }\n",
+        "  i\n",
+        "}\n",
+    );
+
+    let formatted = smith::fmt::format(messy.as_bytes()).expect("valid Smith source");
+    assert_eq!(formatted, expected);
+    assert_eq!(
+        smith::fmt::format(formatted.as_bytes()).expect("idempotent"),
+        formatted
+    );
 }
 
 fn fmt_preserves_strings_raw_strings_and_interpolation() {
