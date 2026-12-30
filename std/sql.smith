@@ -7001,7 +7001,7 @@ fn replay_wal(
     if pos >= wal_bytes.size {
       break
     }
-    if wal_bytes.size - pos < min_frame {
+    if wal_bytes.size - pos < min_frame or wal_bytes.size - pos < 4 {
       had_tail = true
       break
     }
@@ -7117,7 +7117,7 @@ pub fn inspect_wal(wal_bytes: List[Byte]) -> Result[List[WalFrameMeta], Error] <
     if pos >= wal_bytes.size {
       break
     }
-    if wal_bytes.size - pos < min_frame {
+    if wal_bytes.size - pos < min_frame or wal_bytes.size - pos < 4 {
       return .err(.storage("truncated WAL frame"))
     }
     if wal_bytes[pos] != 83 or wal_bytes[pos + 1] != 77 or wal_bytes[pos + 2] != 87 or wal_bytes[pos + 3] != 70 {
@@ -7157,13 +7157,14 @@ pub fn inspect_wal(wal_bytes: List[Byte]) -> Result[List[WalFrameMeta], Error] <
       return .err(.storage("WAL frame checksum mismatch"))
     }
     ops = try decode_wal_ops(wal_bytes, payload_start, payload_end)
+    frame_bytes_len: Nat = if next_pos >= pos { next_pos - pos } else { 0 }
     push(
       mut frames,
       WalFrameMeta(
         seq: frame_seq,
         timestamp_ms: frame_ts,
         op_count: ops.size,
-        byte_size: next_pos - pos,
+        byte_size: frame_bytes_len,
       ),
     )
     pos = next_pos
@@ -9909,7 +9910,9 @@ pub fn memory_backup_sink[T](
     put: fn(key, data) {
       match find_mem_object(store, key) {
         .some(idx) {
-          store[idx] = MemoryBackupObject(key: key, data: clone_bytes(data))
+          if idx < store.size {
+            store[idx] = MemoryBackupObject(key: key, data: clone_bytes(data))
+          }
         }
         .none {
           push(mut store, MemoryBackupObject(key: key, data: clone_bytes(data)))
@@ -9928,7 +9931,13 @@ pub fn memory_backup_sink[T](
     },
     get: fn(key) {
       match find_mem_object(store, key) {
-        .some(idx) { .ok(clone_bytes(store[idx].data)) }
+        .some(idx) {
+          if idx < store.size {
+            .ok(clone_bytes(store[idx].data))
+          } else {
+            .err(.not_found(key))
+          }
+        }
         .none { .err(.not_found(key)) }
       }
     },
@@ -9965,16 +9974,18 @@ pub fn fail_next_backup_puts[T](
   mut remaining_fails = fail_count
   BackupSink(
     put: fn(key, data) {
-      if remaining_fails > 0 {
-        remaining_fails = remaining_fails - 1
+      rem = remaining_fails
+      if rem > 0 {
+        remaining_fails = rem - 1
         .err(.transient("simulated transient backup outage"))
       } else {
         put(key, data)
       }
     },
     put_if_absent: fn(key, data) {
-      if remaining_fails > 0 {
-        remaining_fails = remaining_fails - 1
+      rem = remaining_fails
+      if rem > 0 {
+        remaining_fails = rem - 1
         .err(.transient("simulated transient backup outage"))
       } else {
         put_if_absent(key, data)
@@ -10117,10 +10128,16 @@ fn parse_s3_list_xml(xml: str, strip_prefix: str) -> List[BackupObject] <Alloc> 
       .some(idx) { idx }
       .none { break }
     }
-    key_start = key_open + 5
+    if xml.size < 5 or key_open > xml.size - 5 {
+      break
+    }
+    key_start: Nat = key_open + 5
     key_close = match str_find_from(xml, "</Key>", key_start) {
       .some(idx) { idx }
       .none { break }
+    }
+    if xml.size < 6 or key_close > xml.size - 6 {
+      break
     }
     raw_key = str_slice(xml, key_start, key_close)
     rel_key = if prefix_with_slash.size > 0 and str_starts_with(raw_key, prefix_with_slash) {
@@ -10129,22 +10146,24 @@ fn parse_s3_list_xml(xml: str, strip_prefix: str) -> List[BackupObject] <Alloc> 
       raw_key
     }
     mut obj_size: Nat = 0
-    mut next_pos = key_close + 6
+    mut next_pos: Nat = key_close + 6
     match str_find_from(xml, "<Size>", next_pos) {
       .some(sz_open) {
         next_key_open = match str_find_from(xml, "<Key>", next_pos) {
           .some(nk) { nk }
           .none { xml.size }
         }
-        if sz_open < next_key_open {
-          sz_start = sz_open + 6
+        if sz_open < next_key_open and xml.size >= 6 and sz_open <= xml.size - 6 {
+          sz_start: Nat = sz_open + 6
           match str_find_from(xml, "</Size>", sz_start) {
             .some(sz_close) {
               match parse_decimal_nat(str_slice(xml, sz_start, sz_close)) {
                 .some(n) { obj_size = n }
                 .none {}
               }
-              next_pos = sz_close + 7
+              if xml.size >= 7 and sz_close <= xml.size - 7 {
+                next_pos = sz_close + 7
+              }
             }
             .none {}
           }
@@ -10412,19 +10431,27 @@ fn parse_snapshot_key(key: str) -> Option[ParsedSnapshotKey] {
     .some(i) { i }
     .none { return .none }
   }
-  u2 = match str_find_from(stem, "_", u1 + 1) {
+  if u1 >= stem.size {
+    return .none
+  }
+  u1_next: Nat = u1 + 1
+  u2 = match str_find_from(stem, "_", u1_next) {
     .some(i) { i }
     .none { return .none }
   }
+  if u2 >= stem.size {
+    return .none
+  }
+  u2_next: Nat = u2 + 1
   epoch = match parse_u32_decimal(str_slice(stem, 0, u1)) {
     .some(v) { v }
     .none { return .none }
   }
-  seq = match parse_decimal_u64(str_slice(stem, u1 + 1, u2)) {
+  seq = match parse_decimal_u64(str_slice(stem, u1_next, u2)) {
     .some(v) { v }
     .none { return .none }
   }
-  ts = match parse_decimal_u64(str_slice(stem, u2 + 1, stem.size)) {
+  ts = match parse_decimal_u64(str_slice(stem, u2_next, stem.size)) {
     .some(v) { v }
     .none { return .none }
   }
@@ -10453,27 +10480,39 @@ fn parse_wal_key(key: str) -> Option[ParsedWalKey] {
     .some(i) { i }
     .none { return .none }
   }
-  u2 = match str_find_from(stem, "_", u1 + 1) {
+  if u1 >= stem.size {
+    return .none
+  }
+  u1_next: Nat = u1 + 1
+  u2 = match str_find_from(stem, "_", u1_next) {
     .some(i) { i }
     .none { return .none }
   }
-  u3 = match str_find_from(stem, "_", u2 + 1) {
+  if u2 >= stem.size {
+    return .none
+  }
+  u2_next: Nat = u2 + 1
+  u3 = match str_find_from(stem, "_", u2_next) {
     .some(i) { i }
     .none { return .none }
   }
+  if u3 >= stem.size {
+    return .none
+  }
+  u3_next: Nat = u3 + 1
   epoch = match parse_u32_decimal(str_slice(stem, 0, u1)) {
     .some(v) { v }
     .none { return .none }
   }
-  first_seq = match parse_decimal_u64(str_slice(stem, u1 + 1, u2)) {
+  first_seq = match parse_decimal_u64(str_slice(stem, u1_next, u2)) {
     .some(v) { v }
     .none { return .none }
   }
-  last_seq = match parse_decimal_u64(str_slice(stem, u2 + 1, u3)) {
+  last_seq = match parse_decimal_u64(str_slice(stem, u2_next, u3)) {
     .some(v) { v }
     .none { return .none }
   }
-  last_ts = match parse_decimal_u64(str_slice(stem, u3 + 1, stem.size)) {
+  last_ts = match parse_decimal_u64(str_slice(stem, u3_next, stem.size)) {
     .some(v) { v }
     .none { return .none }
   }
@@ -10619,17 +10658,22 @@ fn prune_retention_at(config: BackupConfig, now_ms: u64) -> Result[Nat, Error] <
     }
   }
   keep_from = if window_idx < min_keep_idx { window_idx } else { min_keep_idx }
+  if keep_from >= snaps.size {
+    return .ok(0)
+  }
   oldest_kept_epoch = snaps[keep_from].epoch
 
   mut pruned: Nat = 0
   loop i in 0..keep_from {
-    match remove(snaps[i].key) {
-      .ok(_) {
-        if pruned < 1000000000 {
-          pruned = pruned + 1
+    if i < snaps.size {
+      match remove(snaps[i].key) {
+        .ok(_) {
+          if pruned < 1000000000 {
+            pruned = pruned + 1
+          }
         }
+        .err(_) {}
       }
-      .err(_) {}
     }
   }
 
@@ -10684,6 +10728,9 @@ fn drain_pending_uploads(rep: mut Replicator, now_ms: u64) <BackupSink, Log, All
   mut remaining: List[PendingUpload] = []
   mut uploaded_snapshot = false
   loop i in 0..rep.pending.size {
+    if i >= rep.pending.size {
+      break
+    }
     item = rep.pending[i]
     if item.next_retry_at_ms > now_ms {
       push(mut remaining, clone_pending_upload(item))
@@ -10772,7 +10819,7 @@ pub fn replication_status(rep: Replicator) -> ReplicationStatus {
   )
 }
 
-pub fn start_replicator(path: str, config: BackupConfig) -> Replicator <Alloc> {
+pub fn start_replicator(path: str, config: BackupConfig) -> Replicator {
   Replicator(
     path: path,
     config: config,
@@ -10856,12 +10903,11 @@ pub fn sync_replicator(rep: mut Replicator) -> Result[ReplicationStatus, Error] 
   now_ms: u64 = since_1970(time_now())
   match read_all(rep.path) {
     .ok(base_bytes) {
-      (_, base_epoch) = try decode_db_with_epoch(take base_bytes)
+      (snap_db, base_epoch) = try decode_db_with_epoch(take base_bytes)
       if base_epoch > rep.last_synced_epoch or (rep.last_synced_epoch == 0 and rep.last_synced_wal_offset == 0 and rep.last_synced_seq == 0) {
-        loaded_snap = try read_all(rep.path)
-        (snap_db, snap_ep) = try decode_db_with_epoch(take loaded_snap)
-        enqueue_snapshot_upload(mut rep, snap_ep, rep.last_synced_seq, now_ms, snap_db)
-        rep.last_synced_epoch = snap_ep
+        synced_seq = rep.last_synced_seq
+        enqueue_snapshot_upload(mut rep, base_epoch, synced_seq, now_ms, snap_db)
+        rep.last_synced_epoch = base_epoch
         rep.last_synced_wal_offset = 0
       }
     }
@@ -10884,7 +10930,7 @@ pub fn sync_replicator(rep: mut Replicator) -> Result[ReplicationStatus, Error] 
             push(mut delta, wal_bytes[i])
           }
           // Preserve v1 version byte if source WAL was v1
-          if wal_bytes[4] == 1 {
+          if delta.size > 4 and wal_bytes[4] == 1 {
             delta[4] = 1
           }
           match inspect_wal(delta) {
@@ -11390,7 +11436,7 @@ fn replay_wal_strict_until(
     if pos >= wal_bytes.size {
       break
     }
-    if wal_bytes.size - pos < min_frame {
+    if wal_bytes.size - pos < min_frame or wal_bytes.size - pos < 4 {
       return .err(.storage("truncated WAL frame in backup segment"))
     }
     if wal_bytes[pos] != 83 or wal_bytes[pos + 1] != 77 or wal_bytes[pos + 2] != 87 or wal_bytes[pos + 3] != 70 {
@@ -11430,7 +11476,9 @@ fn replay_wal_strict_until(
       return .err(.storage("WAL frame checksum mismatch in backup segment"))
     }
     ops = try decode_wal_ops(wal_bytes, payload_start, payload_end)
-    frames_seen = frames_seen + 1
+    if frames_seen < 1000000000 {
+      frames_seen = frames_seen + 1
+    }
     in_target = match target {
       .latest { true }
       .at_seq(limit_seq) { frame_seq <= limit_seq }
