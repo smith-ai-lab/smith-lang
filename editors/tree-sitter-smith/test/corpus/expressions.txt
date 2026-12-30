@@ -1,0 +1,260 @@
+================================================================================
+Control flow, loops, for, match, and with
+================================================================================
+
+fn demo(xs: List[Nat], opt: Option[Nat]) -> Nat {
+  with gpu.cpu()
+  mut total: Nat = 0
+  total += 1
+  total -= 1
+  total *= 2
+  total /= 2
+  loop i in 0..xs.size
+    invariant total >= 0
+  {
+    if xs[i] == 0 {
+      break
+    } else if xs[i] > 10 {
+      return xs[i]
+    } else {
+      total += xs[i]
+    }
+  }
+  ys = for k { xs[k] + 1 }
+  match opt {
+    .some(v) { v + total }
+    .none { 0 }
+  }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_definition
+    (function_signature
+      name: (identifier)
+      parameters: (parameters
+        (parameter
+          pattern: (identifier)
+          type: (named_type
+            name: (identifier)
+            type_arguments: (type_arguments
+              (named_type
+                name: (identifier)))))
+        (parameter
+          pattern: (identifier)
+          type: (named_type
+            name: (identifier)
+            type_arguments: (type_arguments
+              (named_type
+                name: (identifier))))))
+      return_type: (result_type
+        (named_type
+          name: (identifier))))
+    body: (block
+      (with_statement
+        value: (call_expression
+          function: (field_expression
+            object: (identifier)
+            field: (case_name
+              (identifier)))
+          arguments: (arguments)))
+      (mut_statement
+        name: (identifier)
+        type: (named_type
+          name: (identifier))
+        value: (number_literal))
+      (assignment_statement
+        left: (identifier)
+        right: (number_literal))
+      (assignment_statement
+        left: (identifier)
+        right: (number_literal))
+      (assignment_statement
+        left: (identifier)
+        right: (number_literal))
+      (assignment_statement
+        left: (identifier)
+        right: (number_literal))
+      (expression_statement
+        (loop_expression
+          binding: (identifier)
+          iterator: (range_expression
+            start: (number_literal)
+            end: (field_expression
+              object: (identifier)
+              field: (case_name
+                (identifier))))
+          (invariant_clause
+            (binary_expression
+              left: (identifier)
+              right: (number_literal)))
+          body: (block
+            (expression_statement
+              (if_expression
+                condition: (binary_expression
+                  left: (index_expression
+                    object: (identifier)
+                    (index_argument
+                      (identifier)))
+                  right: (number_literal))
+                consequence: (block
+                  (expression_statement
+                    (break_expression)))
+                alternative: (if_expression
+                  condition: (binary_expression
+                    left: (index_expression
+                      object: (identifier)
+                      (index_argument
+                        (identifier)))
+                    right: (number_literal))
+                  consequence: (block
+                    (expression_statement
+                      (return_expression
+                        value: (index_expression
+                          object: (identifier)
+                          (index_argument
+                            (identifier))))))
+                  alternative: (block
+                    (assignment_statement
+                      left: (identifier)
+                      right: (index_expression
+                        object: (identifier)
+                        (index_argument
+                          (identifier)))))))))))
+      (assignment_statement
+        left: (identifier)
+        right: (for_expression
+          (identifier)
+          body: (block
+            (expression_statement
+              (binary_expression
+                left: (index_expression
+                  object: (identifier)
+                  (index_argument
+                    (identifier)))
+                right: (number_literal))))))
+      (expression_statement
+        (match_expression
+          value: (identifier)
+          body: (match_body
+            (match_arm
+              pattern: (case_pattern
+                variant: (case_name
+                  (identifier))
+                payload: (identifier))
+              body: (block
+                (expression_statement
+                  (binary_expression
+                    left: (identifier)
+                    right: (identifier)))))
+            (match_arm
+              pattern: (case_pattern
+                variant: (case_name
+                  (identifier)))
+              body: (block
+                (expression_statement
+                  (number_literal))))))))))
+
+================================================================================
+Pipelines, try, fallback ??, lambdas, and struct update
+================================================================================
+
+fn pipe_demo(base: Config, a: Int, b: Int) -> Result[Config, str] {
+  sum = checked_add(a, b) ?? return .err("overflow")
+  updated = Config(..base, limit: sum)
+  res = updated
+    |> validate()
+    |> map { x -> x.limit }
+  try check(res)
+  .ok(updated)
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_definition
+    (function_signature
+      name: (identifier)
+      parameters: (parameters
+        (parameter
+          pattern: (identifier)
+          type: (named_type
+            name: (identifier)))
+        (parameter
+          pattern: (identifier)
+          type: (named_type
+            name: (identifier)))
+        (parameter
+          pattern: (identifier)
+          type: (named_type
+            name: (identifier))))
+      return_type: (result_type
+        (named_type
+          name: (identifier)
+          type_arguments: (type_arguments
+            (named_type
+              name: (identifier))
+            (named_type
+              name: (identifier))))))
+    body: (block
+      (assignment_statement
+        left: (identifier)
+        right: (fallback_expression
+          left: (call_expression
+            function: (identifier)
+            arguments: (arguments
+              (argument
+                value: (identifier))
+              (argument
+                value: (identifier))))
+          right: (return_expression
+            value: (case_expression
+              variant: (case_name
+                (identifier))
+              arguments: (arguments
+                (argument
+                  value: (string_literal
+                    (string_content))))))))
+      (assignment_statement
+        left: (identifier)
+        right: (call_expression
+          function: (identifier)
+          arguments: (arguments
+            (struct_update
+              base: (identifier))
+            (argument
+              name: (identifier)
+              value: (identifier)))))
+      (assignment_statement
+        left: (identifier)
+        right: (pipe_expression
+          left: (pipe_expression
+            left: (identifier)
+            right: (call_expression
+              function: (identifier)
+              arguments: (arguments)))
+          right: (call_expression
+            function: (identifier)
+            trailing_lambda: (block_lambda
+              (lambda_parameter
+                pattern: (identifier))
+              (expression_statement
+                (field_expression
+                  object: (identifier)
+                  field: (case_name
+                    (identifier))))))))
+      (expression_statement
+        (unary_expression
+          operand: (call_expression
+            function: (identifier)
+            arguments: (arguments
+              (argument
+                value: (identifier))))))
+      (expression_statement
+        (case_expression
+          variant: (case_name
+            (identifier))
+          arguments: (arguments
+            (argument
+              value: (identifier))))))))

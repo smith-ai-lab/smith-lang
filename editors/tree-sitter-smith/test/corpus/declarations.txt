@@ -1,0 +1,328 @@
+================================================================================
+Use declarations
+================================================================================
+
+use std.gpu
+use std.fs (Error as FsError, Fs, write as fs_write)
+use std.json as json (encode)
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (use_declaration
+    path: (use_path
+      (identifier)
+      (identifier)))
+  (use_declaration
+    path: (use_path
+      (identifier)
+      (identifier))
+    (use_list
+      (use_name
+        name: (identifier)
+        alias: (identifier))
+      (use_name
+        name: (identifier))
+      (use_name
+        name: (identifier)
+        alias: (identifier))))
+  (use_declaration
+    path: (use_path
+      (identifier)
+      (identifier))
+    alias: (identifier)
+    (use_list
+      (use_name
+        name: (identifier)))))
+
+================================================================================
+Functions, effects, named parameters, and contracts
+================================================================================
+
+pub fn hex(n: u64; width: Byte = 0, letters: Letters = .upper) -> str <Alloc> {
+  ""
+}
+
+pub fn run_cli[h: Pos, w: Pos](res: Res[h, w], x: take Tx, y: mut List[str]) -> r: Result[(), str] <window.Window, Alloc>
+  requires h > 0
+  ensures r is .ok(())
+  decreases h, w
+{
+  .ok(())
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_definition
+    (visibility)
+    (function_signature
+      name: (identifier)
+      parameters: (parameters
+        (parameter
+          pattern: (identifier)
+          type: (named_type
+            name: (identifier)))
+        (parameter
+          pattern: (identifier)
+          type: (named_type
+            name: (identifier))
+          default: (number_literal))
+        (parameter
+          pattern: (identifier)
+          type: (named_type
+            name: (identifier))
+          default: (case_expression
+            variant: (case_name
+              (identifier)))))
+      return_type: (result_type
+        (named_type
+          name: (identifier)))
+      effects: (effect_list
+        (effect_name
+          name: (identifier))))
+    body: (block
+      (expression_statement
+        (string_literal))))
+  (function_definition
+    (visibility)
+    (function_signature
+      name: (identifier)
+      type_parameters: (generic_parameters
+        (generic_parameter
+          name: (identifier)
+          bound: (named_type
+            name: (identifier)))
+        (generic_parameter
+          name: (identifier)
+          bound: (named_type
+            name: (identifier))))
+      parameters: (parameters
+        (parameter
+          pattern: (identifier)
+          type: (named_type
+            name: (identifier)
+            type_arguments: (type_arguments
+              (named_type
+                name: (identifier))
+              (named_type
+                name: (identifier)))))
+        (parameter
+          pattern: (identifier)
+          modifier: (param_modifier)
+          type: (named_type
+            name: (identifier)))
+        (parameter
+          pattern: (identifier)
+          modifier: (param_modifier)
+          type: (named_type
+            name: (identifier)
+            type_arguments: (type_arguments
+              (named_type
+                name: (identifier))))))
+      return_type: (result_type
+        name: (identifier)
+        type: (named_type
+          name: (identifier)
+          type_arguments: (type_arguments
+            (unit_type)
+            (named_type
+              name: (identifier)))))
+      effects: (effect_list
+        (effect_name
+          module: (identifier)
+          name: (identifier))
+        (effect_name
+          name: (identifier)))
+      (contract_clause
+        (binary_expression
+          left: (identifier)
+          right: (number_literal)))
+      (contract_clause
+        (is_expression
+          value: (identifier)
+          pattern: (case_pattern
+            variant: (case_name
+              (identifier))
+            payload: (tuple_match_pattern))))
+      (contract_clause
+        (identifier)
+        (identifier)))
+    body: (block
+      (expression_statement
+        (case_expression
+          variant: (case_name
+            (identifier))
+          arguments: (arguments
+            (argument
+              value: (unit_literal))))))))
+
+================================================================================
+Structs, enums, effects, traits, impls, type aliases, derive, without, values
+================================================================================
+
+pub struct Point[T] {
+  pub x: T
+  pub y: T = 0
+}
+
+pub enum Keyword {
+  fn
+  match
+  for
+  loop
+  ident: str
+}
+
+pub effect Ui {
+  pub fn render(html: str)
+}
+
+pub effects AppEffects = <Ui, Alloc>
+
+pub type Id = Nat
+
+pub trait Show[T] {
+  fn show(v: T) -> str
+}
+
+impl[T] Show[Point[T]]
+  requires Show[T]
+{
+  fn show(v: Point[T]) -> str { "" }
+}
+
+derive Eq for Point
+without Copy for Tx
+pub default_limit: Nat = 64
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (struct_definition
+    (visibility)
+    name: (identifier)
+    type_parameters: (generic_parameters
+      (generic_parameter
+        name: (identifier)))
+    body: (struct_body
+      (struct_field
+        (visibility)
+        name: (identifier)
+        type: (named_type
+          name: (identifier)))
+      (struct_field
+        (visibility)
+        name: (identifier)
+        type: (named_type
+          name: (identifier))
+        default: (number_literal))))
+  (enum_definition
+    (visibility)
+    name: (identifier)
+    body: (enum_body
+      (enum_variant
+        name: (case_name))
+      (enum_variant
+        name: (case_name))
+      (enum_variant
+        name: (case_name))
+      (enum_variant
+        name: (case_name))
+      (enum_variant
+        name: (case_name
+          (identifier))
+        type: (named_type
+          name: (identifier)))))
+  (effect_definition
+    (visibility)
+    name: (identifier)
+    body: (effect_body
+      (visibility)
+      (function_signature
+        name: (identifier)
+        parameters: (parameters
+          (parameter
+            pattern: (identifier)
+            type: (named_type
+              name: (identifier)))))))
+  (effect_group_definition
+    (visibility)
+    name: (identifier)
+    effects: (effect_list
+      (effect_name
+        name: (identifier))
+      (effect_name
+        name: (identifier))))
+  (type_alias_definition
+    (visibility)
+    name: (identifier)
+    type: (named_type
+      name: (identifier)))
+  (trait_definition
+    (visibility)
+    name: (identifier)
+    type_parameters: (generic_parameters
+      (generic_parameter
+        name: (identifier)))
+    body: (trait_body
+      (function_signature
+        name: (identifier)
+        parameters: (parameters
+          (parameter
+            pattern: (identifier)
+            type: (named_type
+              name: (identifier))))
+        return_type: (result_type
+          (named_type
+            name: (identifier))))))
+  (impl_definition
+    type_parameters: (generic_parameters
+      (generic_parameter
+        name: (identifier)))
+    trait: (named_type
+      name: (identifier)
+      type_arguments: (type_arguments
+        (named_type
+          name: (identifier)
+          type_arguments: (type_arguments
+            (named_type
+              name: (identifier))))))
+    (index_expression
+      object: (identifier)
+      (index_argument
+        (identifier)))
+    body: (impl_body
+      (function_definition
+        (function_signature
+          name: (identifier)
+          parameters: (parameters
+            (parameter
+              pattern: (identifier)
+              type: (named_type
+                name: (identifier)
+                type_arguments: (type_arguments
+                  (named_type
+                    name: (identifier))))))
+          return_type: (result_type
+            (named_type
+              name: (identifier))))
+        body: (block
+          (expression_statement
+            (string_literal))))))
+  (derive_declaration
+    trait: (effect_name
+      name: (identifier))
+    target: (effect_name
+      name: (identifier)))
+  (without_declaration
+    trait: (effect_name
+      name: (identifier))
+    target: (effect_name
+      name: (identifier)))
+  (value_definition
+    (visibility)
+    name: (identifier)
+    type: (named_type
+      name: (identifier))
+    value: (number_literal)))

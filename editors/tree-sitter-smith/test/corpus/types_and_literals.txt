@@ -1,0 +1,140 @@
+================================================================================
+Dependent array types, range types, function types, and proof types
+================================================================================
+
+// Types covering arrays, ranges, functions, and proof statements.
+pub struct Frame[h: Pos, w: Pos] {
+  pub pixels: [h, w, 3]f32
+  pub byte_val: 0..256
+  pub on_draw: fn(str) -> bool <Alloc>
+  pub valid: h > 0 and w > 0
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (comment)
+  (struct_definition
+    (visibility)
+    name: (identifier)
+    type_parameters: (generic_parameters
+      (generic_parameter
+        name: (identifier)
+        bound: (named_type
+          name: (identifier)))
+      (generic_parameter
+        name: (identifier)
+        bound: (named_type
+          name: (identifier))))
+    body: (struct_body
+      (struct_field
+        (visibility)
+        name: (identifier)
+        type: (array_type
+          (identifier)
+          (identifier)
+          (number_literal)
+          element: (named_type
+            name: (identifier))))
+      (struct_field
+        (visibility)
+        name: (identifier)
+        type: (range_type
+          start: (range_bound
+            (number_literal))
+          end: (range_bound
+            (number_literal))))
+      (struct_field
+        (visibility)
+        name: (identifier)
+        type: (function_type
+          (function_type_parameter
+            type: (named_type
+              name: (identifier)))
+          return_type: (named_type
+            name: (identifier))
+          effects: (effect_list
+            (effect_name
+              name: (identifier)))))
+      (struct_field
+        (visibility)
+        name: (identifier)
+        type: (statement_type
+          (statement_type
+            left: (identifier)
+            right: (number_literal))
+          (statement_type
+            left: (identifier)
+            right: (number_literal)))))))
+
+================================================================================
+Strings, interpolation, raw strings, char literals, and numbers
+================================================================================
+
+fn literals(name: str, count: Nat) -> str {
+  a = "hello, {name}! count={count + 1}\n"
+  b = #"{"key":"value"}"#
+  c = ##"contains "# inside"##
+  ch = '\n'
+  hex = 0xff_00
+  bin = 0b1010_0101
+  flt = 2.5e-3
+  neg = -42
+  a
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_definition
+    (function_signature
+      name: (identifier)
+      parameters: (parameters
+        (parameter
+          pattern: (identifier)
+          type: (named_type
+            name: (identifier)))
+        (parameter
+          pattern: (identifier)
+          type: (named_type
+            name: (identifier))))
+      return_type: (result_type
+        (named_type
+          name: (identifier))))
+    body: (block
+      (assignment_statement
+        left: (identifier)
+        right: (string_literal
+          (string_content)
+          (string_interpolation
+            (identifier))
+          (string_content)
+          (string_interpolation
+            (binary_expression
+              left: (identifier)
+              right: (number_literal)))
+          (escape_sequence)))
+      (assignment_statement
+        left: (identifier)
+        right: (raw_string_literal))
+      (assignment_statement
+        left: (identifier)
+        right: (raw_string_literal))
+      (assignment_statement
+        left: (identifier)
+        right: (char_literal))
+      (assignment_statement
+        left: (identifier)
+        right: (number_literal))
+      (assignment_statement
+        left: (identifier)
+        right: (number_literal))
+      (assignment_statement
+        left: (identifier)
+        right: (number_literal))
+      (assignment_statement
+        left: (identifier)
+        right: (unary_expression
+          operand: (number_literal)))
+      (expression_statement
+        (identifier)))))
