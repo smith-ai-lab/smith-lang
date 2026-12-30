@@ -17,7 +17,7 @@ mod new;
 mod watch;
 
 const USAGE: &str =
-    "usage: smith [--timings] build [--target <target>] [--map] [<file>.smith | <task>]
+    "usage: smith [--timings] build [--target <target>] [--map] [--emit-wit] [--check-wit <file>.wit] [<file>.smith | <task>]
        smith [--timings] <task> [--<flag> <value>...]
        smith [--timings] run [--target <target>] [<file>.smith [<word>...]]
        smith [--timings] check [<file>.smith]
@@ -57,6 +57,10 @@ struct Request {
     timings: bool,
     /// Whether `smith build` writes the map of the executable beside it.
     map: bool,
+    /// Whether `--emit-wit` was explicitly passed on `smith build`.
+    emit_wit: bool,
+    /// Optional external host `.wit` contract path to verify against (`--check-wit`).
+    check_wit: Option<PathBuf>,
     /// Whether `smith --watch` builds the executable to run it, which is the
     /// only executable that is built to keep a socket for its run.
     watched: bool,
@@ -198,6 +202,8 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
     let mut entry = None;
     let mut task = None;
     let mut map = false;
+    let mut emit_wit = false;
+    let mut check_wit = None;
     let mut report = None;
     let mut words = Vec::new();
     let mut args = args.iter();
@@ -213,6 +219,13 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
                 return Err("--report needs a file path".to_string());
             };
             report = Some(PathBuf::from(text(path)?));
+        } else if arg == "--emit-wit" && !with_words {
+            emit_wit = true;
+        } else if arg == "--check-wit" && !with_words {
+            let Some(path) = args.next() else {
+                return Err("--check-wit needs a .wit file path".to_string());
+            };
+            check_wit = Some(PathBuf::from(text(path)?));
         } else if arg == "--timings" || arg == "--watch" {
             let command = if with_words { "run" } else { "build" };
             return Err(flag_of_smith(arg, command));
@@ -254,6 +267,12 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
             }
         }
     };
+    if emit_wit && !target.is_component() {
+        return Err("`--emit-wit` is only supported with `--target wasm_component`".to_string());
+    }
+    if check_wit.is_some() && !target.is_component() {
+        return Err("`--check-wit` is only supported with `--target wasm_component`".to_string());
+    }
     let (entry, root) = match entry {
         Some(path) => (path, None),
         None => {
@@ -274,6 +293,8 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
         task,
         timings,
         map,
+        emit_wit,
+        check_wit,
         watched: false,
         report,
         words,
@@ -1122,6 +1143,21 @@ fn build_timed(
     })?;
     let uses_gpu = built.uses_gpu;
     let uses_window = built.uses_window;
+    if let Some(wit_path) = &request.check_wit {
+        read.push(absolute(wit_path));
+        let contract = std::fs::read_to_string(wit_path)
+            .map_err(|e| format!("{}: {e}", wit_path.display()))?;
+        let generated = built
+            .beside
+            .iter()
+            .find(|(ext, _)| *ext == "wit")
+            .and_then(|(_, bytes)| std::str::from_utf8(bytes).ok())
+            .ok_or_else(|| "component build produced no WIT interface to check".to_string())?;
+        if let Err(mismatches) = smith::target::check_wit(generated, &contract) {
+            return Err(format!("{}: {}", wit_path.display(), mismatches.join("\n")));
+        }
+    }
+    let _ = request.emit_wit;
     let cwd = files.root.clone();
     let name = if stem == "main" {
         cwd.file_name().unwrap_or(stem)
@@ -1438,6 +1474,8 @@ fn run_task(task: &str, flags: &[OsString], timings: bool) -> Result<ExitCode, S
         task: Some(task.to_string()),
         timings,
         map: false,
+        emit_wit: false,
+        check_wit: None,
         watched: false,
         report: None,
         words: flags.to_vec(),
@@ -1544,6 +1582,8 @@ fn watch_command(name: &str, rest: &[OsString], timings: bool) -> Result<ExitCod
                 task: Some(task.to_string()),
                 timings,
                 map: false,
+                emit_wit: false,
+                check_wit: None,
                 watched: true,
                 report: None,
                 words: rest.to_vec(),

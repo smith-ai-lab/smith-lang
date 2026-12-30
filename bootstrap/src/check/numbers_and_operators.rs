@@ -272,6 +272,11 @@ impl Int {
         self.min < 0
     }
 
+    /// Inclusive `(min, max)` bounds for ranges that fit within 64 bits.
+    pub(super) fn bounds(self) -> (i128, i128) {
+        (self.min, self.max)
+    }
+
     /// How many bits the smallest size that holds the type as itself has.
     pub(super) fn bits(self) -> u32 {
         [8, 16, 32, 64, 128]

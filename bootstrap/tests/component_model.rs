@@ -46,6 +46,18 @@ pub const ONCE: &[Test] = &[
         "component_std_telemetry_host_emits_wit_and_runs_in_node",
         component_std_telemetry_host_emits_wit_and_runs_in_node,
     ),
+    (
+        "range_types_widen_on_export_and_trap_out_of_range_on_import_in_node",
+        range_types_widen_on_export_and_trap_out_of_range_on_import_in_node,
+    ),
+    (
+        "linear_handle_and_unhandled_typed_effects_map_to_wit_imports_with_zero_json",
+        linear_handle_and_unhandled_typed_effects_map_to_wit_imports_with_zero_json,
+    ),
+    (
+        "cli_emit_wit_and_check_wit_verify_external_host_contract",
+        cli_emit_wit_and_check_wit_verify_external_host_contract,
+    ),
 ];
 
 fn component_target() -> Target {
@@ -731,4 +743,466 @@ console.log(JSON.stringify(events));
         );
     }
 }
+
+fn range_types_widen_on_export_and_trap_out_of_range_on_import_in_node() {
+    let source = br#"
+pub fn next_hour(hour: 0..24) -> 0..24 {
+  if hour < 23 {
+    hour + 1
+  } else {
+    0
+  }
+}
+
+pub fn shift_delta(delta: -10..10) -> -10..10 {
+  if delta < 9 {
+    delta + 1
+  } else {
+    -10
+  }
+}
+
+pub fn check_port(port: 1..1000) -> 1..1000 {
+  port
+}
+
+pub fn sum_hours(hours: List[0..24]) -> i32 {
+  mut total: i32 = 0
+  loop i in 0..hours.size {
+    h = hours[i]
+    if total <= 1000000 {
+      total = total + h
+    }
+  }
+  total
+}
+"#;
+    let compiled = compile_component(source).unwrap_or_else(|e| panic!("{e:?}"));
+    let validated = validate_component(&compiled.bytes).expect("valid component binary");
+    assert_eq!(
+        validated.exports,
+        vec!["next-hour", "shift-delta", "check-port", "sum-hours"]
+    );
+    assert!(
+        compiled.wit.contains("export next-hour: func(hour: u8) -> u8;"),
+        "WIT missing widened u8 range:\n{}",
+        compiled.wit
+    );
+    assert!(
+        compiled
+            .wit
+            .contains("export shift-delta: func(delta: s8) -> s8;"),
+        "WIT missing widened s8 range:\n{}",
+        compiled.wit
+    );
+    assert!(
+        compiled
+            .wit
+            .contains("export check-port: func(port: u16) -> u16;"),
+        "WIT missing widened u16 range:\n{}",
+        compiled.wit
+    );
+    assert!(
+        compiled
+            .wit
+            .contains("export sum-hours: func(hours: list<u8>) -> s32;"),
+        "WIT missing widened list<u8> range:\n{}",
+        compiled.wit
+    );
+
+    if node() {
+        let dir = folder("component_range_types");
+        std::fs::write(dir.join("core.bin"), &compiled.core_bytes).unwrap();
+        let out = run_node_script(
+            &dir,
+            r#"
+const fs = require("fs");
+const mod = new WebAssembly.Module(fs.readFileSync("core.bin"));
+const inst = new WebAssembly.Instance(mod, {});
+const { cabi_realloc, memory } = inst.exports;
+
+function assertTraps(fn, label) {
+  let trapped = false;
+  try {
+    fn();
+  } catch (e) {
+    if (e instanceof WebAssembly.RuntimeError) trapped = true;
+    else throw e;
+  }
+  if (!trapped) throw new Error("expected trap for " + label);
+}
+
+// Valid u8 range 0..24
+if (inst.exports["next-hour"](0) !== 1) throw new Error("next-hour(0) failed");
+if (inst.exports["next-hour"](23) !== 0) throw new Error("next-hour(23) failed");
+assertTraps(() => inst.exports["next-hour"](24), "next-hour(24)");
+assertTraps(() => inst.exports["next-hour"](255), "next-hour(255)");
+
+// Valid s8 range -10..10 (inclusive -10..=9)
+const d0 = (inst.exports["shift-delta"](-10) << 24) >> 24;
+if (d0 !== -9) throw new Error("shift-delta(-10) expected -9, got " + d0);
+const d1 = (inst.exports["shift-delta"](9) << 24) >> 24;
+if (d1 !== -10) throw new Error("shift-delta(9) expected -10, got " + d1);
+assertTraps(() => inst.exports["shift-delta"](-11), "shift-delta(-11)");
+assertTraps(() => inst.exports["shift-delta"](10), "shift-delta(10)");
+
+// Valid u16 range 1..1000 (inclusive 1..=999)
+if (inst.exports["check-port"](1) !== 1) throw new Error("check-port(1) failed");
+if (inst.exports["check-port"](999) !== 999) throw new Error("check-port(999) failed");
+assertTraps(() => inst.exports["check-port"](0), "check-port(0)");
+assertTraps(() => inst.exports["check-port"](1000), "check-port(1000)");
+
+// List[0..24] validates every element
+const pGood = cabi_realloc(0, 0, 1, 3);
+new Uint8Array(memory.buffer, pGood, 3).set([1, 10, 23]);
+if (inst.exports["sum-hours"](pGood, 3) !== 34) throw new Error("sum-hours valid failed");
+
+const pBad = cabi_realloc(0, 0, 1, 3);
+new Uint8Array(memory.buffer, pBad, 3).set([1, 24, 5]);
+assertTraps(() => inst.exports["sum-hours"](pBad, 3), "sum-hours out-of-range element");
+
+console.log("ok");
+"#,
+        );
+        assert_eq!(out.trim(), "ok");
+    }
+}
+
+fn linear_handle_and_unhandled_typed_effects_map_to_wit_imports_with_zero_json() {
+    let source = br#"
+pub struct Tx {
+  id: Nat
+}
+
+without Copy for Tx
+without Discard for Tx
+
+pub struct SqlRow {
+  pub row_id: i32
+  pub label_text: str
+}
+
+effect Sql {
+  fn begin() -> Result[Tx, str]
+  fn execute(tx: Tx, query_text: str) -> Result[u64, str]
+  fn commit(tx: take Tx) -> Result[(), str]
+  fn rollback(tx: take Tx) -> Result[(), str]
+}
+
+effect Sse {
+  fn push_event(event_name: str, body_text: str)
+}
+
+pub fn handle_web(ledger_id: i32, path: str) -> Result[i32, str] <Sql, Sse, Alloc> {
+  match begin() {
+    .err(msg) { .err(msg) }
+    .ok(tx) {
+      match execute(tx, path) {
+        .err(msg) {
+          _ = rollback(take tx)
+          .err(msg)
+        }
+        .ok(affected) {
+          _ = commit(take tx)
+          push_event("updated", path)
+          if affected > 0 and ledger_id >= 0 and ledger_id <= 1000000 {
+            .ok(ledger_id + 1)
+          } else {
+            .ok(ledger_id)
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+    let compiled = compile_component(source).unwrap_or_else(|e| panic!("{e:?}"));
+    let validated = validate_component(&compiled.bytes).expect("valid component binary");
+
+    // Library/plugin component: no `main`, only `pub fn` exported in kebab-case.
+    assert_eq!(validated.exports, vec!["handle-web"]);
+    assert_eq!(validated.imports, vec!["sql", "sse"]);
+
+    for expected in [
+        "interface sql {",
+        "begin: func() -> result<u64, string>;",
+        "execute: func(tx: u64, query-text: string) -> result<u64, string>;",
+        "commit: func(tx: u64) -> result<_, string>;",
+        "rollback: func(tx: u64) -> result<_, string>;",
+        "interface sse {",
+        "push-event: func(event-name: string, body-text: string);",
+        "import sql;",
+        "import sse;",
+        "export handle-web: func(ledger-id: s32, path: string) -> result<s32, string>;",
+    ] {
+        assert!(
+            compiled.wit.contains(expected),
+            "WIT missing `{expected}`:\n{}",
+            compiled.wit
+        );
+    }
+    assert!(
+        !compiled.wit.contains("export main:"),
+        "library component should not export main:\n{}",
+        compiled.wit
+    );
+
+    if node() {
+        let dir = folder("component_typed_sql_sse");
+        std::fs::write(dir.join("core.bin"), &compiled.core_bytes).unwrap();
+        let out = run_node_script(
+            &dir,
+            r#"
+const fs = require("fs");
+const mod = new WebAssembly.Module(fs.readFileSync("core.bin"));
+let memory;
+const dec = new TextDecoder("utf-8");
+const enc = new TextEncoder();
+const log = [];
+
+const inst = new WebAssembly.Instance(mod, {
+  sql: {
+    begin(retptr) {
+      log.push("begin");
+      const dv = new DataView(memory.buffer);
+      dv.setUint8(retptr, 0); // ok
+      dv.setBigUint64(retptr + 8, 77n, true);
+    },
+    execute(tx, qPtr, qLen, retptr) {
+      const q = dec.decode(new Uint8Array(memory.buffer, qPtr, qLen));
+      log.push(`exec:${tx}:${q}`);
+      const dv = new DataView(memory.buffer);
+      dv.setUint8(retptr, 0); // ok
+      dv.setBigUint64(retptr + 8, 1n, true);
+    },
+    commit(tx, retptr) {
+      log.push(`commit:${tx}`);
+      const dv = new DataView(memory.buffer);
+      dv.setUint8(retptr, 0); // ok
+    },
+    rollback(tx, retptr) {
+      log.push(`rollback:${tx}`);
+      const dv = new DataView(memory.buffer);
+      dv.setUint8(retptr, 0); // ok
+    },
+  },
+  sse: {
+    "push-event"(ePtr, eLen, bPtr, bLen) {
+      const ev = dec.decode(new Uint8Array(memory.buffer, ePtr, eLen));
+      const body = dec.decode(new Uint8Array(memory.buffer, bPtr, bLen));
+      log.push(`sse:${ev}:${body}`);
+    },
+  },
+});
+memory = inst.exports.memory;
+const bytes = enc.encode("/items");
+const ptr = inst.exports.cabi_realloc(0, 0, 1, bytes.length);
+new Uint8Array(memory.buffer, ptr, bytes.length).set(bytes);
+const ret = inst.exports["handle-web"](41, ptr, bytes.length);
+const dv = new DataView(memory.buffer);
+if (dv.getUint8(ret) !== 0 || dv.getInt32(ret + 4, true) !== 42) {
+  throw new Error("handle-web expected ok(42)");
+}
+console.log(log.join("|"));
+"#,
+        );
+        assert_eq!(out.trim(), "begin|exec:77:/items|commit:77|sse:updated:/items");
+    }
+}
+
+fn cli_emit_wit_and_check_wit_verify_external_host_contract() {
+    let target = component_target();
+    let dir = folder("component_cli_wit_flags");
+    std::fs::write(
+        dir.join("plugin.smith"),
+        r#"
+pub struct Item {
+  pub item_id: i32
+  pub title: str
+}
+
+effect Store {
+  fn save_item(item: Item) -> Result[u64, str]
+}
+
+pub fn handle_web(ledger_id: i32, title: str) -> Result[u64, str] <Store> {
+  save_item(Item(item_id: ledger_id, title: title))
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. Matching external host WIT contract (with comments & versioned package).
+    let matching_wit = dir.join("host.wit");
+    std::fs::write(
+        &matching_wit,
+        r#"
+// External host plugin contract
+package smith:plugin@0.1.0;
+
+interface store {
+  record item {
+    item-id: s32,
+    title: string,
+  }
+  save-item: func(item: item) -> result<u64, string>;
+}
+
+world plugin {
+  import store;
+  export handle-web: func(ledger-id: s32, title: string) -> result<u64, string>;
+}
+"#,
+    )
+    .unwrap();
+
+    let ok_build = smith(
+        &dir,
+        &[
+            "build",
+            "--target",
+            target.name(),
+            "--emit-wit",
+            "--check-wit",
+            "host.wit",
+            "plugin.smith",
+        ],
+    );
+    assert!(ok_build.status.success(), "{}", stderr(&ok_build));
+    let emitted_wit = std::fs::read_to_string(dir.join("plugin.wit")).expect("plugin.wit written");
+    assert!(emitted_wit.contains("export handle-web:"));
+
+    // 2. Missing export in component -> must fail with clear diagnostic.
+    std::fs::write(
+        dir.join("missing_export.wit"),
+        r#"
+package smith:plugin;
+interface store {
+  record item { item-id: s32, title: string }
+  save-item: func(item: item) -> result<u64, string>;
+}
+world plugin {
+  import store;
+  export handle-web: func(ledger-id: s32, title: string) -> result<u64, string>;
+  export handle-mcp: func(tool: string) -> string;
+}
+"#,
+    )
+    .unwrap();
+    let bad_missing_export = smith(
+        &dir,
+        &[
+            "build",
+            "--target",
+            target.name(),
+            "--check-wit",
+            "missing_export.wit",
+            "plugin.smith",
+        ],
+    );
+    assert!(!bad_missing_export.status.success());
+    let msg = stderr(&bad_missing_export);
+    assert!(
+        msg.contains("missing export") && msg.contains("handle-mcp"),
+        "expected missing export diagnostic, got: {msg}"
+    );
+
+    // 3. Export signature mismatch -> must fail with clear diagnostic.
+    std::fs::write(
+        dir.join("wrong_export_sig.wit"),
+        r#"
+package smith:plugin;
+interface store {
+  record item { item-id: s32, title: string }
+  save-item: func(item: item) -> result<u64, string>;
+}
+world plugin {
+  import store;
+  export handle-web: func(ledger-id: s64, title: string) -> string;
+}
+"#,
+    )
+    .unwrap();
+    let bad_export_sig = smith(
+        &dir,
+        &[
+            "build",
+            "--target",
+            target.name(),
+            "--check-wit",
+            "wrong_export_sig.wit",
+            "plugin.smith",
+        ],
+    );
+    assert!(!bad_export_sig.status.success());
+    let msg = stderr(&bad_export_sig);
+    assert!(
+        msg.contains("handle-web") && msg.contains("signature"),
+        "expected export signature mismatch diagnostic, got: {msg}"
+    );
+
+    // 4. Missing import interface in host contract -> must fail with clear diagnostic.
+    std::fs::write(
+        dir.join("missing_import.wit"),
+        r#"
+package smith:plugin;
+world plugin {
+  export handle-web: func(ledger-id: s32, title: string) -> result<u64, string>;
+}
+"#,
+    )
+    .unwrap();
+    let bad_missing_import = smith(
+        &dir,
+        &[
+            "build",
+            "--target",
+            target.name(),
+            "--check-wit",
+            "missing_import.wit",
+            "plugin.smith",
+        ],
+    );
+    assert!(!bad_missing_import.status.success());
+    let msg = stderr(&bad_missing_import);
+    assert!(
+        msg.contains("store") && msg.contains("not provided"),
+        "expected missing import diagnostic, got: {msg}"
+    );
+
+    // 5. Import function signature mismatch -> must fail with clear diagnostic.
+    std::fs::write(
+        dir.join("wrong_import_sig.wit"),
+        r#"
+package smith:plugin;
+interface store {
+  record item { item-id: s32, title: string }
+  save-item: func(item: item) -> s32;
+}
+world plugin {
+  import store;
+  export handle-web: func(ledger-id: s32, title: string) -> result<u64, string>;
+}
+"#,
+    )
+    .unwrap();
+    let bad_import_sig = smith(
+        &dir,
+        &[
+            "build",
+            "--target",
+            target.name(),
+            "--check-wit",
+            "wrong_import_sig.wit",
+            "plugin.smith",
+        ],
+    );
+    assert!(!bad_import_sig.status.success());
+    let msg = stderr(&bad_import_sig);
+    assert!(
+        msg.contains("store.save-item") && msg.contains("signature"),
+        "expected import signature mismatch diagnostic, got: {msg}"
+    );
+}
+
 
