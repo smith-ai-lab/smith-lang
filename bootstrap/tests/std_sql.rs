@@ -3470,6 +3470,11 @@ struct Cursor {
   token: str
 }
 
+struct Flag {
+  id: Int
+  active: bool
+}
+
 fn run_all() -> Result[(), sql.Error] <Sql, Console, Alloc> {
   tasks: sql.Table[Task] = sql.table("tasks")
   findings: sql.Table[Finding] = sql.table("findings")
@@ -3629,6 +3634,16 @@ fn run_all() -> Result[(), sql.Error] <Sql, Console, Alloc> {
   cur = try (sql.from(cursors) |> sql.one())
   print("cursor:{dn1}:{dn2}:{dn_ret.size}:{cur.token}")
 
+  // 7. `not incoming.<bool_col>` in `do_update` evaluates `incoming` (not `.none` / `false`)
+  flags: sql.Table[Flag] = sql.table("flags")
+  _ = try sql.insert(flags, Flag(id: 1, active: true))
+  flipped = try (sql.upsert(flags, Flag(id: 1, active: true), on_conflict: { fl -> fl.id })
+    |> sql.do_update { e, i -> Flag(..e, active: not i.active) }
+    |> sql.returning())
+  if flipped.size >= 1 {
+    print("flipped:{flipped[0].active}")
+  }
+
   .ok(())
 }
 
@@ -3656,6 +3671,7 @@ fn main() <Console, Alloc> {
             "f2:1:Revised:2026-01-10:2026-03-01\n",
             "f_count:1:2\n",
             "cursor:1:0:0:tok1\n",
+            "flipped:false\n",
         )
     );
 
