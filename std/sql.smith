@@ -102,6 +102,11 @@ pub struct PairExpr {
   pub right: Expr
 }
 
+pub struct InListExpr {
+  pub target: Expr
+  pub values: List[Value]
+}
+
 // Structured SQL predicate or assignment expression built at compile time.
 pub enum Expr {
   column: str
@@ -112,6 +117,15 @@ pub enum Expr {
   both: PairExpr
   either: PairExpr
   negate: Expr
+  in_list: InListExpr
+  like: PairExpr
+  coalesce: PairExpr
+}
+
+// One projected column in `SELECT "source" [AS "alias"]`.
+pub struct SelectColumn {
+  pub source: str
+  pub alias: str
 }
 
 // One `ORDER BY` clause.
@@ -141,9 +155,12 @@ pub struct Table[Row] {
 // A typed query builder chained with `|>`.
 pub struct Query[Row] {
   pub table: str
+  pub columns: List[SelectColumn]
+  pub distinct: bool
   pub filters: List[Expr]
   pub orders: List[OrderBy]
   pub limit: Option[Nat]
+  pub offset: Option[Nat]
   marker: Option[Row]
 }
 
@@ -172,9 +189,12 @@ pub struct Fragment {
 // Dialect-agnostic structured SQL statement passed to the `Sql` effect.
 pub struct SelectPlan {
   pub table: str
+  pub columns: List[SelectColumn] = []
+  pub distinct: bool = false
   pub filters: List[Expr]
   pub orders: List[OrderBy]
   pub limit: Option[Nat]
+  pub offset: Option[Nat] = .none
 }
 
 pub struct MaxPlan {
@@ -277,7 +297,38 @@ impl[Row] SqlTable[Row] {
 }
 
 pub fn from[Row](t: Table[Row]) -> Query[Row] {
-  Query(table: t.name, filters: [], orders: [], limit: .none, marker: .none)
+  Query(
+    table: t.name,
+    columns: [],
+    distinct: false,
+    filters: [],
+    orders: [],
+    limit: .none,
+    offset: .none,
+    marker: .none,
+  )
+}
+
+// Compile-time SQL predicate helpers for use inside `sql.where`.
+// Each also has a pure Smith implementation matching SQLite semantics.
+pub fn in_list[T: Eq](value: T, values: List[T]) -> bool {
+  loop i in 0..values.size {
+    if values[i] == value {
+      return true
+    }
+  }
+  false
+}
+
+pub fn like(value: str, pattern: str) -> bool {
+  sql_like_match(value, pattern)
+}
+
+pub fn coalesce[T: Copy](value: Option[T], fallback: T) -> T {
+  match value {
+    .some(v) { v }
+    .none { fallback }
+  }
 }
 
 // Filter rows with a predicate lambda. Typechecks `predicate` against `Row`
@@ -299,8 +350,9 @@ pub fn where[Row: Discard](q: Code[Query[Row]], predicate: Code[fn(Row) -> bool]
   code { where_ast(run(q), run(expr)) }
 }
 
-// Order rows by a column projection lambda. Typechecks `key` against `Row`
-// and lowers it to a column name at compile time.
+// Order rows by a column projection lambda. Chaining multiple `order_by` calls
+// appends tie-breaker sort keys in order. Typechecks `key` against `Row` and
+// lowers it to a column name at compile time.
 pub fn order_by[Row: Discard, K](
   q: Code[Query[Row]],
   direction: Code[Direction],
@@ -326,12 +378,83 @@ pub fn order_by[Row: Discard, K](
   code { order_by_ast(run(q), run(direction), run(col_name)) }
 }
 
+// Project a typed subset of columns into a summary struct at compile time, e.g.
+// `|> sql.select { r -> RowSummary(id: r.id, title: r.title) }`.
+pub fn select[Row: Discard, Out: Discard](
+  q: Code[Query[Row]],
+  projection: Code[fn(Row) -> Out],
+) -> Code[Query[Out]] {
+  if __code_kind(projection) != "fn" {
+    return __code_error("`sql.select` requires a struct projection lambda written inline as `\{ r -> Summary(id: r.id) \}`")
+  }
+  params = __code_fn_params(projection)
+  if params.size != 1 {
+    return __code_error("`sql.select` projection lambda must take exactly one row parameter")
+  }
+  (param_name, _) = params[0]
+  body = __code_fn_body(projection)
+  if __code_kind(body) == "bind" {
+    return __code_error("`sql.select` body must be a single struct projection with no local bindings")
+  }
+  if __code_kind(body) != "make" {
+    return __code_error("`sql.select` requires a struct projection such as `\{ r -> Summary(id: r.id) \}`")
+  }
+  fields = __code_make_fields(body)
+  if fields.size == 0 {
+    return __code_error("`sql.select` requires a struct projection with at least one column")
+  }
+  mut acc: Code[List[SelectColumn]] = code { empty_select_columns() }
+  loop i in 0..fields.size {
+    (alias_name, fval) = fields[i]
+    if __code_kind(fval) != "field" {
+      return __code_error("`sql.select` field `{alias_name}` must be a direct column projection `{param_name}.col`")
+    }
+    fargs = __code_args(fval)
+    if fargs.size != 1 or __code_kind(fargs[0]) != "name" or __code_label(fargs[0]) != param_name {
+      return __code_error("`sql.select` field `{alias_name}` must be a direct column projection `{param_name}.col`")
+    }
+    src_col: Code[str] = __code_cast(__code_label(fval))
+    dst_col: Code[str] = __code_cast(alias_name)
+    acc = code { append_select_column(run(acc), run(src_col), run(dst_col)) }
+  }
+  code { select_ast(run(q), run(acc), run(projection)) }
+}
+
+pub fn distinct[Row](q: Query[Row]) -> Query[Row] <Alloc> {
+  Query(
+    table: q.table,
+    columns: clone_select_columns(q.columns),
+    distinct: true,
+    filters: clone_exprs(q.filters),
+    orders: clone_orders(q.orders),
+    limit: q.limit,
+    offset: q.offset,
+    marker: .none,
+  )
+}
+
 pub fn limit[Row](q: Query[Row], count: Nat) -> Query[Row] <Alloc> {
   Query(
     table: q.table,
+    columns: clone_select_columns(q.columns),
+    distinct: q.distinct,
     filters: clone_exprs(q.filters),
     orders: clone_orders(q.orders),
     limit: .some(count),
+    offset: q.offset,
+    marker: .none,
+  )
+}
+
+pub fn offset[Row](q: Query[Row], count: Nat) -> Query[Row] <Alloc> {
+  Query(
+    table: q.table,
+    columns: clone_select_columns(q.columns),
+    distinct: q.distinct,
+    filters: clone_exprs(q.filters),
+    orders: clone_orders(q.orders),
+    limit: q.limit,
+    offset: .some(count),
     marker: .none,
   )
 }
@@ -339,9 +462,12 @@ pub fn limit[Row](q: Query[Row], count: Nat) -> Query[Row] <Alloc> {
 pub fn to_statement[Row](q: Query[Row]) -> Statement <Alloc> {
   .select(SelectPlan(
     table: q.table,
+    columns: clone_select_columns(q.columns),
+    distinct: q.distinct,
     filters: clone_exprs(q.filters),
     orders: clone_orders(q.orders),
     limit: q.limit,
+    offset: q.offset,
   ))
 }
 
@@ -795,6 +921,52 @@ fn lower_operand(expr: Code[()], param: str, fuel: Nat) -> Code[Expr]
     return __code_error("this expression cannot be lowered to SQL inside `sql.where`")
   }
   if kind == "call" {
+    if label == "in_list@std.sql" or label == "sql.in_list" or label == "in_list" {
+      args = __code_args(expr)
+      if args.size != 2 {
+        return __code_error("`sql.in_list` requires two arguments: `sql.in_list(col, values)`")
+      }
+      target = lower_operand(args[0], param, fuel - 1)
+      if references_param(args[1], param, fuel - 1) {
+        return __code_error("second argument to `sql.in_list` cannot reference the row parameter")
+      }
+      if __code_kind(args[1]) == "make" and __code_label(args[1]) == "list" {
+        items = __code_args(args[1])
+        mut acc: Code[List[Value]] = code { empty_values() }
+        loop i in 0..items.size {
+          item = items[i]
+          if __code_kind(item) == "call" {
+            return __code_error("function call `{__code_label(item)}` cannot be lowered inside `sql.in_list`")
+          }
+          iv: Code[Int] = __code_cast(item)
+          acc = code { append_value(run(acc), to_value(run(iv))) }
+        }
+        return code { in_list_expr(run(target), run(acc)) }
+      }
+      if __code_kind(args[1]) == "call" {
+        return __code_error("function call `{__code_label(args[1])}` cannot be lowered as the list argument to `sql.in_list` inside `sql.where`")
+      }
+      vs: Code[List[Int]] = __code_cast(args[1])
+      return code { in_list_expr(run(target), param_list_expr(run(vs))) }
+    }
+    if label == "like@std.sql" or label == "sql.like" or label == "like" {
+      args = __code_args(expr)
+      if args.size != 2 {
+        return __code_error("`sql.like` requires two arguments: `sql.like(col, pattern)`")
+      }
+      target = lower_operand(args[0], param, fuel - 1)
+      pattern = lower_param_or_operand(args[1], param, fuel - 1)
+      return code { like_expr(run(target), run(pattern)) }
+    }
+    if label == "coalesce@std.sql" or label == "sql.coalesce" or label == "coalesce" {
+      args = __code_args(expr)
+      if args.size != 2 {
+        return __code_error("`sql.coalesce` requires two arguments: `sql.coalesce(col, fallback)`")
+      }
+      primary = lower_operand(args[0], param, fuel - 1)
+      fallback = lower_param_or_operand(args[1], param, fuel - 1)
+      return code { coalesce_expr(run(primary), run(fallback)) }
+    }
     if label == "[]" or label == "slice" {
       return __code_error("indexing cannot be lowered to SQL inside `sql.where`")
     }
@@ -804,6 +976,36 @@ fn lower_operand(expr: Code[()], param: str, fuel: Nat) -> Code[Expr]
     return __code_error("function call `{label}` cannot be lowered to SQL inside `sql.where`")
   }
   __code_error("this expression cannot be lowered to SQL inside `sql.where`")
+}
+
+fn lower_param_or_operand(expr: Code[()], param: str, fuel: Nat) -> Code[Expr]
+  decreases fuel
+{
+  if fuel == 0 {
+    return __code_error("`sql.where` predicate exceeded maximum nesting depth")
+  }
+  kind = __code_kind(expr)
+  label = __code_label(expr)
+  if kind == "literal" {
+    tk = __code_type_kind(__code_type(expr))
+    if tk == "str" {
+      s: Code[str] = __code_cast(expr)
+      return code { param_expr(run(s)) }
+    }
+    if tk == "int" {
+      n: Code[Int] = __code_cast(expr)
+      return code { param_expr(run(n)) }
+    }
+    if tk == "uint" {
+      u: Code[u64] = __code_cast(expr)
+      return code { param_expr(run(u)) }
+    }
+  }
+  if kind == "make" and (label == "true" or label == "false") {
+    b: Code[bool] = __code_cast(expr)
+    return code { param_expr(run(b)) }
+  }
+  lower_operand(expr, param, fuel - 1)
 }
 
 fn references_param(expr: Code[()], param: str, fuel: Nat) -> bool
@@ -1018,14 +1220,17 @@ fn lower_update_assignments(fn_name: str, transform: Code[()], two_params: bool)
 
 // --- Lowering targets called by spliced `where` / `order_by` / `update` / `upsert` ---
 
-fn where_ast[Row](q: Query[Row], expr: Expr) -> Query[Row] <Alloc> {
+fn where_ast[Row](q: Query[Row], expr: take Expr) -> Query[Row] <Alloc> {
   mut filters = clone_exprs(q.filters)
-  push(mut filters, expr)
+  push(mut filters, take expr)
   Query(
     table: q.table,
+    columns: clone_select_columns(q.columns),
+    distinct: q.distinct,
     filters: filters,
     orders: clone_orders(q.orders),
     limit: q.limit,
+    offset: q.offset,
     marker: .none,
   )
 }
@@ -1035,9 +1240,39 @@ fn order_by_ast[Row](q: Query[Row], direction: Direction, column: str) -> Query[
   push(mut orders, OrderBy(column: column, direction: direction))
   Query(
     table: q.table,
+    columns: clone_select_columns(q.columns),
+    distinct: q.distinct,
     filters: clone_exprs(q.filters),
     orders: orders,
     limit: q.limit,
+    offset: q.offset,
+    marker: .none,
+  )
+}
+
+fn empty_select_columns() -> List[SelectColumn] {
+  []
+}
+
+fn append_select_column(xs: List[SelectColumn], source: str, alias: str) -> List[SelectColumn] <Alloc> {
+  mut acc = clone_select_columns(xs)
+  push(mut acc, SelectColumn(source: source, alias: alias))
+  acc
+}
+
+fn select_ast[Row, Out](
+  q: Query[Row],
+  columns: List[SelectColumn],
+  _projection: fn(Row) -> Out,
+) -> Query[Out] <Alloc> {
+  Query(
+    table: q.table,
+    columns: clone_select_columns(columns),
+    distinct: q.distinct,
+    filters: clone_exprs(q.filters),
+    orders: clone_orders(q.orders),
+    limit: q.limit,
+    offset: q.offset,
     marker: .none,
   )
 }
@@ -1046,7 +1281,7 @@ fn empty_assignments() -> List[Assignment] {
   []
 }
 
-fn append_assignment(xs: List[Assignment], column: str, value: Expr) -> List[Assignment] <Alloc> {
+fn append_assignment(xs: List[Assignment], column: str, value: take Expr) -> List[Assignment] <Alloc> {
   mut acc = clone_assignments(xs)
   push(mut acc, Assignment(column: column, value: value))
   acc
@@ -1161,20 +1396,50 @@ fn param_expr[T: Serialize](v: T) -> Expr <Alloc> {
   .param(to_value(v))
 }
 
-fn cmp_expr(op: CompareOp, left: Expr, right: Expr) -> Expr {
+fn empty_values() -> List[Value] {
+  []
+}
+
+fn append_value(xs: List[Value], v: Value) -> List[Value] <Alloc> {
+  mut acc = clone_values(xs)
+  push(mut acc, v)
+  acc
+}
+
+fn param_list_expr[T: Serialize](xs: List[T]) -> List[Value] <Alloc> {
+  mut acc: List[Value] = []
+  loop i in 0..xs.size {
+    push(mut acc, to_value(xs[i]))
+  }
+  acc
+}
+
+fn cmp_expr(op: CompareOp, left: take Expr, right: take Expr) -> Expr {
   .compare(CompareExpr(op: op, left: left, right: right))
 }
 
-fn and_expr(left: Expr, right: Expr) -> Expr {
+fn and_expr(left: take Expr, right: take Expr) -> Expr {
   .both(PairExpr(left: left, right: right))
 }
 
-fn or_expr(left: Expr, right: Expr) -> Expr {
+fn or_expr(left: take Expr, right: take Expr) -> Expr {
   .either(PairExpr(left: left, right: right))
 }
 
-fn not_expr(inner: Expr) -> Expr {
+fn not_expr(inner: take Expr) -> Expr {
   .negate(inner)
+}
+
+fn in_list_expr(target: take Expr, values: take List[Value]) -> Expr {
+  .in_list(InListExpr(target: target, values: values))
+}
+
+fn like_expr(left: take Expr, right: take Expr) -> Expr {
+  .like(PairExpr(left: left, right: right))
+}
+
+fn coalesce_expr(left: take Expr, right: take Expr) -> Expr {
+  .coalesce(PairExpr(left: left, right: right))
 }
 
 // --- Value conversion & row serialization / deserialization ---
@@ -1645,6 +1910,33 @@ fn render_expr(r: mut Renderer, e: Expr) <Alloc> {
       render_expr(mut r, inner)
       append(mut r.buf, ")")
     }
+    .in_list(il) {
+      if il.values.size == 0 {
+        append(mut r.buf, "1 = 0")
+      } else {
+        render_expr(mut r, il.target)
+        append(mut r.buf, " IN (")
+        loop i in 0..il.values.size {
+          if i > 0 {
+            append(mut r.buf, ", ")
+          }
+          push_placeholder(mut r, il.values[i])
+        }
+        append(mut r.buf, ")")
+      }
+    }
+    .like(p) {
+      render_expr(mut r, p.left)
+      append(mut r.buf, " LIKE ")
+      render_expr(mut r, p.right)
+    }
+    .coalesce(p) {
+      append(mut r.buf, "COALESCE(")
+      render_expr(mut r, p.left)
+      append(mut r.buf, ", ")
+      render_expr(mut r, p.right)
+      append(mut r.buf, ")")
+    }
   }
 }
 
@@ -1675,7 +1967,27 @@ pub fn render_statement(dialect: Dialect, stmt: Statement) -> Rendered <Alloc> {
   mut r = Renderer(dialect: dialect, buf: new_text(), params: [])
   match stmt {
     .select(plan) {
-      append(mut r.buf, "SELECT * FROM ")
+      if plan.distinct {
+        append(mut r.buf, "SELECT DISTINCT ")
+      } else {
+        append(mut r.buf, "SELECT ")
+      }
+      if plan.columns.size == 0 {
+        append(mut r.buf, "*")
+      } else {
+        loop i in 0..plan.columns.size {
+          if i > 0 {
+            append(mut r.buf, ", ")
+          }
+          col = plan.columns[i]
+          append_ident(mut r, col.source)
+          if col.source != col.alias {
+            append(mut r.buf, " AS ")
+            append_ident(mut r, col.alias)
+          }
+        }
+      }
+      append(mut r.buf, " FROM ")
       append_ident(mut r, plan.table)
       render_filters(mut r, plan.filters)
       if plan.orders.size > 0 {
@@ -1691,9 +2003,16 @@ pub fn render_statement(dialect: Dialect, stmt: Statement) -> Rendered <Alloc> {
           }
         }
       }
-      match plan.limit {
-        .some(n) { append(mut r.buf, " LIMIT {n}") }
-        .none {}
+      match (plan.limit, plan.offset) {
+        (.some(n), .some(off)) { append(mut r.buf, " LIMIT {n} OFFSET {off}") }
+        (.some(n), .none) { append(mut r.buf, " LIMIT {n}") }
+        (.none, .some(off)) {
+          match r.dialect {
+            .sqlite { append(mut r.buf, " LIMIT -1 OFFSET {off}") }
+            .postgres { append(mut r.buf, " OFFSET {off}") }
+          }
+        }
+        (.none, .none) {}
       }
     }
     .max(plan) {
@@ -2709,11 +3028,156 @@ fn btree_has_key(db: DbData, idx_i: Nat, key: List[Value]) -> bool {
   }
 }
 
-fn eval_value(e: Expr, row: RowData) -> Value {
+fn utf8_next(bytes: Slice[Byte], pos: Nat) -> (u32, Nat) {
+  if pos >= bytes.size {
+    return (0, pos)
+  }
+  b0: u32 = bytes[pos]
+  if b0 < 128 {
+    return (b0, pos + 1)
+  }
+  if b0 < 224 and pos + 1 < bytes.size {
+    b1: u32 = bytes[pos + 1]
+    h0: u32 = bit_and(b0, 31)
+    h1: u32 = bit_and(b1, 63)
+    cp = bit_or(wrapping_shift_left(h0, 6), h1)
+    return (cp, pos + 2)
+  }
+  if b0 < 240 and pos + 2 < bytes.size {
+    b1: u32 = bytes[pos + 1]
+    b2: u32 = bytes[pos + 2]
+    h0: u32 = bit_and(b0, 15)
+    h1: u32 = bit_and(b1, 63)
+    h2: u32 = bit_and(b2, 63)
+    cp = bit_or(
+      bit_or(wrapping_shift_left(h0, 12), wrapping_shift_left(h1, 6)),
+      h2,
+    )
+    return (cp, pos + 3)
+  }
+  if pos + 3 < bytes.size {
+    b1: u32 = bytes[pos + 1]
+    b2: u32 = bytes[pos + 2]
+    b3: u32 = bytes[pos + 3]
+    h0: u32 = bit_and(b0, 7)
+    h1: u32 = bit_and(b1, 63)
+    h2: u32 = bit_and(b2, 63)
+    h3: u32 = bit_and(b3, 63)
+    cp = bit_or(
+      bit_or(wrapping_shift_left(h0, 18), wrapping_shift_left(h1, 12)),
+      bit_or(wrapping_shift_left(h2, 6), h3),
+    )
+    return (cp, pos + 4)
+  }
+  (b0, pos + 1)
+}
+
+fn fold_ascii_lower(cp: u32) -> u32 {
+  if cp >= 65 and cp <= 90 { cp + 32 } else { cp }
+}
+
+// SQLite-compatible LIKE matching: `%` matches 0+ characters, `_` matches 1
+// Unicode character, and ASCII letters match case-insensitively.
+fn sql_like_match(text: str, pattern: str) -> bool {
+  tb = text.bytes
+  pb = pattern.bytes
+  tn = tb.size
+  pn = pb.size
+  if tn > 1000000 or pn > 1000000 {
+    return false
+  }
+  mut ti: Nat = 0
+  mut pi: Nat = 0
+  mut star_pi: Option[Nat] = .none
+  mut star_ti: Nat = 0
+  adv_limit = tn + pn + 2
+  loop _bt in 0..(tn + 1) {
+    if ti >= tn {
+      break
+    }
+    mut backtracked = false
+    loop _adv in 0..adv_limit {
+      if ti >= tn {
+        break
+      }
+      if pi < pn {
+        (pcp, next_pi) = utf8_next(pb, pi)
+        if pcp == 37 {
+          star_pi = .some(next_pi)
+          star_ti = ti
+          pi = next_pi
+        } else {
+          (tcp, next_ti) = utf8_next(tb, ti)
+          if pcp == 95 or fold_ascii_lower(pcp) == fold_ascii_lower(tcp) {
+            ti = next_ti
+            pi = next_pi
+          } else {
+            match star_pi {
+              .some(sp) {
+                (_, next_star_ti) = utf8_next(tb, star_ti)
+                star_ti = next_star_ti
+                ti = star_ti
+                pi = sp
+                backtracked = true
+                break
+              }
+              .none {
+                return false
+              }
+            }
+          }
+        }
+      } else {
+        match star_pi {
+          .some(sp) {
+            (_, next_star_ti) = utf8_next(tb, star_ti)
+            star_ti = next_star_ti
+            ti = star_ti
+            pi = sp
+            backtracked = true
+            break
+          }
+          .none {
+            return false
+          }
+        }
+      }
+    }
+    if not backtracked {
+      break
+    }
+  }
+  loop _tail in 0..pn {
+    if pi >= pn {
+      break
+    }
+    (pcp, next_pi) = utf8_next(pb, pi)
+    if pcp == 37 {
+      pi = next_pi
+    } else {
+      break
+    }
+  }
+  pi >= pn
+}
+
+fn eval_value(e: Expr, row: RowData, fuel: Nat) -> Value <Alloc>
+  decreases fuel
+{
+  if fuel == 0 {
+    return .null
+  }
   match e {
     .column(name) { lookup_column(row, name) }
     .literal(v) { v }
     .param(v) { v }
+    .coalesce(p) {
+      lv = eval_value(p.left, row, fuel - 1)
+      match lv {
+        .null { eval_value(p.right, row, fuel - 1) }
+        _ { lv }
+      }
+    }
     _ { .null }
   }
 }
@@ -2728,9 +3192,15 @@ fn eval_bool(e: Expr, row: RowData) -> bool <Alloc> {
     }
     .literal(.boolean(b)) { b }
     .param(.boolean(b)) { b }
+    .coalesce(_) {
+      match eval_value(e, row, 256) {
+        .boolean(b) { b }
+        _ { false }
+      }
+    }
     .compare(c) {
-      lv = eval_value(c.left, row)
-      rv = eval_value(c.right, row)
+      lv = eval_value(c.left, row, 256)
+      rv = eval_value(c.right, row, 256)
       ord = compare_values(lv, rv)
       match c.op {
         .eq { ord == .equal }
@@ -2739,6 +3209,39 @@ fn eval_bool(e: Expr, row: RowData) -> bool <Alloc> {
         .lte { ord == .less or ord == .equal }
         .gt { ord == .greater }
         .gte { ord == .greater or ord == .equal }
+      }
+    }
+    .in_list(il) {
+      if il.values.size == 0 {
+        false
+      } else {
+        tv = eval_value(il.target, row, 256)
+        match tv {
+          .null { false }
+          _ {
+            mut found = false
+            loop i in 0..il.values.size {
+              match il.values[i] {
+                .null {}
+                v {
+                  if compare_values(tv, v) == .equal {
+                    found = true
+                    break
+                  }
+                }
+              }
+            }
+            found
+          }
+        }
+      }
+    }
+    .like(p) {
+      lv = eval_value(p.left, row, 256)
+      rv = eval_value(p.right, row, 256)
+      match (lv, rv) {
+        (.text(s), .text(pat)) { sql_like_match(s, pat) }
+        _ { false }
       }
     }
     .both(p) { eval_bool(p.left, row) and eval_bool(p.right, row) }
@@ -2755,6 +3258,26 @@ fn matches_all(row: RowData, filters: List[Expr]) -> bool <Alloc> {
     }
   }
   true
+}
+
+fn resolve_order_column(col: str, columns: List[SelectColumn]) -> str {
+  loop i in 0..columns.size {
+    if columns[i].alias == col {
+      return columns[i].source
+    }
+  }
+  col
+}
+
+fn resolve_orders(orders: List[OrderBy], columns: List[SelectColumn]) -> List[OrderBy] <Alloc> {
+  mut acc: List[OrderBy] = []
+  loop i in 0..orders.size {
+    push(mut acc, OrderBy(
+      column: resolve_order_column(orders[i].column, columns),
+      direction: orders[i].direction,
+    ))
+  }
+  acc
 }
 
 fn compare_rows(a: RowData, b: RowData, orders: List[OrderBy]) -> Order {
@@ -3220,16 +3743,113 @@ fn same_key_prefix(a: List[Value], b: List[Value], len: Nat) -> bool {
   true
 }
 
-fn limit_rows(rows: take List[RowData], limit: Option[Nat]) -> List[RowData] <Alloc> {
-  match limit {
-    .none { rows }
-    .some(n) {
-      mut limited: List[RowData] = []
-      loop i in 0..rows.size {
-        if i >= n { break }
-        push(mut limited, clone_row(rows[i]))
+fn project_row(row: RowData, columns: List[SelectColumn]) -> RowData <Alloc> {
+  if columns.size == 0 {
+    return clone_row(row)
+  }
+  mut projected: List[ColumnValue] = []
+  loop i in 0..columns.size {
+    col = columns[i]
+    push(mut projected, ColumnValue(name: col.alias, value: lookup_column(row, col.source)))
+  }
+  RowData(columns: projected)
+}
+
+fn rows_equal(a: RowData, b: RowData) -> bool {
+  if a.columns.size != b.columns.size {
+    return false
+  }
+  loop i in 0..a.columns.size {
+    if a.columns[i].name != b.columns[i].name {
+      return false
+    }
+    if compare_values(a.columns[i].value, b.columns[i].value) != .equal {
+      return false
+    }
+  }
+  true
+}
+
+fn dedup_rows(rows: List[RowData]) -> List[RowData] <Alloc> {
+  mut unique: List[RowData] = []
+  loop i in 0..rows.size {
+    candidate = rows[i]
+    mut seen = false
+    loop j in 0..unique.size {
+      if rows_equal(unique[j], candidate) {
+        seen = true
+        break
       }
-      limited
+    }
+    if not seen {
+      push(mut unique, clone_row(candidate))
+    }
+  }
+  unique
+}
+
+fn slice_offset_limit(rows: List[RowData], offset: Option[Nat], limit: Option[Nat]) -> List[RowData] <Alloc> {
+  start = match offset {
+    .some(n) { n }
+    .none { 0 }
+  }
+  if start >= rows.size {
+    return []
+  }
+  avail = rows.size - start
+  count = match limit {
+    .some(lim) { if lim < avail { lim } else { avail } }
+    .none { avail }
+  }
+  if start == 0 and count == rows.size {
+    return clone_rows(rows)
+  }
+  mut acc: List[RowData] = []
+  loop i in 0..count {
+    if start <= rows.size - count {
+      idx = start + i
+      if idx < rows.size {
+        push(mut acc, clone_row(rows[idx]))
+      }
+    }
+  }
+  acc
+}
+
+fn finalize_select_rows(rows: List[RowData], plan: SelectPlan) -> List[RowData] <Alloc> {
+  projected = if plan.columns.size == 0 {
+    clone_rows(rows)
+  } else {
+    mut acc: List[RowData] = []
+    loop i in 0..rows.size {
+      push(mut acc, project_row(rows[i], plan.columns))
+    }
+    acc
+  }
+  deduped = if plan.distinct {
+    dedup_rows(projected)
+  } else {
+    projected
+  }
+  slice_offset_limit(deduped, plan.offset, plan.limit)
+}
+
+fn select_early_stop(plan: SelectPlan) -> Option[Nat] {
+  if plan.distinct {
+    return .none
+  }
+  match plan.limit {
+    .none { .none }
+    .some(lim) {
+      off = match plan.offset {
+        .some(o) { o }
+        .none { 0 }
+      }
+      if off <= 1000000000 and lim <= 1000000000 {
+        .some(off + lim)
+      } else {
+        .none
+      }
     }
   }
 }
@@ -3248,6 +3868,7 @@ fn execute_index_select(db: DbData, plan: SelectPlan, scan: IndexScanPlan) -> Li
     return []
   }
 
+  early_stop = select_early_stop(plan)
   mut matched: List[RowData] = []
 
   if scan.order_matched and scan.scan_desc {
@@ -3296,10 +3917,10 @@ fn execute_index_select(db: DbData, plan: SelectPlan, scan: IndexScanPlan) -> Li
                 .some(row) {
                   if matches_all(row, plan.filters) {
                     push(mut matched, clone_row(row))
-                    match plan.limit {
-                      .some(lim) {
-                        if matched.size >= lim {
-                          return matched
+                    match early_stop {
+                      .some(stop_at) {
+                        if matched.size >= stop_at {
+                          return finalize_select_rows(matched, plan)
                         }
                       }
                       .none {}
@@ -3329,10 +3950,10 @@ fn execute_index_select(db: DbData, plan: SelectPlan, scan: IndexScanPlan) -> Li
                         .some(row) {
                           if matches_all(row, plan.filters) {
                             push(mut matched, clone_row(row))
-                            match plan.limit {
-                              .some(lim) {
-                                if matched.size >= lim {
-                                  return matched
+                            match early_stop {
+                              .some(stop_at) {
+                                if matched.size >= stop_at {
+                                  return finalize_select_rows(matched, plan)
                                 }
                               }
                               .none {}
@@ -3358,7 +3979,7 @@ fn execute_index_select(db: DbData, plan: SelectPlan, scan: IndexScanPlan) -> Li
         }
       }
     }
-    return matched
+    return finalize_select_rows(matched, plan)
   }
 
   // Forward scan in O(log N + k).
@@ -3390,10 +4011,10 @@ fn execute_index_select(db: DbData, plan: SelectPlan, scan: IndexScanPlan) -> Li
               if matches_all(row, plan.filters) {
                 push(mut matched, clone_row(row))
                 if scan.order_matched {
-                  match plan.limit {
-                    .some(lim) {
-                      if matched.size >= lim {
-                        return matched
+                  match early_stop {
+                    .some(stop_at) {
+                      if matched.size >= stop_at {
+                        return finalize_select_rows(matched, plan)
                       }
                     }
                     .none {}
@@ -3409,12 +4030,13 @@ fn execute_index_select(db: DbData, plan: SelectPlan, scan: IndexScanPlan) -> Li
     }
   }
 
-  if scan.order_matched {
+  ordered = if scan.order_matched {
     matched
   } else {
-    ordered = sort_rows(matched, plan.orders)
-    limit_rows(take ordered, plan.limit)
+    resolved = resolve_orders(plan.orders, plan.columns)
+    sort_rows(matched, resolved)
   }
+  finalize_select_rows(ordered, plan)
 }
 
 fn collect_index_candidate_row_ids(db: DbData, scan: IndexScanPlan) -> List[Nat] <Alloc> {
@@ -3614,6 +4236,24 @@ fn push_expr(buf: mut List[Byte], e: Expr) <Alloc> {
     .excluded(name) {
       push(mut buf, 7)
       push_str(mut buf, name)
+    }
+    .in_list(il) {
+      push(mut buf, 8)
+      push_expr(mut buf, il.target)
+      push_len(mut buf, il.values.size)
+      loop i in 0..il.values.size {
+        push_value(mut buf, il.values[i])
+      }
+    }
+    .like(p) {
+      push(mut buf, 9)
+      push_expr(mut buf, p.left)
+      push_expr(mut buf, p.right)
+    }
+    .coalesce(p) {
+      push(mut buf, 10)
+      push_expr(mut buf, p.left)
+      push_expr(mut buf, p.right)
     }
   }
 }
@@ -4067,6 +4707,54 @@ fn read_expr(d: mut ByteDecoder, fuel: Nat) -> Result[Expr, Error] <Alloc>
       .ok(name) { .ok(.excluded(name)) }
       .err(e) { .err(e) }
     }
+  } else if tag == 8 {
+    target_res = read_expr(mut d, fuel - 1)
+    target = match target_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    vc_res = read_len(mut d)
+    vcount = match vc_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    if vcount > remaining(d) {
+      return .err(.storage("corrupted IN list length in WAL"))
+    }
+    mut vals: List[Value] = []
+    loop _i in 0..vcount {
+      v_res = read_value(mut d)
+      v = match v_res {
+        .ok(val) { val }
+        .err(e) { return .err(e) }
+      }
+      push(mut vals, v)
+    }
+    .ok(.in_list(InListExpr(target: target, values: vals)))
+  } else if tag == 9 {
+    left_res = read_expr(mut d, fuel - 1)
+    left = match left_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    right_res = read_expr(mut d, fuel - 1)
+    right = match right_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    .ok(.like(PairExpr(left: left, right: right)))
+  } else if tag == 10 {
+    left_res = read_expr(mut d, fuel - 1)
+    left = match left_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    right_res = read_expr(mut d, fuel - 1)
+    right = match right_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    .ok(.coalesce(PairExpr(left: left, right: right)))
   } else {
     .err(.storage("unknown expression tag in WAL"))
   }
@@ -4138,7 +4826,7 @@ fn decode_wal_ops(bytes: List[Byte], start: Nat, end: Nat) -> Result[List[WalOp]
       loop _f in 0..fcount {
         e_res = read_expr(mut d, 256)
         e = try e_res
-        push(mut filters, e)
+        push(mut filters, take e)
       }
       push(mut ops, .delete(DeletePlan(table: table, filters: filters)))
     } else if tag == 3 {
@@ -4181,7 +4869,7 @@ fn decode_wal_ops(bytes: List[Byte], start: Nat, end: Nat) -> Result[List[WalOp]
       loop _f in 0..fcount {
         e_res = read_expr(mut d, 256)
         e = try e_res
-        push(mut filters, e)
+        push(mut filters, take e)
       }
       push(mut ops, .update(UpdatePlan(table: table, assignments: assigns, filters: filters, returning: false)))
     } else if tag == 5 {
@@ -4415,7 +5103,12 @@ fn apply_delete(db: mut DbData, plan: DeletePlan) -> Nat <Alloc> {
   removed
 }
 
-fn eval_scalar_with_incoming(e: Expr, row: RowData, incoming: Option[RowData]) -> Value {
+fn eval_scalar_with_incoming(e: Expr, row: RowData, incoming: Option[RowData], fuel: Nat) -> Value <Alloc>
+  decreases fuel
+{
+  if fuel == 0 {
+    return .null
+  }
   match e {
     .column(name) { lookup_column(row, name) }
     .excluded(name) {
@@ -4426,6 +5119,13 @@ fn eval_scalar_with_incoming(e: Expr, row: RowData, incoming: Option[RowData]) -
     }
     .literal(v) { v }
     .param(v) { v }
+    .coalesce(p) {
+      lv = eval_scalar_with_incoming(p.left, row, incoming, fuel - 1)
+      match lv {
+        .null { eval_scalar_with_incoming(p.right, row, incoming, fuel - 1) }
+        _ { lv }
+      }
+    }
     _ { .null }
   }
 }
@@ -4456,9 +5156,15 @@ fn eval_bool_with_incoming(e: Expr, row: RowData, incoming: Option[RowData], fue
     }
     .literal(.boolean(b)) { b }
     .param(.boolean(b)) { b }
+    .coalesce(_) {
+      match eval_scalar_with_incoming(e, row, incoming, fuel - 1) {
+        .boolean(b) { b }
+        _ { false }
+      }
+    }
     .compare(c) {
-      lv = eval_scalar_with_incoming(c.left, row, incoming)
-      rv = eval_scalar_with_incoming(c.right, row, incoming)
+      lv = eval_scalar_with_incoming(c.left, row, incoming, fuel - 1)
+      rv = eval_scalar_with_incoming(c.right, row, incoming, fuel - 1)
       ord = compare_values(lv, rv)
       match c.op {
         .eq { ord == .equal }
@@ -4467,6 +5173,39 @@ fn eval_bool_with_incoming(e: Expr, row: RowData, incoming: Option[RowData], fue
         .lte { ord == .less or ord == .equal }
         .gt { ord == .greater }
         .gte { ord == .greater or ord == .equal }
+      }
+    }
+    .in_list(il) {
+      if il.values.size == 0 {
+        false
+      } else {
+        tv = eval_scalar_with_incoming(il.target, row, incoming, fuel - 1)
+        match tv {
+          .null { false }
+          _ {
+            mut found = false
+            loop i in 0..il.values.size {
+              match il.values[i] {
+                .null {}
+                v {
+                  if compare_values(tv, v) == .equal {
+                    found = true
+                    break
+                  }
+                }
+              }
+            }
+            found
+          }
+        }
+      }
+    }
+    .like(p) {
+      lv = eval_scalar_with_incoming(p.left, row, incoming, fuel - 1)
+      rv = eval_scalar_with_incoming(p.right, row, incoming, fuel - 1)
+      match (lv, rv) {
+        (.text(s), .text(pat)) { sql_like_match(s, pat) }
+        _ { false }
       }
     }
     .both(p) {
@@ -4491,7 +5230,10 @@ fn eval_assign_value(e: Expr, row: RowData, incoming: Option[RowData]) -> Value 
     }
     .literal(v) { v }
     .param(v) { v }
+    .coalesce(_) { eval_scalar_with_incoming(e, row, incoming, 256) }
     .compare(_) { .boolean(eval_bool_with_incoming(e, row, incoming, 256)) }
+    .in_list(_) { .boolean(eval_bool_with_incoming(e, row, incoming, 256)) }
+    .like(_) { .boolean(eval_bool_with_incoming(e, row, incoming, 256)) }
     .both(_) { .boolean(eval_bool_with_incoming(e, row, incoming, 256)) }
     .either(_) { .boolean(eval_bool_with_incoming(e, row, incoming, 256)) }
     .negate(_) { .boolean(eval_bool_with_incoming(e, row, incoming, 256)) }
@@ -5215,7 +5957,8 @@ fn engine_query(state: DbState, stmt: Statement) -> Result[List[RowData], Error]
           if idx >= state.data.tables.size {
             return .ok([])
           }
-          match choose_index_plan(state.data, idx, plan.filters, plan.orders, plan.limit) {
+          resolved_orders = resolve_orders(plan.orders, plan.columns)
+          match choose_index_plan(state.data, idx, plan.filters, resolved_orders, plan.limit) {
             .empty { .ok([]) }
             .index_scan(scan) { .ok(execute_index_select(state.data, plan, scan)) }
             .full_scan {
@@ -5232,8 +5975,8 @@ fn engine_query(state: DbState, stmt: Statement) -> Result[List[RowData], Error]
                   }
                 }
               }
-              ordered = sort_rows(matched, plan.orders)
-              .ok(limit_rows(take ordered, plan.limit))
+              ordered = sort_rows(matched, resolved_orders)
+              .ok(finalize_select_rows(ordered, plan))
             }
           }
         }
@@ -6037,6 +6780,9 @@ fn clone_expr(e: Expr) -> Expr <Alloc> {
     .both(p) { .both(PairExpr(left: clone_expr(p.left), right: clone_expr(p.right))) }
     .either(p) { .either(PairExpr(left: clone_expr(p.left), right: clone_expr(p.right))) }
     .negate(inner) { .negate(clone_expr(inner)) }
+    .in_list(il) { .in_list(InListExpr(target: clone_expr(il.target), values: clone_values(il.values))) }
+    .like(p) { .like(PairExpr(left: clone_expr(p.left), right: clone_expr(p.right))) }
+    .coalesce(p) { .coalesce(PairExpr(left: clone_expr(p.left), right: clone_expr(p.right))) }
   }
 }
 
@@ -6044,6 +6790,14 @@ fn clone_exprs(xs: List[Expr]) -> List[Expr] <Alloc> {
   mut acc: List[Expr] = []
   loop i in 0..xs.size {
     push(mut acc, clone_expr(xs[i]))
+  }
+  acc
+}
+
+fn clone_select_columns(xs: List[SelectColumn]) -> List[SelectColumn] <Alloc> {
+  mut acc: List[SelectColumn] = []
+  loop i in 0..xs.size {
+    push(mut acc, xs[i])
   }
   acc
 }
@@ -6078,9 +6832,12 @@ fn clone_orders(xs: List[OrderBy]) -> List[OrderBy] <Alloc> {
 fn clone_query[Row](q: Query[Row]) -> Query[Row] <Alloc> {
   Query(
     table: q.table,
+    columns: clone_select_columns(q.columns),
+    distinct: q.distinct,
     filters: clone_exprs(q.filters),
     orders: clone_orders(q.orders),
     limit: q.limit,
+    offset: q.offset,
     marker: .none,
   )
 }

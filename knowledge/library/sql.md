@@ -5,10 +5,10 @@ description: The Sql effect, linear Tx transactions, the typed |> query builder 
 status: partial
 built:
   - "`std.sql` with `pub effect Sql` (`query`, `execute`, `begin`, `commit`, `rollback`), linear `Tx` (`without Copy` and `without Discard`), `make_tx`, `tx_id`, `release_tx`, and `transaction`"
-  - "typed `|>` query and mutation builder (`table`, `from`, `where`, `order_by`, `limit`, `all`, `one`, `max`, `insert`, `insert_returning`, `update`, `update_returning`, `upsert`, `do_nothing`, `do_update`, `apply`, `returning`, `delete`) over plain row structs using `Serialize` and `Deserialize`"
-  - "pure-Smith `Code[T]` compile-time predicate, projection, and struct-update lowering in `sql.where` (`u.field`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `and`, `or`, `not`, literals, `.none`, and outer-scope captured variables bound as `Value` parameters), `sql.order_by` (`{ u -> u.field }`), `sql.max` (`{ u -> u.field }`), `sql.update` / `sql.update_returning` (`{ t -> Row(..t, field: expr) }`), `sql.upsert` (`on_conflict: { r -> r.id }` or composite `{ r -> (r.a, r.b, r.c) }`), `sql.do_update` (`{ existing, incoming -> Row(..existing, field: incoming.field) }`), and `sql.create_index` / `sql.create_unique_index` / `sql.create_primary_index` (`{ u -> u.field }` or composite `{ u -> (u.a, u.b) }`), with compile-time refusal of unsupported expressions"
+  - "typed `|>` query and mutation builder (`table`, `from`, `where`, `select`, `distinct`, `order_by` with chained multi-column tie-breakers, `limit`, `offset`, `all`, `one`, `max`, `insert`, `insert_returning`, `update`, `update_returning`, `upsert`, `do_nothing`, `do_update`, `apply`, `returning`, `delete`) over plain row structs using `Serialize` and `Deserialize`"
+  - "pure-Smith `Code[T]` compile-time predicate, projection, and struct-update lowering in `sql.where` (`u.field`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `and`, `or`, `not`, `sql.in_list`, `sql.like`, `sql.coalesce`, literals, `.none`, and outer-scope captured variables bound as `Value` parameters), `sql.select` (`{ r -> Summary(id: r.id, title: r.title) }`), `sql.order_by` (`{ u -> u.field }`), `sql.max` (`{ u -> u.field }`), `sql.update` / `sql.update_returning` (`{ t -> Row(..t, field: expr) }`), `sql.upsert` (`on_conflict: { r -> r.id }` or composite `{ r -> (r.a, r.b, r.c) }`), `sql.do_update` (`{ existing, incoming -> Row(..existing, field: incoming.field) }`), and `sql.create_index` / `sql.create_unique_index` / `sql.create_primary_index` (`{ u -> u.field }` or composite `{ u -> (u.a, u.b) }`), with compile-time refusal of unsupported expressions"
   - "parameterized `Fragment` escape hatch (`fragment`, `text` as pure-Smith `Code[T]` functions refusing dynamic or interpolated SQL strings at compile time, plus `param`, `append_fragment`, `query_fragment`, `exec_fragment`)"
-  - "single pure-Smith `<Fs>`-backed storage and query engine: `open(path)` persists to `path` with an append-only checksummed WAL (`<path>.wal`) over `<Fs, Alloc>` (initializing empty if missing, appending O(1) framed commits for `insert`, `update`, `upsert`, `delete`, and `create_index` without rewriting `path`, ignoring truncated or corrupted WAL tails on crash recovery, compacting atomically via `<path>.ckpt` automatically or via `checkpoint(path)`, and rejecting corrupted base files cleanly), and `memory` runs the same `<Fs>`-backed engine in a private `fs.memory` scoped inside its `<Sql>` handler operations without intercepting the caller's `<Fs>`; plus `render_sqlite` (`?`) and `render_postgres` (`$1, $2, ...`) dialect renderers for `SELECT`, `MAX`, `INSERT`, `UPDATE`, `ON CONFLICT` (`DO NOTHING` / `DO UPDATE`), `DELETE`, `CREATE INDEX`, and `RETURNING *`"
+  - "single pure-Smith `<Fs>`-backed storage and query engine: `open(path)` persists to `path` with an append-only checksummed WAL (`<path>.wal`) over `<Fs, Alloc>` (initializing empty if missing, appending O(1) framed commits for `insert`, `update`, `upsert`, `delete`, and `create_index` without rewriting `path`, ignoring truncated or corrupted WAL tails on crash recovery, compacting atomically via `<path>.ckpt` automatically or via `checkpoint(path)`, and rejecting corrupted base files cleanly), and `memory` runs the same `<Fs>`-backed engine in a private `fs.memory` scoped inside its `<Sql>` handler operations without intercepting the caller's `<Fs>`; plus `render_sqlite` (`?`) and `render_postgres` (`$1, $2, ...`) dialect renderers for `SELECT` (including column projections, `DISTINCT`, multi-column `ORDER BY`, `LIMIT`, `OFFSET`, `IN`, `LIKE`, `COALESCE`), `MAX`, `INSERT`, `UPDATE`, `ON CONFLICT` (`DO NOTHING` / `DO UPDATE`), `DELETE`, `CREATE INDEX`, and `RETURNING *`"
   - "primary and secondary single-column and composite-column sorted B+ tree indexes (`create_primary_index`, `create_unique_index`, `create_index`, `create_index_columns`) maintained across `insert`, `update`, `upsert`, `delete`, nested `transaction` commit/rollback, WAL replay, and checkpointing, with automatic O(log N) / O(log N + k) execution for equality, composite-prefix, range (`>=`, `>`, `<=`, `<`), and `ORDER BY ... [ASC|DESC] LIMIT k` queries"
   - "`host`, the WebAssembly host handler, which renders SQL requests as JSON and exchanges them through the module's `sql.send` and `sql.take` imports"
 ---
@@ -82,18 +82,24 @@ A custom handler creates a `Tx` with `make_tx(id)`, inspects it with `tx_id(tx)`
 
 ## Compile-time predicate and projection lowering
 
-`sql.where`, `sql.order_by`, `sql.max`, `sql.update`, `sql.update_returning`, `sql.upsert`, `sql.do_update`, and the index builders (`sql.create_index`, `sql.create_unique_index`, `sql.create_primary_index`) are ordinary [functions over code](../language/code.md) over `Code[T]`, so predicates, projections, and struct updates are checked and lowered at **compile time**:
+`sql.where`, `sql.select`, `sql.order_by`, `sql.max`, `sql.update`, `sql.update_returning`, `sql.upsert`, `sql.do_update`, and the index builders (`sql.create_index`, `sql.create_unique_index`, `sql.create_primary_index`) are ordinary [functions over code](../language/code.md) over `Code[T]`, so predicates, projections, and struct updates are checked and lowered at **compile time**:
 
 - Smith's normal typechecker checks the lambda against `Row`: unknown columns (`u.missing`), mismatched operand types (`u.age >= "oops"`), and non-boolean predicates are refused as ordinary type errors.
 - Supported predicate expressions are lowered into structured `sql.Expr` values at compile time:
   - row column reads (`u.field`)
   - comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`)
   - boolean logic (`and`, `or`, `not`)
+  - `sql.in_list(col, values)` for parameterized `IN (?, ...)` / `IN ($1, ...)` membership tests (an empty list evaluates to `false` and renders as `1 = 0`)
+  - `sql.like(col, pattern)` for parameterized `LIKE ?` / `LIKE $1` wildcard matching (`%` matches 0+ characters, `_` matches 1 Unicode character; `sql.open` and `sql.memory` fold ASCII case like SQLite's default `LIKE`)
+  - `sql.coalesce(col, fallback)` for `COALESCE("col", ?)` / `COALESCE("col", $1)` null-coalescing over `Option[T]`
   - literals (`true`, `false`, numbers, strings, `.none`)
   - outer-scope captured variables and field reads (`min_age`, `cfg.limit`), which are always bound as `sql.Value` parameters via `Serialize` and never interpolated into SQL text
 - Unsupported expressions inside `sql.where` — such as calling an arbitrary Smith function (`helper(u.age) > 0`), indexing a list, interpolated strings, local bindings, or mutations — are refused at compile time.
-- `sql.order_by` and `sql.max` accept only a single column projection `{ u -> u.field }` and refuse any other expression at compile time.
-- `sql.max` executes `SELECT MAX("field") FROM "table" [WHERE ...]` and returns `Result[Option[K], Error] <Sql, Alloc>`: `.ok(.none)` when no rows match (or all values are null), and `.ok(.some(value))` otherwise.
+- `sql.select { r -> Summary(id: r.id, title: r.name) }` lowers a struct literal of direct column projections into `SELECT "id", "name" AS "title"` at compile time, returning `Query[Summary]` so `sql.all()` and `sql.one()` decode directly into `Summary`.
+- `sql.order_by` accepts a single column projection `{ u -> u.field }` and refuses any other expression at compile time; chaining multiple `|> sql.order_by(...)` calls appends tie-breaker sort keys in order.
+- `sql.distinct()` deduplicates projected rows preserving order (`SELECT DISTINCT ...`). `sql.offset(n)` skips the first `n` rows after sorting and `DISTINCT` and before `LIMIT`, rendering `LIMIT k OFFSET n` when paired with `limit`, `LIMIT -1 OFFSET n` in SQLite without `limit`, and `OFFSET n` in PostgreSQL without `limit`.
+- `sql.max` accepts a single column projection `{ u -> u.field }`, executes `SELECT MAX("field") FROM "table" [WHERE ...]`, and returns `Result[Option[K], Error] <Sql, Alloc>`: `.ok(.none)` when no rows match (or all values are null), and `.ok(.some(value))` otherwise.
+- `sql.delete()` and `sql.update()` on an untouched or empty table return `.ok(0)` (and `.ok([])` for `sql.update_returning()`).
 
 ## Updates, upserts, and returning
 
@@ -177,8 +183,11 @@ Because queries target the `Sql` effect, the same `<Sql>` function runs unchange
 | `t: sql.Table[Row] = sql.table("name")` | A typed handle for table `"name"` |
 | `sql.from(t)` | A `Query[Row]` reading from `t` |
 | `q \|> sql.where { u -> ... }` | A compile-time typechecked and lowered SQL `WHERE` predicate |
-| `q \|> sql.order_by(.asc) { u -> u.col }` | A compile-time checked `ORDER BY` clause (`.asc` or `.desc`) |
-| `q \|> sql.limit(n)` | A `LIMIT n` clause |
+| `sql.in_list(u.col, xs)`, `sql.like(u.col, pat)`, `sql.coalesce(u.col, v)` | Compile-time `IN`, `LIKE`, and `COALESCE` helpers inside `sql.where` |
+| `q \|> sql.select { r -> Summary(id: r.id, title: r.name) }` | Compile-time checked column projection returning `Query[Summary]` |
+| `q \|> sql.distinct()` | Deduplicate projected result rows (`SELECT DISTINCT`) |
+| `q \|> sql.order_by(.asc) { u -> u.col }` | A compile-time checked `ORDER BY` clause (`.asc` or `.desc`); chain to append tie-breakers |
+| `q \|> sql.limit(n)`, `q \|> sql.offset(n)` | `LIMIT n` and `OFFSET n` pagination clauses |
 | `q \|> sql.all()`, `q \|> sql.one()` | Execute a `SELECT` and decode rows via `Deserialize` |
 | `q \|> sql.max { u -> u.col }` | Execute a `SELECT MAX("col")` aggregate and return `Result[Option[K], Error]` |
 | `sql.insert(t, row)`, `sql.insert_returning(t, row)` | Execute an `INSERT` (`Result[(), Error]`) or `INSERT ... RETURNING *` (`Result[List[Row], Error]`) |
