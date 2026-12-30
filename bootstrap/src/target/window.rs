@@ -2154,6 +2154,36 @@ mod platform {
             Ok(())
         }
 
+        pub fn blit_buffer_to_texture(
+            &mut self,
+            tex_id: u64,
+            width: u32,
+            height: u32,
+            rgb_f32: &[u8],
+        ) -> Result<(), String> {
+            let needs_create = match self.textures.get(&tex_id) {
+                Some(existing) => existing.width() != width || existing.height() != height,
+                None => true,
+            };
+            if needs_create {
+                if let Some(old) = self.textures.remove(&tex_id) {
+                    self.vulkan.destroy_texture(old);
+                }
+                let rgba_bytes = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| "texture dimensions overflow".to_string())?;
+                let zeros = vec![0u8; rgba_bytes];
+                let tex = self.vulkan.create_texture_rgba8(width, height, &zeros)?;
+                self.textures.insert(tex_id, tex);
+            }
+            let buf = self.vulkan.upload(rgb_f32)?;
+            let tex = self.textures.get_mut(&tex_id).expect("inserted above");
+            let res = self.vulkan.blit_buffer_to_texture(tex, &buf);
+            self.vulkan.destroy_buffer(buf);
+            res
+        }
+
         pub fn render<F>(&mut self, body: F) -> Result<(), String>
         where
             F: FnOnce(&mut WindowFrame<'_>),
@@ -2758,6 +2788,36 @@ mod platform {
             let tex = self.vulkan.create_texture_rgba8(width, height, rgba8)?;
             self.textures.insert(tex_id, tex);
             Ok(())
+        }
+
+        pub fn blit_buffer_to_texture(
+            &mut self,
+            tex_id: u64,
+            width: u32,
+            height: u32,
+            rgb_f32: &[u8],
+        ) -> Result<(), String> {
+            let needs_create = match self.textures.get(&tex_id) {
+                Some(existing) => existing.width() != width || existing.height() != height,
+                None => true,
+            };
+            if needs_create {
+                if let Some(old) = self.textures.remove(&tex_id) {
+                    self.vulkan.destroy_texture(old);
+                }
+                let rgba_bytes = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| "texture dimensions overflow".to_string())?;
+                let zeros = vec![0u8; rgba_bytes];
+                let tex = self.vulkan.create_texture_rgba8(width, height, &zeros)?;
+                self.textures.insert(tex_id, tex);
+            }
+            let buf = self.vulkan.upload(rgb_f32)?;
+            let tex = self.textures.get_mut(&tex_id).expect("inserted above");
+            let res = self.vulkan.blit_buffer_to_texture(tex, &buf);
+            self.vulkan.destroy_buffer(buf);
+            res
         }
 
         pub fn present_frame(&mut self, frame: &WindowFrame<'_>) -> Result<(), String> {
@@ -3533,6 +3593,37 @@ mod platform {
             Ok(())
         }
 
+        pub fn blit_buffer_to_texture(
+            &mut self,
+            tex_id: u64,
+            width: u32,
+            height: u32,
+            rgb_f32: &[u8],
+        ) -> Result<(), String> {
+            let Some(ref mut mtl) = self.metal else {
+                return Ok(());
+            };
+            let needs_create = match self.textures.get(&tex_id) {
+                Some(existing) => existing.width() != width || existing.height() != height,
+                None => true,
+            };
+            if needs_create {
+                self.textures.remove(&tex_id);
+                let rgba_bytes = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| "texture dimensions overflow".to_string())?;
+                let zeros = vec![0u8; rgba_bytes];
+                let tex = mtl.create_texture_rgba8(width, height, &zeros)?;
+                self.textures.insert(tex_id, tex);
+            }
+            let buf = mtl.upload(rgb_f32)?;
+            let tex = self.textures.get_mut(&tex_id).expect("inserted above");
+            let res = mtl.blit_buffer_to_texture(tex, &buf);
+            mtl.destroy_buffer(buf);
+            res
+        }
+
         pub fn present_frame(&mut self, frame: &WindowFrame<'_>) -> Result<(), String> {
             if let Some(ref mut mtl) = self.metal
                 && !self.metal_layer.is_null()
@@ -3677,6 +3768,16 @@ mod platform {
             _width: u32,
             _height: u32,
             _rgba8: &[u8],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        pub fn blit_buffer_to_texture(
+            &mut self,
+            _tex_id: u64,
+            _width: u32,
+            _height: u32,
+            _rgb_f32: &[u8],
         ) -> Result<(), String> {
             Ok(())
         }

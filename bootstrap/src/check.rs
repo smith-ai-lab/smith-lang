@@ -1913,6 +1913,10 @@ struct Defs<'a> {
     /// has that module.
     frame: Option<usize>,
     task: Option<usize>,
+    /// The `Buffer` and `HalfBuffer` of `std.gpu`, by their places in the
+    /// file's structs, when the program has that module.
+    gpu_buffer: Option<usize>,
+    gpu_half_buffer: Option<usize>,
     /// The structs of `std.net` that hold a handle the system opened, by their
     /// places in the file's structs, and the operation of `net` that ends each.
     handles: Vec<(usize, &'static str)>,
@@ -5200,6 +5204,8 @@ fn build_defs<'a>(
         problem: library_item(file, items, "std.deserialize", Kind::Enum, "Problem"),
         frame: library_item(file, items, "std.task", Kind::Struct, "Frame"),
         task: library_item(file, items, "std.task", Kind::Struct, "Task"),
+        gpu_buffer: library_item(file, items, "std.gpu", Kind::Struct, "Buffer"),
+        gpu_half_buffer: library_item(file, items, "std.gpu", Kind::Struct, "HalfBuffer"),
         handles: [
             ("Listener", "stop"),
             ("Connection", "close"),

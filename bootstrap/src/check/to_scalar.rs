@@ -2853,7 +2853,13 @@ impl<'a> Lowering<'a> {
         let defs = self.typed.defs;
         let parts: Vec<Ty> = match ty {
             Ty::List(_) => return true,
-            Ty::Struct(s, _) if Some(*s) == defs.task => return true,
+            Ty::Struct(s, _)
+                if Some(*s) == defs.task
+                    || Some(*s) == defs.gpu_buffer
+                    || Some(*s) == defs.gpu_half_buffer =>
+            {
+                return true;
+            }
             Ty::Struct(s, args) => defs.fields[*s].iter().map(|t| t.subst(args)).collect(),
             Ty::Enum(e, args) => (defs.cases[*e].iter().flatten())
                 .map(|t| t.subst(args))
@@ -3076,6 +3082,16 @@ impl<'a> Lowering<'a> {
         }
         let values = &self.open(out, ty, values)[..];
         let defs = self.typed.defs;
+        if matches!(
+            ty,
+            Ty::Struct(s, _) if Some(*s) == defs.gpu_buffer || Some(*s) == defs.gpu_half_buffer
+        ) && !except
+            .iter()
+            .any(|e| e.first().map(String::as_str) == Some("handle"))
+            && let Some(&handle) = values.first()
+        {
+            self.free_gpu_buffer_handle(out, handle);
+        }
         let parts: Vec<(String, Ty)> = match ty {
             Ty::Struct(s, args) => (defs.file.structs[*s].fields.iter())
                 .zip(&defs.fields[*s])
@@ -3099,6 +3115,21 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// Frees a persistent GPU buffer handle when non-zero (CPU fallback handles
+    /// are `0` and skipped without calling into the GPU runtime).
+    fn free_gpu_buffer_handle(&mut self, out: &mut Out<'a>, handle: form::Value) {
+        let zero = out.int(form::Bits::B64, 0);
+        let is_zero = out.compare(form::Compare::Equal, handle, zero);
+        let arms = out.switch(is_zero, 2);
+        let (free_block, skip_block) = (arms[0], arms[1]);
+        out.current = free_block;
+        let _ = self.call_runtime(out, runtime::Runtime::GpuFree, vec![handle], Vec::new());
+        let free_end = out.current;
+        out.current = skip_block;
+        let skip_end = out.current;
+        out.join(&[], vec![(free_end, Vec::new()), (skip_end, Vec::new())]);
+    }
+
     /// Detaches each child a value holds, as it is dropped, with the function
     /// the compiler writes for its type.
     fn drop_value(&mut self, out: &mut Out<'a>, ty: &Ty, values: &[form::Value]) {
@@ -3107,6 +3138,20 @@ impl<'a> Lowering<'a> {
             return;
         }
         if self.holds_none(ty) {
+            return;
+        }
+        let defs = self.typed.defs;
+        if let Ty::Struct(s, args) = ty
+            && (Some(*s) == defs.gpu_buffer || Some(*s) == defs.gpu_half_buffer)
+            && defs.fields[*s]
+                .get(1)
+                .map(|t| t.subst(args))
+                .is_none_or(|inner| self.holds_none(&inner))
+        {
+            let opened = self.open(out, ty, values);
+            if let Some(&handle) = opened.first() {
+                self.free_gpu_buffer_handle(out, handle);
+            }
             return;
         }
         let function = self.place(Body::Detach(ty.clone(), self.asking));
@@ -3147,6 +3192,19 @@ impl<'a> Lowering<'a> {
         let parts: Vec<Ty> = match ty {
             Ty::Struct(s, _) if Some(*s) == defs.task => {
                 self.detach(out, values[0]);
+                return;
+            }
+            Ty::Struct(s, args)
+                if Some(*s) == defs.gpu_buffer || Some(*s) == defs.gpu_half_buffer =>
+            {
+                if let Some(&handle) = values.first() {
+                    self.free_gpu_buffer_handle(out, handle);
+                }
+                if let Some(inner_ty) = defs.fields[*s].get(1).map(|t| t.subst(args))
+                    && !self.holds_none(&inner_ty)
+                {
+                    self.call_detach(out, &inner_ty, &values[1..]);
+                }
                 return;
             }
             Ty::Struct(s, args) => defs.fields[*s].iter().map(|t| t.subst(args)).collect(),
@@ -4808,6 +4866,18 @@ impl<'a> Lowering<'a> {
                             if gpu_fn_name == Some("window_update_texture")
                                 && let Some(res) =
                                     self.gpu_window_update_texture_call(out, call, &gives, env)
+                            {
+                                return res;
+                            }
+                            if gpu_fn_name == Some("blit_buffer_to_texture")
+                                && let Some(res) =
+                                    self.gpu_blit_buffer_to_texture_call(out, call, &gives, env)
+                            {
+                                return res;
+                            }
+                            if gpu_fn_name == Some("window_blit_buffer_to_texture")
+                                && let Some(res) = self
+                                    .gpu_window_blit_buffer_to_texture_call(out, call, &gives, env)
                             {
                                 return res;
                             }
