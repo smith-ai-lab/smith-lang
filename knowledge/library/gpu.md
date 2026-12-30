@@ -10,7 +10,7 @@ built:
   - "SPIR-V 1.3 compute (elementwise, reduction, matmul/contraction, and 16x16 `Workgroup` shared-memory tiled GEMM with `OpControlBarrier` and `Float16`/`SPV_KHR_16bit_storage` support) and vertex/fragment shader emission (`smith::emit_gpu_kernels`, `smith::emit_gpu_graphics_pipelines` / `bootstrap/src/target/spirv.rs`), Vulkan compute and headless offscreen rendering (`VulkanContext` in `bootstrap/src/target/vulkan.rs`), and standalone `smith build` native in-process Vulkan compute dispatch on Linux (`libvulkan.so.1`) and Windows (`vulkan-1.dll`) with persistent `Buffer[T]` residency (`bootstrap/src/scalar/gpu.rs`)"
   - "MSL compute (elementwise, `threadgroup` reduction, matmul/contraction, and 16x16 tiled `simdgroup_float8x8` / `simdgroup_matrix` GEMM with `threadgroup` shared tiles and `half` storage with `float` accumulation) and vertex/fragment shader emission (`smith::emit_gpu_msl_kernels`, `smith::emit_gpu_msl_graphics_pipelines` / `bootstrap/src/target/msl.rs`), Metal compute and offscreen runtime (`MetalContext`, `MetalBuffer` in `bootstrap/src/target/metal.rs`), and standalone `smith build` native in-process Metal compute dispatch on macOS (`Metal.framework` and `libobjc.A.dylib`) with `MTLResourceStorageModeShared` unified memory and persistent `Buffer[T]` residency"
   - "`gpu.cpu()` explicit CPU handler discharging `<Gpu>` (in `smith build`, `smith run`, and `smith test`), `gpu.available() -> bool` hardware capability query, and loud runtime failure (non-zero exit + stderr message) when an unhandled `<Gpu>` binary runs without a GPU device"
-  - "`Texture[h: Pos, w: Pos]` (`without Copy`), `texture_rgb`, `update_texture_rgb`, and `draw_texture` for persistent 2D RGB GPU textures backed by native `MTLTexture`/`VkImage` textured quads and deterministic software sampling in `gpu.offscreen` and `gpu.cpu()`"
+  - "`Texture[h: Pos, w: Pos]` (`without Copy`), `texture_rgb`, `update_texture_rgb`, `blit_buffer_to_texture`, and `draw_texture` for persistent 2D RGB GPU textures backed by native `MTLTexture`/`VkImage` textured quads, zero-copy GPU-resident buffer-to-texture compute blits, and deterministic software sampling in `gpu.offscreen` and `gpu.cpu()`"
   - "Multi-output 1D/2D/3D parallel GPU tree reductions (`for outer... { sum/mean(for inner... { ... }) }`) emitting one workgroup/threadgroup per output element in both MSL (`threadgroup` + `threadgroup_barrier`) and SPIR-V (`Workgroup` + `OpControlBarrier`)"
 ---
 
@@ -167,6 +167,7 @@ A `Texture[h: Pos, w: Pos]` (`without Copy`) is a persistent 2D RGB texture on t
 
 - `gpu.texture_rgb` uploads an `[h, w, 3]f32` row-major RGB image and returns a `Texture[h, w]`.
 - `gpu.update_texture_rgb` replaces the contents of a `mut Texture[h, w]` in place from an `[h, w, 3]f32` array; passing an array of different dimensions is refused at compile time.
+- `gpu.blit_buffer_to_texture` updates a `mut Texture[h, w]` directly from a lent `Buffer[[h, w, 3]f32]` via a GPU-resident compute pass on Metal (`MTLBuffer` → `MTLTexture`) and Vulkan (`VkBuffer` → `VkImage`) with zero host readback, and falls back to identical clamped RGB sampling in `gpu.offscreen` and `gpu.cpu()`.
 - `gpu.draw_texture` draws a lent `Texture[h, w]` into the clip-space rectangle `[min, max]` (`min.x < max.x`, `min.y < max.y`) of a `mut Frame`, writing RGB values clamped to `[0.0, 1.0]` with `alpha = 1.0` while leaving pixels outside `[min, max]` untouched.
 
 On Metal and Vulkan, textures reside in native 2D GPU textures (`MTLTexture` / `VkImage`) and `draw_texture` renders a single 2-triangle textured quad. Inside `gpu.offscreen` and `gpu.cpu()`, `draw_texture` performs deterministic nearest-neighbor software sampling without requiring a GPU device.
@@ -221,6 +222,7 @@ fn render_tex() -> [4, 4]Vec4 <Gpu> {
 | `pipeline` | `fn pipeline[V, U, I](; vertex: fn(V, U) -> (Vec4, I), fragment: fn(I, U) -> Vec4) -> Pipeline[V, U] <Gpu>` | Compiles typed vertex and fragment shaders into a pipeline |
 | `texture_rgb` | `fn texture_rgb[h: Pos, w: Pos](pixels: [h, w, 3]f32) -> Texture[h, w] <Gpu>` | Uploads an `[h, w, 3]f32` RGB image as a persistent 2D GPU texture |
 | `update_texture_rgb` | `fn update_texture_rgb[h: Pos, w: Pos](tex: mut Texture[h, w], pixels: [h, w, 3]f32) <Gpu>` | Replaces the pixels of a 2D GPU texture in place |
+| `blit_buffer_to_texture` | `fn blit_buffer_to_texture[h: Pos, w: Pos](tex: mut Texture[h, w], buf: Buffer[[h, w, 3]f32]) <Gpu>` | Updates a 2D GPU texture directly from a GPU-resident RGB float buffer |
 | `clear` | `fn clear(frame: mut Frame, color: Vec4) <Gpu>` | Clears a frame to `color` |
 | `draw` | `fn draw[V, U](frame: mut Frame, pipeline: Pipeline[V, U], mesh: Mesh[V], uniforms: U) <Gpu>` | Draws `mesh` into `frame` using `pipeline` and `uniforms` |
 | `draw_texture` | `fn draw_texture[h: Pos, w: Pos](frame: mut Frame, tex: Texture[h, w], min: Vec2, max: Vec2) <Gpu>` | Draws `tex` into clip-space rectangle `[min, max]` of `frame` |

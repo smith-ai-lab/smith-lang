@@ -98,6 +98,38 @@ fragment float4 smith_tex_quad_fs(
 }
 "#;
 
+/// Built-in MSL compute kernel that converts a GPU-resident `[h, w, 3]f32`
+/// row-major RGB buffer directly into a 2D `RGBA8Unorm` `MTLTexture` with
+/// NaN-safe `[0.0, 1.0]` clamping and exact CPU-matching quantization.
+pub const BLIT_RGB_F32_TO_RGBA8_MSL_SOURCE: &str = r#"#include <metal_stdlib>
+using namespace metal;
+struct SmithBlitDims {
+  uint width;
+  uint height;
+};
+kernel void smith_blit_rgb_f32_to_rgba8(
+  device const float *src [[buffer(0)]],
+  constant SmithBlitDims &dims [[buffer(1)]],
+  texture2d<float, access::write> dst [[texture(0)]],
+  uint2 gid [[thread_position_in_grid]]
+) {
+  if (gid.x >= dims.width || gid.y >= dims.height) {
+    return;
+  }
+  uint base = (gid.y * dims.width + gid.x) * 3u;
+  float r = src[base + 0u];
+  float g = src[base + 1u];
+  float b = src[base + 2u];
+  r = (r > 0.0f) ? ((r < 1.0f) ? r : 1.0f) : 0.0f;
+  g = (g > 0.0f) ? ((g < 1.0f) ? g : 1.0f) : 0.0f;
+  b = (b > 0.0f) ? ((b < 1.0f) ? b : 1.0f) : 0.0f;
+  float qr = floor(r * 255.0f + 0.5f) / 255.0f;
+  float qg = floor(g * 255.0f + 0.5f) / 255.0f;
+  float qb = floor(b * 255.0f + 0.5f) / 255.0f;
+  dst.write(float4(qr, qg, qb, 1.0f), gid);
+}
+"#;
+
 /// Builds the 6 vertices (2 triangles, 96 bytes: `[pos.x, pos.y, u, v]` each)
 /// for a clip-space rectangle `[min, max]`, mapping top-left `(min.x, max.y)` to
 /// UV `(0, 0)` and bottom-right `(max.x, min.y)` to UV `(1, 1)`.
@@ -128,8 +160,8 @@ mod imp {
     use super::super::msl::CompiledMslKernel;
     use super::super::spirv::ShaderType;
     use super::{
-        MeshPipelineKey, MslFrameOp, MslOffscreenDraw, TEXTURED_QUAD_MSL_SOURCE, TransferStats,
-        textured_quad_vertex_bytes,
+        BLIT_RGB_F32_TO_RGBA8_MSL_SOURCE, MeshPipelineKey, MslFrameOp, MslOffscreenDraw,
+        TEXTURED_QUAD_MSL_SOURCE, TransferStats, textured_quad_vertex_bytes,
     };
 
     type Id = *mut c_void;
@@ -146,6 +178,11 @@ mod imp {
     const MTL_PIXEL_FORMAT_BGRA8_UNORM: usize = 80;
     /// `MTLTextureUsageShaderRead`.
     const MTL_TEXTURE_USAGE_SHADER_READ: usize = 0x0001;
+    /// `MTLTextureUsageShaderWrite`.
+    const MTL_TEXTURE_USAGE_SHADER_WRITE: usize = 0x0002;
+    /// `MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite`.
+    const MTL_TEXTURE_USAGE_SHADER_READ_WRITE: usize =
+        MTL_TEXTURE_USAGE_SHADER_READ | MTL_TEXTURE_USAGE_SHADER_WRITE;
     /// `MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget`.
     const MTL_TEXTURE_USAGE_RENDER_AND_READ: usize = 0x0001 | 0x0004;
     /// `MTLStorageModeShared` (CPU-accessible via `replaceRegion` on Apple Silicon and Intel).
@@ -448,6 +485,23 @@ mod imp {
                 )
             };
             unsafe { f(encoder, sel, buffer, offset, index) };
+        }
+
+        unsafe fn msg_set_bytes(
+            &self,
+            encoder: Id,
+            sel: Sel,
+            bytes: *const c_void,
+            length: usize,
+            index: usize,
+        ) {
+            let f = unsafe {
+                std::mem::transmute::<
+                    *const c_void,
+                    unsafe extern "C" fn(Id, Sel, *const c_void, usize, usize),
+                >(self.objc_msg_send)
+            };
+            unsafe { f(encoder, sel, bytes, length, index) };
         }
 
         unsafe fn msg_dispatch_threadgroups(
@@ -819,6 +873,8 @@ mod imp {
         sel_comp_enc: Sel,
         sel_set_pso: Sel,
         sel_set_buf: Sel,
+        sel_set_bytes: Sel,
+        sel_set_tex: Sel,
         sel_dispatch: Sel,
         sel_end_enc: Sel,
         sel_commit: Sel,
@@ -841,6 +897,8 @@ mod imp {
         // Cached 2-triangle textured quad render pipeline states (lazily compiled).
         tex_quad_rps_rgba8: Id,
         tex_quad_rps_bgra8: Id,
+        // Cached compute pipeline for zero-copy RGB f32 buffer -> RGBA8 texture blit.
+        blit_rgb_pso: Id,
         // Cached mesh render pipeline states (lazily compiled, released on Drop).
         mesh_pipelines: HashMap<MeshPipelineKey, Id>,
         render_pipeline_compiles: usize,
@@ -896,6 +954,8 @@ mod imp {
             let sel_comp_enc = libs.sel(c"computeCommandEncoder");
             let sel_set_pso = libs.sel(c"setComputePipelineState:");
             let sel_set_buf = libs.sel(c"setBuffer:offset:atIndex:");
+            let sel_set_bytes = libs.sel(c"setBytes:length:atIndex:");
+            let sel_set_tex = libs.sel(c"setTexture:atIndex:");
             let sel_dispatch = libs.sel(c"dispatchThreadgroups:threadsPerThreadgroup:");
             let sel_end_enc = libs.sel(c"endEncoding");
             let sel_commit = libs.sel(c"commit");
@@ -918,6 +978,8 @@ mod imp {
                 sel_comp_enc,
                 sel_set_pso,
                 sel_set_buf,
+                sel_set_bytes,
+                sel_set_tex,
                 sel_dispatch,
                 sel_end_enc,
                 sel_commit,
@@ -933,6 +995,7 @@ mod imp {
                 buffer_pool: RefCell::new(MetalBufferPool::default()),
                 tex_quad_rps_rgba8: ptr::null_mut(),
                 tex_quad_rps_bgra8: ptr::null_mut(),
+                blit_rgb_pso: ptr::null_mut(),
                 mesh_pipelines: HashMap::new(),
                 render_pipeline_compiles: 0,
             })
@@ -1585,7 +1648,7 @@ mod imp {
                 self.libs.msg_void_usize(
                     tex_desc,
                     self.libs.sel(c"setUsage:"),
-                    MTL_TEXTURE_USAGE_SHADER_READ,
+                    MTL_TEXTURE_USAGE_SHADER_READ_WRITE,
                 );
                 self.libs.msg_void_usize(
                     tex_desc,
@@ -1651,6 +1714,115 @@ mod imp {
                     rgba8.as_ptr().cast::<c_void>(),
                     (tex.width as usize) * 4,
                 );
+            }
+            Ok(())
+        }
+
+        fn blit_rgb_pipeline_state(&mut self) -> Result<Id, String> {
+            if !self.blit_rgb_pso.is_null() {
+                return Ok(self.blit_rgb_pso);
+            }
+            let pipeline = self.compile_pipeline_raw(
+                BLIT_RGB_F32_TO_RGBA8_MSL_SOURCE,
+                "smith_blit_rgb_f32_to_rgba8",
+                2,
+            )?;
+            let state = pipeline.state;
+            unsafe {
+                let _ = self.libs.msg_id(state, self.sel_retain);
+            }
+            drop(pipeline);
+            self.blit_rgb_pso = state;
+            Ok(state)
+        }
+
+        /// Converts a GPU-resident `[h, w, 3]f32` `MetalBuffer` directly into a
+        /// 2D `RGBA8Unorm` `MetalTexture` on the GPU with zero host readback and
+        /// zero CPU re-upload.
+        ///
+        /// Encoded directly into the active batched compute encoder so it orders
+        /// seamlessly after preceding compute dispatches and is flushed before
+        /// subsequent render/present passes.
+        pub fn blit_buffer_to_texture(
+            &mut self,
+            tex: &mut MetalTexture,
+            buf: &MetalBuffer,
+        ) -> Result<(), String> {
+            let expected = (tex.width as usize)
+                .checked_mul(tex.height as usize)
+                .and_then(|n| n.checked_mul(12))
+                .ok_or_else(|| "blit buffer byte length overflow".to_string())?;
+            if buf.size() != expected {
+                return Err(format!(
+                    "blit buffer byte length {} does not match {}x{}x3xf32 ({} bytes)",
+                    buf.size(),
+                    tex.width,
+                    tex.height,
+                    expected
+                ));
+            }
+            // Wait for any in-flight present command buffer that may still be
+            // sampling `tex`, without flushing the active compute batch that may
+            // have just produced `buf`.
+            self.wait_for_present()?;
+            let pso = self.blit_rgb_pipeline_state()?;
+
+            if self.batch_cmd.is_null() {
+                let _pool = AutoreleasePool::new(&self.libs);
+                let cmd_buf = unsafe { self.libs.msg_id(self.command_queue, self.sel_cmd_buf) };
+                if cmd_buf.is_null() {
+                    return Err("MTLCommandQueue commandBuffer returned nil".to_string());
+                }
+                let encoder = unsafe { self.libs.msg_id(cmd_buf, self.sel_comp_enc) };
+                if encoder.is_null() {
+                    return Err("MTLCommandBuffer computeCommandEncoder returned nil".to_string());
+                }
+                unsafe {
+                    let _ = self.libs.msg_id(cmd_buf, self.sel_retain);
+                    let _ = self.libs.msg_id(encoder, self.sel_retain);
+                }
+                self.batch_cmd = cmd_buf;
+                self.batch_enc = encoder;
+                self.batch_count = 0;
+            }
+
+            let dims: [u32; 2] = [tex.width, tex.height];
+            let groups_x = tex.width.div_ceil(16) as usize;
+            let groups_y = tex.height.div_ceil(16) as usize;
+            let encoder = self.batch_enc;
+            unsafe {
+                self.libs.msg_void_id(encoder, self.sel_set_pso, pso);
+                self.libs
+                    .msg_set_buffer(encoder, self.sel_set_buf, buf.buffer, 0, 0);
+                self.libs.msg_set_bytes(
+                    encoder,
+                    self.sel_set_bytes,
+                    dims.as_ptr().cast::<c_void>(),
+                    std::mem::size_of::<[u32; 2]>(),
+                    1,
+                );
+                self.libs
+                    .msg_set_fragment_texture(encoder, self.sel_set_tex, tex.texture, 0);
+                self.libs.msg_dispatch_threadgroups(
+                    encoder,
+                    self.sel_dispatch,
+                    MtlSize {
+                        width: groups_x,
+                        height: groups_y,
+                        depth: 1,
+                    },
+                    MtlSize {
+                        width: 16,
+                        height: 16,
+                        depth: 1,
+                    },
+                );
+            }
+
+            self.stats.dispatches += 1;
+            self.batch_count += 1;
+            if self.batch_count >= MTL_BATCH_MAX {
+                self.flush()?;
             }
             Ok(())
         }
@@ -2505,6 +2677,10 @@ mod imp {
                     self.libs.release(self.tex_quad_rps_bgra8);
                     self.tex_quad_rps_bgra8 = ptr::null_mut();
                 }
+                if !self.blit_rgb_pso.is_null() {
+                    self.libs.release(self.blit_rgb_pso);
+                    self.blit_rgb_pso = ptr::null_mut();
+                }
                 self.libs.release(self.command_queue);
                 self.command_queue = ptr::null_mut();
                 self.libs.release(self.device);
@@ -2633,6 +2809,14 @@ mod imp {
             &mut self,
             _tex: &mut MetalTexture,
             _rgba8: &[u8],
+        ) -> Result<(), String> {
+            Err("Metal is only available on macOS".to_string())
+        }
+
+        pub fn blit_buffer_to_texture(
+            &mut self,
+            _tex: &mut MetalTexture,
+            _buf: &MetalBuffer,
         ) -> Result<(), String> {
             Err("Metal is only available on macOS".to_string())
         }
