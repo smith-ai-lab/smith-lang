@@ -7,6 +7,7 @@ built:
   - "the `Alloc` effect, carried by every function that builds a text at run time"
   - "a function's temporaries released when it returns, and its result built in its caller's memory and never copied"
   - "`with arena()`, imported from `std.alloc`, which handles `Alloc` for the rest of its block: a function whose every allocation is under it carries no `Alloc`, and neither does its caller; what the block allocates and does not hand out is released when it ends, in no instruction that depends on how much that was; a value that is the value of the block, or is assigned to a `mut` outside it, is built in the memory outside, and a `return` in the block ends the block"
+  - "a loop's iteration-local temporaries released at the end of every round and when the loop exits, and overwritten loop-carried `mut` storage (strings, lists, and large arrays) reclaimed across iterations without manual `with arena()`"
 ---
 
 # The alloc effect and arenas
@@ -65,6 +66,12 @@ fn sum_of_squares(n: u64) -> u64 <Alloc> {
 `xs` is a temporary of `sum_of_squares`, and is gone when it returns the `u64`. The list `squares` returns is built where `sum_of_squares` keeps `xs`.
 
 A `mut` that is replaced is updated in place when its old value is provably unused, as `acc` is in `squares`: each `push` adds to the buffer it already has.
+
+## What a loop leaves behind
+
+Temporaries built in a round of a `loop` that do not escape the round — not kept in a loop-carried `mut`, stored into an outer collection, or returned — are released at the end of every round and when the loop exits, without writing `with arena()`.
+
+When a loop-carried `mut` holding a `List`, a `str`, or a large array is overwritten on later rounds, its dead previous storage is reclaimed or reused across iterations so long-running loops stay in bounded memory, while any value that stays live across conditional branches, is pushed into an outer `List`, or escapes after `break` remains intact.
 
 ## with arena
 

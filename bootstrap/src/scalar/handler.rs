@@ -168,14 +168,36 @@ pub fn install_tasks(program: Program, roots: &[(usize, u64)]) -> Program {
             }
         )
     });
-    let has_pool = tasks_program || owned_program;
+    let summaries = escape::CallSummaries::compute(&program, &forced);
+    let allocates_fn = allocating_functions(&program);
+    // What is kept in the region of a handler's state is built there, in a program
+    // that starts tasks, and in no other has a region.
+    let regioned: Vec<escape::Regioned> = program
+        .functions
+        .iter()
+        .map(|f| escape::regioned_if(f, tasks_program))
+        .collect();
+    let carry: Vec<Vec<escape::CarryRing>> = (program.functions.iter().enumerate())
+        .map(|(k, f)| {
+            escape::carry_rings(
+                f,
+                forced[k],
+                tasks_program,
+                &regioned[k],
+                &summaries,
+                &|idx| allocates_fn[idx],
+            )
+        })
+        .collect();
+    let has_carry = carry.iter().any(|c| !c.is_empty());
+    let has_pool = tasks_program || owned_program || has_carry;
     let pooled: Vec<bool> = if has_pool {
-        pooled_functions(&program, tasks_program)
+        pooled_functions(&program, tasks_program, &carry)
     } else {
         vec![false; program.functions.len()]
     };
     let joins: Vec<bool> = if has_pool {
-        joining_functions(&program, tasks_program)
+        joining_functions(&program, tasks_program, &carry)
     } else {
         vec![false; program.functions.len()]
     };
@@ -184,37 +206,38 @@ pub fn install_tasks(program: Program, roots: &[(usize, u64)]) -> Program {
             if forced[k] {
                 vec![true; f.types.len()]
             } else {
-                escape::given_back(f, tasks_program)
+                escape::given_back_with(f, tasks_program, Some(&summaries), &|idx| {
+                    allocates_fn[idx]
+                })
             }
         })
         .collect();
-    // What is kept in the region of a handler's state is built there, in a program
-    // that starts tasks, and in no other has a region.
-    let regioned: Vec<escape::Regioned> = program
-        .functions
-        .iter()
-        .map(|f| escape::regioned_if(f, tasks_program))
-        .collect();
-    let uses = needing(&program, &given, &regioned, &polls, tasks_program);
+    let uses = needing(&program, &given, &regioned, &carry, &polls, tasks_program);
     let rounds: Vec<escape::Rounds> = (program.functions.iter().enumerate())
         .map(|(k, f)| {
-            escape::rounds(f, &|i| match &i.op {
-                Op::System {
-                    call: System::Allocate | System::OwnedFreeze,
-                    ..
-                } => {
-                    f.name != "<gpu_init>"
-                        && !given[k][i.results[0].0]
-                        && !regioned[k].kept(i.results[0])
-                }
-                Op::Call { function, .. } => {
-                    uses[*function].results
-                        && !polls[*function]
-                        && !gives_back(f, &given[k], &i.results)
-                        && !i.results.iter().any(|v| regioned[k].kept(*v))
-                }
-                _ => false,
-            })
+            escape::rounds_with(
+                f,
+                &|i| match &i.op {
+                    Op::System {
+                        call: System::Allocate | System::OwnedFreeze,
+                        ..
+                    } => {
+                        f.name != "<gpu_init>"
+                            && !given[k][i.results[0].0]
+                            && !regioned[k].kept(i.results[0])
+                            && carry_ring_of_val(&carry[k], i.results[0]).is_none()
+                    }
+                    Op::Call { function, .. } => {
+                        uses[*function].results
+                            && !polls[*function]
+                            && !gives_back(f, &given[k], &i.results)
+                            && !i.results.iter().any(|v| regioned[k].kept(*v))
+                            && carry_ring_of_vals(&carry[k], &i.results).is_none()
+                    }
+                    _ => false,
+                },
+                Some(&summaries),
+            )
         })
         .collect();
     if !uses[program.main].any() {
@@ -224,6 +247,7 @@ pub fn install_tasks(program: Program, roots: &[(usize, u64)]) -> Program {
         };
     }
     let at_take = program.functions.len();
+    let carry_helpers_at = has_carry.then_some(at_take + if tasks_program { 10 } else { 7 });
     let main = program.functions[program.main].clone();
     let mut functions: Vec<Function> = (program.functions.into_iter().enumerate())
         .map(|(k, f)| {
@@ -233,12 +257,14 @@ pub fn install_tasks(program: Program, roots: &[(usize, u64)]) -> Program {
                     &given[k],
                     &regioned[k],
                     &rounds[k],
+                    &carry[k],
                     &About {
                         uses: &uses,
                         polls: &polls,
                         pooled: &pooled,
                         joins: &joins,
                         take: at_take,
+                        carry_helpers: carry_helpers_at,
                         first: k == program.main,
                         root: roots.iter().find(|(r, _)| *r == k).map(|(_, at)| *at),
                         me_index: k,
@@ -251,15 +277,15 @@ pub fn install_tasks(program: Program, roots: &[(usize, u64)]) -> Program {
         })
         .collect();
     // What a task or owned value takes from the pool, and gives back to it, is
-    // written only when the program has tasks or owned values, and every stack
-    // of that program grows from the pool in power-of-two pieces.
+    // written only when the program has tasks, owned values, or carry rings,
+    // and every stack of that program grows from the pool in power-of-two pieces.
     let mut data = program.data;
     // What a stack that has no piece reads at its end: a piece that holds
     // nothing and has none after it.
     data.push(vec![0; if has_pool { TRAILER_RECORDS } else { TRAILER } as usize].into());
     let empty = data.len() - 1;
     let main_at = if has_pool {
-        // Pool and owned-value helpers (present for both tasks and owned Lists):
+        // Pool and owned-value helpers (present for tasks, owned Lists, and carry rings):
         // 0: <stack_take>, 1: <stack_ready>, 2: <stack_free_all>,
         // 3: <stack_release>, 4: <stack_move_owned>, 5: <pool_take>, 6: <pool_give>.
         functions.push(take_with(Some(at_take + 5)).named("<stack_take>"));
@@ -274,6 +300,16 @@ pub fn install_tasks(program: Program, roots: &[(usize, u64)]) -> Program {
             functions.push(claim(at_take + 5).named("<stack_claim>"));
             functions.push(free_one(at_take + 2, at_take + 6).named("<stack_free>"));
             functions.push(move_in(at_take, at_take + 6).named("<stack_move>"));
+        }
+        if has_carry {
+            // Carry-ring helpers (at `carry_helpers_at`):
+            // +0: <stack_new>, +1: <stack_free_stack>, +2: <stack_move_stack>,
+            // +3: <stack_rotate_2>, +4: <stack_rotate_3>.
+            functions.push(stack_new(at_take + 5).named("<stack_new>"));
+            functions.push(stack_free_stack(at_take + 2).named("<stack_free_stack>"));
+            functions.push(stack_move_stack(at_take).named("<stack_move_stack>"));
+            functions.push(stack_rotate(at_take + 3, 2).named("<stack_rotate_2>"));
+            functions.push(stack_rotate(at_take + 3, 3).named("<stack_rotate_3>"));
         }
         let entry_at = functions.len();
         functions.push(
@@ -302,15 +338,68 @@ pub fn install_tasks(program: Program, roots: &[(usize, u64)]) -> Program {
     }
 }
 
-/// Which functions take the pool: those that ask for room, allocate/free/freeze
-/// owned values, give a task its stack, or give it back, and those that call one.
-fn pooled_functions(program: &Program, tasks: bool) -> Vec<bool> {
+/// Which functions execute `System::Allocate` or `System::OwnedFreeze`, or call
+/// one that does.
+fn allocating_functions(program: &Program) -> Vec<bool> {
     let mut found: Vec<bool> = program
         .functions
         .iter()
         .map(|f| {
             if f.name == "<gpu_init>" {
                 return false;
+            }
+            (f.blocks.iter().flat_map(|b| &b.instructions)).any(|i| {
+                matches!(
+                    i.op,
+                    Op::System {
+                        call: System::Allocate | System::OwnedFreeze,
+                        ..
+                    }
+                )
+            })
+        })
+        .collect();
+    loop {
+        let mut changed = false;
+        for (k, f) in program.functions.iter().enumerate() {
+            if found[k] || f.name == "<gpu_init>" {
+                continue;
+            }
+            let calls = (f.blocks.iter().flat_map(|b| &b.instructions))
+                .any(|i| matches!(&i.op, Op::Call { function, .. } if found[*function]));
+            if calls {
+                found[k] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return found;
+        }
+    }
+}
+
+fn carry_ring_of_val(rings: &[escape::CarryRing], v: Value) -> Option<usize> {
+    rings.iter().position(|r| r.owns[v.0])
+}
+
+fn carry_ring_of_vals(rings: &[escape::CarryRing], vals: &[Value]) -> Option<usize> {
+    vals.iter().find_map(|v| carry_ring_of_val(rings, *v))
+}
+
+/// Which functions take the pool: those that ask for room, allocate/free/freeze
+/// owned values, manage carry rings, give a task its stack, or give it back,
+/// and those that call one.
+fn pooled_functions(program: &Program, tasks: bool, carry: &[Vec<escape::CarryRing>]) -> Vec<bool> {
+    let mut found: Vec<bool> = program
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(k, f)| {
+            if f.name == "<gpu_init>" {
+                return false;
+            }
+            if !carry[k].is_empty() {
+                return true;
             }
             (f.blocks.iter().flat_map(|b| &b.instructions)).any(|i| {
                 matches!(
@@ -397,6 +486,7 @@ fn needing(
     program: &Program,
     given: &[Vec<bool>],
     regioned: &[escape::Regioned],
+    carry: &[Vec<escape::CarryRing>],
     polls: &[bool],
     regions: bool,
 ) -> Vec<Uses> {
@@ -404,7 +494,7 @@ fn needing(
     loop {
         let mut changed = false;
         for (k, f) in program.functions.iter().enumerate() {
-            let now = needing_of(f, &given[k], &regioned[k], &uses, polls, regions);
+            let now = needing_of(f, &given[k], &regioned[k], &carry[k], &uses, polls, regions);
             if now != uses[k] {
                 uses[k] = now;
                 changed = true;
@@ -446,6 +536,9 @@ struct About<'a> {
     joins: &'a [bool],
     /// Where the runtime functions of the pass are, which `take` is the first of.
     take: usize,
+    /// Where the carry-ring runtime helpers start (`<stack_new>`), when any
+    /// function in the program has a carry ring.
+    carry_helpers: Option<usize>,
     /// Whether the function is the one the program starts with.
     first: bool,
     /// Where in its frame the poll of a task keeps its stack, when it is one.
@@ -464,6 +557,7 @@ fn with_state(
     given: &[bool],
     regioned: &escape::Regioned,
     rounds: &escape::Rounds,
+    carry: &[escape::CarryRing],
     about: &About,
 ) -> Function {
     let About {
@@ -472,16 +566,20 @@ fn with_state(
         pooled,
         joins,
         take,
+        carry_helpers,
         first,
         root,
         me_index,
         tasks,
     } = *about;
-    let me = needing_of(&f, given, regioned, uses, polls, tasks);
+    let me = needing_of(&f, given, regioned, carry, uses, polls, tasks);
     let pool: Option<Value> = pooled[me_index].then(|| {
         f.types.push(NEXT);
         Value(f.types.len() - 1)
     });
+    // Save original block parameters before stack pairs are spliced in, so
+    // carry-ring back-edge checks reference the exact header parameter values.
+    let orig_params: Vec<Vec<Value>> = f.blocks.iter().map(|b| b.params.clone()).collect();
     let start = |f: &mut Function| State {
         results: me.results.then(|| fresh(f)),
         temporaries: me.temporaries.then(|| fresh(f)),
@@ -492,6 +590,35 @@ fn with_state(
         block.params.splice(0..0, start.values());
     }
     let starts = at_start.clone();
+    // Allocate stack-frame storage for each carry ring in block 0 so it
+    // dominates the entire function.
+    let mut ring_frames: Vec<Value> = Vec::with_capacity(carry.len());
+    let mut block0_prefix: Vec<Instruction> = Vec::new();
+    for ring in carry {
+        f.types.push(NEXT);
+        let rf = Value(f.types.len() - 1);
+        block0_prefix.push(Instruction {
+            results: vec![rf],
+            op: Op::Frame {
+                bytes: 32 * ring.slots as u64,
+            },
+            at: Place::NONE,
+        });
+        ring_frames.push(rf);
+    }
+    let needs_cmp_slot = carry
+        .iter()
+        .any(|r| r.unconditional_back.iter().any(|&u| !u));
+    let cmp_slot: Option<Value> = needs_cmp_slot.then(|| {
+        f.types.push(NEXT);
+        let s = Value(f.types.len() - 1);
+        block0_prefix.push(Instruction {
+            results: vec![s],
+            op: Op::Frame { bytes: 8 },
+            at: Place::NONE,
+        });
+        s
+    });
     // What the stack for temporaries was where each arena of the function
     // opened, which its closing puts back. The blocks are taken so that the
     // block that opens an arena comes before the block that closes it.
@@ -512,6 +639,9 @@ fn with_state(
         let mut unwind_state: Option<State> = None;
         let instructions = std::mem::take(&mut f.blocks[k].instructions);
         let mut kept: Vec<Instruction> = Vec::with_capacity(instructions.len());
+        if k == 0 {
+            kept.extend(std::mem::take(&mut block0_prefix));
+        }
         if let (0, Some(at)) = (k, own_stack) {
             let [next, left] = load_pair(&mut f, &mut kept, frame.expect("the frame"), at);
             now.results = Some([next, left]);
@@ -764,6 +894,23 @@ fn with_state(
                 Op::System {
                     call: System::OwnedFreeze,
                     args,
+                } if carry_ring_of_val(carry, i.results[0]).is_some() => {
+                    let ri = carry_ring_of_val(carry, i.results[0]).unwrap();
+                    let rf = ring_frames[ri];
+                    let [at, left] = load_pair(&mut f, &mut kept, rf, 0);
+                    let next = fresh(&mut f);
+                    i.op = Op::Call {
+                        function: take + 4,
+                        args: with_pool(vec![at, left, args[0], args[1]], pool),
+                    };
+                    i.results.splice(0..0, next);
+                    kept.push(i);
+                    store_pair(&mut f, &mut kept, rf, 0, next);
+                    continue;
+                }
+                Op::System {
+                    call: System::OwnedFreeze,
+                    args,
                 } => {
                     let is_result = given[i.results[0].0];
                     if first && !is_result {
@@ -813,6 +960,23 @@ fn with_state(
                     i.results.splice(0..0, next);
                     kept.push(i);
                     store_pair(&mut f, &mut kept, frame, REGION_STACK, next);
+                    continue;
+                }
+                Op::System {
+                    call: System::Allocate,
+                    args,
+                } if carry_ring_of_val(carry, i.results[0]).is_some() => {
+                    let ri = carry_ring_of_val(carry, i.results[0]).unwrap();
+                    let rf = ring_frames[ri];
+                    let [at, left] = load_pair(&mut f, &mut kept, rf, 0);
+                    let next = fresh(&mut f);
+                    i.op = Op::Call {
+                        function: take,
+                        args: with_pool(vec![at, left, args[0]], pool),
+                    };
+                    i.results.splice(0..0, next);
+                    kept.push(i);
+                    store_pair(&mut f, &mut kept, rf, 0, next);
                     continue;
                 }
                 Op::System {
@@ -875,6 +1039,48 @@ fn with_state(
                     kept.push(i);
                     if let Some(next) = next {
                         store_pair(&mut f, &mut kept, frame, REGION_STACK, next);
+                    }
+                    continue;
+                }
+                Op::Call { function, args }
+                    if uses[*function].any()
+                        && !polls[*function]
+                        && carry_ring_of_vals(carry, &i.results).is_some() =>
+                {
+                    let ri = carry_ring_of_vals(carry, &i.results).unwrap();
+                    let rf = ring_frames[ri];
+                    let callee = uses[*function];
+                    if first && callee.temporaries {
+                        let [at, left] = now.temporaries.expect("the function takes what it gives");
+                        let made = fresh(&mut f);
+                        kept.push(Instruction {
+                            results: made.to_vec(),
+                            op: Op::Call {
+                                function: take + 1,
+                                args: with_pool(vec![at, left], pool),
+                            },
+                            at: Place::of("<stack_ready>"),
+                        });
+                        now.temporaries = Some(made);
+                    }
+                    let mut passed = Vec::new();
+                    if callee.results {
+                        passed.extend(load_pair(&mut f, &mut kept, rf, 0));
+                    }
+                    if callee.temporaries {
+                        passed.extend(now.temporaries.expect("the function takes what it gives"));
+                    }
+                    args.splice(0..0, passed);
+                    if pooled[*function] {
+                        args.insert(0, pool.expect("a function that takes the pool gives it"));
+                    }
+                    let next = callee.results.then(|| fresh(&mut f));
+                    if let Some(next) = next {
+                        i.results.splice(0..0, next);
+                    }
+                    kept.push(i);
+                    if let Some(next) = next {
+                        store_pair(&mut f, &mut kept, rf, 0, next);
                     }
                     continue;
                 }
@@ -963,44 +1169,28 @@ fn with_state(
             now.temporaries = Some(made);
         }
         f.blocks[k].instructions = kept;
-        // A jump that ends a round that hands nothing on goes on with the
-        // stack for temporaries the round began with, which releases it.
-        let state_for = |j: usize| {
-            if j == 0
-                && let Some(state) = unwind_state
-            {
-                return state;
-            }
-            let mut state = now;
-            if rounds.release[k][j] {
-                let header = jump_of(&f.blocks[k].end, j).block;
-                state.temporaries = starts[header].temporaries;
-            }
-            state
-        };
-        let by_jump: Vec<State> = (0..rounds.release[k].len()).map(state_for).collect();
-        // What a round that hands nothing on had moved into the stack is given
-        // back where the round ends: after the instructions of a block that has
-        // one way on, and in a block of its own on the way that the round ends.
-        let mut gives_back_on: Vec<(usize, usize, [Value; 2])> = Vec::new();
-        for j in 0..rounds.release[k].len() {
-            if let (true, true, Some(pair)) = (
-                joins[me_index],
-                rounds.release[k][j],
-                starts[jump_of(&f.blocks[k].end, j).block].temporaries,
-            ) && now.temporaries != Some(pair)
-            {
-                gives_back_on.push((k, j, pair));
-            }
-        }
-        if let End::Jump(_) = &f.blocks[k].end {
-            for (_, _, pair) in gives_back_on.drain(..) {
-                f.blocks[k]
-                    .instructions
-                    .push(release_call(take, pool, pair));
-            }
-        }
         if let End::Return(_) = &f.blocks[k].end {
+            // Clean up any active carry rings before returning.
+            if let Some(ch) = carry_helpers {
+                let mut tail = Vec::new();
+                for (ri, ring) in carry.iter().enumerate() {
+                    if !ring.inside[k] {
+                        continue;
+                    }
+                    emit_carry_cleanup(
+                        &mut f,
+                        &mut tail,
+                        ring,
+                        ring_frames[ri],
+                        &mut now,
+                        pool,
+                        take,
+                        ch,
+                        first,
+                    );
+                }
+                f.blocks[k].instructions.extend(tail);
+            }
             // What the function's temporaries hold dies with it, among them the
             // tasks moved into them.
             if let (true, Some(pair)) = (joins[me_index], at_start[0].temporaries) {
@@ -1015,45 +1205,242 @@ fn with_state(
                 store_pair(&mut f, &mut tail, frame.expect("the frame"), at, pair);
                 f.blocks[k].instructions.extend(tail);
             }
-        }
-        match &mut f.blocks[k].end {
-            End::Jump(jump) => {
-                jump.args.splice(0..0, by_jump[0].values());
-            }
-            End::Switch { jumps, .. } => {
-                for (j, jump) in jumps.iter_mut().enumerate() {
-                    jump.args.splice(0..0, by_jump[j].values());
-                }
-            }
-            End::Return(values) => {
+            if let End::Return(values) = &mut f.blocks[k].end {
                 if own_stack.is_some() && now.results.is_some() {
                     values.splice(0..0, caller.into_iter().flatten());
                 } else {
                     values.splice(0..0, now.results.into_iter().flatten());
                 }
             }
+            continue;
         }
-        for (k, j, pair) in gives_back_on {
-            let block = f.blocks.len();
-            let End::Switch { jumps, .. } = &mut f.blocks[k].end else {
+        // Compute per-jump target states and edge actions (temporary release,
+        // carry-ring exit cleanup, carry-ring back-edge rotation, carry-ring
+        // entry initialization).
+        let num_jumps = rounds.release[k].len();
+        let mut by_jump: Vec<State> = Vec::with_capacity(num_jumps);
+        let mut edge_release: Vec<Option<[Value; 2]>> = Vec::with_capacity(num_jumps);
+        for j in 0..num_jumps {
+            if j == 0
+                && let Some(state) = unwind_state
+            {
+                by_jump.push(state);
+                edge_release.push(None);
                 continue;
-            };
-            let on = std::mem::replace(
-                &mut jumps[j],
-                Jump {
-                    block: 0,
-                    args: Vec::new(),
-                },
-            );
-            jumps[j] = Jump {
-                block,
-                args: Vec::new(),
-            };
+            }
+            let mut state = now;
+            let mut rel_pair = None;
+            if rounds.release[k][j] {
+                let header = jump_of(&f.blocks[k].end, j).block;
+                state.temporaries = starts[header].temporaries;
+                if let (true, Some(pair)) = (joins[me_index], starts[header].temporaries)
+                    && now.temporaries != Some(pair)
+                {
+                    rel_pair = Some(pair);
+                }
+            } else if let Some(header) = rounds.exit_release[k][j] {
+                state.temporaries = starts[header].temporaries;
+                if let (true, Some(pair)) = (joins[me_index], starts[header].temporaries)
+                    && now.temporaries != Some(pair)
+                {
+                    rel_pair = Some(pair);
+                }
+            }
+            by_jump.push(state);
+            edge_release.push(rel_pair);
+        }
+        // Snapshot original jump targets and args before modifying terminators.
+        let orig_jumps: Vec<Jump> = match &f.blocks[k].end {
+            End::Jump(jump) => vec![jump.clone()],
+            End::Switch { jumps, .. } => jumps.clone(),
+            End::Return(_) => unreachable!(),
+        };
+        let is_jump = matches!(f.blocks[k].end, End::Jump(_));
+        let mut rewritten_jumps: Vec<Jump> = Vec::with_capacity(num_jumps);
+        for j in 0..num_jumps {
+            let mut on = orig_jumps[j].clone();
+            let target = on.block;
+            let mut state = by_jump[j];
+            let rel_pair = edge_release[j];
+            let exited_rings: Vec<usize> = carry
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.inside[k] && !r.inside[target])
+                .map(|(ri, _)| ri)
+                .collect();
+            let back_rings: Vec<(usize, usize)> = carry
+                .iter()
+                .enumerate()
+                .filter_map(|(ri, r)| {
+                    r.back_edges
+                        .iter()
+                        .position(|&e| e == (k, j))
+                        .map(|bi| (ri, bi))
+                })
+                .collect();
+            let entered_rings: Vec<usize> = carry
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| !r.inside[k] && target == r.header)
+                .map(|(ri, _)| ri)
+                .collect();
+            let has_cond_rot = back_rings
+                .iter()
+                .any(|&(ri, bi)| !carry[ri].unconditional_back[bi]);
+            let any_action = rel_pair.is_some()
+                || !exited_rings.is_empty()
+                || !back_rings.is_empty()
+                || !entered_rings.is_empty();
+            if !any_action {
+                on.args.splice(0..0, state.values());
+                rewritten_jumps.push(on);
+                continue;
+            }
+            let ch = carry_helpers.unwrap_or(0);
+            if is_jump && !has_cond_rot {
+                // Fast path for unconditional `End::Jump`: emit directly at end
+                // of block `k` without creating a trampoline block.
+                let mut tail = Vec::new();
+                if let Some(pair) = rel_pair {
+                    tail.push(release_call(take, pool, pair));
+                }
+                for &ri in &exited_rings {
+                    emit_carry_cleanup(
+                        &mut f,
+                        &mut tail,
+                        &carry[ri],
+                        ring_frames[ri],
+                        &mut state,
+                        pool,
+                        take,
+                        ch,
+                        first,
+                    );
+                }
+                for &(ri, _) in &back_rings {
+                    let rot_fn = ch + if carry[ri].slots == 2 { 3 } else { 4 };
+                    tail.push(Instruction {
+                        results: Vec::new(),
+                        op: Op::Call {
+                            function: rot_fn,
+                            args: with_pool(vec![ring_frames[ri]], pool),
+                        },
+                        at: Place::of("<stack_rotate>"),
+                    });
+                }
+                for &ri in &entered_rings {
+                    emit_carry_init(&mut f, &mut tail, &carry[ri], ring_frames[ri], pool, ch);
+                }
+                f.blocks[k].instructions.extend(tail);
+                on.args.splice(0..0, state.values());
+                rewritten_jumps.push(on);
+                continue;
+            }
+            // General path (Switch edge or conditional rotation): build a
+            // trampoline block chain starting at `entry_b`.
+            let entry_b = f.blocks.len();
+            let mut cur_b = entry_b;
             f.blocks.push(super::Block {
                 params: Vec::new(),
-                instructions: vec![release_call(take, pool, pair)],
-                end: End::Jump(on),
+                instructions: Vec::new(),
+                end: End::Return(Vec::new()),
             });
+            let mut cur_ins: Vec<Instruction> = Vec::new();
+            if let Some(pair) = rel_pair {
+                cur_ins.push(release_call(take, pool, pair));
+            }
+            for &ri in &exited_rings {
+                emit_carry_cleanup(
+                    &mut f,
+                    &mut cur_ins,
+                    &carry[ri],
+                    ring_frames[ri],
+                    &mut state,
+                    pool,
+                    take,
+                    ch,
+                    first,
+                );
+            }
+            for &(ri, bi) in &back_rings {
+                let rot_fn = ch + if carry[ri].slots == 2 { 3 } else { 4 };
+                if carry[ri].unconditional_back[bi] {
+                    cur_ins.push(Instruction {
+                        results: Vec::new(),
+                        op: Op::Call {
+                            function: rot_fn,
+                            args: with_pool(vec![ring_frames[ri]], pool),
+                        },
+                        at: Place::of("<stack_rotate>"),
+                    });
+                } else {
+                    let slot = cmp_slot.expect("cmp_slot allocated for conditional rotation");
+                    let cond = emit_roots_changed(
+                        &mut f,
+                        &mut cur_ins,
+                        slot,
+                        &carry[ri].roots,
+                        &orig_params[carry[ri].header],
+                        &on.args,
+                    );
+                    let do_rot_b = f.blocks.len();
+                    let after_b = do_rot_b + 1;
+                    f.blocks[cur_b].instructions = std::mem::take(&mut cur_ins);
+                    f.blocks[cur_b].end = End::Switch {
+                        on: cond,
+                        jumps: vec![
+                            Jump {
+                                block: after_b,
+                                args: Vec::new(),
+                            },
+                            Jump {
+                                block: do_rot_b,
+                                args: Vec::new(),
+                            },
+                        ],
+                    };
+                    f.blocks.push(super::Block {
+                        params: Vec::new(),
+                        instructions: vec![Instruction {
+                            results: Vec::new(),
+                            op: Op::Call {
+                                function: rot_fn,
+                                args: with_pool(vec![ring_frames[ri]], pool),
+                            },
+                            at: Place::of("<stack_rotate>"),
+                        }],
+                        end: End::Jump(Jump {
+                            block: after_b,
+                            args: Vec::new(),
+                        }),
+                    });
+                    f.blocks.push(super::Block {
+                        params: Vec::new(),
+                        instructions: Vec::new(),
+                        end: End::Return(Vec::new()),
+                    });
+                    cur_b = after_b;
+                }
+            }
+            for &ri in &entered_rings {
+                emit_carry_init(&mut f, &mut cur_ins, &carry[ri], ring_frames[ri], pool, ch);
+            }
+            on.args.splice(0..0, state.values());
+            f.blocks[cur_b].instructions = cur_ins;
+            f.blocks[cur_b].end = End::Jump(on);
+            rewritten_jumps.push(Jump {
+                block: entry_b,
+                args: Vec::new(),
+            });
+        }
+        match &mut f.blocks[k].end {
+            End::Jump(jump) => {
+                *jump = rewritten_jumps.remove(0);
+            }
+            End::Switch { jumps, .. } => {
+                *jumps = rewritten_jumps;
+            }
+            End::Return(_) => unreachable!(),
         }
     }
     if me.results {
@@ -1149,6 +1536,7 @@ fn needing_of(
     f: &Function,
     given: &[bool],
     regioned: &escape::Regioned,
+    carry: &[escape::CarryRing],
     uses: &[Uses],
     polls: &[bool],
     regions: bool,
@@ -1157,6 +1545,18 @@ fn needing_of(
         return Uses::default();
     }
     let mut now = Uses::default();
+    if !carry.is_empty() {
+        now.owned = true;
+        for ring in carry {
+            if ring.escapes_loop {
+                if ring.escapes_function {
+                    now.results = true;
+                } else {
+                    now.temporaries = true;
+                }
+            }
+        }
+    }
     for (k, at, i) in (f.blocks.iter().enumerate()).flat_map(|(k, b)| {
         b.instructions
             .iter()
@@ -1170,6 +1570,8 @@ fn needing_of(
             } => {
                 if regioned.holds(i.results[0], k, at) {
                     now.regioned = true;
+                } else if carry_ring_of_val(carry, i.results[0]).is_some() {
+                    now.owned = true;
                 } else if given[i.results[0].0] {
                     now.results = true;
                 } else {
@@ -1206,6 +1608,8 @@ fn needing_of(
                 now.owned = true;
                 if regioned.holds(i.results[0], k, at) {
                     now.regioned = true;
+                } else if carry_ring_of_val(carry, i.results[0]).is_some() {
+                    now.owned = true;
                 } else if given[i.results[0].0] {
                     now.results = true;
                 } else {
@@ -1219,6 +1623,9 @@ fn needing_of(
                 if in_a_region(regioned, &i.results, k, at) {
                     now.regioned = true;
                     // What it builds for its results is built in the region.
+                    now.temporaries |= callee.temporaries;
+                } else if !polls[*function] && carry_ring_of_vals(carry, &i.results).is_some() {
+                    now.owned = true;
                     now.temporaries |= callee.temporaries;
                 } else if polls[*function] || gives_back(f, given, &i.results) {
                     now.results |= callee.results;
@@ -1992,13 +2399,21 @@ pub fn move_owned(take: usize) -> Function {
     f.finish(&[NEXT, LEFT, NEXT])
 }
 
-/// Which functions reach a `TaskMove`, `RegionMove`, or `OwnedFreeze`, through
-/// the calls they make.
-fn joining_functions(program: &Program, tasks: bool) -> Vec<bool> {
+/// Which functions reach a `TaskMove`, `RegionMove`, `OwnedFreeze`, or an
+/// escaping `CarryRing` stack move, through the calls they make.
+fn joining_functions(
+    program: &Program,
+    tasks: bool,
+    carry: &[Vec<escape::CarryRing>],
+) -> Vec<bool> {
     let mut found: Vec<bool> = program
         .functions
         .iter()
-        .map(|f| {
+        .enumerate()
+        .map(|(k, f)| {
+            if carry[k].iter().any(|r| r.escapes_loop) {
+                return true;
+            }
             (f.blocks.iter().flat_map(|b| &b.instructions)).any(|i| {
                 matches!(
                     i.op,
@@ -2031,4 +2446,317 @@ fn joining_functions(program: &Program, tasks: bool) -> Vec<bool> {
             return found;
         }
     }
+}
+
+/// Emits initialization of every generation slot of `ring` in `ring_frame` on
+/// loop entry, calling `<stack_new>(pool)` for each slot.
+fn emit_carry_init(
+    f: &mut Function,
+    out: &mut Vec<Instruction>,
+    ring: &escape::CarryRing,
+    ring_frame: Value,
+    pool: Option<Value>,
+    carry_helpers: usize,
+) {
+    for s in 0..ring.slots {
+        let pair = fresh(f);
+        out.push(Instruction {
+            results: pair.to_vec(),
+            op: Op::Call {
+                function: carry_helpers,
+                args: with_pool(Vec::new(), pool),
+            },
+            at: Place::of("<stack_new>"),
+        });
+        let base_off = (s as u64) * 32;
+        store_pair(f, out, ring_frame, base_off, pair);
+        store_pair(f, out, ring_frame, base_off + 16, pair);
+    }
+}
+
+/// Emits cleanup of every generation slot of `ring` on loop exit or return:
+/// frees all slots directly if `!ring.escapes_loop`, or moves all slots into
+/// `state.results` / `state.temporaries` with zero copy if `ring.escapes_loop`.
+#[allow(clippy::too_many_arguments)]
+fn emit_carry_cleanup(
+    f: &mut Function,
+    out: &mut Vec<Instruction>,
+    ring: &escape::CarryRing,
+    ring_frame: Value,
+    state: &mut State,
+    pool: Option<Value>,
+    take: usize,
+    carry_helpers: usize,
+    first: bool,
+) {
+    if !ring.escapes_loop {
+        for s in 0..ring.slots {
+            let base_off = (s as u64) * 32 + 16;
+            let [first_ptr, holds] = load_pair(f, out, ring_frame, base_off);
+            out.push(Instruction {
+                results: Vec::new(),
+                op: Op::Call {
+                    function: carry_helpers + 1,
+                    args: with_pool(vec![first_ptr, holds], pool),
+                },
+                at: Place::of("<stack_free_stack>"),
+            });
+        }
+        return;
+    }
+    if first && !ring.escapes_function {
+        let [at, left] = state
+            .temporaries
+            .expect("the function takes the stack it asks");
+        let made = fresh(f);
+        out.push(Instruction {
+            results: made.to_vec(),
+            op: Op::Call {
+                function: take + 1,
+                args: with_pool(vec![at, left], pool),
+            },
+            at: Place::of("<stack_ready>"),
+        });
+        state.temporaries = Some(made);
+    }
+    let dst = if ring.escapes_function {
+        &mut state.results
+    } else {
+        &mut state.temporaries
+    };
+    for s in 0..ring.slots {
+        let base_off = (s as u64) * 32 + 16;
+        let [first_ptr, holds] = load_pair(f, out, ring_frame, base_off);
+        let [at, left] = dst.expect("the function takes the stack it asks");
+        let next = fresh(f);
+        out.push(Instruction {
+            results: next.to_vec(),
+            op: Op::Call {
+                function: carry_helpers + 2,
+                args: with_pool(vec![at, left, first_ptr, holds], pool),
+            },
+            at: Place::of("<stack_move_stack>"),
+        });
+        *dst = Some(next);
+    }
+}
+
+/// Emits a `B8` condition that is `1` iff every root in `roots` received a
+/// different address on this back-edge (`jump_args[r] != header_params[r]`).
+fn emit_roots_changed(
+    f: &mut Function,
+    out: &mut Vec<Instruction>,
+    cmp_slot: Value,
+    roots: &[usize],
+    header_params: &[Value],
+    jump_args: &[Value],
+) -> Value {
+    let emit = |f: &mut Function, out: &mut Vec<Instruction>, op: Op, ty: Type| -> Value {
+        f.types.push(ty);
+        let v = Value(f.types.len() - 1);
+        out.push(Instruction {
+            results: vec![v],
+            op,
+            at: Place::NONE,
+        });
+        v
+    };
+    let one = emit(f, out, Op::Constant(Constant::Int(1)), Type::Int(Bits::B8));
+    let mut acc = one;
+    for &ri in roots {
+        let old_v = header_params[ri];
+        let new_v = jump_args[ri];
+        out.push(Instruction {
+            results: Vec::new(),
+            op: Op::Store {
+                ty: NEXT,
+                address: cmp_slot,
+                value: old_v,
+            },
+            at: Place::NONE,
+        });
+        let old_n = emit(
+            f,
+            out,
+            Op::Load {
+                ty: LEFT,
+                address: cmp_slot,
+            },
+            LEFT,
+        );
+        out.push(Instruction {
+            results: Vec::new(),
+            op: Op::Store {
+                ty: NEXT,
+                address: cmp_slot,
+                value: new_v,
+            },
+            at: Place::NONE,
+        });
+        let new_n = emit(
+            f,
+            out,
+            Op::Load {
+                ty: LEFT,
+                address: cmp_slot,
+            },
+            LEFT,
+        );
+        let eq = emit(
+            f,
+            out,
+            Op::Compare {
+                op: Compare::Equal,
+                a: old_n,
+                b: new_n,
+                secret: false,
+            },
+            Type::Int(Bits::B8),
+        );
+        let ne = emit(
+            f,
+            out,
+            Op::Binary {
+                op: Binary::Xor,
+                a: eq,
+                b: one,
+                secret: false,
+            },
+            Type::Int(Bits::B8),
+        );
+        acc = emit(
+            f,
+            out,
+            Op::Binary {
+                op: Binary::And,
+                a: acc,
+                b: ne,
+                secret: false,
+            },
+            Type::Int(Bits::B8),
+        );
+    }
+    acc
+}
+
+/// Allocates a fresh minimal stack piece from the pool with an empty 24-byte
+/// trailer, returning `(first, holds)`.
+fn stack_new(pool_take: usize) -> Function {
+    let mut f = Builder::new();
+    let pool = f.params(&[NEXT])[0];
+    let one = runtime::int(&mut f, 1);
+    let got = f.call(pool_take, vec![pool, one], &[NEXT, LEFT]);
+    let (first, capacity) = (got[0], got[1]);
+    let trailer = runtime::int(&mut f, TRAILER_RECORDS);
+    let holds = f.binary(Binary::Sub, capacity, trailer);
+    let end = f.binary(Binary::Add, first, holds);
+    f.store(end, holds);
+    let eight = runtime::int(&mut f, 8);
+    let link = f.binary(Binary::Add, end, eight);
+    let none = f.null();
+    f.store(link, none);
+    let sixteen = runtime::int(&mut f, 16);
+    let records = f.binary(Binary::Add, end, sixteen);
+    let zero = runtime::int(&mut f, 0);
+    f.store(records, zero);
+    f.ret(vec![first, holds]);
+    f.finish(&PAIR)
+}
+
+/// Frees a carry stack starting at `(first, holds)` and all pieces/records
+/// linked to it back to the pool (returning > 2 MB pieces to the system via
+/// `Deallocate`).
+fn stack_free_stack(free_all: usize) -> Function {
+    let mut f = Builder::new();
+    let p = f.params(&[NEXT, NEXT, LEFT]);
+    let (pool, first, holds) = (p[0], p[1], p[2]);
+    let rec = f.emit(Op::Frame { bytes: 24 }, &[NEXT])[0];
+    let eight = runtime::int(&mut f, 8);
+    let sixteen = runtime::int(&mut f, 16);
+    let zero = runtime::int(&mut f, 0);
+    f.store(rec, first);
+    let holds_at = f.binary(Binary::Add, rec, eight);
+    f.store(holds_at, holds);
+    let link_at = f.binary(Binary::Add, rec, sixteen);
+    f.store(link_at, zero);
+    f.call(free_all, vec![pool, rec], &[]);
+    f.ret(Vec::new());
+    f.finish(&[])
+}
+
+/// Moves a carry stack starting at `(first, holds)` into an enclosing stack
+/// `(next, left)` in O(1) with zero copy, returning `(after, rest)`.
+fn stack_move_stack(take: usize) -> Function {
+    let mut f = Builder::new();
+    let p = f.params(&[NEXT, NEXT, LEFT, NEXT, LEFT]);
+    let (pool, next, left, first, holds) = (p[0], p[1], p[2], p[3], p[4]);
+    let size = runtime::int(&mut f, 24);
+    let eight = runtime::int(&mut f, 8);
+    let sixteen = runtime::int(&mut f, 16);
+    let made = f.call(take, vec![pool, next, left, size], &[NEXT, LEFT, NEXT]);
+    let (after, rest, record) = (made[0], made[1], made[2]);
+    let end = f.binary(Binary::Add, after, rest);
+    let recs = f.binary(Binary::Add, end, sixteen);
+    let prev = f.load(LEFT, recs);
+    f.store(record, first);
+    let holds_in = f.binary(Binary::Add, record, eight);
+    f.store(holds_in, holds);
+    let prev_in = f.binary(Binary::Add, record, sixteen);
+    f.store(prev_in, prev);
+    let record_number = number_of(&mut f, record);
+    f.store(recs, record_number);
+    f.ret(vec![after, rest]);
+    f.finish(&PAIR)
+}
+
+/// Rotates a `slots`-generation carry ring (`slots` is 2 or 3) stored in
+/// `ring`: releases records attached to the oldest generation `slots - 1`,
+/// shifts `0..slots-1` down by one, and resets slot 0 to the oldest
+/// generation's base for O(1) piece reuse.
+fn stack_rotate(release: usize, slots: usize) -> Function {
+    let mut f = Builder::new();
+    let p = f.params(&[NEXT, NEXT]);
+    let (pool, ring) = (p[0], p[1]);
+    let addr = |f: &mut Builder, by: u64| {
+        let off = runtime::int(f, by);
+        f.binary(Binary::Add, ring, off)
+    };
+    let load_slot = |f: &mut Builder, s: usize| -> [Value; 4] {
+        let base = (s as u64) * 32;
+        let a0 = addr(f, base);
+        let a1 = addr(f, base + 8);
+        let a2 = addr(f, base + 16);
+        let a3 = addr(f, base + 24);
+        [
+            f.load(NEXT, a0),
+            f.load(LEFT, a1),
+            f.load(NEXT, a2),
+            f.load(LEFT, a3),
+        ]
+    };
+    let store_slot = |f: &mut Builder, s: usize, vals: [Value; 4]| {
+        let base = (s as u64) * 32;
+        let a0 = addr(f, base);
+        let a1 = addr(f, base + 8);
+        let a2 = addr(f, base + 16);
+        let a3 = addr(f, base + 24);
+        f.store(a0, vals[0]);
+        f.store(a1, vals[1]);
+        f.store(a2, vals[2]);
+        f.store(a3, vals[3]);
+    };
+    let mut saved: Vec<[Value; 4]> = (0..slots).map(|s| load_slot(&mut f, s)).collect();
+    let oldest = saved.pop().expect("at least 2 slots");
+    let (old_base_next, old_base_left) = (oldest[2], oldest[3]);
+    f.call(release, vec![pool, old_base_next, old_base_left], &[]);
+    for (i, vals) in saved.into_iter().enumerate() {
+        store_slot(&mut f, i + 1, vals);
+    }
+    store_slot(
+        &mut f,
+        0,
+        [old_base_next, old_base_left, old_base_next, old_base_left],
+    );
+    f.ret(Vec::new());
+    f.finish(&[])
 }
