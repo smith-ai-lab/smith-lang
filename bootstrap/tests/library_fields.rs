@@ -379,6 +379,13 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
 }
 ",
         ),
+        ("sql", "Replicator") => (
+            "Replicator, backup_config, start_replicator",
+            "fn main() {
+  f(start_replicator(\"db.smdb\", backup_config(\"gen-1\")))
+}
+",
+        ),
         (_, other) => panic!("the test makes no `{other}`, so it needs a way to"),
     };
     let main = if takes {
