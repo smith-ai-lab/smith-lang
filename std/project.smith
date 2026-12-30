@@ -24,10 +24,23 @@ impl Fmt[Target] {
   }
 }
 
+// A local package dependency declared in `project.smith`: its path relative to
+// the declaring package's root, and an optional module prefix override.
+pub struct Local {
+  pub path: str
+  pub alias: str = ""
+}
+
 // The package a project is: what `package` of `project.smith` holds.
 pub struct Package {
   pub name: str
   pub target: Target = .host
+  pub local: List[Local] = []
+}
+
+// A multi-package workspace: what `workspace` of a root `project.smith` holds.
+pub struct Workspace {
+  pub members: List[str] = []
 }
 
 // What `build` produced: the resolved target, the executable path, and any

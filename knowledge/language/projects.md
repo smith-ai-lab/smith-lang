@@ -9,6 +9,7 @@ built:
   - "`project.smith` with `package = Package(name: \"calc\")` (or `package: Package = Package(name: \"calc\")`), whose name the executable of a task takes, and whose public functions are the tasks"
   - "`smith new [--web | --mcp | --native | --cli | --ml | --os] <dir>`, creating `project.smith`, `main.smith`, and `main_test.smith` in a new or empty folder"
   - "`*_test.smith` and `project.smith` importing `pub` items from `main.smith`"
+  - "`workspace = Workspace(members: [...])` in a root `project.smith`, with `smith check`, `smith build`, and `smith test` running across all members in topological dependency order"
 ---
 
 # Projects
@@ -80,9 +81,23 @@ use std.project (Package)
 package = Package(name: "serving")
 ```
 
-`Package` also accepts an optional `target: Target = .host` to set the default target for `smith build` (for example `Package(name: "os", target: .aarch64_none)`). When `target` is omitted or `.host`, the host target is used; an explicit `--target` flag on the command line always overrides it.
+`Package` also accepts an optional `target: Target = .host` to set the default target for `smith build` (for example `Package(name: "os", target: .aarch64_none)`), and an optional `local: List[Local] = []` for local package dependencies, as [Dependencies](dependencies.md) describes. When `target` is omitted or `.host`, the host target is used; an explicit `--target` flag on the command line always overrides it.
 
 A loose file or folder needs no `project.smith`, which suits a small program written to try something, like `hello.smith` above. The file is needed once the project has a dependency, a build step, or a task, as [Dependencies](dependencies.md), [Build steps](build-steps.md), and [Project tasks](project-tasks.md) describe. `smith vendor add` creates it when it is missing.
+
+## Workspaces
+
+A folder holding several packages can list them in a root `project.smith` with `Workspace`.
+
+```
+use std.project (Workspace)
+
+workspace = Workspace(members: ["a2ui", "goals", "groceries"])
+```
+
+Each entry is a path to a member folder holding its own `project.smith`. Run at the workspace root, `smith check`, `smith build`, and `smith test` run across every member in topological dependency order (dependencies before dependents), failing if any member fails. Library members with no `main.smith` are checked during `smith build`.
+
+Run inside a member folder, commands still find that member's own nearest `project.smith` and act only on that package.
 
 ## Starting a project
 
@@ -144,6 +159,7 @@ A template flag chooses a starter project in place of the greeting, with the sam
 | `smith run` | Builds and runs the `main` of `main.smith` at the root |
 | `smith run hello.smith` | Builds and runs the `main` of that file |
 | `project.smith` | Marks the root and describes the package, and is needed for a dependency, a build step, or a task |
+| `workspace = Workspace(members: [...])` | Lists member packages so `smith check`, `smith build`, and `smith test` run across them in topological dependency order |
 | `smith new serving` | Creates `project.smith`, `main.smith`, and `main_test.smith` in `serving/` |
 | `smith new [--web \| --mcp \| --native \| --cli \| --ml \| --os] <dir>` | Scaffolds a starter project from a built-in template in `<dir>` |
 

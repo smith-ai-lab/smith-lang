@@ -2,12 +2,40 @@
 type: specification
 title: Dependencies
 description: Outside code is vendored into the project as ordinary modules, listed with its source and hash in project.smith, and checked by the build without the network.
-status: planned
+status: partial
+built:
+  - "`local: [Local(path:, alias:)]` on `Package` in `project.smith`, exposing each local package's modules under `<prefix>.*` (defaulting to the dependency's `Package.name`), with transitive resolution, cycle detection, duplicate prefix detection, and compile-time isolation"
 ---
 
 # Dependencies
 
-Outside code is vendored: it is copied into the project as ordinary modules and imported like any other, as in `use vendor.toml.parse (parse)`. There is no registry and there are no version ranges.
+A package can depend on local packages beside it in the repository, or on outside code vendored into the project. There is no registry and there are no version ranges.
+
+## Local packages
+
+`Package` accepts a `local` list of `Local` entries pointing to other packages by path relative to the declaring package's root:
+
+```
+use std.project (Local, Package)
+
+package = Package(
+  name: "goals",
+  local: [
+    Local(path: "../a2ui"),
+    Local(path: "../other-ui", alias: "alt_ui"),
+  ],
+)
+```
+
+Each entry resolves `<path>/project.smith` and exposes that package's `.smith` modules under `<prefix>.*`, where `<prefix>` is `alias` when non-empty and otherwise the dependency's `Package.name`. With `../a2ui/card.smith` in `a2ui`, `goals` imports it as `use a2ui.card (card)`.
+
+- **Transitive dependencies:** a local package's own `local` dependencies are resolved transitively so its modules can import them.
+- **Isolation:** a sibling package that is not declared in `local` cannot be imported.
+- **Cycles and collisions:** cyclic `local` dependencies (`a -> b -> a`) and two different dependencies sharing the same module prefix are refused; set `alias:` on one of the entries to disambiguate a prefix collision.
+
+## Vendored packages
+
+Outside code is vendored: it is copied into the project as ordinary modules and imported like any other, as in `use vendor.toml.parse (parse)`.
 
 `project.smith` records where each vendored folder came from and its content hash.
 
@@ -87,6 +115,7 @@ fn main() <Console> {
 
 | Written | Means |
 | --- | --- |
+| `local: [Local(path:, alias:)]` | A local package dependency resolved relative to the declaring package, exposed under `alias` or its `Package.name` |
 | `vendored: [Vendored(path:, source:, hash:)]` | A folder copied into the project, with where it came from and its hash |
 | `use vendor.toml.parse (parse)` | A vendored module, imported like any other |
 | `smith vendor add <url>` | Fetches, hashes, and adds an entry, for what is approved |
