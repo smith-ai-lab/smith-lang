@@ -669,6 +669,23 @@ fn bytecode_state_globals_and_start_section() {
         init: vec![Instr::I32Const(0), Instr::End],
     });
     assert!(lower_module(&bad).is_err(), "global.set on immutable global must fail");
+
+    // Stateless module with both `start` and exported `main` must run `start` first.
+    let mut stateless_start = make_module(
+        vec![FuncType { params: vec![], results: vec![] }],
+        vec![
+            (0, vec![], vec![Instr::Unreachable], None), // 0: start traps
+            (0, vec![], vec![Instr::Nop], Some("main")), // 1: main succeeds
+        ],
+    );
+    stateless_start.start = Some(0);
+    let (stateless_prog, stateless_lowered) = lower_and_check(&stateless_start);
+    assert!(!stateless_lowered.takes_ctx());
+    let stateless_out = scalar::run(&stateless_prog);
+    assert_eq!(
+        stateless_out.status, 1,
+        "stateless module with both start and main must run start first"
+    );
 }
 
 fn build_call_indirect_module() -> WasmModule {
@@ -1065,47 +1082,56 @@ fn bytecode_state_native_execution_and_traps() {
 
 fn bytecode_state_smith_round_trip() {
     // Real Smith program using strings, List, structs, closures, and loops,
-    // with zero external host imports (<Alloc> only).
-    let source = r#"
+    // with zero external host imports (<Alloc> only). Checks the exact
+    // computed sum (1..=10 of i + 2*i = 3 * 55 = 165) and formatted string,
+    // failing with an impossible allocation if either value disagrees.
+    let make_source = |expected_total: u64, expected_label: &str| {
+        format!(
+            r#"
 use std.int (wrapping_add)
-use std.list (push)
+use std.list (push, with_capacity)
 
-struct Pair {
+struct Pair {{
   a: u64
   b: u64
-}
+}}
 
-fn apply_pair(p: Pair, f: fn(u64, u64) -> u64) -> u64 {
+fn apply_pair(p: Pair, f: fn(u64, u64) -> u64) -> u64 {{
   f(p.a, p.b)
-}
+}}
 
-fn main() <Alloc> {
+fn main() <Alloc> {{
   mut nums: List[u64] = []
-  loop i in 1..11 {
+  loop i in 1..11 {{
     n: u64 = i
     p = Pair(a: n, b: wrapping_add(n, n))
-    v = apply_pair(p, fn(x, y) { wrapping_add(x, y) })
+    v = apply_pair(p, fn(x, y) {{ wrapping_add(x, y) }})
     push(mut nums, v)
-  }
+  }}
   mut total: u64 = 0
-  loop v in nums {
+  loop v in nums {{
     total = wrapping_add(total, v)
-  }
-  label = "count={RandomAccess.size(nums)} total={total}"
-  _ = label
-}
-"#;
+  }}
+  label = "count={{RandomAccess.size(nums)}} total={{total}}"
+  if total != {expected_total} or label != "{expected_label}" {{
+    bad: List[u64] = with_capacity(1000000000000)
+    _ = bad
+  }}
+}}
+"#
+        )
+    };
 
     let host = Target::host().expect("expected supported host target");
     let bc_target = core_bytecode_target();
 
-    // 1. Direct native compilation
+    // Passing case: exact computed sum (165) and label ("count=10 total=165")
+    let source = make_source(165, "count=10 total=165");
     let direct_native =
         smith::compile(source.as_bytes(), host).expect("direct native compile failed");
     let (direct_out, direct_status) = run_native_bytes_on_host(&direct_native, "rt_direct");
     assert_eq!(direct_status, 0);
 
-    // 2. Smith -> core bytecode -> decode -> lower -> scalar::check + passes
     let bc_bytes =
         smith::compile(source.as_bytes(), bc_target).expect("core bytecode compile failed");
     let decoded = bytecode_decode::decode_module(&bc_bytes).expect("decode Smith bytecode failed");
@@ -1124,12 +1150,31 @@ fn main() <Alloc> {
     let optimized = scalar::passes(&lowered_prog);
     scalar::check(&optimized).expect("scalar::check after passes on lowered Smith program failed");
 
-    // 3. Execute lowered Smith program via scalar::run AND native host binary
     let eval_out = scalar::run(&lowered_prog);
-    assert_eq!(eval_out.status, direct_status);
+    assert_eq!(eval_out.status, 0);
     assert_eq!(eval_out.stdout, direct_out);
 
     let (rt_out, rt_status) = run_native_on_host(&lowered_prog, "rt_lowered");
-    assert_eq!(rt_status, direct_status);
+    assert_eq!(rt_status, 0);
     assert_eq!(rt_out, direct_out);
+
+    // Negative control: wrong expected label must trap (status 1) on both
+    // direct native and lowered bytecode execution, proving the check runs.
+    let bad_source = make_source(165, "count=10 total=999");
+    let bad_bc =
+        smith::compile(bad_source.as_bytes(), bc_target).expect("compile negative control failed");
+    let bad_decoded =
+        bytecode_decode::decode_module(&bad_bc).expect("decode negative control failed");
+    let bad_prog = lower_to_program(&bad_decoded).expect("lower negative control failed");
+    scalar::check(&bad_prog).expect("scalar::check on negative control failed");
+    assert_eq!(
+        scalar::run(&bad_prog).status,
+        1,
+        "mismatched computed label must trap in eval"
+    );
+    let (_, bad_rt_status) = run_native_on_host(&bad_prog, "rt_bad");
+    assert_eq!(
+        bad_rt_status, 1,
+        "mismatched computed label must trap natively"
+    );
 }
