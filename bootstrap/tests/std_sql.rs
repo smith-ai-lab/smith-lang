@@ -101,6 +101,22 @@ pub const ONCE: &[Test] = &[
         "index_sublinear_scaling_beats_full_table_scan",
         index_sublinear_scaling_beats_full_table_scan,
     ),
+    (
+        "sql_update_upsert_returning_and_compile_time_refusals",
+        sql_update_upsert_returning_and_compile_time_refusals,
+    ),
+    (
+        "sql_update_upsert_dialect_rendering_sqlite_and_postgres",
+        sql_update_upsert_dialect_rendering_sqlite_and_postgres,
+    ),
+    (
+        "sql_update_upsert_btree_index_consistency_and_tx_rollback",
+        sql_update_upsert_btree_index_consistency_and_tx_rollback,
+    ),
+    (
+        "sql_update_upsert_wal_persistence_crash_recovery_and_checkpoint",
+        sql_update_upsert_wal_persistence_crash_recovery_and_checkpoint,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -3422,6 +3438,596 @@ fn main() <Console, Alloc> {
         );
     }
 }
+
+fn sql_update_upsert_returning_and_compile_time_refusals() {
+    let source = r#"
+use std.console (Console, print)
+use std.sql
+use std.sql (Sql)
+
+struct Task {
+  task_id: Int
+  title: str
+  status: str
+  deleted_at: Option[str]
+  created_at: str
+  updated_at: str
+}
+
+struct Finding {
+  household_id: str
+  member_id: str
+  id: Int
+  summary: str
+  created_at: str
+  updated_at: str
+}
+
+struct Cursor {
+  household_id: str
+  member_id: str
+  domain: str
+  token: str
+}
+
+fn run_all() -> Result[(), sql.Error] <Sql, Console, Alloc> {
+  tasks: sql.Table[Task] = sql.table("tasks")
+  findings: sql.Table[Finding] = sql.table("findings")
+  cursors: sql.Table[Cursor] = sql.table("cursors")
+
+  // 1. insert_returning decodes inserted row
+  ins = try sql.insert_returning(
+    tasks,
+    Task(
+      task_id: 1,
+      title: "Buy milk",
+      status: "open",
+      deleted_at: .none,
+      created_at: "2026-01-01",
+      updated_at: "2026-01-01",
+    ),
+  )
+  if ins.size >= 1 {
+    print("ins_ret:{ins.size}:{ins[0].task_id}:{ins[0].title}")
+  }
+
+  try sql.insert(
+    tasks,
+    Task(
+      task_id: 2,
+      title: "Pay rent",
+      status: "open",
+      deleted_at: .none,
+      created_at: "2026-01-02",
+      updated_at: "2026-01-02",
+    ),
+  )
+  try sql.insert(
+    tasks,
+    Task(
+      task_id: 3,
+      title: "Old task",
+      status: "open",
+      deleted_at: .some("2026-01-03"),
+      created_at: "2026-01-01",
+      updated_at: "2026-01-03",
+    ),
+  )
+
+  // 2. Single-row UPDATE using idiomatic S(..t, ...) syntax
+  target_id = 1
+  new_title = "Buy oat milk"
+  now_iso = "2026-02-01"
+  n1 = try (sql.from(tasks)
+    |> sql.where { t -> t.task_id == target_id and t.deleted_at == .none }
+    |> sql.update { t -> Task(..t, title: new_title, updated_at: now_iso) })
+  print("upd1:{n1}")
+
+  t1 = try (sql.from(tasks) |> sql.where { t -> t.task_id == 1 } |> sql.one())
+  print("t1:{t1.title}:{t1.created_at}:{t1.updated_at}")
+
+  // 3. Multi-row UPDATE with RETURNING * (skips soft-deleted row)
+  done_iso = "2026-02-02"
+  updated_rows = try (sql.from(tasks)
+    |> sql.where { t -> t.status == "open" and t.deleted_at == .none }
+    |> sql.update_returning { t -> Task(..t, status: "done", updated_at: done_iso) })
+  if updated_rows.size >= 2 {
+    print("upd_ret:{updated_rows.size}:{updated_rows[0].status}:{updated_rows[1].status}")
+  }
+
+  t3 = try (sql.from(tasks) |> sql.where { t -> t.task_id == 3 } |> sql.one())
+  print("t3_untouched:{t3.status}")
+
+  // 4. Single-column UPSERT (DO NOTHING + DO UPDATE)
+  u_ins = try (sql.upsert(
+    tasks,
+    Task(
+      task_id: 1,
+      title: "Should not overwrite",
+      status: "open",
+      deleted_at: .none,
+      created_at: "2099-01-01",
+      updated_at: "2099-01-01",
+    ),
+    on_conflict: { t -> t.task_id },
+  ) |> sql.do_nothing())
+  print("single_dn:{u_ins}")
+
+  // 5. Composite-key UPSERT + partial DO UPDATE + RETURNING (preserves created_at)
+  f_initial = Finding(
+    household_id: "h1",
+    member_id: "m1",
+    id: 10,
+    summary: "Initial",
+    created_at: "2026-01-10",
+    updated_at: "2026-01-10",
+  )
+  saved1 = try (sql.upsert(
+    findings,
+    f_initial,
+    on_conflict: { f -> (f.household_id, f.member_id, f.id) },
+  )
+    |> sql.do_update { existing, incoming ->
+      Finding(..existing, summary: incoming.summary, updated_at: incoming.updated_at)
+    }
+    |> sql.returning())
+  if saved1.size >= 1 {
+    print("f1:{saved1.size}:{saved1[0].summary}:{saved1[0].created_at}:{saved1[0].updated_at}")
+  }
+
+  f_update = Finding(
+    household_id: "h1",
+    member_id: "m1",
+    id: 10,
+    summary: "Revised",
+    created_at: "2099-12-31",
+    updated_at: "2026-03-01",
+  )
+  saved2 = try (sql.upsert(
+    findings,
+    f_update,
+    on_conflict: { f -> (f.household_id, f.member_id, f.id) },
+  )
+    |> sql.do_update { existing, incoming ->
+      Finding(..existing, summary: incoming.summary, updated_at: incoming.updated_at)
+    }
+    |> sql.returning())
+  if saved2.size >= 1 {
+    print("f2:{saved2.size}:{saved2[0].summary}:{saved2[0].created_at}:{saved2[0].updated_at}")
+  }
+
+  // Different composite key inserts a second row
+  f_other = Finding(
+    household_id: "h1",
+    member_id: "m2",
+    id: 10,
+    summary: "Other member",
+    created_at: "2026-03-02",
+    updated_at: "2026-03-02",
+  )
+  exec_n = try (sql.upsert(
+    findings,
+    f_other,
+    on_conflict: { f -> (f.household_id, f.member_id, f.id) },
+  )
+    |> sql.do_update { existing, incoming ->
+      Finding(..existing, summary: incoming.summary, updated_at: incoming.updated_at)
+    }
+    |> sql.exec())
+  all_f = try (sql.from(findings) |> sql.all())
+  print("f_count:{exec_n}:{all_f.size}")
+
+  // 6. Composite-key UPSERT + DO NOTHING
+  c1 = Cursor(household_id: "h1", member_id: "m1", domain: "mail", token: "tok1")
+  c1_dup = Cursor(household_id: "h1", member_id: "m1", domain: "mail", token: "tok2")
+  dn1 = try (sql.upsert(cursors, c1, on_conflict: { c -> (c.household_id, c.member_id, c.domain) })
+    |> sql.do_nothing())
+  dn2 = try (sql.upsert(cursors, c1_dup, on_conflict: { c -> (c.household_id, c.member_id, c.domain) })
+    |> sql.do_nothing())
+  dn_ret = try (sql.upsert(cursors, c1_dup, on_conflict: { c -> (c.household_id, c.member_id, c.domain) })
+    |> sql.returning())
+  cur = try (sql.from(cursors) |> sql.one())
+  print("cursor:{dn1}:{dn2}:{dn_ret.size}:{cur.token}")
+
+  .ok(())
+}
+
+fn main() <Console, Alloc> {
+  sql.memory {
+    match run_all() {
+      .ok(_) {}
+      .err(e) { print("err:{e}") }
+    }
+  }
+}
+"#;
+
+    let out = run_eval(source);
+    assert_eq!(
+        out,
+        concat!(
+            "ins_ret:1:1:Buy milk\n",
+            "upd1:1\n",
+            "t1:Buy oat milk:2026-01-01:2026-02-01\n",
+            "upd_ret:2:done:done\n",
+            "t3_untouched:open\n",
+            "single_dn:0\n",
+            "f1:1:Initial:2026-01-10:2026-01-10\n",
+            "f2:1:Revised:2026-01-10:2026-03-01\n",
+            "f_count:1:2\n",
+            "cursor:1:0:0:tok1\n",
+        )
+    );
+
+    // Compile-time refusal: zero columns updated
+    check_refused(
+        r#"
+use std.sql
+use std.sql (Sql)
+
+struct Item {
+  id: Int
+  name: str
+}
+
+fn bad(items: sql.Table[Item]) -> Result[Nat, sql.Error] <Sql, Alloc> {
+  sql.from(items) |> sql.update { x -> Item(..x) }
+}
+
+fn main() <Alloc> {
+  items: sql.Table[Item] = sql.table("items")
+  sql.memory { _ = bad(items) }
+}
+"#,
+        &["at least one column"],
+    );
+
+    // Compile-time refusal: non-struct-update body
+    check_refused(
+        r#"
+use std.sql
+use std.sql (Sql)
+
+struct Item {
+  id: Int
+  name: str
+}
+
+fn bad(items: sql.Table[Item]) -> Result[Nat, sql.Error] <Sql, Alloc> {
+  sql.from(items) |> sql.update { x -> x }
+}
+
+fn main() <Alloc> {
+  items: sql.Table[Item] = sql.table("items")
+  sql.memory { _ = bad(items) }
+}
+"#,
+        &["struct update"],
+    );
+
+    // Compile-time refusal: arbitrary function call in do_update
+    check_refused(
+        r#"
+use std.sql
+use std.sql (Sql)
+
+struct Item {
+  id: Int
+  name: str
+}
+
+fn tweak(s: str) -> str { s }
+
+fn bad(items: sql.Table[Item], row: Item) -> Result[Nat, sql.Error] <Sql, Alloc> {
+  sql.upsert(items, row, on_conflict: { x -> x.id })
+    |> sql.do_update { e, i -> Item(..e, name: tweak(i.name)) }
+    |> sql.exec()
+}
+
+fn main() <Alloc> {
+  items: sql.Table[Item] = sql.table("items")
+  sql.memory { _ = bad(items, Item(id: 1, name: "a")) }
+}
+"#,
+        &["cannot be lowered"],
+    );
+}
+
+fn sql_update_upsert_dialect_rendering_sqlite_and_postgres() {
+    let source = r#"
+use std.console (Console, print)
+use std.sql
+use std.sql (Sql)
+
+struct Finding {
+  household_id: str
+  member_id: str
+  id: Int
+  summary: str
+  created_at: str
+  updated_at: str
+}
+
+fn capture(dialect: sql.Dialect, body: fn() -> () <Sql>) <Console, Alloc> {
+  sql.Sql(
+    query: fn(stmt) {
+      r = sql.render_statement(dialect, stmt)
+      print("Q:{r.sql}|{r.params.size}")
+      .ok([])
+    },
+    execute: fn(stmt) {
+      r = sql.render_statement(dialect, stmt)
+      print("E:{r.sql}|{r.params.size}")
+      .ok(0)
+    },
+    begin: { .ok(sql.make_tx(1)) },
+    commit: fn(tx) {
+      _ = sql.release_tx(take tx)
+      .ok(())
+    },
+    rollback: fn(tx) {
+      _ = sql.release_tx(take tx)
+      .ok(())
+    },
+    body: body,
+  )
+}
+
+fn run_stmts(findings: sql.Table[Finding]) <Sql, Alloc> {
+  row = Finding(
+    household_id: "h1",
+    member_id: "m1",
+    id: 7,
+    summary: "hello",
+    created_at: "2026-01-01",
+    updated_at: "2026-01-02",
+  )
+  new_sum = "updated"
+  target_id = 7
+
+  _ = sql.insert_returning(findings, row)
+  _ = sql.from(findings)
+    |> sql.where { f -> f.id == target_id }
+    |> sql.update { f -> Finding(..f, summary: new_sum) }
+  _ = sql.from(findings)
+    |> sql.where { f -> f.id == target_id }
+    |> sql.update_returning { f -> Finding(..f, summary: new_sum) }
+  _ = sql.upsert(findings, row, on_conflict: { f -> (f.household_id, f.member_id, f.id) })
+    |> sql.do_nothing()
+  _ = sql.upsert(findings, row, on_conflict: { f -> (f.household_id, f.member_id, f.id) })
+    |> sql.do_update { existing, incoming ->
+      Finding(..existing, summary: incoming.summary, updated_at: incoming.updated_at)
+    }
+    |> sql.returning()
+}
+
+fn main() <Console, Alloc> {
+  findings: sql.Table[Finding] = sql.table("findings")
+  capture(.sqlite) { run_stmts(findings) }
+  capture(.postgres) { run_stmts(findings) }
+}
+"#;
+
+    let out = run_eval(source);
+    let expected = concat!(
+        "Q:INSERT INTO \"findings\" (\"household_id\", \"member_id\", \"id\", \"summary\", \"created_at\", \"updated_at\") VALUES (?, ?, ?, ?, ?, ?) RETURNING *|6\n",
+        "E:UPDATE \"findings\" SET \"summary\" = ? WHERE \"id\" = ?|2\n",
+        "Q:UPDATE \"findings\" SET \"summary\" = ? WHERE \"id\" = ? RETURNING *|2\n",
+        "E:INSERT INTO \"findings\" (\"household_id\", \"member_id\", \"id\", \"summary\", \"created_at\", \"updated_at\") VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (\"household_id\", \"member_id\", \"id\") DO NOTHING|6\n",
+        "Q:INSERT INTO \"findings\" (\"household_id\", \"member_id\", \"id\", \"summary\", \"created_at\", \"updated_at\") VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (\"household_id\", \"member_id\", \"id\") DO UPDATE SET \"summary\" = EXCLUDED.\"summary\", \"updated_at\" = EXCLUDED.\"updated_at\" RETURNING *|6\n",
+        "Q:INSERT INTO \"findings\" (\"household_id\", \"member_id\", \"id\", \"summary\", \"created_at\", \"updated_at\") VALUES ($1, $2, $3, $4, $5, $6) RETURNING *|6\n",
+        "E:UPDATE \"findings\" SET \"summary\" = $1 WHERE \"id\" = $2|2\n",
+        "Q:UPDATE \"findings\" SET \"summary\" = $1 WHERE \"id\" = $2 RETURNING *|2\n",
+        "E:INSERT INTO \"findings\" (\"household_id\", \"member_id\", \"id\", \"summary\", \"created_at\", \"updated_at\") VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (\"household_id\", \"member_id\", \"id\") DO NOTHING|6\n",
+        "Q:INSERT INTO \"findings\" (\"household_id\", \"member_id\", \"id\", \"summary\", \"created_at\", \"updated_at\") VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (\"household_id\", \"member_id\", \"id\") DO UPDATE SET \"summary\" = EXCLUDED.\"summary\", \"updated_at\" = EXCLUDED.\"updated_at\" RETURNING *|6\n",
+    );
+    assert_eq!(out, expected);
+}
+
+fn sql_update_upsert_btree_index_consistency_and_tx_rollback() {
+    let source = r#"
+use std.console (Console, print)
+use std.sql
+use std.sql (Sql)
+
+struct Task {
+  id: Int
+  slug: str
+  status: str
+  priority: Int
+}
+
+fn run_all() -> Result[(), sql.Error] <Sql, Console, Alloc> {
+  tasks: sql.Table[Task] = sql.table("tasks")
+  try sql.create_primary_index(tasks, "pk_tasks") { t -> t.id }
+  try sql.create_unique_index(tasks, "idx_slug") { t -> t.slug }
+  try sql.create_index(tasks, "idx_status_prio") { t -> (t.status, t.priority) }
+
+  try sql.insert(tasks, Task(id: 1, slug: "alpha", status: "open", priority: 1))
+  try sql.insert(tasks, Task(id: 2, slug: "beta", status: "open", priority: 2))
+
+  // Update secondary-indexed columns (`status` and `priority`)
+  _ = try (sql.from(tasks)
+    |> sql.where { t -> t.id == 1 }
+    |> sql.update { t -> Task(..t, status: "done", priority: 9) })
+
+  open_rows = try (sql.from(tasks) |> sql.where { t -> t.status == "open" } |> sql.all())
+  done_rows = try (sql.from(tasks) |> sql.where { t -> t.status == "done" and t.priority == 9 } |> sql.all())
+  stale_rows = try (sql.from(tasks) |> sql.where { t -> t.status == "open" and t.priority == 1 } |> sql.all())
+  if open_rows.size >= 1 and done_rows.size >= 1 {
+    print("after_upd:{open_rows.size}:{open_rows[0].id}:{done_rows.size}:{done_rows[0].id}:{stale_rows.size}")
+  }
+
+  // Upsert DO UPDATE changing secondary-indexed column
+  _ = try (sql.upsert(
+    tasks,
+    Task(id: 2, slug: "beta", status: "archived", priority: 5),
+    on_conflict: { t -> t.id },
+  )
+    |> sql.do_update { e, i -> Task(..e, status: i.status, priority: i.priority) }
+    |> sql.exec())
+
+  open_after = try (sql.from(tasks) |> sql.where { t -> t.status == "open" } |> sql.all())
+  arch_after = try (sql.from(tasks) |> sql.where { t -> t.status == "archived" } |> sql.all())
+  if arch_after.size >= 1 {
+    print("after_ups:{open_after.size}:{arch_after.size}:{arch_after[0].id}")
+  }
+
+  // Unique index violation on UPDATE must fail atomically
+  dup_res = sql.from(tasks)
+    |> sql.where { t -> t.id == 1 }
+    |> sql.update { t -> Task(..t, slug: "beta") }
+  dup_failed = match dup_res {
+    .err(_) { true }
+    .ok(_) { false }
+  }
+  t1_still = try (sql.from(tasks) |> sql.where { t -> t.slug == "alpha" } |> sql.all())
+  print("dup_upd:{dup_failed}:{t1_still.size}")
+
+  // Transaction rollback restores rows AND secondary B-tree indexes
+  rb: Result[(), sql.Error] = sql.transaction {
+    _ = try (sql.from(tasks)
+      |> sql.where { t -> t.id == 1 }
+      |> sql.update { t -> Task(..t, status: "cancelled", priority: 0) })
+    _ = try (sql.upsert(
+      tasks,
+      Task(id: 2, slug: "beta", status: "cancelled", priority: 0),
+      on_conflict: { t -> t.id },
+    )
+      |> sql.do_update { e, i -> Task(..e, status: i.status, priority: i.priority) }
+      |> sql.exec())
+    .err(.query("abort"))
+  }
+  _ = rb
+
+  canc_after = try (sql.from(tasks) |> sql.where { t -> t.status == "cancelled" } |> sql.all())
+  done_restored = try (sql.from(tasks) |> sql.where { t -> t.status == "done" and t.priority == 9 } |> sql.all())
+  arch_restored = try (sql.from(tasks) |> sql.where { t -> t.status == "archived" and t.priority == 5 } |> sql.all())
+  print("after_rb:{canc_after.size}:{done_restored.size}:{arch_restored.size}")
+  .ok(())
+}
+
+fn main() <Console, Alloc> {
+  sql.memory {
+    match run_all() {
+      .ok(_) {}
+      .err(e) { print("err:{e}") }
+    }
+  }
+}
+"#;
+
+    let out = run_eval(source);
+    assert_eq!(
+        out,
+        concat!(
+            "after_upd:1:2:1:1:0\n",
+            "after_ups:0:1:2\n",
+            "dup_upd:true:1\n",
+            "after_rb:0:1:1\n",
+        )
+    );
+}
+
+fn sql_update_upsert_wal_persistence_crash_recovery_and_checkpoint() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs
+use std.list (push)
+use std.sql
+use std.sql (Sql)
+
+struct Note {
+  tenant: str
+  id: Int
+  tag: str
+  body: str
+  created_at: str
+}
+
+fn session1(notes: sql.Table[Note]) -> Result[(), sql.Error] <Sql, Alloc> {
+  try sql.create_primary_index(notes, "pk_notes") { n -> (n.tenant, n.id) }
+  try sql.create_index(notes, "idx_tag") { n -> n.tag }
+
+  _ = try sql.insert_returning(
+    notes,
+    Note(tenant: "t1", id: 1, tag: "draft", body: "v1", created_at: "2026-01-01"),
+  )
+  _ = try (sql.from(notes)
+    |> sql.where { n -> n.tenant == "t1" and n.id == 1 }
+    |> sql.update { n -> Note(..n, tag: "live", body: "v2") })
+
+  _ = try (sql.upsert(
+    notes,
+    Note(tenant: "t1", id: 1, tag: "pinned", body: "v3", created_at: "2099-01-01"),
+    on_conflict: { n -> (n.tenant, n.id) },
+  )
+    |> sql.do_update { e, i -> Note(..e, tag: i.tag, body: i.body) }
+    |> sql.returning())
+
+  _ = try (sql.upsert(
+    notes,
+    Note(tenant: "t1", id: 2, tag: "draft", body: "second", created_at: "2026-01-02"),
+    on_conflict: { n -> (n.tenant, n.id) },
+  )
+    |> sql.do_nothing())
+  .ok(())
+}
+
+fn inspect(label: str, notes: sql.Table[Note]) -> Result[(), sql.Error] <Sql, Console, Alloc> {
+  pinned = try (sql.from(notes) |> sql.where { n -> n.tag == "pinned" } |> sql.all())
+  stale = try (sql.from(notes) |> sql.where { n -> n.tag == "draft" } |> sql.all())
+  live = try (sql.from(notes) |> sql.where { n -> n.tag == "live" } |> sql.all())
+  if pinned.size >= 1 and stale.size >= 1 {
+    print("{label}:{pinned.size}:{pinned[0].body}:{pinned[0].created_at}:{stale.size}:{stale[0].id}:{live.size}")
+  }
+  .ok(())
+}
+
+fn main() <Console, Alloc> {
+  notes: sql.Table[Note] = sql.table("notes")
+  fs.memory([]) {
+    // 1. Write updates + upserts to WAL
+    _ = sql.open("/app.smdb") { session1(notes) }
+
+    // 2. Append a corrupted/truncated trailing WAL frame to simulate mid-write crash
+    match fs.read_all("/app.smdb.wal") {
+      .ok(wal) {
+        mut corrupted: List[Byte] = []
+        loop i in 0..wal.size {
+          push(mut corrupted, wal[i])
+        }
+        // Partial "SMWF" frame header with garbage
+        push(mut corrupted, 83)
+        push(mut corrupted, 77)
+        push(mut corrupted, 87)
+        push(mut corrupted, 70)
+        push(mut corrupted, 99)
+        _ = fs.write_all("/app.smdb.wal", corrupted)
+      }
+      .err(_) {}
+    }
+
+    // 3. Reopen after crash: WAL replay recovers updates/upserts & indexes, ignores corrupt tail
+    _ = sql.open("/app.smdb") { inspect("recovered", notes) }
+
+    // 4. Explicit checkpoint + reopen
+    _ = sql.checkpoint("/app.smdb")
+    _ = sql.open("/app.smdb") { inspect("checkpointed", notes) }
+  }
+}
+"#;
+
+    let out = run_eval(source);
+    assert_eq!(
+        out,
+        concat!(
+            "recovered:1:v3:2026-01-01:1:2:0\n",
+            "checkpointed:1:v3:2026-01-01:1:2:0\n",
+        )
+    );
+}
+
 
 
 

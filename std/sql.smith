@@ -102,9 +102,10 @@ pub struct PairExpr {
   pub right: Expr
 }
 
-// Structured SQL predicate expression built at compile time from `sql.where`.
+// Structured SQL predicate or assignment expression built at compile time.
 pub enum Expr {
   column: str
+  excluded: str
   literal: Value
   param: Value
   compare: CompareExpr
@@ -119,6 +120,18 @@ pub struct OrderBy {
   pub direction: Direction
 }
 
+// One column assignment in `UPDATE ... SET` or `ON CONFLICT ... DO UPDATE SET`.
+pub struct Assignment {
+  pub column: str
+  pub value: Expr
+}
+
+// Conflict resolution action for `INSERT ... ON CONFLICT (...)`.
+pub enum ConflictAction {
+  do_nothing
+  do_update: List[Assignment]
+}
+
 // A typed table handle carrying its row struct type `Row`.
 pub struct Table[Row] {
   pub name: str
@@ -131,6 +144,15 @@ pub struct Query[Row] {
   pub filters: List[Expr]
   pub orders: List[OrderBy]
   pub limit: Option[Nat]
+  marker: Option[Row]
+}
+
+// A typed upsert builder chained with `|>`.
+pub struct Upsert[Row] {
+  pub table: str
+  pub row: RowData
+  pub conflict_columns: List[str]
+  pub action: ConflictAction
   marker: Option[Row]
 }
 
@@ -164,6 +186,22 @@ pub struct MaxPlan {
 pub struct InsertPlan {
   pub table: str
   pub row: RowData
+  pub returning: bool = false
+}
+
+pub struct UpdatePlan {
+  pub table: str
+  pub assignments: List[Assignment]
+  pub filters: List[Expr]
+  pub returning: bool = false
+}
+
+pub struct UpsertPlan {
+  pub table: str
+  pub row: RowData
+  pub conflict_columns: List[str]
+  pub action: ConflictAction
+  pub returning: bool = false
 }
 
 pub struct DeletePlan {
@@ -182,6 +220,8 @@ pub enum Statement {
   select: SelectPlan
   max: MaxPlan
   insert: InsertPlan
+  update: UpdatePlan
+  upsert: UpsertPlan
   delete: DeletePlan
   create_index: IndexPlan
   fragment: Fragment
@@ -359,10 +399,106 @@ pub fn max[Row: Discard, K](
 
 pub fn insert[Row: Serialize](t: Table[Row], row: Row) -> Result[(), Error] <Sql, Alloc> {
   data = encode_row(row)
-  match execute(.insert(InsertPlan(table: t.name, row: data))) {
+  match execute(.insert(InsertPlan(table: t.name, row: data, returning: false))) {
     .ok(_) { .ok(()) }
     .err(e) { .err(e) }
   }
+}
+
+// Insert a row and return the inserted row decoded via `Deserialize`.
+pub fn insert_returning[Row](t: Table[Row], row: Row) -> Result[List[Row], Error] <Sql, Alloc>
+  requires Serialize[Row]
+  requires Deserialize[Row]
+  requires Discard[Row]
+{
+  data = encode_row(row)
+  rows = try query(.insert(InsertPlan(table: t.name, row: data, returning: true)))
+  decode_rows(rows)
+}
+
+// Update matching rows using Smith's struct-update syntax `Row(..r, field: value)`.
+// Only overridden fields are included in `SET`.
+pub fn update[Row: Discard](
+  q: Code[Query[Row]],
+  transform: Code[fn(Row) -> Row],
+) -> Code[Result[Nat, Error]] {
+  assignments = lower_update_assignments("sql.update", __code_cast(transform), false)
+  code { update_ast(run(q), run(assignments)) }
+}
+
+// Update matching rows and return the updated rows decoded via `Deserialize`.
+pub fn update_returning[Row](
+  q: Code[Query[Row]],
+  transform: Code[fn(Row) -> Row],
+) -> Code[Result[List[Row], Error]]
+  requires Deserialize[Row]
+  requires Discard[Row]
+{
+  assignments = lower_update_assignments("sql.update_returning", __code_cast(transform), false)
+  code { update_returning_ast(run(q), run(assignments)) }
+}
+
+// Start a typed upsert (`INSERT ... ON CONFLICT (...)`) with a single-column
+// `{ r -> r.id }` or composite tuple `{ r -> (r.a, r.b) }` conflict key.
+// Chain with `|> sql.do_nothing()`, `|> sql.do_update { existing, incoming -> ... }`,
+// `|> sql.exec()`, or `|> sql.returning()`.
+pub fn upsert[Row, K](
+  t: Code[Table[Row]],
+  row: Code[Row],
+  on_conflict: Code[fn(Row) -> K],
+) -> Code[Upsert[Row]]
+  requires Serialize[Row]
+  requires Discard[Row]
+{
+  cols = lower_index_columns("sql.upsert", __code_cast(on_conflict))
+  code { upsert_ast(run(t), run(row), run(cols)) }
+}
+
+// Execute an upsert with `ON CONFLICT (...) DO NOTHING`, returning the number
+// of inserted rows (1 if inserted, 0 if skipped due to conflict).
+pub fn do_nothing[Row](u: Upsert[Row]) -> Result[Nat, Error] <Sql, Alloc> {
+  execute(.upsert(UpsertPlan(
+    table: u.table,
+    row: clone_row(u.row),
+    conflict_columns: clone_strings(u.conflict_columns),
+    action: .do_nothing,
+    returning: false,
+  )))
+}
+
+// Configure an upsert with a partial `ON CONFLICT (...) DO UPDATE SET ...`
+// using Smith's struct-update syntax `Row(..existing, field: incoming.field)`.
+// Unmentioned fields on `existing` are left untouched (never clobbered).
+pub fn do_update[Row: Discard](
+  u: Code[Upsert[Row]],
+  transform: Code[fn(Row, Row) -> Row],
+) -> Code[Upsert[Row]] {
+  assignments = lower_update_assignments("sql.do_update", __code_cast(transform), true)
+  code { do_update_ast(run(u), run(assignments)) }
+}
+
+pub fn upsert_to_statement[Row](u: Upsert[Row], returning: bool) -> Statement <Alloc> {
+  .upsert(UpsertPlan(
+    table: u.table,
+    row: clone_row(u.row),
+    conflict_columns: clone_strings(u.conflict_columns),
+    action: clone_conflict_action(u.action),
+    returning: returning,
+  ))
+}
+
+// Execute a configured upsert without `RETURNING`, returning affected row count.
+pub fn exec[Row](u: Upsert[Row]) -> Result[Nat, Error] <Sql, Alloc> {
+  execute(upsert_to_statement(u, false))
+}
+
+// Execute a configured upsert with `RETURNING *`, decoding returned rows via `Deserialize`.
+pub fn returning[Row](u: Upsert[Row]) -> Result[List[Row], Error] <Sql, Alloc>
+  requires Deserialize[Row]
+  requires Discard[Row]
+{
+  rows = try query(upsert_to_statement(u, true))
+  decode_rows(rows)
 }
 
 pub fn delete[Row](q: Query[Row]) -> Result[Nat, Error] <Sql, Alloc> {
@@ -697,7 +833,182 @@ fn references_param(expr: Code[()], param: str, fuel: Nat) -> bool
   false
 }
 
-// --- Lowering targets called by spliced `where` / `order_by` ---
+fn references_any_param(expr: Code[()], p1: str, p2: str, has_p2: bool, fuel: Nat) -> bool
+  decreases fuel
+{
+  if fuel == 0 {
+    return true
+  }
+  if references_param(expr, p1, fuel - 1) {
+    return true
+  }
+  if has_p2 and references_param(expr, p2, fuel - 1) {
+    return true
+  }
+  false
+}
+
+fn is_direct_field_of(expr: Code[()], param: str, field: str) -> bool {
+  if __code_kind(expr) != "field" or __code_label(expr) != field {
+    return false
+  }
+  args = __code_args(expr)
+  args.size == 1 and __code_kind(args[0]) == "name" and __code_label(args[0]) == param
+}
+
+fn lower_assign_expr(
+  fn_name: str,
+  expr: Code[()],
+  existing_param: str,
+  incoming_param: str,
+  has_incoming: bool,
+  fuel: Nat,
+) -> Code[Expr]
+  decreases fuel
+{
+  if fuel == 0 {
+    return __code_error("`{fn_name}` assignment exceeded maximum nesting depth")
+  }
+  kind = __code_kind(expr)
+  label = __code_label(expr)
+  if kind == "field" {
+    args = __code_args(expr)
+    if args.size == 1 and __code_kind(args[0]) == "name" {
+      target = __code_label(args[0])
+      if target == existing_param {
+        col: Code[str] = __code_cast(label)
+        return code { col_expr(run(col)) }
+      }
+      if has_incoming and target == incoming_param {
+        col: Code[str] = __code_cast(label)
+        return code { excl_expr(run(col)) }
+      }
+    }
+    if args.size == 1 and references_any_param(args[0], existing_param, incoming_param, has_incoming, fuel - 1) {
+      return __code_error("nested field access on a row parameter cannot be lowered to SQL inside `{fn_name}`")
+    }
+    v: Code[Int] = __code_cast(expr)
+    return code { param_expr(run(v)) }
+  }
+  if kind == "name" {
+    if label == existing_param or (has_incoming and label == incoming_param) {
+      return __code_error("row parameter `{label}` must access a column, such as `{label}.id`, inside `{fn_name}`")
+    }
+    v: Code[Int] = __code_cast(expr)
+    return code { param_expr(run(v)) }
+  }
+  if kind == "make" {
+    if label == "true" or label == "false" {
+      b: Code[bool] = __code_cast(expr)
+      return code { lit_bool(run(b)) }
+    }
+    if label == ".none" {
+      return code { lit_null() }
+    }
+    if label == ".some" {
+      args = __code_args(expr)
+      if args.size == 1 {
+        if not references_any_param(args[0], existing_param, incoming_param, has_incoming, fuel - 1) {
+          v: Code[Int] = __code_cast(expr)
+          return code { param_expr(run(v)) }
+        }
+        return lower_assign_expr(fn_name, args[0], existing_param, incoming_param, has_incoming, fuel - 1)
+      }
+    }
+    return __code_error("this enum value cannot be lowered to SQL inside `{fn_name}`")
+  }
+  if kind == "literal" {
+    tk = __code_type_kind(__code_type(expr))
+    if tk == "str" {
+      s: Code[str] = __code_cast(expr)
+      return code { lit_text(run(s)) }
+    }
+    if tk == "int" {
+      n: Code[Int] = __code_cast(expr)
+      return code { lit_int(run(n)) }
+    }
+    if tk == "uint" {
+      u: Code[u64] = __code_cast(expr)
+      return code { lit_uint(run(u)) }
+    }
+    return __code_error("this expression cannot be lowered to SQL inside `{fn_name}`")
+  }
+  if kind == "call" {
+    if label == "not" {
+      args = __code_args(expr)
+      if args.size == 1 {
+        sub = lower_assign_expr(fn_name, args[0], existing_param, incoming_param, has_incoming, fuel - 1)
+        return code { not_expr(run(sub)) }
+      }
+    }
+    if label == "[]" or label == "slice" {
+      return __code_error("indexing cannot be lowered to SQL inside `{fn_name}`")
+    }
+    if label == "interp" {
+      return __code_error("interpolated strings cannot be lowered to SQL inside `{fn_name}`; bind values as parameters instead")
+    }
+    return __code_error("function call `{label}` cannot be lowered to SQL inside `{fn_name}`")
+  }
+  __code_error("this expression cannot be lowered to SQL inside `{fn_name}`")
+}
+
+fn lower_update_assignments(fn_name: str, transform: Code[()], two_params: bool) -> Code[List[Assignment]] {
+  if __code_kind(transform) != "fn" {
+    return __code_error("`{fn_name}` requires a struct-update lambda written inline")
+  }
+  params = __code_fn_params(transform)
+  if two_params {
+    if params.size != 2 {
+      return __code_error("`{fn_name}` lambda must take two parameters `\{ existing, incoming -> Row(..existing, ...) \}`")
+    }
+  } else {
+    if params.size != 1 {
+      return __code_error("`{fn_name}` lambda must take one row parameter `\{ r -> Row(..r, ...) \}`")
+    }
+  }
+  if params.size == 0 {
+    return __code_error("`{fn_name}` lambda must take a row parameter")
+  }
+  (existing_param, _) = params[0]
+  incoming_param = if two_params and params.size >= 2 {
+    (inc, _) = params[1]
+    inc
+  } else {
+    ""
+  }
+  body = __code_fn_body(transform)
+  if __code_kind(body) == "bind" {
+    return __code_error("`{fn_name}` body must be a single struct update `Row(..base, field: value)` with no local bindings")
+  }
+  if __code_kind(body) != "make" {
+    return __code_error("`{fn_name}` body must be a struct update such as `Row(..base, field: value)`")
+  }
+  fields = __code_make_fields(body)
+  if fields.size == 0 {
+    return __code_error("`{fn_name}` body must be a struct update such as `Row(..base, field: value)`")
+  }
+  mut acc: Code[List[Assignment]] = code { empty_assignments() }
+  mut updated_count: Nat = 0
+  loop i in 0..fields.size {
+    (fname, fval) = fields[i]
+    if is_direct_field_of(fval, existing_param, fname) {
+      // Field copied unchanged from base row: omit from SET so immutable columns are never clobbered.
+    } else {
+      expr = lower_assign_expr(fn_name, fval, existing_param, incoming_param, two_params, 256)
+      col: Code[str] = __code_cast(fname)
+      acc = code { append_assignment(run(acc), run(col), run(expr)) }
+      if updated_count < 1000000 {
+        updated_count = updated_count + 1
+      }
+    }
+  }
+  if updated_count == 0 {
+    return __code_error("`{fn_name}` must update at least one column")
+  }
+  acc
+}
+
+// --- Lowering targets called by spliced `where` / `order_by` / `update` / `upsert` ---
 
 fn where_ast[Row](q: Query[Row], expr: Expr) -> Query[Row] <Alloc> {
   mut filters = clone_exprs(q.filters)
@@ -719,6 +1030,58 @@ fn order_by_ast[Row](q: Query[Row], direction: Direction, column: str) -> Query[
     filters: clone_exprs(q.filters),
     orders: orders,
     limit: q.limit,
+    marker: .none,
+  )
+}
+
+fn empty_assignments() -> List[Assignment] {
+  []
+}
+
+fn append_assignment(xs: List[Assignment], column: str, value: Expr) -> List[Assignment] <Alloc> {
+  mut acc = clone_assignments(xs)
+  push(mut acc, Assignment(column: column, value: value))
+  acc
+}
+
+fn update_ast[Row](q: Query[Row], assignments: List[Assignment]) -> Result[Nat, Error] <Sql, Alloc> {
+  execute(.update(UpdatePlan(
+    table: q.table,
+    assignments: clone_assignments(assignments),
+    filters: clone_exprs(q.filters),
+    returning: false,
+  )))
+}
+
+fn update_returning_ast[Row](q: Query[Row], assignments: List[Assignment]) -> Result[List[Row], Error] <Sql, Alloc>
+  requires Deserialize[Row]
+  requires Discard[Row]
+{
+  rows = try query(.update(UpdatePlan(
+    table: q.table,
+    assignments: clone_assignments(assignments),
+    filters: clone_exprs(q.filters),
+    returning: true,
+  )))
+  decode_rows(rows)
+}
+
+fn upsert_ast[Row: Serialize](t: Table[Row], row: Row, conflict_columns: List[str]) -> Upsert[Row] <Alloc> {
+  Upsert(
+    table: t.name,
+    row: encode_row(row),
+    conflict_columns: clone_strings(conflict_columns),
+    action: .do_nothing,
+    marker: .none,
+  )
+}
+
+fn do_update_ast[Row](u: Upsert[Row], assignments: List[Assignment]) -> Upsert[Row] <Alloc> {
+  Upsert(
+    table: u.table,
+    row: clone_row(u.row),
+    conflict_columns: clone_strings(u.conflict_columns),
+    action: .do_update(clone_assignments(assignments)),
     marker: .none,
   )
 }
@@ -760,6 +1123,10 @@ fn max_ast[Row, K](q: Query[Row], column: str, _key: fn(Row) -> K) -> Result[Opt
 
 fn col_expr(name: str) -> Expr {
   .column(name)
+}
+
+fn excl_expr(name: str) -> Expr {
+  .excluded(name)
 }
 
 fn lit_bool(v: bool) -> Expr {
@@ -1200,6 +1567,10 @@ fn is_null_expr(e: Expr) -> bool {
 fn render_expr(r: mut Renderer, e: Expr) <Alloc> {
   match e {
     .column(name) { append_ident(mut r, name) }
+    .excluded(name) {
+      append(mut r.buf, "EXCLUDED.")
+      append_ident(mut r, name)
+    }
     .literal(v) { render_literal(mut r, v) }
     .param(v) { push_placeholder(mut r, v) }
     .compare(c) {
@@ -1281,6 +1652,17 @@ fn render_filters(r: mut Renderer, filters: List[Expr]) <Alloc> {
   }
 }
 
+fn render_assignments(r: mut Renderer, assignments: List[Assignment]) <Alloc> {
+  loop i in 0..assignments.size {
+    if i > 0 {
+      append(mut r.buf, ", ")
+    }
+    append_ident(mut r, assignments[i].column)
+    append(mut r.buf, " = ")
+    render_expr(mut r, assignments[i].value)
+  }
+}
+
 pub fn render_statement(dialect: Dialect, stmt: Statement) -> Rendered <Alloc> {
   mut r = Renderer(dialect: dialect, buf: new_text(), params: [])
   match stmt {
@@ -1331,6 +1713,57 @@ pub fn render_statement(dialect: Dialect, stmt: Statement) -> Rendered <Alloc> {
         push_placeholder(mut r, plan.row.columns[i].value)
       }
       append(mut r.buf, ")")
+      if plan.returning {
+        append(mut r.buf, " RETURNING *")
+      }
+    }
+    .update(plan) {
+      append(mut r.buf, "UPDATE ")
+      append_ident(mut r, plan.table)
+      append(mut r.buf, " SET ")
+      render_assignments(mut r, plan.assignments)
+      render_filters(mut r, plan.filters)
+      if plan.returning {
+        append(mut r.buf, " RETURNING *")
+      }
+    }
+    .upsert(plan) {
+      append(mut r.buf, "INSERT INTO ")
+      append_ident(mut r, plan.table)
+      append(mut r.buf, " (")
+      loop i in 0..plan.row.columns.size {
+        if i > 0 {
+          append(mut r.buf, ", ")
+        }
+        append_ident(mut r, plan.row.columns[i].name)
+      }
+      append(mut r.buf, ") VALUES (")
+      loop i in 0..plan.row.columns.size {
+        if i > 0 {
+          append(mut r.buf, ", ")
+        }
+        push_placeholder(mut r, plan.row.columns[i].value)
+      }
+      append(mut r.buf, ") ON CONFLICT (")
+      loop i in 0..plan.conflict_columns.size {
+        if i > 0 {
+          append(mut r.buf, ", ")
+        }
+        append_ident(mut r, plan.conflict_columns[i])
+      }
+      append(mut r.buf, ") ")
+      match plan.action {
+        .do_nothing {
+          append(mut r.buf, "DO NOTHING")
+        }
+        .do_update(assignments) {
+          append(mut r.buf, "DO UPDATE SET ")
+          render_assignments(mut r, assignments)
+        }
+      }
+      if plan.returning {
+        append(mut r.buf, " RETURNING *")
+      }
     }
     .delete(plan) {
       append(mut r.buf, "DELETE FROM ")
@@ -1435,6 +1868,8 @@ enum WalOp {
   insert: InsertPlan
   delete: DeletePlan
   create_index: IndexPlan
+  update: UpdatePlan
+  upsert: UpsertPlan
 }
 
 struct Snapshot {
@@ -3168,6 +3603,18 @@ fn push_expr(buf: mut List[Byte], e: Expr) <Alloc> {
       push(mut buf, 6)
       push_expr(mut buf, inner)
     }
+    .excluded(name) {
+      push(mut buf, 7)
+      push_str(mut buf, name)
+    }
+  }
+}
+
+fn push_assignments(buf: mut List[Byte], assignments: List[Assignment]) <Alloc> {
+  push_len(mut buf, assignments.size)
+  loop i in 0..assignments.size {
+    push_str(mut buf, assignments[i].column)
+    push_expr(mut buf, assignments[i].value)
   }
 }
 
@@ -3194,6 +3641,33 @@ fn push_wal_op(buf: mut List[Byte], op: WalOp) <Alloc> {
       push_len(mut buf, plan.columns.size)
       loop i in 0..plan.columns.size {
         push_str(mut buf, plan.columns[i])
+      }
+    }
+    .update(plan) {
+      push(mut buf, 4)
+      push_str(mut buf, plan.table)
+      push_assignments(mut buf, plan.assignments)
+      push_len(mut buf, plan.filters.size)
+      loop i in 0..plan.filters.size {
+        push_expr(mut buf, plan.filters[i])
+      }
+    }
+    .upsert(plan) {
+      push(mut buf, 5)
+      push_str(mut buf, plan.table)
+      push_row(mut buf, plan.row)
+      push_len(mut buf, plan.conflict_columns.size)
+      loop i in 0..plan.conflict_columns.size {
+        push_str(mut buf, plan.conflict_columns[i])
+      }
+      match plan.action {
+        .do_nothing {
+          push(mut buf, 0)
+        }
+        .do_update(assignments) {
+          push(mut buf, 1)
+          push_assignments(mut buf, assignments)
+        }
       }
     }
   }
@@ -3579,9 +4053,41 @@ fn read_expr(d: mut ByteDecoder, fuel: Nat) -> Result[Expr, Error] <Alloc>
       .ok(inner) { .ok(.negate(inner)) }
       .err(e) { .err(e) }
     }
+  } else if tag == 7 {
+    name_res = read_str(mut d)
+    match name_res {
+      .ok(name) { .ok(.excluded(name)) }
+      .err(e) { .err(e) }
+    }
   } else {
     .err(.storage("unknown expression tag in WAL"))
   }
+}
+
+fn read_assignments(d: mut ByteDecoder) -> Result[List[Assignment], Error] <Alloc> {
+  ac_res = read_len(mut d)
+  acount = match ac_res {
+    .ok(v) { v }
+    .err(e) { return .err(e) }
+  }
+  if acount > remaining(d) {
+    return .err(.storage("corrupted assignment count in WAL frame"))
+  }
+  mut acc: List[Assignment] = []
+  loop _i in 0..acount {
+    col_res = read_str(mut d)
+    col = match col_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    val_res = read_expr(mut d, 256)
+    val = match val_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    push(mut acc, Assignment(column: col, value: val))
+  }
+  .ok(acc)
 }
 
 fn decode_wal_ops(bytes: List[Byte], start: Nat, end: Nat) -> Result[List[WalOp], Error] <Alloc> {
@@ -3611,7 +4117,7 @@ fn decode_wal_ops(bytes: List[Byte], start: Nat, end: Nat) -> Result[List[WalOp]
       table = try table_res
       row_res = read_row(mut d)
       row = try row_res
-      push(mut ops, .insert(InsertPlan(table: table, row: row)))
+      push(mut ops, .insert(InsertPlan(table: table, row: row, returning: false)))
     } else if tag == 2 {
       table_res = read_str(mut d)
       table = try table_res
@@ -3653,6 +4159,57 @@ fn decode_wal_ops(bytes: List[Byte], start: Nat, end: Nat) -> Result[List[WalOp]
         push(mut cols, c)
       }
       push(mut ops, .create_index(IndexPlan(table: table, name: name, columns: cols, unique: unique)))
+    } else if tag == 4 {
+      table_res = read_str(mut d)
+      table = try table_res
+      assigns_res = read_assignments(mut d)
+      assigns = try assigns_res
+      fc_res = read_len(mut d)
+      fcount = try fc_res
+      if fcount > remaining(d) {
+        return .err(.storage("corrupted filter count in WAL frame"))
+      }
+      mut filters: List[Expr] = []
+      loop _f in 0..fcount {
+        e_res = read_expr(mut d, 256)
+        e = try e_res
+        push(mut filters, e)
+      }
+      push(mut ops, .update(UpdatePlan(table: table, assignments: assigns, filters: filters, returning: false)))
+    } else if tag == 5 {
+      table_res = read_str(mut d)
+      table = try table_res
+      row_res = read_row(mut d)
+      row = try row_res
+      cc_res = read_len(mut d)
+      ccount = try cc_res
+      if ccount > remaining(d) {
+        return .err(.storage("corrupted conflict column count in WAL frame"))
+      }
+      mut ccols: List[str] = []
+      loop _c in 0..ccount {
+        c_res = read_str(mut d)
+        c = try c_res
+        push(mut ccols, c)
+      }
+      act_res = read_byte(mut d)
+      act_tag = try act_res
+      action: ConflictAction = if act_tag == 0 {
+        .do_nothing
+      } else if act_tag == 1 {
+        assigns_res = read_assignments(mut d)
+        assigns = try assigns_res
+        .do_update(assigns)
+      } else {
+        return .err(.storage("unknown upsert action tag in WAL frame"))
+      }
+      push(mut ops, .upsert(UpsertPlan(
+        table: table,
+        row: row,
+        conflict_columns: ccols,
+        action: action,
+        returning: false,
+      )))
     } else {
       return .err(.storage("unknown WAL op tag"))
     }
@@ -3850,12 +4407,318 @@ fn apply_delete(db: mut DbData, plan: DeletePlan) -> Nat <Alloc> {
   removed
 }
 
+fn eval_assign_value(e: Expr, row: RowData, incoming: Option[RowData]) -> Value <Alloc> {
+  match e {
+    .column(name) { lookup_column(row, name) }
+    .excluded(name) {
+      match incoming {
+        .some(inc) { lookup_column(inc, name) }
+        .none { .null }
+      }
+    }
+    .literal(v) { v }
+    .param(v) { v }
+    .compare(_) { .boolean(eval_bool(e, row)) }
+    .both(_) { .boolean(eval_bool(e, row)) }
+    .either(_) { .boolean(eval_bool(e, row)) }
+    .negate(_) { .boolean(eval_bool(e, row)) }
+  }
+}
+
+fn apply_assignments(row: RowData, assignments: List[Assignment], incoming: Option[RowData]) -> RowData <Alloc> {
+  mut evaluated: List[ColumnValue] = []
+  loop i in 0..assignments.size {
+    v = eval_assign_value(assignments[i].value, row, incoming)
+    push(mut evaluated, ColumnValue(name: assignments[i].column, value: v))
+  }
+  mut cols: List[ColumnValue] = []
+  loop i in 0..row.columns.size {
+    cname = row.columns[i].name
+    mut cval = row.columns[i].value
+    loop j in 0..evaluated.size {
+      if evaluated[j].name == cname {
+        cval = evaluated[j].value
+      }
+    }
+    push(mut cols, ColumnValue(name: cname, value: cval))
+  }
+  loop j in 0..evaluated.size {
+    ename = evaluated[j].name
+    mut found = false
+    loop i in 0..cols.size {
+      if cols[i].name == ename {
+        found = true
+        break
+      }
+    }
+    if not found {
+      push(mut cols, evaluated[j])
+    }
+  }
+  RowData(columns: cols)
+}
+
+fn has_nat(xs: List[Nat], target: Nat) -> bool {
+  loop i in 0..xs.size {
+    if xs[i] == target {
+      return true
+    }
+  }
+  false
+}
+
+fn btree_key_conflicts_outside(
+  db: DbData,
+  idx_i: Nat,
+  key: List[Value],
+  allowed_rids: List[Nat],
+) -> bool {
+  if idx_i >= db.indexes.size or db.indexes[idx_i].size == 0 {
+    return false
+  }
+  mut cursor = btree_lower_bound(db, idx_i, key)
+  tree_size = db.indexes[idx_i].size
+  loop _step in 0..tree_size {
+    match cursor {
+      .none { return false }
+      .some((lid, pos)) {
+        if lid >= db.nodes.size or pos >= db.nodes[lid].entries.size {
+          return false
+        }
+        entry = db.nodes[lid].entries[pos]
+        if compare_key(entry.key, key) != .equal {
+          return false
+        }
+        if not has_nat(allowed_rids, entry.row_id) {
+          return true
+        }
+        cursor = btree_step_next(db, lid, pos)
+      }
+    }
+  }
+  false
+}
+
+fn find_conflict_row_id(
+  db: DbData,
+  table_idx: Nat,
+  conflict_columns: List[str],
+  conflict_key: List[Value],
+) -> Option[Nat] <Alloc> {
+  if conflict_columns.size == 0 or key_has_null(conflict_key) {
+    return .none
+  }
+  // O(log N) lookup if an active index matches `conflict_columns`.
+  loop k in 0..db.indexes.size {
+    if db.indexes[k].table_idx == table_idx and strings_equal(db.indexes[k].columns, conflict_columns) {
+      match btree_lower_bound(db, k, conflict_key) {
+        .none { return .none }
+        .some((lid, pos)) {
+          if lid < db.nodes.size and pos < db.nodes[lid].entries.size {
+            entry = db.nodes[lid].entries[pos]
+            if compare_key(entry.key, conflict_key) == .equal {
+              return .some(entry.row_id)
+            }
+          }
+          return .none
+        }
+      }
+    }
+  }
+  // Fallback scan when no index exists on `conflict_columns`.
+  loop rid in 0..db.rows.size {
+    if rid < db.row_table.size and db.row_table[rid] == table_idx {
+      match db.rows[rid] {
+        .some(row) {
+          existing_key = extract_key(row, conflict_columns)
+          if not key_has_null(existing_key) and compare_key(existing_key, conflict_key) == .equal {
+            return .some(rid)
+          }
+        }
+        .none {}
+      }
+    }
+  }
+  .none
+}
+
+fn apply_update(db: mut DbData, plan: UpdatePlan) -> Result[List[RowData], Error] <Alloc> {
+  table_idx = match find_table(db.tables, plan.table) {
+    .none { return .ok([]) }
+    .some(idx) { idx }
+  }
+  mut to_update: List[Nat] = []
+  match choose_index_plan(db, table_idx, plan.filters, [], .none) {
+    .empty { return .ok([]) }
+    .index_scan(scan) {
+      candidates = collect_index_candidate_row_ids(db, scan)
+      loop i in 0..candidates.size {
+        rid = candidates[i]
+        if rid < db.rows.size and rid < db.row_table.size and db.row_table[rid] == table_idx {
+          match db.rows[rid] {
+            .some(row) {
+              if matches_all(row, plan.filters) {
+                push(mut to_update, rid)
+              }
+            }
+            .none {}
+          }
+        }
+      }
+    }
+    .full_scan {
+      loop rid in 0..db.rows.size {
+        if rid < db.row_table.size and db.row_table[rid] == table_idx {
+          match db.rows[rid] {
+            .some(row) {
+              if matches_all(row, plan.filters) {
+                push(mut to_update, rid)
+              }
+            }
+            .none {}
+          }
+        }
+      }
+    }
+  }
+  if to_update.size == 0 {
+    return .ok([])
+  }
+
+  mut old_rows: List[RowData] = []
+  mut new_rows: List[RowData] = []
+  mut live_rids: List[Nat] = []
+  loop i in 0..to_update.size {
+    rid = to_update[i]
+    if rid < db.rows.size {
+      match db.rows[rid] {
+        .some(row) {
+          saved = clone_row(row)
+          updated = apply_assignments(saved, plan.assignments, .none)
+          push(mut live_rids, rid)
+          push(mut old_rows, take saved)
+          push(mut new_rows, take updated)
+        }
+        .none {}
+      }
+    }
+  }
+
+  // Validate all unique indexes before mutating any row or index.
+  idx_count = db.indexes.size
+  loop k in 0..idx_count {
+    if k < db.indexes.size and db.indexes[k].table_idx == table_idx and db.indexes[k].unique {
+      cols = db.indexes[k].columns
+      mut batch_keys: List[List[Value]] = []
+      loop i in 0..new_rows.size {
+        nk = extract_key(new_rows[i], cols)
+        if not key_has_null(nk) {
+          loop j in 0..batch_keys.size {
+            if compare_key(batch_keys[j], nk) == .equal {
+              return .err(.query("unique index '{db.indexes[k].name}' violation on table '{plan.table}'"))
+            }
+          }
+          if btree_key_conflicts_outside(db, k, nk, live_rids) {
+            return .err(.query("unique index '{db.indexes[k].name}' violation on table '{plan.table}'"))
+          }
+          push(mut batch_keys, take nk)
+        }
+      }
+    }
+  }
+
+  // Apply row mutations and maintain every active B+ tree index.
+  loop i in 0..live_rids.size {
+    rid = live_rids[i]
+    if i < old_rows.size and i < new_rows.size and rid < db.rows.size {
+      old_row = old_rows[i]
+      new_row = new_rows[i]
+      loop k in 0..idx_count {
+        if k < db.indexes.size and db.indexes[k].table_idx == table_idx {
+          old_key = extract_key(old_row, db.indexes[k].columns)
+          new_key = extract_key(new_row, db.indexes[k].columns)
+          if compare_key(old_key, new_key) != .equal {
+            btree_delete(mut db, k, IndexEntry(key: old_key, row_id: rid))
+            btree_insert(mut db, k, IndexEntry(key: new_key, row_id: rid))
+          }
+        }
+      }
+      if rid < db.rows.size {
+        db.rows[rid] = .some(clone_row(new_row))
+      }
+    }
+  }
+  .ok(new_rows)
+}
+
+fn apply_upsert(db: mut DbData, plan: UpsertPlan) -> Result[List[RowData], Error] <Alloc> {
+  table_idx = ensure_table(mut db, plan.table)
+  conflict_key = extract_key(plan.row, plan.conflict_columns)
+  match find_conflict_row_id(db, table_idx, plan.conflict_columns, conflict_key) {
+    .none {
+      ins_res = apply_insert(mut db, InsertPlan(table: plan.table, row: clone_row(plan.row), returning: false))
+      match ins_res {
+        .err(e) { .err(e) }
+        .ok(_) {
+          mut res_rows: List[RowData] = []
+          push(mut res_rows, clone_row(plan.row))
+          .ok(res_rows)
+        }
+      }
+    }
+    .some(conflict_rid) {
+      match plan.action {
+        .do_nothing { .ok([]) }
+        .do_update(assignments) {
+          if conflict_rid >= db.rows.size {
+            return .ok([])
+          }
+          old_row = match db.rows[conflict_rid] {
+            .some(r) { clone_row(r) }
+            .none { return .ok([]) }
+          }
+          new_row = apply_assignments(old_row, assignments, .some(clone_row(plan.row)))
+          mut allowed: List[Nat] = []
+          push(mut allowed, conflict_rid)
+          idx_count = db.indexes.size
+          loop k in 0..idx_count {
+            if k < db.indexes.size and db.indexes[k].table_idx == table_idx and db.indexes[k].unique {
+              nk = extract_key(new_row, db.indexes[k].columns)
+              if not key_has_null(nk) and btree_key_conflicts_outside(db, k, nk, allowed) {
+                return .err(.query("unique index '{db.indexes[k].name}' violation on table '{plan.table}'"))
+              }
+            }
+          }
+          loop k in 0..idx_count {
+            if k < db.indexes.size and db.indexes[k].table_idx == table_idx {
+              old_key = extract_key(old_row, db.indexes[k].columns)
+              new_key = extract_key(new_row, db.indexes[k].columns)
+              if compare_key(old_key, new_key) != .equal {
+                btree_delete(mut db, k, IndexEntry(key: old_key, row_id: conflict_rid))
+                btree_insert(mut db, k, IndexEntry(key: new_key, row_id: conflict_rid))
+              }
+            }
+          }
+          if conflict_rid < db.rows.size {
+            db.rows[conflict_rid] = .some(clone_row(new_row))
+          }
+          mut res_rows: List[RowData] = []
+          push(mut res_rows, take new_row)
+          .ok(res_rows)
+        }
+      }
+    }
+  }
+}
+
 fn apply_wal_ops(db: mut DbData, ops: List[WalOp]) <Alloc> {
   loop i in 0..ops.size {
     match ops[i] {
       .insert(plan) { _ = apply_insert(mut db, plan) }
       .delete(plan) { _ = apply_delete(mut db, plan) }
       .create_index(plan) { _ = apply_create_index(mut db, plan) }
+      .update(plan) { _ = apply_update(mut db, plan) }
+      .upsert(plan) { _ = apply_upsert(mut db, plan) }
     }
   }
 }
@@ -4340,7 +5203,124 @@ fn engine_query(state: DbState, stmt: Statement) -> Result[List[RowData], Error]
       }
     }
     .fragment(_) { .err(.query("built-in SQL engine does not execute raw SQL fragments")) }
-    _ { .err(.query("expected a SELECT statement in query")) }
+    _ { .err(.query("expected a SELECT or RETURNING statement in query")) }
+  }
+}
+
+fn engine_record_wal_op(
+  path: str,
+  wal_file: WriteFile,
+  state: mut DbState,
+  op: take WalOp,
+) -> Result[(), Error] <Fs, Alloc> {
+  if state.snapshots.size == 0 {
+    mut ops: List[WalOp] = []
+    push(mut ops, take op)
+    match engine_append_wal(
+      path,
+      wal_file,
+      state.data,
+      state.has_base,
+      state.wal_has_header,
+      state.wal_offset,
+      state.wal_frames,
+      state.epoch,
+      ops,
+    ) {
+      .ok((has_base, wal_has_header, wal_offset, wal_frames, epoch)) {
+        state.has_base = has_base
+        state.wal_has_header = wal_has_header
+        state.wal_offset = wal_offset
+        state.wal_frames = wal_frames
+        state.epoch = epoch
+        .ok(())
+      }
+      .err(e) { .err(e) }
+    }
+  } else {
+    push(mut state.pending_ops, take op)
+    .ok(())
+  }
+}
+
+fn engine_query_mut(
+  path: str,
+  wal_file: WriteFile,
+  state: mut DbState,
+  stmt: Statement,
+) -> Result[List[RowData], Error] <Fs, Alloc> {
+  match stmt {
+    .insert(plan) {
+      if not plan.returning {
+        return .err(.query("expected a SELECT or RETURNING statement in query"))
+      }
+      ins_res = apply_insert(mut state.data, plan)
+      match ins_res {
+        .err(e) { return .err(e) }
+        .ok(_) {}
+      }
+      op: WalOp = .insert(InsertPlan(table: plan.table, row: clone_row(plan.row), returning: false))
+      wal_res = engine_record_wal_op(path, wal_file, mut state, take op)
+      match wal_res {
+        .err(e) { return .err(e) }
+        .ok(_) {}
+      }
+      mut res_rows: List[RowData] = []
+      push(mut res_rows, clone_row(plan.row))
+      .ok(res_rows)
+    }
+    .update(plan) {
+      if not plan.returning {
+        return .err(.query("expected a SELECT or RETURNING statement in query"))
+      }
+      upd_res = apply_update(mut state.data, plan)
+      rows = match upd_res {
+        .ok(rs) { rs }
+        .err(e) { return .err(e) }
+      }
+      if rows.size > 0 {
+        op: WalOp = .update(UpdatePlan(
+          table: plan.table,
+          assignments: clone_assignments(plan.assignments),
+          filters: clone_exprs(plan.filters),
+          returning: false,
+        ))
+        wal_res = engine_record_wal_op(path, wal_file, mut state, take op)
+        match wal_res {
+          .err(e) { return .err(e) }
+          .ok(_) {}
+        }
+      }
+      .ok(rows)
+    }
+    .upsert(plan) {
+      if not plan.returning {
+        return .err(.query("expected a SELECT or RETURNING statement in query"))
+      }
+      ups_res = apply_upsert(mut state.data, plan)
+      rows = match ups_res {
+        .ok(rs) { rs }
+        .err(e) { return .err(e) }
+      }
+      if rows.size > 0 {
+        op: WalOp = .upsert(UpsertPlan(
+          table: plan.table,
+          row: clone_row(plan.row),
+          conflict_columns: clone_strings(plan.conflict_columns),
+          action: clone_conflict_action(plan.action),
+          returning: false,
+        ))
+        wal_res = engine_record_wal_op(path, wal_file, mut state, take op)
+        match wal_res {
+          .err(e) { return .err(e) }
+          .ok(_) {}
+        }
+      }
+      .ok(rows)
+    }
+    _ {
+      engine_query(state, stmt)
+    }
   }
 }
 
@@ -4357,35 +5337,58 @@ fn engine_execute(
         .err(e) { return .err(e) }
         .ok(_) {}
       }
-      op: WalOp = .insert(InsertPlan(table: plan.table, row: clone_row(plan.row)))
-      if state.snapshots.size == 0 {
-        mut ops: List[WalOp] = []
-        push(mut ops, take op)
-        match engine_append_wal(
-          path,
-          wal_file,
-          state.data,
-          state.has_base,
-          state.wal_has_header,
-          state.wal_offset,
-          state.wal_frames,
-          state.epoch,
-          ops,
-        ) {
-          .ok((has_base, wal_has_header, wal_offset, wal_frames, epoch)) {
-            state.has_base = has_base
-            state.wal_has_header = wal_has_header
-            state.wal_offset = wal_offset
-            state.wal_frames = wal_frames
-            state.epoch = epoch
-            .ok(1)
-          }
-          .err(e) { .err(e) }
-        }
-      } else {
-        push(mut state.pending_ops, take op)
-        .ok(1)
+      op: WalOp = .insert(InsertPlan(table: plan.table, row: clone_row(plan.row), returning: false))
+      wal_res = engine_record_wal_op(path, wal_file, mut state, take op)
+      match wal_res {
+        .err(e) { return .err(e) }
+        .ok(_) {}
       }
+      .ok(1)
+    }
+    .update(plan) {
+      upd_res = apply_update(mut state.data, plan)
+      rows = match upd_res {
+        .ok(rs) { rs }
+        .err(e) { return .err(e) }
+      }
+      if rows.size == 0 {
+        return .ok(0)
+      }
+      op: WalOp = .update(UpdatePlan(
+        table: plan.table,
+        assignments: clone_assignments(plan.assignments),
+        filters: clone_exprs(plan.filters),
+        returning: false,
+      ))
+      wal_res = engine_record_wal_op(path, wal_file, mut state, take op)
+      match wal_res {
+        .err(e) { return .err(e) }
+        .ok(_) {}
+      }
+      .ok(rows.size)
+    }
+    .upsert(plan) {
+      ups_res = apply_upsert(mut state.data, plan)
+      rows = match ups_res {
+        .ok(rs) { rs }
+        .err(e) { return .err(e) }
+      }
+      if rows.size == 0 {
+        return .ok(0)
+      }
+      op: WalOp = .upsert(UpsertPlan(
+        table: plan.table,
+        row: clone_row(plan.row),
+        conflict_columns: clone_strings(plan.conflict_columns),
+        action: clone_conflict_action(plan.action),
+        returning: false,
+      ))
+      wal_res = engine_record_wal_op(path, wal_file, mut state, take op)
+      match wal_res {
+        .err(e) { return .err(e) }
+        .ok(_) {}
+      }
+      .ok(rows.size)
     }
     .delete(plan) {
       removed = apply_delete(mut state.data, plan)
@@ -4393,34 +5396,12 @@ fn engine_execute(
         return .ok(0)
       }
       op: WalOp = .delete(DeletePlan(table: plan.table, filters: clone_exprs(plan.filters)))
-      if state.snapshots.size == 0 {
-        mut ops: List[WalOp] = []
-        push(mut ops, take op)
-        match engine_append_wal(
-          path,
-          wal_file,
-          state.data,
-          state.has_base,
-          state.wal_has_header,
-          state.wal_offset,
-          state.wal_frames,
-          state.epoch,
-          ops,
-        ) {
-          .ok((has_base, wal_has_header, wal_offset, wal_frames, epoch)) {
-            state.has_base = has_base
-            state.wal_has_header = wal_has_header
-            state.wal_offset = wal_offset
-            state.wal_frames = wal_frames
-            state.epoch = epoch
-            .ok(removed)
-          }
-          .err(e) { .err(e) }
-        }
-      } else {
-        push(mut state.pending_ops, take op)
-        .ok(removed)
+      wal_res = engine_record_wal_op(path, wal_file, mut state, take op)
+      match wal_res {
+        .err(e) { return .err(e) }
+        .ok(_) {}
       }
+      .ok(removed)
     }
     .create_index(plan) {
       ci_res = apply_create_index(mut state.data, plan)
@@ -4437,40 +5418,18 @@ fn engine_execute(
         columns: clone_strings(plan.columns),
         unique: plan.unique,
       ))
-      if state.snapshots.size == 0 {
-        mut ops: List[WalOp] = []
-        push(mut ops, take op)
-        match engine_append_wal(
-          path,
-          wal_file,
-          state.data,
-          state.has_base,
-          state.wal_has_header,
-          state.wal_offset,
-          state.wal_frames,
-          state.epoch,
-          ops,
-        ) {
-          .ok((has_base, wal_has_header, wal_offset, wal_frames, epoch)) {
-            state.has_base = has_base
-            state.wal_has_header = wal_has_header
-            state.wal_offset = wal_offset
-            state.wal_frames = wal_frames
-            state.epoch = epoch
-            .ok(0)
-          }
-          .err(e) { .err(e) }
-        }
-      } else {
-        push(mut state.pending_ops, take op)
-        .ok(0)
+      wal_res = engine_record_wal_op(path, wal_file, mut state, take op)
+      match wal_res {
+        .err(e) { return .err(e) }
+        .ok(_) {}
       }
+      .ok(0)
     }
     .fragment(_) {
       .err(.query("built-in SQL engine does not execute raw SQL fragments"))
     }
     _ {
-      .err(.query("expected an INSERT, DELETE, or CREATE INDEX statement in execute"))
+      .err(.query("expected an INSERT, UPDATE, UPSERT, DELETE, or CREATE INDEX statement in execute"))
     }
   }
 }
@@ -4582,7 +5541,7 @@ fn engine_rollback(state: mut DbState, tx: take Tx) -> Result[(), Error] <Alloc>
 
 fn clone_wal_op(op: WalOp) -> WalOp <Alloc> {
   match op {
-    .insert(plan) { .insert(InsertPlan(table: plan.table, row: clone_row(plan.row))) }
+    .insert(plan) { .insert(InsertPlan(table: plan.table, row: clone_row(plan.row), returning: false)) }
     .delete(plan) { .delete(DeletePlan(table: plan.table, filters: clone_exprs(plan.filters))) }
     .create_index(plan) {
       .create_index(IndexPlan(
@@ -4590,6 +5549,23 @@ fn clone_wal_op(op: WalOp) -> WalOp <Alloc> {
         name: plan.name,
         columns: clone_strings(plan.columns),
         unique: plan.unique,
+      ))
+    }
+    .update(plan) {
+      .update(UpdatePlan(
+        table: plan.table,
+        assignments: clone_assignments(plan.assignments),
+        filters: clone_exprs(plan.filters),
+        returning: false,
+      ))
+    }
+    .upsert(plan) {
+      .upsert(UpsertPlan(
+        table: plan.table,
+        row: clone_row(plan.row),
+        conflict_columns: clone_strings(plan.conflict_columns),
+        action: clone_conflict_action(plan.action),
+        returning: false,
       ))
     }
   }
@@ -4602,6 +5578,17 @@ fn take_wal_ops_prefix(xs: List[WalOp], count: Nat) -> List[WalOp] <Alloc> {
     push(mut acc, clone_wal_op(xs[i]))
   }
   acc
+}
+
+fn engine_query_step(
+  path: str,
+  wal_file: WriteFile,
+  state_in: take DbState,
+  stmt: Statement,
+) -> (DbState, Result[List[RowData], Error]) <Fs, Alloc> {
+  mut state = state_in
+  ans = engine_query_mut(path, wal_file, mut state, stmt)
+  (state, ans)
 }
 
 fn engine_execute_step(
@@ -4668,7 +5655,11 @@ pub fn open[T](path: str, body: fn() -> T <Sql>) -> Result[T, Error] <Fs, Alloc>
     wal_frames: 0,
   )
   val = Sql(
-    query: fn(stmt) { engine_query(state, stmt) },
+    query: fn(stmt) {
+      (next, ans) = engine_query_step(path, wal_file, take state, stmt)
+      state = next
+      ans
+    },
     execute: fn(stmt) {
       (next, ans) = engine_execute_step(path, wal_file, take state, stmt)
       state = next
@@ -4709,6 +5700,45 @@ fn empty_mem_state() -> DbState {
   )
 }
 
+fn mem_query_step(state_in: take DbState, stmt: Statement) -> (DbState, Result[List[RowData], Error]) <Alloc> {
+  mut state = state_in
+  ans: Result[List[RowData], Error] = match stmt {
+    .insert(plan) {
+      if not plan.returning {
+        .err(.query("expected a SELECT or RETURNING statement in query"))
+      } else {
+        ins_res = apply_insert(mut state.data, plan)
+        match ins_res {
+          .ok(_) {
+            mut res_rows: List[RowData] = []
+            push(mut res_rows, clone_row(plan.row))
+            .ok(res_rows)
+          }
+          .err(e) { .err(e) }
+        }
+      }
+    }
+    .update(plan) {
+      if not plan.returning {
+        .err(.query("expected a SELECT or RETURNING statement in query"))
+      } else {
+        upd_res = apply_update(mut state.data, plan)
+        upd_res
+      }
+    }
+    .upsert(plan) {
+      if not plan.returning {
+        .err(.query("expected a SELECT or RETURNING statement in query"))
+      } else {
+        ups_res = apply_upsert(mut state.data, plan)
+        ups_res
+      }
+    }
+    _ { engine_query(state, stmt) }
+  }
+  (state, ans)
+}
+
 fn mem_execute_step(state_in: take DbState, stmt: Statement) -> (DbState, Result[Nat, Error]) <Alloc> {
   mut state = state_in
   ans: Result[Nat, Error] = match stmt {
@@ -4716,6 +5746,20 @@ fn mem_execute_step(state_in: take DbState, stmt: Statement) -> (DbState, Result
       ins_res = apply_insert(mut state.data, plan)
       match ins_res {
         .ok(_) { .ok(1) }
+        .err(e) { .err(e) }
+      }
+    }
+    .update(plan) {
+      upd_res = apply_update(mut state.data, plan)
+      match upd_res {
+        .ok(rows) { .ok(rows.size) }
+        .err(e) { .err(e) }
+      }
+    }
+    .upsert(plan) {
+      ups_res = apply_upsert(mut state.data, plan)
+      match ups_res {
+        .ok(rows) { .ok(rows.size) }
         .err(e) { .err(e) }
       }
     }
@@ -4734,7 +5778,7 @@ fn mem_execute_step(state_in: take DbState, stmt: Statement) -> (DbState, Result
       .err(.query("built-in SQL engine does not execute raw SQL fragments"))
     }
     _ {
-      .err(.query("expected an INSERT, DELETE, or CREATE INDEX statement in execute"))
+      .err(.query("expected an INSERT, UPDATE, UPSERT, DELETE, or CREATE INDEX statement in execute"))
     }
   }
   (state, ans)
@@ -4765,7 +5809,11 @@ fn mem_commit_step(state_in: take DbState, tx: take Tx) -> (DbState, Result[(), 
 pub fn memory[T](body: fn() -> T <Sql>) -> T <Alloc> {
   mut state = empty_mem_state()
   Sql(
-    query: fn(stmt) { engine_query(state, stmt) },
+    query: fn(stmt) {
+      (next, ans) = mem_query_step(take state, stmt)
+      state = next
+      ans
+    },
     execute: fn(stmt) {
       (next, ans) = mem_execute_step(take state, stmt)
       state = next
@@ -4909,6 +5957,7 @@ pub fn host[T](body: fn() -> T <Sql>) -> T <Alloc> {
 fn clone_expr(e: Expr) -> Expr <Alloc> {
   match e {
     .column(name) { .column(name) }
+    .excluded(name) { .excluded(name) }
     .literal(v) { .literal(v) }
     .param(v) { .param(v) }
     .compare(c) { .compare(CompareExpr(op: c.op, left: clone_expr(c.left), right: clone_expr(c.right))) }
@@ -4924,6 +5973,25 @@ fn clone_exprs(xs: List[Expr]) -> List[Expr] <Alloc> {
     push(mut acc, clone_expr(xs[i]))
   }
   acc
+}
+
+fn clone_assignment(a: Assignment) -> Assignment <Alloc> {
+  Assignment(column: a.column, value: clone_expr(a.value))
+}
+
+fn clone_assignments(xs: List[Assignment]) -> List[Assignment] <Alloc> {
+  mut acc: List[Assignment] = []
+  loop i in 0..xs.size {
+    push(mut acc, clone_assignment(xs[i]))
+  }
+  acc
+}
+
+fn clone_conflict_action(a: ConflictAction) -> ConflictAction <Alloc> {
+  match a {
+    .do_nothing { .do_nothing }
+    .do_update(xs) { .do_update(clone_assignments(xs)) }
+  }
 }
 
 fn clone_orders(xs: List[OrderBy]) -> List[OrderBy] <Alloc> {
