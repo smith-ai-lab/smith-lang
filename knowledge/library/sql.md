@@ -1,15 +1,15 @@
 ---
 type: specification
 title: SQL queries
-description: The Sql effect, linear Tx transactions, the typed |> query builder with compile-time predicate and projection lowering, parameterized fragments, and swappable handlers including pure-Smith <Fs> persistence (sql.open and scoped sql.memory) and SQLite/PostgreSQL dialect rendering.
+description: The Sql effect, linear Tx transactions, the typed |> query builder with compile-time predicate, projection, and struct-update lowering, parameterized fragments, and swappable handlers including pure-Smith <Fs> persistence (sql.open and scoped sql.memory) and SQLite/PostgreSQL dialect rendering.
 status: partial
 built:
   - "`std.sql` with `pub effect Sql` (`query`, `execute`, `begin`, `commit`, `rollback`), linear `Tx` (`without Copy` and `without Discard`), `make_tx`, `tx_id`, `release_tx`, and `transaction`"
-  - "typed `|>` query builder (`table`, `from`, `where`, `order_by`, `limit`, `all`, `one`, `max`, `insert`, `delete`) over plain row structs using `Serialize` and `Deserialize`"
-  - "pure-Smith `Code[T]` compile-time predicate and projection lowering in `sql.where` (`u.field`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `and`, `or`, `not`, literals, `.none`, and outer-scope captured variables bound as `Value` parameters), `sql.order_by` (`{ u -> u.field }`), `sql.max` (`{ u -> u.field }`), and `sql.create_index` / `sql.create_unique_index` / `sql.create_primary_index` (`{ u -> u.field }` or composite `{ u -> (u.a, u.b) }`), with compile-time refusal of unsupported expressions"
+  - "typed `|>` query and mutation builder (`table`, `from`, `where`, `order_by`, `limit`, `all`, `one`, `max`, `insert`, `insert_returning`, `update`, `update_returning`, `upsert`, `do_nothing`, `do_update`, `exec`, `returning`, `delete`) over plain row structs using `Serialize` and `Deserialize`"
+  - "pure-Smith `Code[T]` compile-time predicate, projection, and struct-update lowering in `sql.where` (`u.field`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `and`, `or`, `not`, literals, `.none`, and outer-scope captured variables bound as `Value` parameters), `sql.order_by` (`{ u -> u.field }`), `sql.max` (`{ u -> u.field }`), `sql.update` / `sql.update_returning` (`{ t -> Row(..t, field: expr) }`), `sql.upsert` (`on_conflict: { r -> r.id }` or composite `{ r -> (r.a, r.b, r.c) }`), `sql.do_update` (`{ existing, incoming -> Row(..existing, field: incoming.field) }`), and `sql.create_index` / `sql.create_unique_index` / `sql.create_primary_index` (`{ u -> u.field }` or composite `{ u -> (u.a, u.b) }`), with compile-time refusal of unsupported expressions"
   - "parameterized `Fragment` escape hatch (`fragment`, `text` as pure-Smith `Code[T]` functions refusing dynamic or interpolated SQL strings at compile time, plus `param`, `append_fragment`, `query_fragment`, `exec_fragment`)"
-  - "single pure-Smith `<Fs>`-backed storage and query engine: `open(path)` persists to `path` with an append-only checksummed WAL (`<path>.wal`) over `<Fs, Alloc>` (initializing empty if missing, appending O(1) framed commits without rewriting `path`, ignoring truncated or corrupted WAL tails on crash recovery, compacting atomically via `<path>.ckpt` automatically or via `checkpoint(path)`, and rejecting corrupted base files cleanly), and `memory` runs the same `<Fs>`-backed engine in a private `fs.memory` scoped inside its `<Sql>` handler operations without intercepting the caller's `<Fs>`; plus `render_sqlite` (`?`) and `render_postgres` (`$1, $2, ...`) dialect renderers"
-  - "primary and secondary single-column and composite-column sorted B+ tree indexes (`create_primary_index`, `create_unique_index`, `create_index`, `create_index_columns`) maintained across `insert`, `delete`, nested `transaction` commit/rollback, WAL replay, and checkpointing, with automatic O(log N) / O(log N + k) execution for equality, composite-prefix, range (`>=`, `>`, `<=`, `<`), and `ORDER BY ... [ASC|DESC] LIMIT k` queries"
+  - "single pure-Smith `<Fs>`-backed storage and query engine: `open(path)` persists to `path` with an append-only checksummed WAL (`<path>.wal`) over `<Fs, Alloc>` (initializing empty if missing, appending O(1) framed commits for `insert`, `update`, `upsert`, `delete`, and `create_index` without rewriting `path`, ignoring truncated or corrupted WAL tails on crash recovery, compacting atomically via `<path>.ckpt` automatically or via `checkpoint(path)`, and rejecting corrupted base files cleanly), and `memory` runs the same `<Fs>`-backed engine in a private `fs.memory` scoped inside its `<Sql>` handler operations without intercepting the caller's `<Fs>`; plus `render_sqlite` (`?`) and `render_postgres` (`$1, $2, ...`) dialect renderers for `SELECT`, `MAX`, `INSERT`, `UPDATE`, `ON CONFLICT` (`DO NOTHING` / `DO UPDATE`), `DELETE`, `CREATE INDEX`, and `RETURNING *`"
+  - "primary and secondary single-column and composite-column sorted B+ tree indexes (`create_primary_index`, `create_unique_index`, `create_index`, `create_index_columns`) maintained across `insert`, `update`, `upsert`, `delete`, nested `transaction` commit/rollback, WAL replay, and checkpointing, with automatic O(log N) / O(log N + k) execution for equality, composite-prefix, range (`>=`, `>`, `<=`, `<`), and `ORDER BY ... [ASC|DESC] LIMIT k` queries"
   - "`host`, the WebAssembly host handler, which renders SQL requests as JSON and exchanges them through the module's `sql.send` and `sql.take` imports"
 ---
 
@@ -37,7 +37,7 @@ fn active_adults(users: sql.Table[User], min_age: Int) -> Result[List[User], sql
 }
 ```
 
-`users` is a `sql.Table[User]` created with `users: sql.Table[User] = sql.table("users")`. Rows are plain structs encoded with [`Serialize`](serialize.md) on `insert` and decoded with [`Deserialize`](deserialize.md) on `all` and `one`.
+`users` is a `sql.Table[User]` created with `users: sql.Table[User] = sql.table("users")`. Rows are plain structs encoded with [`Serialize`](serialize.md) on `insert` and `upsert` and decoded with [`Deserialize`](deserialize.md) on `all`, `one`, `insert_returning`, `update_returning`, and `returning`.
 
 ## The effect
 
@@ -60,8 +60,8 @@ without Copy for Tx
 without Discard for Tx
 ```
 
-- `query` executes a `Statement` (`SelectPlan`, `MaxPlan`, or `Fragment`) and returns rows of `ColumnValue` pairs.
-- `execute` executes a write `Statement` (`InsertPlan`, `DeletePlan`, `IndexPlan`, or `Fragment`) and returns the number of affected rows.
+- `query` executes a `Statement` (`SelectPlan`, `MaxPlan`, a `RETURNING` write plan, or `Fragment`) and returns rows of `ColumnValue` pairs.
+- `execute` executes a write `Statement` (`InsertPlan`, `UpdatePlan`, `UpsertPlan`, `DeletePlan`, `IndexPlan`, or `Fragment`) and returns the number of affected rows.
 - `begin`, `commit`, and `rollback` manage a transaction using a linear `Tx` handle.
 
 ## Linear transactions
@@ -82,7 +82,7 @@ A custom handler creates a `Tx` with `make_tx(id)`, inspects it with `tx_id(tx)`
 
 ## Compile-time predicate and projection lowering
 
-`sql.where`, `sql.order_by`, `sql.max`, and the index builders (`sql.create_index`, `sql.create_unique_index`, `sql.create_primary_index`) are ordinary [functions over code](../language/code.md) over `Code[T]`, so predicates and column projections are checked and lowered at **compile time**:
+`sql.where`, `sql.order_by`, `sql.max`, `sql.update`, `sql.update_returning`, `sql.upsert`, `sql.do_update`, and the index builders (`sql.create_index`, `sql.create_unique_index`, `sql.create_primary_index`) are ordinary [functions over code](../language/code.md) over `Code[T]`, so predicates, projections, and struct updates are checked and lowered at **compile time**:
 
 - Smith's normal typechecker checks the lambda against `Row`: unknown columns (`u.missing`), mismatched operand types (`u.age >= "oops"`), and non-boolean predicates are refused as ordinary type errors.
 - Supported predicate expressions are lowered into structured `sql.Expr` values at compile time:
@@ -95,6 +95,34 @@ A custom handler creates a `Tx` with `make_tx(id)`, inspects it with `tx_id(tx)`
 - `sql.order_by` and `sql.max` accept only a single column projection `{ u -> u.field }` and refuse any other expression at compile time.
 - `sql.max` executes `SELECT MAX("field") FROM "table" [WHERE ...]` and returns `Result[Option[K], Error] <Sql, Alloc>`: `.ok(.none)` when no rows match (or all values are null), and `.ok(.some(value))` otherwise.
 
+## Updates, upserts, and returning
+
+`sql.update`, `sql.update_returning`, and `sql.do_update` reuse Smith's [base-first struct update syntax](../language/structs.md#updating-a-struct) (`Row(..base, field: expr)`) so only explicitly overridden fields appear in `SET` and unmentioned columns (such as `created_at`) are never clobbered:
+
+```
+// UPDATE matching rows (returns affected row count)
+_ = try (sql.from(tasks)
+  |> sql.where { t -> t.task_id == id and t.deleted_at == .none }
+  |> sql.update { t -> Task(..t, title: new_title, updated_at: now_iso) })
+
+// UPSERT with composite conflict key, partial DO UPDATE, and RETURNING *
+saved = try (sql.upsert(findings, row, on_conflict: { f -> (f.household_id, f.member_id, f.id) })
+  |> sql.do_update { existing, incoming ->
+    Finding(..existing, summary: incoming.summary, updated_at: incoming.updated_at)
+  }
+  |> sql.returning())
+
+// UPSERT with composite conflict key and DO NOTHING
+_ = try (sql.upsert(cursors, row, on_conflict: { c -> (c.household_id, c.member_id, c.domain) })
+  |> sql.do_nothing())
+```
+
+- `sql.update` and `sql.update_returning` lower overridden fields of `{ r -> Row(..r, field: expr) }` into `Assignment` clauses at compile time, refusing bodies that are not struct updates, update zero columns, or call arbitrary functions.
+- `sql.upsert(table, row, on_conflict: { r -> ... })` accepts a single column `{ r -> r.id }` or composite tuple `{ r -> (r.a, r.b, r.c) }` conflict key checked at compile time, returning an `Upsert[Row]` builder that defaults to `DO NOTHING`.
+- `sql.do_nothing` executes `ON CONFLICT (...) DO NOTHING` and returns `Result[Nat, Error]` (`1` if inserted, `0` if skipped).
+- `sql.do_update` lowers `{ existing, incoming -> Row(..existing, field: incoming.field) }` into `ON CONFLICT (...) DO UPDATE SET "field" = EXCLUDED."field"` (supporting `existing.col`, `incoming.col`, literals, `.none`, and outer parameters). Chain with `|> sql.exec()` for the affected row count or `|> sql.returning()` for decoded `List[Row]`.
+- `sql.insert_returning(table, row)`, `q |> sql.update_returning { ... }`, and `u |> sql.returning()` execute with `RETURNING *` and decode affected rows into `Result[List[Row], Error]`.
+
 ## Indexes
 
 Tables in `std.sql` support primary, unique, and secondary sorted B+ tree indexes over single columns or composite column tuples, executed through the existing `<Sql>` effect as `Statement.create_index(IndexPlan)`:
@@ -106,9 +134,9 @@ try sql.create_index(users, "idx_dept_age") { u -> (u.dept, u.age) }
 ```
 
 - `create_primary_index`, `create_unique_index`, and `create_index` check column projections at compile time (accepting `{ u -> u.field }` or a tuple `{ u -> (u.a, u.b) }` and refusing unknown fields or arbitrary expressions). `create_index_columns(table, name, columns, unique)` constructs the same `IndexPlan` from explicit column names.
-- Primary and unique indexes reject duplicate non-null keys on `insert` and on index creation over existing rows with `.err(.query(...))`, while allowing multiple `NULL` keys. Creating an index with the same name and definition is idempotent; redefining an existing index name with different columns or uniqueness returns `.err(.query(...))`.
-- The built-in `<Fs>`-backed engine (`sql.open` and `sql.memory`) maintains every active B+ tree index in O(log N) across `insert`, `delete`, and nested `transaction` commit/rollback. Index creations are logged in `<path>.wal` and persisted in `<path>` across checkpoints so indexes are rebuilt automatically on reopen.
-- `SELECT` (and indexed `DELETE`) automatically matches active indexes for:
+- Primary and unique indexes reject duplicate non-null keys on `insert`, `update`, `upsert`, and index creation over existing rows with `.err(.query(...))`, while allowing multiple `NULL` keys. Creating an index with the same name and definition is idempotent; redefining an existing index name with different columns or uniqueness returns `.err(.query(...))`.
+- The built-in `<Fs>`-backed engine (`sql.open` and `sql.memory`) maintains every active B+ tree index in O(log N) across `insert`, `update`, `upsert`, `delete`, and nested `transaction` commit/rollback. Index creations are logged in `<path>.wal` and persisted in `<path>` across checkpoints so indexes are rebuilt automatically on reopen.
+- `SELECT` (and indexed `UPDATE` / `DELETE` / `UPSERT`) automatically matches active indexes for:
   - equality predicates (`WHERE col == ?` and composite prefixes `WHERE c1 == ? AND c2 == ?`)
   - range predicates (`>=`, `>`, `<=`, `<`, including composite prefixes `WHERE c1 == ? AND c2 >= ?`)
   - sorted limits (`ORDER BY col [ASC|DESC] LIMIT k`, reading only the matching prefix or suffix of the B+ tree without scanning or sorting the full table)
@@ -153,7 +181,14 @@ Because queries target the `Sql` effect, the same `<Sql>` function runs unchange
 | `q \|> sql.limit(n)` | A `LIMIT n` clause |
 | `q \|> sql.all()`, `q \|> sql.one()` | Execute a `SELECT` and decode rows via `Deserialize` |
 | `q \|> sql.max { u -> u.col }` | Execute a `SELECT MAX("col")` aggregate and return `Result[Option[K], Error]` |
-| `sql.insert(t, row)`, `q \|> sql.delete()` | Execute an `INSERT` (`Result[(), Error]`, via `Serialize`) or `DELETE` (`Result[Nat, Error]`) |
+| `sql.insert(t, row)`, `sql.insert_returning(t, row)` | Execute an `INSERT` (`Result[(), Error]`) or `INSERT ... RETURNING *` (`Result[List[Row], Error]`) |
+| `q \|> sql.update { r -> Row(..r, f: v) }` | Compile-time checked `UPDATE ... SET` returning `Result[Nat, Error]` |
+| `q \|> sql.update_returning { r -> Row(..r, f: v) }` | Compile-time checked `UPDATE ... SET ... RETURNING *` returning `Result[List[Row], Error]` |
+| `sql.upsert(t, row, on_conflict: { r -> ... })` | Start an `INSERT ... ON CONFLICT (...)` over a single column or composite tuple |
+| `u \|> sql.do_nothing()` | Execute `ON CONFLICT (...) DO NOTHING` returning `Result[Nat, Error]` |
+| `u \|> sql.do_update { e, i -> Row(..e, f: i.f) }` | Configure partial `ON CONFLICT (...) DO UPDATE SET ...` without clobbering unmentioned columns |
+| `u \|> sql.exec()`, `u \|> sql.returning()` | Execute an upsert returning `Result[Nat, Error]` or `RETURNING *` decoded as `Result[List[Row], Error]` |
+| `q \|> sql.delete()` | Execute a `DELETE` returning `Result[Nat, Error]` |
 | `sql.create_primary_index(t, name) { u -> u.id }` | Create a primary (unique) sorted B+ tree index checked at compile time |
 | `sql.create_unique_index(t, name) { u -> u.col }` | Create a unique sorted B+ tree index on a single column or composite tuple |
 | `sql.create_index(t, name) { u -> (u.a, u.b) }` | Create a secondary sorted B+ tree index on a single column or composite tuple |
