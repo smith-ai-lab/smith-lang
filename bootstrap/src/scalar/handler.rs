@@ -2072,10 +2072,12 @@ pub fn free(pool_give: usize) -> Function {
     let mut f = Builder::new();
     let p = f.params(&[NEXT, NEXT]);
     let (pool, first) = (p[0], p[1]);
-    let (outer, o) = f.block(&[LEFT]);
+    let (outer, o) = f.block(&[LEFT, LEFT]);
     let (open, _) = f.block(&[]);
+    let (free_pieces, fp) = f.block(&[LEFT]);
+    let (give_piece, _) = f.block(&[]);
     let (done, _) = f.block(&[]);
-    let (piece, q) = f.block(&[NEXT, LEFT, LEFT]);
+    let (piece, q) = f.block(&[NEXT, LEFT, LEFT, LEFT]);
     let (records, r) = f.block(&[LEFT, LEFT]);
     let (take_record, t) = f.block(&[LEFT, LEFT]);
     let (after, a) = f.block(&[LEFT]);
@@ -2087,11 +2089,24 @@ pub fn free(pool_give: usize) -> Function {
         f.binary(Binary::Add, base, by)
     };
     let start = number_of(&mut f, first);
-    f.jump(outer, vec![start]);
+    f.jump(outer, vec![start, zero]);
     f.at(outer);
-    let pending = o[0];
+    let (pending, deferred) = (o[0], o[1]);
     let empty = f.compare(Compare::Equal, pending, zero);
-    f.switch(empty, vec![(open, vec![]), (done, vec![])]);
+    f.switch(empty, vec![(open, vec![]), (free_pieces, vec![deferred])]);
+    f.at(free_pieces);
+    let def = fp[0];
+    let no_def = f.compare(Compare::Equal, def, zero);
+    f.switch(no_def, vec![(give_piece, vec![]), (done, vec![])]);
+    f.at(give_piece);
+    let def_end = address_of(&mut f, def);
+    let def_held = f.load(LEFT, def_end);
+    let def_link = f.binary(Binary::Add, def_end, eight);
+    let next_def = f.load(LEFT, def_link);
+    let def_back = f.binary(Binary::Sub, zero, def_held);
+    let def_here = f.binary(Binary::Add, def_end, def_back);
+    f.call(pool_give, vec![pool, def_here], &[]);
+    f.jump(free_pieces, vec![next_def]);
     f.at(done);
     f.ret(Vec::new());
     f.at(open);
@@ -2106,16 +2121,16 @@ pub fn free(pool_give: usize) -> Function {
     f.switch(
         is_single,
         vec![
-            (piece, vec![origin, holds, next_pending]),
+            (piece, vec![origin, holds, next_pending, deferred]),
             (single_block, vec![]),
         ],
     );
     f.at(single_block);
     f.call(pool_give, vec![pool, origin], &[]);
-    f.jump(outer, vec![next_pending]);
+    f.jump(outer, vec![next_pending, deferred]);
     // A piece of the stack: the records at its end, then the piece after it.
     f.at(piece);
-    let (here, held, pend) = (q[0], q[1], q[2]);
+    let (here, held, pend, def_in) = (q[0], q[1], q[2], q[3]);
     let end = f.binary(Binary::Add, here, held);
     let link = at(&mut f, end, 8);
     let recs = at(&mut f, end, 16);
@@ -2142,17 +2157,22 @@ pub fn free(pool_give: usize) -> Function {
     let prev = f.load(LEFT, prev_at);
     f.store(prev_at, pending_now);
     f.jump(records, vec![prev, record]);
-    // The piece goes back once what it holds that matters is read.
+    // Defer giving `here` back to the pool until all pending records have been
+    // read, since records pushed from `here`'s `recs` list live inside `here`.
     f.at(after);
     let pending_after = a[0];
-    f.call(pool_give, vec![pool, here], &[]);
+    f.store(link, def_in);
+    let def_after = number_of(&mut f, end);
     let last = f.compare(Compare::Equal, following_word, zero);
-    f.switch(last, vec![(onward, vec![]), (outer, vec![pending_after])]);
+    f.switch(
+        last,
+        vec![(onward, vec![]), (outer, vec![pending_after, def_after])],
+    );
     f.at(onward);
     let next_held = f.load(LEFT, following);
     let back = f.binary(Binary::Sub, zero, next_held);
     let next_piece = f.binary(Binary::Add, following, back);
-    f.jump(piece, vec![next_piece, next_held, pending_after]);
+    f.jump(piece, vec![next_piece, next_held, pending_after, def_after]);
     f.finish(&[])
 }
 

@@ -20,79 +20,138 @@ use super::common::dominated;
 use super::graph::jumps;
 use super::{Bits, Constant, End, Function, Instruction, Op, Program, System, Type, Value};
 
+/// Per-function slice metadata into the flat tables of [`CallSummaries`].
+struct FnMeta {
+    np: usize,
+    nr: usize,
+    a2r_off: usize,
+    r2r_off: usize,
+    stored_off: usize,
+    fresh_off: usize,
+}
+
 /// Interprocedural aliasing and mutation summary for every function in a
 /// program, so `grouped_with` does not merge read-only arguments with fresh
 /// allocations returned by a call.
 pub struct CallSummaries {
-    /// For each function `k`, `arg_to_result[k][a][r]` is whether result `r`
-    /// can alias or hold memory reachable from parameter `a`.
-    arg_to_result: Vec<Vec<Vec<bool>>>,
-    /// For each function `k`, `result_to_result[k][r1][r2]` is whether result
-    /// `r1` and result `r2` can alias or share memory.
-    result_to_result: Vec<Vec<Vec<bool>>>,
-    /// For each function `k`, `arg_stored[k][a]` is whether `k` (or a callee)
-    /// stores an address or 64-bit word into memory reachable from parameter `a`.
-    arg_stored: Vec<Vec<bool>>,
-    /// For each function `k`, `result_fresh[k][r]` is whether result `r`
-    /// (when `Type::Address`) cannot alias any input parameter of `k`.
-    result_fresh: Vec<Vec<bool>>,
+    meta: Vec<FnMeta>,
+    /// Flat `[a * nr + r]` per function: whether result `r` can alias or hold
+    /// memory reachable from parameter `a`.
+    arg_to_result: Vec<bool>,
+    /// Flat `[r1 * nr + r2]` per function: whether result `r1` and result `r2`
+    /// can alias or share memory.
+    result_to_result: Vec<bool>,
+    /// Flat `[a]` per function: whether the function (or a callee) stores an
+    /// address or 64-bit word into memory reachable from parameter `a`.
+    arg_stored: Vec<bool>,
+    /// Flat `[r]` per function: whether result `r` (when `Type::Address`)
+    /// cannot alias any input parameter of the function.
+    result_fresh: Vec<bool>,
 }
 
 impl CallSummaries {
     /// Computes interprocedural aliasing and mutation summaries to fixed point.
     pub fn compute(program: &Program, forced: &[bool]) -> CallSummaries {
+        let nf = program.functions.len();
+        let mut meta = Vec::with_capacity(nf);
+        let mut total_a2r = 0usize;
+        let mut total_r2r = 0usize;
+        let mut total_stored = 0usize;
+        let mut total_fresh = 0usize;
+        for f in &program.functions {
+            let np = f.blocks.first().map_or(0, |b| b.params.len());
+            let nr = f.results.len();
+            meta.push(FnMeta {
+                np,
+                nr,
+                a2r_off: total_a2r,
+                r2r_off: total_r2r,
+                stored_off: total_stored,
+                fresh_off: total_fresh,
+            });
+            total_a2r += np * nr;
+            total_r2r += nr * nr;
+            total_stored += np;
+            total_fresh += nr;
+        }
         let mut summaries = CallSummaries {
-            arg_to_result: program
-                .functions
-                .iter()
-                .enumerate()
-                .map(|(k, f)| {
-                    let np = f.blocks.first().map_or(0, |b| b.params.len());
-                    let nr = f.results.len();
-                    vec![vec![forced[k]; nr]; np]
-                })
-                .collect(),
-            result_to_result: program
-                .functions
-                .iter()
-                .enumerate()
-                .map(|(k, f)| {
-                    let nr = f.results.len();
-                    vec![vec![forced[k]; nr]; nr]
-                })
-                .collect(),
-            arg_stored: program
-                .functions
-                .iter()
-                .enumerate()
-                .map(|(k, f)| {
-                    let np = f.blocks.first().map_or(0, |b| b.params.len());
-                    vec![forced[k]; np]
-                })
-                .collect(),
-            result_fresh: program
-                .functions
-                .iter()
-                .map(|f| vec![false; f.results.len()])
-                .collect(),
+            meta,
+            arg_to_result: vec![false; total_a2r],
+            result_to_result: vec![false; total_r2r],
+            arg_stored: vec![false; total_stored],
+            result_fresh: vec![false; total_fresh],
         };
+        for (k, &is_forced) in forced.iter().enumerate() {
+            if is_forced {
+                let m = &summaries.meta[k];
+                summaries.arg_to_result[m.a2r_off..m.a2r_off + m.np * m.nr].fill(true);
+                summaries.result_to_result[m.r2r_off..m.r2r_off + m.nr * m.nr].fill(true);
+                summaries.arg_stored[m.stored_off..m.stored_off + m.np].fill(true);
+            }
+        }
+        // Build CSR reverse call graph (`callee -> callers`) with O(1) heap
+        // allocations so fixed-point iterations only re-analyze functions whose
+        // callees changed.
+        let mut caller_counts = vec![0usize; nf];
+        for f in &program.functions {
+            for block in &f.blocks {
+                for i in &block.instructions {
+                    if let Op::Call { function, .. } = i.op
+                        && function < nf
+                    {
+                        caller_counts[function] += 1;
+                    }
+                }
+            }
+        }
+        let mut caller_offsets = vec![0usize; nf + 1];
+        for k in 0..nf {
+            caller_offsets[k + 1] = caller_offsets[k] + caller_counts[k];
+        }
+        let mut caller_list = vec![0usize; caller_offsets[nf]];
+        let mut cursor = caller_offsets[..nf].to_vec();
+        for (k, f) in program.functions.iter().enumerate() {
+            for block in &f.blocks {
+                for i in &block.instructions {
+                    if let Op::Call { function, .. } = i.op
+                        && function < nf
+                    {
+                        caller_list[cursor[function]] = k;
+                        cursor[function] += 1;
+                    }
+                }
+            }
+        }
+
         let holds_ty = |ty: Type| ty == Type::Address || ty == Type::Int(Bits::B64);
+        let mut dirty: Vec<bool> = (0..nf)
+            .map(|k| !forced[k] && !program.functions[k].blocks.is_empty())
+            .collect();
+        let mut next_dirty = vec![false; nf];
+        let mut return_groups: Vec<(usize, usize)> = Vec::new();
         loop {
-            let mut changed = false;
+            let mut any_changed = false;
+            next_dirty.fill(false);
             for (k, f) in program.functions.iter().enumerate() {
-                if forced[k] || f.blocks.is_empty() {
+                if !dirty[k] {
                     continue;
                 }
+                let mut fn_changed = false;
                 let (mut groups, constant, stored_groups) = grouped_with(f, Some(&summaries));
+                let m_np = summaries.meta[k].np;
+                let m_nr = summaries.meta[k].nr;
+                let a2r_off = summaries.meta[k].a2r_off;
+                let r2r_off = summaries.meta[k].r2r_off;
+                let stored_off = summaries.meta[k].stored_off;
                 let params = &f.blocks[0].params;
                 for (a, p) in params.iter().enumerate() {
                     if !holds_ty(f.types[p.0]) {
                         continue;
                     }
                     let ga = groups.find(p.0);
-                    if stored_groups[ga] && !summaries.arg_stored[k][a] {
-                        summaries.arg_stored[k][a] = true;
-                        changed = true;
+                    if stored_groups[ga] && !summaries.arg_stored[stored_off + a] {
+                        summaries.arg_stored[stored_off + a] = true;
+                        fn_changed = true;
                     }
                     for block in &f.blocks {
                         if let End::Return(values) = &block.end {
@@ -100,58 +159,79 @@ impl CallSummaries {
                                 if holds_ty(f.types[rv.0])
                                     && !constant[rv.0]
                                     && groups.find(rv.0) == ga
-                                    && !summaries.arg_to_result[k][a][r]
                                 {
-                                    summaries.arg_to_result[k][a][r] = true;
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                let nr = f.results.len();
-                if nr > 1 {
-                    let mut return_groups: Vec<Vec<usize>> = vec![Vec::new(); nr];
-                    for block in &f.blocks {
-                        if let End::Return(values) = &block.end {
-                            for (r, rv) in values.iter().enumerate() {
-                                if holds_ty(f.types[rv.0]) && !constant[rv.0] {
-                                    let gr = groups.find(rv.0);
-                                    if !return_groups[r].contains(&gr) {
-                                        return_groups[r].push(gr);
+                                    let idx = a2r_off + a * m_nr + r;
+                                    if !summaries.arg_to_result[idx] {
+                                        summaries.arg_to_result[idx] = true;
+                                        fn_changed = true;
                                     }
                                 }
                             }
                         }
                     }
-                    for r1 in 0..nr {
-                        for r2 in (r1 + 1)..nr {
-                            if !summaries.result_to_result[k][r1][r2]
-                                && return_groups[r1]
-                                    .iter()
-                                    .any(|g| return_groups[r2].contains(g))
-                            {
-                                summaries.result_to_result[k][r1][r2] = true;
-                                summaries.result_to_result[k][r2][r1] = true;
-                                changed = true;
+                }
+                if m_nr > 1 {
+                    return_groups.clear();
+                    for block in &f.blocks {
+                        if let End::Return(values) = &block.end {
+                            for (r, rv) in values.iter().enumerate() {
+                                if holds_ty(f.types[rv.0]) && !constant[rv.0] {
+                                    return_groups.push((groups.find(rv.0), r));
+                                }
                             }
+                        }
+                    }
+                    return_groups.sort_unstable();
+                    return_groups.dedup();
+                    let mut start = 0;
+                    while start < return_groups.len() {
+                        let g = return_groups[start].0;
+                        let mut end = start + 1;
+                        while end < return_groups.len() && return_groups[end].0 == g {
+                            end += 1;
+                        }
+                        for i in start..end {
+                            let r1 = return_groups[i].1;
+                            for &(_, r2) in &return_groups[(i + 1)..end] {
+                                let idx1 = r2r_off + r1 * m_nr + r2;
+                                if !summaries.result_to_result[idx1] {
+                                    summaries.result_to_result[idx1] = true;
+                                    summaries.result_to_result[r2r_off + r2 * m_nr + r1] = true;
+                                    fn_changed = true;
+                                }
+                            }
+                        }
+                        start = end;
+                    }
+                }
+                let _ = m_np;
+                if fn_changed {
+                    any_changed = true;
+                    for &caller in &caller_list[caller_offsets[k]..caller_offsets[k + 1]] {
+                        if !forced[caller] && !program.functions[caller].blocks.is_empty() {
+                            next_dirty[caller] = true;
                         }
                     }
                 }
             }
-            if !changed {
+            if !any_changed {
                 break;
             }
+            std::mem::swap(&mut dirty, &mut next_dirty);
         }
         for (k, f) in program.functions.iter().enumerate() {
             if forced[k] || f.blocks.is_empty() {
                 continue;
             }
-            let np = f.blocks[0].params.len();
+            let m_np = summaries.meta[k].np;
+            let m_nr = summaries.meta[k].nr;
+            let a2r_off = summaries.meta[k].a2r_off;
+            let fresh_off = summaries.meta[k].fresh_off;
             for (r, &ty) in f.results.iter().enumerate() {
                 if ty == Type::Address {
-                    let aliases_any = (0..np).any(|a| summaries.arg_to_result[k][a][r]);
-                    summaries.result_fresh[k][r] = !aliases_any;
+                    let aliases_any =
+                        (0..m_np).any(|a| summaries.arg_to_result[a2r_off + a * m_nr + r]);
+                    summaries.result_fresh[fresh_off + r] = !aliases_any;
                 }
             }
         }
@@ -159,205 +239,310 @@ impl CallSummaries {
     }
 
     pub fn result_is_fresh(&self, function: usize, result_idx: usize) -> bool {
-        self.result_fresh
-            .get(function)
-            .and_then(|v| v.get(result_idx))
-            .copied()
-            .unwrap_or(false)
+        let Some(m) = self.meta.get(function) else {
+            return false;
+        };
+        if result_idx >= m.nr {
+            return false;
+        }
+        self.result_fresh[m.fresh_off + result_idx]
     }
 
     pub fn arg_stored(&self, function: usize, arg_idx: usize) -> bool {
-        self.arg_stored
-            .get(function)
-            .and_then(|v| v.get(arg_idx))
-            .copied()
-            .unwrap_or(true)
+        let Some(m) = self.meta.get(function) else {
+            return true;
+        };
+        if arg_idx >= m.np {
+            return true;
+        }
+        self.arg_stored[m.stored_off + arg_idx]
     }
 
     pub fn arg_to_result(&self, function: usize, arg_idx: usize, result_idx: usize) -> bool {
-        self.arg_to_result
-            .get(function)
-            .and_then(|v| v.get(arg_idx))
-            .and_then(|v| v.get(result_idx))
-            .copied()
-            .unwrap_or(true)
+        let Some(m) = self.meta.get(function) else {
+            return true;
+        };
+        if arg_idx >= m.np || result_idx >= m.nr {
+            return true;
+        }
+        self.arg_to_result[m.a2r_off + arg_idx * m.nr + result_idx]
     }
 
     pub fn result_to_result(&self, function: usize, r1: usize, r2: usize) -> bool {
-        self.result_to_result
-            .get(function)
-            .and_then(|v| v.get(r1))
-            .and_then(|v| v.get(r2))
-            .copied()
-            .unwrap_or(true)
+        let Some(m) = self.meta.get(function) else {
+            return true;
+        };
+        if r1 >= m.nr || r2 >= m.nr {
+            return true;
+        }
+        self.result_to_result[m.r2r_off + r1 * m.nr + r2]
+    }
+}
+
+/// Dominator tree entry/exit timestamps for O(1) dominance queries.
+pub struct DomTree {
+    tin: Vec<u32>,
+    tout: Vec<u32>,
+}
+
+impl DomTree {
+    fn from_children(tree: &[Vec<usize>]) -> (DomTree, Vec<bool>) {
+        let n = tree.len();
+        let mut tin = vec![0u32; n];
+        let mut tout = vec![0u32; n];
+        let mut reached = vec![false; n];
+        let mut timer = 0u32;
+        if n > 0 {
+            let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+            reached[0] = true;
+            timer += 1;
+            tin[0] = timer;
+            while let Some((b, idx)) = stack.last_mut() {
+                let b = *b;
+                if *idx < tree[b].len() {
+                    let c = tree[b][*idx];
+                    *idx += 1;
+                    reached[c] = true;
+                    timer += 1;
+                    tin[c] = timer;
+                    stack.push((c, 0));
+                } else {
+                    tout[b] = timer;
+                    stack.pop();
+                }
+            }
+        }
+        (DomTree { tin, tout }, reached)
+    }
+
+    #[inline]
+    pub fn dominates(&self, h: usize, b: usize) -> bool {
+        self.tin[h] != 0 && self.tin[h] <= self.tin[b] && self.tout[b] <= self.tout[h]
     }
 }
 
 /// A natural loop in a function, identified by its dominating header block.
 pub struct NaturalLoop {
     pub header: usize,
-    pub inside: Vec<bool>,
+    pub blocks: Vec<usize>,
     pub back_edges: Vec<(usize, usize)>,
     pub exit_edges: Vec<(usize, usize)>,
     pub entries: Vec<(usize, usize)>,
 }
 
-/// Finds all natural loops of `f` along with their dominator parent table.
-pub fn natural_loops(f: &Function) -> (Vec<NaturalLoop>, Vec<usize>) {
+/// Finds all natural loops of `f` in O(B + sum |loop.blocks|) time along with
+/// an O(1) dominance query table.
+pub fn natural_loops(f: &Function) -> (Vec<NaturalLoop>, DomTree) {
     let n = f.blocks.len();
     let tree = dominated(f);
-    let mut parent = vec![usize::MAX; n];
-    for (b, children) in tree.iter().enumerate() {
-        for &c in children {
-            parent[c] = b;
-        }
-    }
-    let reached = {
-        let mut done = vec![false; n];
-        let mut stack = vec![0];
-        while let Some(b) = stack.pop() {
-            done[b] = true;
-            stack.extend(tree[b].iter().copied());
-        }
-        done
-    };
-    let dominates = |h: usize, mut b: usize| -> bool {
-        loop {
-            if b == h {
-                return true;
-            }
-            if b == 0 || parent[b] == usize::MAX {
-                return false;
-            }
-            b = parent[b];
-        }
-    };
+    let (dom, reached) = DomTree::from_children(&tree);
+    let mut header_slot = vec![usize::MAX; n];
     let mut headers: Vec<usize> = Vec::new();
-    let mut back: Vec<(usize, usize, usize)> = Vec::new();
+    let mut back_by_header: Vec<Vec<(usize, usize)>> = Vec::new();
     for (b, block) in f.blocks.iter().enumerate() {
         if !reached[b] {
             continue;
         }
         for (j, jump) in jumps(&block.end).iter().enumerate() {
-            if reached[jump.block] && dominates(jump.block, b) {
-                back.push((b, j, jump.block));
-                if !headers.contains(&jump.block) {
+            if reached[jump.block] && dom.dominates(jump.block, b) {
+                let slot = if header_slot[jump.block] == usize::MAX {
+                    let s = headers.len();
+                    header_slot[jump.block] = s;
                     headers.push(jump.block);
-                }
+                    back_by_header.push(Vec::new());
+                    s
+                } else {
+                    header_slot[jump.block]
+                };
+                back_by_header[slot].push((b, j));
             }
         }
     }
     if headers.is_empty() {
-        return (Vec::new(), parent);
+        return (Vec::new(), dom);
     }
-    let mut before: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut before: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
     for (b, block) in f.blocks.iter().enumerate() {
         if reached[b] {
-            for jump in jumps(&block.end) {
-                before[jump.block].push(b);
+            for (j, jump) in jumps(&block.end).iter().enumerate() {
+                before[jump.block].push((b, j));
             }
         }
     }
+    let mut mark = vec![0u32; n];
+    let mut stamp = 0u32;
+    let mut stack: Vec<usize> = Vec::new();
     let mut loops = Vec::with_capacity(headers.len());
-    for header in headers {
-        let mut inside = vec![false; n];
-        inside[header] = true;
-        let mut stack: Vec<usize> = Vec::new();
-        let mut back_edges = Vec::new();
-        for &(b, j, h) in &back {
-            if h == header {
-                back_edges.push((b, j));
-                if !inside[b] {
-                    inside[b] = true;
-                    stack.push(b);
-                }
+    for (header, back_edges) in headers.into_iter().zip(back_by_header) {
+        stamp += 1;
+        mark[header] = stamp;
+        let mut blocks = vec![header];
+        stack.clear();
+        for &(b, _) in &back_edges {
+            if mark[b] != stamp {
+                mark[b] = stamp;
+                blocks.push(b);
+                stack.push(b);
             }
         }
         while let Some(b) = stack.pop() {
-            for &p in &before[b] {
-                if !inside[p] {
-                    inside[p] = true;
+            for &(p, _) in &before[b] {
+                if mark[p] != stamp {
+                    mark[p] = stamp;
+                    blocks.push(p);
                     stack.push(p);
                 }
             }
         }
         let mut exit_edges = Vec::new();
-        let mut entries = Vec::new();
-        for (b, block) in f.blocks.iter().enumerate() {
-            if !reached[b] {
-                continue;
-            }
-            for (j, jump) in jumps(&block.end).iter().enumerate() {
-                if inside[b] && !inside[jump.block] {
+        for &b in &blocks {
+            for (j, jump) in jumps(&f.blocks[b].end).iter().enumerate() {
+                if mark[jump.block] != stamp {
                     exit_edges.push((b, j));
-                } else if !inside[b] && jump.block == header {
-                    entries.push((b, j));
                 }
+            }
+        }
+        let mut entries = Vec::new();
+        for &(p, j) in &before[header] {
+            if mark[p] != stamp {
+                entries.push((p, j));
             }
         }
         loops.push(NaturalLoop {
             header,
-            inside,
+            blocks,
             back_edges,
             exit_edges,
             entries,
         });
     }
-    (loops, parent)
+    (loops, dom)
 }
 
-/// Computes `(made, escapes_iter)` for a natural loop `l`:
-/// - `made[v]` is true if `v` is defined inside `l` (excluding `l.header.params`).
-/// - `escapes_iter[g]` is true if group `g` contains a value with `!made[v]`
-///   (defined outside `l` or in `l.header.params`) OR a value used directly as
-///   an operand in a block outside `l`.
-fn loop_escape_groups(
-    f: &Function,
-    l: &NaturalLoop,
-    groups: &mut Groups,
-    constant: &[bool],
-) -> (Vec<bool>, Vec<bool>) {
-    let holds = |v: usize| f.types[v] == Type::Address || f.types[v] == Type::Int(Bits::B64);
-    let mut made = vec![false; f.types.len()];
-    for (b, block) in f.blocks.iter().enumerate() {
-        if !l.inside[b] {
-            continue;
-        }
-        if b != l.header {
-            for p in &block.params {
-                made[p.0] = true;
+/// Reusable O(|loop body|) oracle for checking whether an equivalence group
+/// escapes a natural loop's iteration (has a value defined outside the loop or
+/// in `header.params`, or has an operand use in a block outside the loop).
+struct LoopEscapeOracle {
+    total_defs: Vec<u32>,
+    total_uses: Vec<u32>,
+    in_defs: Vec<u32>,
+    in_uses: Vec<u32>,
+    touched: Vec<usize>,
+    made_stamp: Vec<u32>,
+    stamp: u32,
+}
+
+impl LoopEscapeOracle {
+    fn new(f: &Function, groups: &mut Groups, constant: &[bool]) -> LoopEscapeOracle {
+        let n = f.types.len();
+        let holds = |v: usize| f.types[v] == Type::Address || f.types[v] == Type::Int(Bits::B64);
+        let mut total_defs = vec![0u32; n];
+        for v in 0..n {
+            if holds(v) && !constant[v] {
+                total_defs[groups.find(v)] += 1;
             }
         }
-        for i in &block.instructions {
-            for r in &i.results {
-                made[r.0] = true;
+        let mut total_uses = vec![0u32; n];
+        for block in &f.blocks {
+            for i in &block.instructions {
+                for v in i.op.operands() {
+                    if holds(v.0) && !constant[v.0] {
+                        total_uses[groups.find(v.0)] += 1;
+                    }
+                }
             }
-        }
-    }
-    let mut escapes_iter = vec![false; f.types.len()];
-    for v in 0..f.types.len() {
-        if !made[v] && holds(v) && !constant[v] {
-            escapes_iter[groups.find(v)] = true;
-        }
-    }
-    for (b, block) in f.blocks.iter().enumerate() {
-        if l.inside[b] {
-            continue;
-        }
-        for i in &block.instructions {
-            for v in i.op.operands() {
+            for v in block.end.operands() {
                 if holds(v.0) && !constant[v.0] {
-                    escapes_iter[groups.find(v.0)] = true;
+                    total_uses[groups.find(v.0)] += 1;
                 }
             }
         }
-        for v in block.end.operands() {
-            if holds(v.0) && !constant[v.0] {
-                escapes_iter[groups.find(v.0)] = true;
+        LoopEscapeOracle {
+            total_defs,
+            total_uses,
+            in_defs: vec![0u32; n],
+            in_uses: vec![0u32; n],
+            touched: Vec::new(),
+            made_stamp: vec![0u32; n],
+            stamp: 0,
+        }
+    }
+
+    fn analyze_loop(
+        &mut self,
+        f: &Function,
+        l: &NaturalLoop,
+        groups: &mut Groups,
+        constant: &[bool],
+    ) {
+        for g in self.touched.drain(..) {
+            self.in_defs[g] = 0;
+            self.in_uses[g] = 0;
+        }
+        self.stamp += 1;
+        let stamp = self.stamp;
+        let holds = |v: usize| f.types[v] == Type::Address || f.types[v] == Type::Int(Bits::B64);
+        for &b in &l.blocks {
+            let block = &f.blocks[b];
+            if b != l.header {
+                for p in &block.params {
+                    self.made_stamp[p.0] = stamp;
+                    if holds(p.0) && !constant[p.0] {
+                        let g = groups.find(p.0);
+                        if self.in_defs[g] == 0 && self.in_uses[g] == 0 {
+                            self.touched.push(g);
+                        }
+                        self.in_defs[g] += 1;
+                    }
+                }
+            }
+            for i in &block.instructions {
+                for r in &i.results {
+                    self.made_stamp[r.0] = stamp;
+                    if holds(r.0) && !constant[r.0] {
+                        let g = groups.find(r.0);
+                        if self.in_defs[g] == 0 && self.in_uses[g] == 0 {
+                            self.touched.push(g);
+                        }
+                        self.in_defs[g] += 1;
+                    }
+                }
+                for v in i.op.operands() {
+                    if holds(v.0) && !constant[v.0] {
+                        let g = groups.find(v.0);
+                        if self.in_defs[g] == 0 && self.in_uses[g] == 0 {
+                            self.touched.push(g);
+                        }
+                        self.in_uses[g] += 1;
+                    }
+                }
+            }
+            for v in block.end.operands() {
+                if holds(v.0) && !constant[v.0] {
+                    let g = groups.find(v.0);
+                    if self.in_defs[g] == 0 && self.in_uses[g] == 0 {
+                        self.touched.push(g);
+                    }
+                    self.in_uses[g] += 1;
+                }
             }
         }
     }
-    (made, escapes_iter)
+
+    #[inline]
+    fn escapes_iter(&self, g: usize) -> bool {
+        self.in_defs[g] < self.total_defs[g] || self.in_uses[g] < self.total_uses[g]
+    }
+
+    #[inline]
+    fn used_outside(&self, g: usize) -> bool {
+        self.in_uses[g] < self.total_uses[g]
+    }
+
+    #[inline]
+    fn is_made(&self, v: usize) -> bool {
+        self.made_stamp[v] == self.stamp
+    }
 }
 
 /// For each value of the function, whether it is in a group that the function
@@ -421,47 +606,44 @@ pub fn given_back_with(
     // back-edge and exit.
     if summaries.is_some() && f.name != "<gpu_init>" {
         let (loops, _) = natural_loops(f);
-        for l in &loops {
-            let (made, escapes_iter) = loop_escape_groups(f, l, &mut groups, &constant);
-            let mut has_local_alloc = false;
-            for (b, block) in f.blocks.iter().enumerate() {
-                if !l.inside[b] {
-                    continue;
-                }
-                for i in &block.instructions {
-                    let is_alloc = match &i.op {
-                        Op::System {
-                            call: System::Allocate | System::OwnedFreeze,
-                            ..
-                        } => true,
-                        Op::Call { function, .. } => allocates_fn(*function),
-                        _ => false,
-                    };
-                    if !is_alloc {
-                        continue;
+        if !loops.is_empty() {
+            let mut oracle = LoopEscapeOracle::new(f, &mut groups, &constant);
+            for l in &loops {
+                oracle.analyze_loop(f, l, &mut groups, &constant);
+                let mut has_local_alloc = false;
+                for &b in &l.blocks {
+                    for i in &f.blocks[b].instructions {
+                        let is_alloc = match &i.op {
+                            Op::System {
+                                call: System::Allocate | System::OwnedFreeze,
+                                ..
+                            } => true,
+                            Op::Call { function, .. } => allocates_fn(*function),
+                            _ => false,
+                        };
+                        if !is_alloc {
+                            continue;
+                        }
+                        let all_local = i
+                            .results
+                            .iter()
+                            .filter(|r| f.types[r.0] == Type::Address)
+                            .all(|r| {
+                                let g = groups.find(r.0);
+                                !back[g] && !oracle.escapes_iter(g)
+                            });
+                        if all_local {
+                            has_local_alloc = true;
+                            break;
+                        }
                     }
-                    let all_local = i
-                        .results
-                        .iter()
-                        .filter(|r| f.types[r.0] == Type::Address)
-                        .all(|r| {
-                            let g = groups.find(r.0);
-                            !back[g] && !escapes_iter[g]
-                        });
-                    if all_local {
-                        has_local_alloc = true;
+                    if has_local_alloc {
                         break;
                     }
                 }
                 if has_local_alloc {
-                    break;
-                }
-            }
-            if has_local_alloc {
-                for v in 0..f.types.len() {
-                    if made[v] && holds(v) && !constant[v] {
-                        let g = groups.find(v);
-                        if escapes_iter[g] {
+                    for &g in &oracle.touched {
+                        if oracle.in_defs[g] > 0 && oracle.escapes_iter(g) {
                             back[g] = true;
                         }
                     }
@@ -766,12 +948,15 @@ fn grouped_with(f: &Function, summaries: Option<&CallSummaries>) -> (Groups, Vec
                         let any_stored =
                             (0..args.len()).any(|a| holds(&args[a]) && s.arg_stored(*function, a));
                         if any_stored {
-                            let held: Vec<Value> = (args.iter().chain(&i.results))
-                                .filter(|v| holds(v) && !constant[v.0])
-                                .copied()
-                                .collect();
-                            for v in held.iter().skip(1) {
-                                join(held[0], *v);
+                            let mut first: Option<Value> = None;
+                            for v in args.iter().chain(&i.results) {
+                                if holds(v) && !constant[v.0] {
+                                    if let Some(f0) = first {
+                                        join(f0, *v);
+                                    } else {
+                                        first = Some(*v);
+                                    }
+                                }
                             }
                             for (a, arg) in args.iter().enumerate() {
                                 if s.arg_stored(*function, a) && !constant[arg.0] {
@@ -807,14 +992,17 @@ fn grouped_with(f: &Function, summaries: Option<&CallSummaries>) -> (Groups, Vec
                             }
                         }
                     } else {
-                        let held: Vec<Value> = (args.iter().chain(&i.results))
-                            .filter(|v| f.types[v.0] == Type::Address && !constant[v.0])
-                            .copied()
-                            .collect();
+                        let mut first: Option<Value> = None;
                         // The first is the one the others are put with, so a
                         // constant is left out: it joins nothing.
-                        for v in held.iter().skip(1) {
-                            join(held[0], *v);
+                        for v in args.iter().chain(&i.results) {
+                            if f.types[v.0] == Type::Address && !constant[v.0] {
+                                if let Some(f0) = first {
+                                    join(f0, *v);
+                                } else {
+                                    first = Some(*v);
+                                }
+                            }
                         }
                     }
                 }
@@ -888,35 +1076,22 @@ pub fn rounds_with(
             .collect(),
         enter: vec![false; n],
     };
-    let (loops, parent) = natural_loops(f);
+    let (loops, dom) = natural_loops(f);
     if loops.is_empty() {
         return rounds;
     }
-    let dominates = |h: usize, mut b: usize| -> bool {
-        loop {
-            if b == h {
-                return true;
-            }
-            if b == 0 || parent[b] == usize::MAX {
-                return false;
-            }
-            b = parent[b];
-        }
-    };
     let (mut groups, constant, _) = grouped_with(f, summaries);
+    let mut oracle = LoopEscapeOracle::new(f, &mut groups, &constant);
     for l in &loops {
-        let (_, handed_on) = loop_escape_groups(f, l, &mut groups, &constant);
+        oracle.analyze_loop(f, l, &mut groups, &constant);
         let mut any = false;
         let mut takes_one = true;
-        for (b, block) in f.blocks.iter().enumerate() {
-            if !l.inside[b] {
-                continue;
-            }
-            for i in &block.instructions {
+        for &b in &l.blocks {
+            for i in &f.blocks[b].instructions {
                 if takes(i) {
                     any = true;
                     for r in i.results.iter().filter(|r| f.types[r.0] == Type::Address) {
-                        if handed_on[groups.find(r.0)] {
+                        if oracle.escapes_iter(groups.find(r.0)) {
                             takes_one = false;
                         }
                     }
@@ -935,7 +1110,7 @@ pub fn rounds_with(
         for &(b, j) in &l.exit_edges {
             match rounds.exit_release[b][j] {
                 None => rounds.exit_release[b][j] = Some(l.header),
-                Some(prev_h) if dominates(l.header, prev_h) => {
+                Some(prev_h) if dom.dominates(l.header, prev_h) => {
                     rounds.exit_release[b][j] = Some(l.header);
                 }
                 _ => {}
@@ -1161,7 +1336,9 @@ pub fn carry_rings(
         ctx: &ClassifyCtx<'_>,
         v: Value,
         self_idx: usize,
-        l: &NaturalLoop,
+        header: usize,
+        in_loop: &[u32],
+        loop_stamp: u32,
         visiting: &mut Vec<usize>,
     ) -> BackKind {
         if visiting.contains(&v.0) {
@@ -1172,21 +1349,29 @@ pub fn carry_rings(
         };
         match def {
             Def::Param(b, pi) => {
-                if b == l.header {
+                if b == header {
                     return BackKind::Same(pi);
                 }
-                if !l.inside[b] {
+                if in_loop[b] != loop_stamp {
                     return BackKind::Unknown;
                 }
                 visiting.push(v.0);
                 let mut acc: Option<BackKind> = None;
                 for &(pred, j) in &ctx.incoming[b] {
-                    if !l.inside[pred] {
+                    if in_loop[pred] != loop_stamp {
                         acc = Some(BackKind::Unknown);
                         break;
                     }
                     let jump = &jumps(&ctx.f.blocks[pred].end)[j];
-                    let k = classify_arg(ctx, jump.args[pi], self_idx, l, visiting);
+                    let k = classify_arg(
+                        ctx,
+                        jump.args[pi],
+                        self_idx,
+                        header,
+                        in_loop,
+                        loop_stamp,
+                        visiting,
+                    );
                     acc = Some(match acc {
                         None => k,
                         Some(prev) => combine_back_kind(prev, k, self_idx),
@@ -1205,24 +1390,32 @@ pub fn carry_rings(
                     Op::System {
                         call: System::Allocate | System::OwnedFreeze,
                         ..
-                    } if l.inside[b] => BackKind::Fresh,
+                    } if in_loop[b] == loop_stamp => BackKind::Fresh,
                     Op::Call { function, .. }
-                        if l.inside[b] && ctx.summaries.result_is_fresh(*function, ri) =>
+                        if in_loop[b] == loop_stamp
+                            && ctx.summaries.result_is_fresh(*function, ri) =>
                     {
                         BackKind::Fresh
                     }
-                    Op::Binary { a, .. } if l.inside[b] && ctx.f.types[v.0] == Type::Address => {
+                    Op::Binary { a, .. }
+                        if in_loop[b] == loop_stamp && ctx.f.types[v.0] == Type::Address =>
+                    {
                         visiting.push(v.0);
-                        let k = classify_arg(ctx, *a, self_idx, l, visiting);
+                        let k =
+                            classify_arg(ctx, *a, self_idx, header, in_loop, loop_stamp, visiting);
                         visiting.pop();
                         k
                     }
                     Op::Choose {
                         then, otherwise, ..
-                    } if l.inside[b] => {
+                    } if in_loop[b] == loop_stamp => {
                         visiting.push(v.0);
-                        let kt = classify_arg(ctx, *then, self_idx, l, visiting);
-                        let ko = classify_arg(ctx, *otherwise, self_idx, l, visiting);
+                        let kt = classify_arg(
+                            ctx, *then, self_idx, header, in_loop, loop_stamp, visiting,
+                        );
+                        let ko = classify_arg(
+                            ctx, *otherwise, self_idx, header, in_loop, loop_stamp, visiting,
+                        );
                         visiting.pop();
                         combine_back_kind(kt, ko, self_idx)
                     }
@@ -1239,63 +1432,61 @@ pub fn carry_rings(
         summaries,
     };
 
-    let loop_escapes: Vec<Vec<bool>> = loops
-        .iter()
-        .map(|ol| loop_escape_groups(f, ol, &mut groups, &constant).1)
-        .collect();
-
     let mut result_rings: Vec<CarryRing> = Vec::new();
     let mut claimed_value = vec![false; n];
+    let mut oracle: Option<LoopEscapeOracle> = None;
+    let mut parent_loop: Option<Vec<Option<usize>>> = None;
+    let mut in_loop = vec![0u32; f.blocks.len()];
+    let mut loop_stamp = 0u32;
+    let mut forbid_stamp = vec![0u32; n];
+    let mut alloc_stamp = vec![0u32; n];
+    let mut visiting = Vec::new();
 
     for (li, l) in loops.iter().enumerate() {
         if l.entries.is_empty() || l.back_edges.is_empty() {
             continue;
         }
-        let mut made = vec![false; n];
-        for (b, block) in f.blocks.iter().enumerate() {
-            if !l.inside[b] {
-                continue;
-            }
-            if b != l.header {
-                for p in &block.params {
-                    made[p.0] = true;
-                }
-            }
-            for i in &block.instructions {
-                for r in &i.results {
-                    made[r.0] = true;
-                }
-            }
+        // Skip loops with no non-constant `Type::Address` header parameters in
+        // O(|header.params|) without touching the loop body or allocating.
+        let has_addr_param = f.blocks[l.header]
+            .params
+            .iter()
+            .any(|p| f.types[p.0] == Type::Address && !constant[p.0]);
+        if !has_addr_param {
+            continue;
+        }
+
+        let oracle = oracle.get_or_insert_with(|| LoopEscapeOracle::new(f, &mut groups, &constant));
+        oracle.analyze_loop(f, l, &mut groups, &constant);
+        loop_stamp += 1;
+        for &b in &l.blocks {
+            in_loop[b] = loop_stamp;
         }
 
         // Exclude any group that receives a store into memory NOT made in `l`
         // (e.g. storing into an outer mutable container) OR stores a non-constant
         // `Type::Address` pointer into memory (which can chain allocations across
         // iterations, as in recursive linked structures).
-        let mut loop_forbidden = forbidden_group.clone();
-        for (b, block) in f.blocks.iter().enumerate() {
-            if !l.inside[b] {
-                continue;
-            }
-            for i in &block.instructions {
+        for &b in &l.blocks {
+            for i in &f.blocks[b].instructions {
                 match &i.op {
                     Op::Store { address, value, .. }
                         if !constant[address.0]
-                            && ((holds(value.0) && !made[address.0])
+                            && ((holds(value.0) && !oracle.is_made(address.0))
                                 || (f.types[value.0] == Type::Address && !constant[value.0])) =>
                     {
-                        loop_forbidden[groups.find(address.0)] = true;
+                        forbid_stamp[groups.find(address.0)] = loop_stamp;
                         if !constant[value.0] {
-                            loop_forbidden[groups.find(value.0)] = true;
+                            forbid_stamp[groups.find(value.0)] = loop_stamp;
                         }
                     }
                     Op::Call { function, args } => {
                         for (a, arg) in args.iter().enumerate() {
                             if summaries.arg_stored(*function, a)
-                                && !made[arg.0]
+                                && !oracle.is_made(arg.0)
                                 && !constant[arg.0]
                             {
-                                loop_forbidden[groups.find(arg.0)] = true;
+                                forbid_stamp[groups.find(arg.0)] = loop_stamp;
                             }
                         }
                     }
@@ -1309,7 +1500,7 @@ pub fn carry_rings(
         // tracks `Type::Address` header parameters.
         for p in &f.blocks[l.header].params {
             if f.types[p.0] == Type::Int(Bits::B64) && !constant[p.0] {
-                loop_forbidden[groups.find(p.0)] = true;
+                forbid_stamp[groups.find(p.0)] = loop_stamp;
             }
         }
 
@@ -1319,7 +1510,7 @@ pub fn carry_rings(
         for (pi, p) in f.blocks[l.header].params.iter().enumerate() {
             if f.types[p.0] == Type::Address && !constant[p.0] {
                 let g = groups.find(p.0);
-                if !loop_forbidden[g] {
+                if !forbidden_group[g] && forbid_stamp[g] != loop_stamp {
                     params_by_group.entry(g).or_default().push(pi);
                 }
             }
@@ -1329,12 +1520,8 @@ pub fn carry_rings(
         }
 
         // Find which groups actually allocate inside `l`.
-        let mut allocates_in_loop = vec![false; n];
-        for (b, block) in f.blocks.iter().enumerate() {
-            if !l.inside[b] {
-                continue;
-            }
-            for i in &block.instructions {
+        for &b in &l.blocks {
+            for i in &f.blocks[b].instructions {
                 let is_alloc = match &i.op {
                     Op::System {
                         call: System::Allocate | System::OwnedFreeze,
@@ -1346,7 +1533,7 @@ pub fn carry_rings(
                 if is_alloc {
                     for r in i.results.iter().filter(|r| f.types[r.0] == Type::Address) {
                         if !claimed_value[r.0] {
-                            allocates_in_loop[groups.find(r.0)] = true;
+                            alloc_stamp[groups.find(r.0)] = loop_stamp;
                         }
                     }
                 }
@@ -1359,10 +1546,11 @@ pub fn carry_rings(
             slots: usize,
             roots: Vec<usize>,
             unconditional_back: Vec<bool>,
+            escapes_loop: bool,
         }
         let mut eligible: Vec<EligibleGroup> = Vec::new();
         for (g, param_indices) in params_by_group {
-            if !allocates_in_loop[g] {
+            if alloc_stamp[g] != loop_stamp {
                 continue;
             }
             // Classify each param across all back-edges.
@@ -1372,8 +1560,16 @@ pub fn carry_rings(
                 let mut kinds = Vec::with_capacity(l.back_edges.len());
                 for &(b, j) in &l.back_edges {
                     let jump = &jumps(&f.blocks[b].end)[j];
-                    let mut visiting = Vec::new();
-                    let k = classify_arg(&classify_ctx, jump.args[pi], pi, l, &mut visiting);
+                    visiting.clear();
+                    let k = classify_arg(
+                        &classify_ctx,
+                        jump.args[pi],
+                        pi,
+                        l.header,
+                        &in_loop,
+                        loop_stamp,
+                        &mut visiting,
+                    );
                     if k == BackKind::Unknown {
                         ok = false;
                         break;
@@ -1468,6 +1664,7 @@ pub fn carry_rings(
                 slots: max_depth + 1,
                 roots: param_indices,
                 unconditional_back,
+                escapes_loop: false,
             });
         }
 
@@ -1481,11 +1678,8 @@ pub fn carry_rings(
         loop {
             let elig_set: Vec<usize> = eligible.iter().map(|e| e.group).collect();
             let mut drop_group: Option<usize> = None;
-            'check_calls: for (b, block) in f.blocks.iter().enumerate() {
-                if !l.inside[b] {
-                    continue;
-                }
-                for i in &block.instructions {
+            'check_calls: for &b in &l.blocks {
+                for i in &f.blocks[b].instructions {
                     if let Op::Call { .. } = i.op {
                         let addr_groups: Vec<usize> = i
                             .results
@@ -1515,30 +1709,37 @@ pub fn carry_rings(
             continue;
         }
 
-        // Check which groups escape `l` (used in a block outside `l` or returned).
-        let mut escapes_loop_group = vec![false; n];
-        for (b, block) in f.blocks.iter().enumerate() {
-            if l.inside[b] {
-                if let End::Return(values) = &block.end {
-                    for v in values.iter().filter(|v| f.types[v.0] == Type::Address) {
-                        escapes_loop_group[groups.find(v.0)] = true;
+        // Check which eligible groups escape `l` (used outside `l` or returned
+        // inside `l`).
+        let mut returned_in_loop: Vec<usize> = Vec::new();
+        for &b in &l.blocks {
+            if let End::Return(values) = &f.blocks[b].end {
+                for v in values.iter().filter(|v| f.types[v.0] == Type::Address) {
+                    let g = groups.find(v.0);
+                    if !returned_in_loop.contains(&g) {
+                        returned_in_loop.push(g);
                     }
-                }
-                continue;
-            }
-            for i in &block.instructions {
-                for v in i.op.operands() {
-                    if holds(v.0) && !constant[v.0] {
-                        escapes_loop_group[groups.find(v.0)] = true;
-                    }
-                }
-            }
-            for v in block.end.operands() {
-                if holds(v.0) && !constant[v.0] {
-                    escapes_loop_group[groups.find(v.0)] = true;
                 }
             }
         }
+        for e in &mut eligible {
+            e.escapes_loop = oracle.used_outside(e.group) || returned_in_loop.contains(&e.group);
+        }
+
+        // Build parent-loop nesting pointers lazily in O(L log L + sum |blocks|).
+        let parents = parent_loop.get_or_insert_with(|| {
+            let mut order: Vec<usize> = (0..loops.len()).collect();
+            order.sort_unstable_by(|&a, &b| loops[b].blocks.len().cmp(&loops[a].blocks.len()));
+            let mut innermost: Vec<Option<usize>> = vec![None; f.blocks.len()];
+            let mut par: Vec<Option<usize>> = vec![None; loops.len()];
+            for idx in order {
+                par[idx] = innermost[loops[idx].header];
+                for &b in &loops[idx].blocks {
+                    innermost[b] = Some(idx);
+                }
+            }
+            par
+        });
 
         // Merge all unconditional 2-slot groups into one ring; give each
         // remaining group its own ring (up to 6 rings per loop).
@@ -1562,6 +1763,7 @@ pub fn carry_rings(
             }
         }
 
+        let mut inside_vec: Option<Vec<bool>> = None;
         for bucket in buckets {
             let group_ids: Vec<usize> = bucket.iter().map(|e| e.group).collect();
             let slots = bucket.iter().map(|e| e.slots).max().unwrap_or(2);
@@ -1572,32 +1774,65 @@ pub fn carry_rings(
             let unconditional_back: Vec<bool> = (0..l.back_edges.len())
                 .map(|bi| bucket.iter().all(|e| e.unconditional_back[bi]))
                 .collect();
-            let escapes_loop = group_ids.iter().any(|&g| escapes_loop_group[g]);
-            let escapes_function = group_ids.iter().any(|&g| {
-                fn_escapes[g]
-                    || loops
-                        .iter()
-                        .enumerate()
-                        .any(|(oi, ol)| oi != li && ol.inside[l.header] && loop_escapes[oi][g])
-            });
-            let mut owns = vec![false; n];
-            for v in 0..n {
-                if made[v]
-                    && !claimed_value[v]
-                    && f.types[v] == Type::Address
-                    && !constant[v]
-                    && group_ids.contains(&groups.find(v))
-                {
-                    owns[v] = true;
-                    claimed_value[v] = true;
+            let escapes_loop = bucket.iter().any(|e| e.escapes_loop);
+            let mut escapes_function = group_ids.iter().any(|&g| fn_escapes[g]);
+            if !escapes_function {
+                let mut cur = parents[li];
+                while let Some(oi) = cur {
+                    oracle.analyze_loop(f, &loops[oi], &mut groups, &constant);
+                    if group_ids.iter().any(|&g| oracle.escapes_iter(g)) {
+                        escapes_function = true;
+                        break;
+                    }
+                    cur = parents[oi];
                 }
             }
-            if !owns.iter().any(|&x| x) {
+            let mut owns = vec![false; n];
+            let mut any_owned = false;
+            for &b in &l.blocks {
+                let block = &f.blocks[b];
+                if b != l.header {
+                    for p in &block.params {
+                        if !claimed_value[p.0]
+                            && f.types[p.0] == Type::Address
+                            && !constant[p.0]
+                            && group_ids.contains(&groups.find(p.0))
+                        {
+                            owns[p.0] = true;
+                            claimed_value[p.0] = true;
+                            any_owned = true;
+                        }
+                    }
+                }
+                for i in &block.instructions {
+                    for r in &i.results {
+                        if !claimed_value[r.0]
+                            && f.types[r.0] == Type::Address
+                            && !constant[r.0]
+                            && group_ids.contains(&groups.find(r.0))
+                        {
+                            owns[r.0] = true;
+                            claimed_value[r.0] = true;
+                            any_owned = true;
+                        }
+                    }
+                }
+            }
+            if !any_owned {
                 continue;
             }
+            let inside = inside_vec
+                .get_or_insert_with(|| {
+                    let mut v = vec![false; f.blocks.len()];
+                    for &b in &l.blocks {
+                        v[b] = true;
+                    }
+                    v
+                })
+                .clone();
             result_rings.push(CarryRing {
                 header: l.header,
-                inside: l.inside.clone(),
+                inside,
                 back_edges: l.back_edges.clone(),
                 slots,
                 roots,
