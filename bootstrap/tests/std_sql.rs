@@ -145,6 +145,22 @@ pub const ONCE: &[Test] = &[
         "sql_aggregates_and_group_by_compile_time_refusals",
         sql_aggregates_and_group_by_compile_time_refusals,
     ),
+    (
+        "sql_join_inner_left_chained_and_query_clauses",
+        sql_join_inner_left_chained_and_query_clauses,
+    ),
+    (
+        "sql_join_dialect_rendering_sqlite_and_postgres",
+        sql_join_dialect_rendering_sqlite_and_postgres,
+    ),
+    (
+        "sql_join_btree_index_parity",
+        sql_join_btree_index_parity,
+    ),
+    (
+        "sql_join_compile_time_refusals",
+        sql_join_compile_time_refusals,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -5220,6 +5236,563 @@ fn main() <Alloc> {
 "#;
     check_refused(bad_select_group_helper_call, &["sql.select_group"]);
 }
+
+fn sql_join_inner_left_chained_and_query_clauses() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs
+use std.sql
+use std.sql (Sql)
+
+struct User {
+  id: Int
+  name: str
+  active: bool
+  created_at: Int
+}
+
+struct Purchase {
+  id: Int
+  user_id: Int
+  amount: Int
+  created_at: Int
+}
+
+struct Review {
+  id: Int
+  order_id: Int
+  stars: Int
+}
+
+struct UserPurchaseSummary {
+  user_id: Int
+  order_id: Int
+  user_name: str
+  amount: Int
+}
+
+struct OptOwner {
+  id: Int
+  tag: Option[Int]
+}
+
+struct OptItem {
+  id: Int
+  owner_tag: Option[Int]
+}
+
+fn run_join_suite() -> Result[(), sql.Error] <Sql, Console, Alloc> {
+  users: sql.Table[User] = sql.table("users")
+  orders: sql.Table[Purchase] = sql.table("orders")
+  reviews: sql.Table[Review] = sql.table("reviews")
+  empty_orders: sql.Table[Purchase] = sql.table("empty_orders")
+
+  try sql.insert(users, User(id: 1, name: "Ada", active: true, created_at: 100))
+  try sql.insert(users, User(id: 2, name: "Bob", active: true, created_at: 200))
+  try sql.insert(users, User(id: 3, name: "Cal", active: false, created_at: 300))
+
+  try sql.insert(orders, Purchase(id: 10, user_id: 1, amount: 50, created_at: 101))
+  try sql.insert(orders, Purchase(id: 11, user_id: 1, amount: 150, created_at: 102))
+  try sql.insert(orders, Purchase(id: 12, user_id: 3, amount: 200, created_at: 301))
+
+  try sql.insert(reviews, Review(id: 100, order_id: 11, stars: 5))
+
+  // 1. INNER JOIN with identical column names (id, created_at), WHERE, ORDER BY, LIMIT, OFFSET
+  min_amt: Int = 50
+  inner_rows = try (sql.from(users)
+    |> sql.inner_join(orders) { u, o -> u.id == o.user_id }
+    |> sql.where { (u, o) -> u.active and o.amount >= min_amt }
+    |> sql.order_by(.desc) { (_, o) -> o.amount }
+    |> sql.all())
+  print("inner_n:{inner_rows.size}")
+  loop i in 0..inner_rows.size {
+    (u, o) = inner_rows[i]
+    print("inner:{u.id}:{u.name}:{u.created_at}:{o.id}:{o.amount}:{o.created_at}")
+  }
+
+  // 2. LIMIT + OFFSET + one() over joined query
+  paged = try (sql.from(users)
+    |> sql.inner_join(orders) { u, o -> u.id == o.user_id }
+    |> sql.order_by(.asc) { (_, o) -> o.id }
+    |> sql.offset(1)
+    |> sql.limit(1)
+    |> sql.one())
+  (pu, po) = paged
+  print("paged:{pu.name}:{po.id}:{po.amount}")
+
+  // 3. LEFT JOIN with unmatched rows (Bob has no orders -> .none)
+  left_rows = try (sql.from(users)
+    |> sql.left_join(orders) { u, o -> u.id == o.user_id }
+    |> sql.order_by(.asc) { (u, _) -> u.id }
+    |> sql.all())
+  print("left_n:{left_rows.size}")
+  loop i in 0..left_rows.size {
+    (u, o_opt) = left_rows[i]
+    match o_opt {
+      .some(o) { print("left:{u.name}:some:{o.id}:{o.amount}") }
+      .none { print("left:{u.name}:none") }
+    }
+  }
+
+  // 4. Anti-join (`o == .none`) and matched filter (`o != .none`)
+  unmatched = try (sql.from(users)
+    |> sql.left_join(orders) { u, o -> u.id == o.user_id }
+    |> sql.where { (_, o) -> o == .none }
+    |> sql.all())
+  print("unmatched_n:{unmatched.size}")
+  loop i in 0..unmatched.size {
+    (uu, _) = unmatched[i]
+    print("unmatched:{uu.name}")
+  }
+
+  matched_cnt = try (sql.from(users)
+    |> sql.left_join(orders) { u, o -> u.id == o.user_id }
+    |> sql.where { (_, o) -> o != .none }
+    |> sql.count())
+  print("matched_cnt:{matched_cnt}")
+
+  // 5. LEFT JOIN against untouched empty table preserves left rows with .none
+  empty_left = try (sql.from(users)
+    |> sql.where { u -> u.id == 2 }
+    |> sql.left_join(empty_orders) { u, o -> u.id == o.user_id }
+    |> sql.all())
+  print("empty_left_n:{empty_left.size}")
+  loop i in 0..empty_left.size {
+    (eu, eo) = empty_left[i]
+    match eo {
+      .none { print("empty_left:{eu.name}:none") }
+      .some(_) { print("empty_left:unexpected") }
+    }
+  }
+
+  // 6. Chained 3-table join: users INNER JOIN orders LEFT JOIN reviews
+  chained = try (sql.from(users)
+    |> sql.inner_join(orders) { u, o -> u.id == o.user_id }
+    |> sql.left_join(reviews) { (_, o), r -> o.id == r.order_id }
+    |> sql.where { ((u, _), _) -> u.active }
+    |> sql.order_by(.asc) { ((_, o), _) -> o.id }
+    |> sql.all())
+  print("chained_n:{chained.size}")
+  loop i in 0..chained.size {
+    ((u, o), r_opt) = chained[i]
+    match r_opt {
+      .some(r) { print("chain:{u.name}:{o.id}:stars={r.stars}") }
+      .none { print("chain:{u.name}:{o.id}:no_review") }
+    }
+  }
+
+  // 7. select projection + distinct + count + sum/min/max over joined query
+  projected = try (sql.from(users)
+    |> sql.inner_join(orders) { u, o -> u.id == o.user_id }
+    |> sql.select { (u, o) -> UserPurchaseSummary(user_id: u.id, order_id: o.id, user_name: u.name, amount: o.amount) }
+    |> sql.order_by(.asc) { s -> s.order_id }
+    |> sql.all())
+  print("proj_n:{projected.size}")
+  loop i in 0..projected.size {
+    print("proj:{projected[i].user_id}:{projected[i].order_id}:{projected[i].user_name}:{projected[i].amount}")
+  }
+
+  total_amt = try (sql.from(users)
+    |> sql.inner_join(orders) { u, o -> u.id == o.user_id }
+    |> sql.where { (u, _) -> u.active }
+    |> sql.sum { (_, o) -> o.amount })
+  match total_amt {
+    .some(s) { print("sum:{s}") }
+    .none { print("sum:none") }
+  }
+
+  // 8. NULL join keys never match NULL == NULL
+  owners: sql.Table[OptOwner] = sql.table("opt_owners")
+  items: sql.Table[OptItem] = sql.table("opt_items")
+  try sql.insert(owners, OptOwner(id: 1, tag: .none))
+  try sql.insert(owners, OptOwner(id: 2, tag: .some(7)))
+  try sql.insert(items, OptItem(id: 10, owner_tag: .none))
+  try sql.insert(items, OptItem(id: 11, owner_tag: .some(7)))
+  null_join_cnt = try (sql.from(owners)
+    |> sql.inner_join(items) { a, b -> a.tag == b.owner_tag }
+    |> sql.count())
+  print("null_join_cnt:{null_join_cnt}")
+
+  .ok(())
+}
+
+fn run_open_body() -> Result[(), sql.Error] <Sql, Console, Alloc> {
+  users: sql.Table[User] = sql.table("users")
+  orders: sql.Table[Purchase] = sql.table("orders")
+  try sql.insert(users, User(id: 1, name: "Ada", active: true, created_at: 10))
+  try sql.insert(orders, Purchase(id: 99, user_id: 1, amount: 77, created_at: 20))
+  rows = try (sql.from(users)
+    |> sql.inner_join(orders) { u, o -> u.id == o.user_id }
+    |> sql.all())
+  loop i in 0..rows.size {
+    (u, o) = rows[i]
+    print("open:{u.name}:{o.id}:{o.amount}")
+  }
+  .ok(())
+}
+
+fn run_open_check() -> Result[(), sql.Error] <fs.Fs, Console, Alloc> {
+  inner = try sql.open("/db/joins.db") { run_open_body() }
+  inner
+}
+
+fn main() <Console, Alloc> {
+  sql.memory {
+    match run_join_suite() {
+      .ok(_) {}
+      .err(e) { print("mem_err:{e}") }
+    }
+  }
+  fs.memory([]) {
+    match run_open_check() {
+      .ok(_) {}
+      .err(e) { print("open_err:{e}") }
+    }
+  }
+}
+"#;
+    let out = run_eval(source);
+    assert_eq!(
+        out,
+        "\
+inner_n:2
+inner:1:Ada:100:11:150:102
+inner:1:Ada:100:10:50:101
+paged:Ada:11:150
+left_n:4
+left:Ada:some:10:50
+left:Ada:some:11:150
+left:Bob:none
+left:Cal:some:12:200
+unmatched_n:1
+unmatched:Bob
+matched_cnt:3
+empty_left_n:1
+empty_left:Bob:none
+chained_n:2
+chain:Ada:10:no_review
+chain:Ada:11:stars=5
+proj_n:3
+proj:1:10:Ada:50
+proj:1:11:Ada:150
+proj:3:12:Cal:200
+sum:200
+null_join_cnt:1
+open:Ada:99:77
+"
+    );
+}
+
+fn sql_join_dialect_rendering_sqlite_and_postgres() {
+    let source = r#"
+use std.console (Console, print)
+use std.sql
+
+struct User {
+  id: Int
+  name: str
+  manager_id: Int
+  active: bool
+}
+
+struct Purchase {
+  id: Int
+  user_id: Int
+  amount: Int
+}
+
+struct Review {
+  id: Int
+  order_id: Int
+  stars: Int
+}
+
+struct Summary {
+  user_id: Int
+  order_id: Int
+  amount: Int
+}
+
+fn main() <Console, Alloc> {
+  users: sql.Table[User] = sql.table("users")
+  orders: sql.Table[Purchase] = sql.table("orders")
+  reviews: sql.Table[Review] = sql.table("reviews")
+
+  min_amt: Int = 100
+  q1 = sql.from(users)
+    |> sql.inner_join(orders) { u, o -> u.id == o.user_id }
+    |> sql.where { (u, o) -> u.active and o.amount >= min_amt }
+    |> sql.order_by(.desc) { (_, o) -> o.amount }
+    |> sql.limit(10)
+    |> sql.offset(5)
+
+  s1 = sql.render_query_sqlite(q1)
+  p1 = sql.render_query_postgres(q1)
+  print("s1:{s1.params.size}:{s1.sql}")
+  print("p1:{p1.params.size}:{p1.sql}")
+
+  q2 = sql.from(users)
+    |> sql.left_join(orders) { u, o -> u.id == o.user_id }
+    |> sql.where { (_, o) -> o == .none }
+  s2 = sql.render_query_sqlite(q2)
+  p2 = sql.render_query_postgres(q2)
+  print("s2:{s2.sql}")
+  print("p2:{p2.sql}")
+
+  q3 = sql.from(users)
+    |> sql.inner_join(orders) { u, o -> u.id == o.user_id }
+    |> sql.left_join(reviews) { (_, o), r -> o.id == r.order_id }
+    |> sql.select { ((u, o), _) -> Summary(user_id: u.id, order_id: o.id, amount: o.amount) }
+    |> sql.distinct()
+  s3 = sql.render_query_sqlite(q3)
+  print("s3:{s3.sql}")
+
+  // Self-join uses distinct table aliases t0 and t1
+  q4 = sql.from(users)
+    |> sql.inner_join(users) { emp, mgr -> emp.manager_id == mgr.id }
+  s4 = sql.render_query_sqlite(q4)
+  print("s4:{s4.sql}")
+}
+"#;
+    let out = run_eval(source);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines[0],
+        "s1:1:SELECT \"t0\".*, \"t1\".* FROM \"users\" AS \"t0\" INNER JOIN \"orders\" AS \"t1\" ON \"t0\".\"id\" = \"t1\".\"user_id\" WHERE (\"t0\".\"active\" AND \"t1\".\"amount\" >= ?) ORDER BY \"t1\".\"amount\" DESC LIMIT 10 OFFSET 5"
+    );
+    assert_eq!(
+        lines[1],
+        "p1:1:SELECT \"t0\".*, \"t1\".* FROM \"users\" AS \"t0\" INNER JOIN \"orders\" AS \"t1\" ON \"t0\".\"id\" = \"t1\".\"user_id\" WHERE (\"t0\".\"active\" AND \"t1\".\"amount\" >= $1) ORDER BY \"t1\".\"amount\" DESC LIMIT 10 OFFSET 5"
+    );
+    assert_eq!(
+        lines[2],
+        "s2:SELECT \"t0\".*, \"t1\".* FROM \"users\" AS \"t0\" LEFT JOIN \"orders\" AS \"t1\" ON \"t0\".\"id\" = \"t1\".\"user_id\" WHERE \"t1\".\"user_id\" IS NULL"
+    );
+    assert_eq!(
+        lines[3],
+        "p2:SELECT \"t0\".*, \"t1\".* FROM \"users\" AS \"t0\" LEFT JOIN \"orders\" AS \"t1\" ON \"t0\".\"id\" = \"t1\".\"user_id\" WHERE \"t1\".\"user_id\" IS NULL"
+    );
+    assert_eq!(
+        lines[4],
+        "s3:SELECT DISTINCT \"t0\".\"id\" AS \"user_id\", \"t1\".\"id\" AS \"order_id\", \"t1\".\"amount\" FROM \"users\" AS \"t0\" INNER JOIN \"orders\" AS \"t1\" ON \"t0\".\"id\" = \"t1\".\"user_id\" LEFT JOIN \"reviews\" AS \"t2\" ON \"t1\".\"id\" = \"t2\".\"order_id\""
+    );
+    assert_eq!(
+        lines[5],
+        "s4:SELECT \"t0\".*, \"t1\".* FROM \"users\" AS \"t0\" INNER JOIN \"users\" AS \"t1\" ON \"t0\".\"manager_id\" = \"t1\".\"id\""
+    );
+}
+
+fn sql_join_btree_index_parity() {
+    let source = r#"
+use std.console (Console, print)
+use std.sql
+use std.sql (Sql)
+
+struct User {
+  id: Int
+  name: str
+}
+
+struct Purchase {
+  id: Int
+  user_id: Int
+  amount: Int
+}
+
+struct Note {
+  id: Int
+  order_id: Int
+  body: str
+}
+
+fn run_scenario(with_indexes: bool) -> Result[str, sql.Error] <Sql, Alloc> {
+  users: sql.Table[User] = sql.table("users")
+  orders: sql.Table[Purchase] = sql.table("orders")
+  notes: sql.Table[Note] = sql.table("notes")
+
+  if with_indexes {
+    try sql.create_primary_index(users, "pk_users") { u -> u.id }
+    try sql.create_index(orders, "idx_orders_user_id") { o -> o.user_id }
+    try sql.create_index(notes, "idx_notes_order_id") { n -> n.order_id }
+  }
+
+  try sql.insert(users, User(id: 1, name: "Ada"))
+  try sql.insert(users, User(id: 2, name: "Bob"))
+  try sql.insert(users, User(id: 3, name: "Cal"))
+  try sql.insert(users, User(id: 4, name: "Dan"))
+
+  try sql.insert(orders, Purchase(id: 10, user_id: 1, amount: 40))
+  try sql.insert(orders, Purchase(id: 11, user_id: 1, amount: 90))
+  try sql.insert(orders, Purchase(id: 12, user_id: 3, amount: 60))
+  try sql.insert(orders, Purchase(id: 13, user_id: 99, amount: 500))
+
+  try sql.insert(notes, Note(id: 100, order_id: 11, body: "vip"))
+  try sql.insert(notes, Note(id: 101, order_id: 12, body: "ok"))
+
+  inner_rows = try (sql.from(users)
+    |> sql.inner_join(orders) { u, o -> u.id == o.user_id and o.amount >= 50 }
+    |> sql.order_by(.asc) { (_, o) -> o.id }
+    |> sql.all())
+
+  left_rows = try (sql.from(users)
+    |> sql.left_join(orders) { u, o -> u.id == o.user_id }
+    |> sql.left_join(notes) { (_, _), _ -> false }
+    |> sql.order_by(.asc) { ((u, _), _) -> u.id }
+    |> sql.all())
+
+  chained = try (sql.from(users)
+    |> sql.inner_join(orders) { u, o -> u.id == o.user_id }
+    |> sql.left_join(notes) { (_, o), n -> o.id == n.order_id }
+    |> sql.order_by(.asc) { ((_, o), _) -> o.id }
+    |> sql.all())
+
+  mut summary = "I:{inner_rows.size}:"
+  loop i in 0..inner_rows.size {
+    (u, o) = inner_rows[i]
+    summary = "{summary}{u.name}={o.id}/{o.amount},"
+  }
+  summary = "{summary}|L:{left_rows.size}|C:{chained.size}:"
+  loop i in 0..chained.size {
+    ((u, o), n_opt) = chained[i]
+    tag = match n_opt {
+      .some(n) { n.body }
+      .none { "-" }
+    }
+    summary = "{summary}{u.name}:{o.id}:{tag},"
+  }
+  .ok(summary)
+}
+
+fn main() <Console, Alloc> {
+  no_idx = sql.memory { run_scenario(false) }
+  with_idx = sql.memory { run_scenario(true) }
+  match (no_idx, with_idx) {
+    (.ok(a), .ok(b)) {
+      print("eq:{a == b}")
+      print("res:{a}")
+    }
+    _ { print("err") }
+  }
+}
+"#;
+    let out = run_eval(source);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "eq:true");
+    assert_eq!(
+        lines[1],
+        "res:I:2:Ada=11/90,Cal=12/60,|L:5|C:3:Ada:10:-,Ada:11:vip,Cal:12:ok,"
+    );
+}
+
+fn sql_join_compile_time_refusals() {
+    // 1. Mismatched join key types (str == Int)
+    let type_mismatch = r#"
+use std.sql
+
+struct User {
+  id: Int
+  name: str
+}
+
+struct Purchase {
+  id: Int
+  user_id: Int
+}
+
+fn f(users: sql.Table[User], orders: sql.Table[Purchase]) -> sql.Query[(User, Purchase)] <Alloc> {
+  sql.from(users)
+    |> sql.inner_join(orders) { u, o -> u.name == o.user_id }
+}
+
+fn main() <Alloc> {
+  u: sql.Table[User] = sql.table("users")
+  o: sql.Table[Purchase] = sql.table("orders")
+  _ = f(u, o)
+}
+"#;
+    check_refused(type_mismatch, &["text"]);
+
+    // 2. Unknown column in left_join ON predicate
+    let unknown_col = r#"
+use std.sql
+
+struct User {
+  id: Int
+}
+
+struct Purchase {
+  user_id: Int
+}
+
+fn f(users: sql.Table[User], orders: sql.Table[Purchase]) -> sql.Query[(User, Option[Purchase])] <Alloc> {
+  sql.from(users)
+    |> sql.left_join(orders) { u, o -> u.missing == o.user_id }
+}
+
+fn main() <Alloc> {
+  u: sql.Table[User] = sql.table("users")
+  o: sql.Table[Purchase] = sql.table("orders")
+  _ = f(u, o)
+}
+"#;
+    check_refused(unknown_col, &["missing"]);
+
+    // 3. Unsupported helper function call inside ON predicate
+    let helper_in_on = r#"
+use std.sql
+
+struct User {
+  id: Int
+}
+
+struct Purchase {
+  user_id: Int
+}
+
+fn helper(x: Int) -> Int { x }
+
+fn f(users: sql.Table[User], orders: sql.Table[Purchase]) -> sql.Query[(User, Purchase)] <Alloc> {
+  sql.from(users)
+    |> sql.inner_join(orders) { u, o -> helper(u.id) == o.user_id }
+}
+
+fn main() <Alloc> {
+  u: sql.Table[User] = sql.table("users")
+  o: sql.Table[Purchase] = sql.table("orders")
+  _ = f(u, o)
+}
+"#;
+    check_refused(helper_in_on, &["helper", "sql.inner_join"]);
+
+    // 4. Local binding inside ON predicate
+    let local_bind_in_on = r#"
+use std.sql
+
+struct User {
+  id: Int
+}
+
+struct Purchase {
+  user_id: Int
+}
+
+fn f(users: sql.Table[User], orders: sql.Table[Purchase]) -> sql.Query[(User, Purchase)] <Alloc> {
+  sql.from(users)
+    |> sql.inner_join(orders) { u, o ->
+      x = u.id
+      x == o.user_id
+    }
+}
+
+fn main() <Alloc> {
+  u: sql.Table[User] = sql.table("users")
+  o: sql.Table[Purchase] = sql.table("orders")
+  _ = f(u, o)
+}
+"#;
+    check_refused(local_bind_in_on, &["sql.inner_join"]);
+}
+
 
 
 

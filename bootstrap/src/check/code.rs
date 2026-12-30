@@ -116,6 +116,7 @@ pub(super) fn check_intrinsic<'a>(
         | "__code_tuple"
         | "__code_array"
         | "__code_destructure_names"
+        | "__code_destructure_leaves"
         | "__code_cast"
         | "__code_error" => 1,
         "__code_field"
@@ -204,7 +205,7 @@ pub(super) fn check_intrinsic<'a>(
         "__code_destructure_names" => Ty::List(vec![Ty::Text]),
         "__code_type_dims" => nat_list(),
         "__code_for_indices" => str_nat_pair_list(),
-        "__code_type_fields" | "__code_fn_params" => str_pair_list(),
+        "__code_type_fields" | "__code_fn_params" | "__code_destructure_leaves" => str_pair_list(),
         "__code_args" | "__code_match_bodies" => code_list(),
         "__code_make_fields" => named_code_list(),
         _ => code_wanted(),
@@ -4619,6 +4620,44 @@ impl<'a> Evaluator<'a> {
                             out.push(Val::Str("_".to_string()));
                         }
                     }
+                }
+                Ok(Val::List(out))
+            }
+            "__code_destructure_leaves" => {
+                let cv = self.expect_code(&c.args[0].value, env)?;
+                let mut out = Vec::new();
+                if let Some(Stmt::Destructure {
+                    pattern: pat @ Pattern::Tuple { .. },
+                    ..
+                }) = cv.first_stmt()
+                {
+                    fn collect_leaves(pat: &Pattern, prefix: &str, out: &mut Vec<Val>) {
+                        match pat {
+                            Pattern::Bind { name, .. } => {
+                                out.push(Val::Tuple(vec![
+                                    Val::Str(name.clone()),
+                                    Val::Str(prefix.to_string()),
+                                ]));
+                            }
+                            Pattern::Tuple { items, .. } => {
+                                for (i, item) in items.iter().enumerate() {
+                                    let next = if prefix.is_empty() {
+                                        i.to_string()
+                                    } else {
+                                        format!("{prefix}.{i}")
+                                    };
+                                    collect_leaves(item, &next, out);
+                                }
+                            }
+                            _ => {
+                                out.push(Val::Tuple(vec![
+                                    Val::Str("_".to_string()),
+                                    Val::Str(prefix.to_string()),
+                                ]));
+                            }
+                        }
+                    }
+                    collect_leaves(pat, "", &mut out);
                 }
                 Ok(Val::List(out))
             }
