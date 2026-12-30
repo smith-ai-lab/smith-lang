@@ -3980,7 +3980,7 @@ impl<'a> WitParser<'a> {
                     iface.types.insert(name, ParsedWitTypeDef::Alias(target));
                 }
                 "use" => {
-                    let _ = self.read_until(&[b';']);
+                    let _ = self.read_until(b";");
                     self.expect(b';')?;
                 }
                 "resource" => {
@@ -4032,7 +4032,7 @@ impl<'a> WitParser<'a> {
                     world.types.insert(name, ParsedWitTypeDef::Alias(target));
                 }
                 "use" | "include" => {
-                    let _ = self.read_until(&[b';']);
+                    let _ = self.read_until(b";");
                     self.expect(b';')?;
                 }
                 "import" => {
@@ -4051,7 +4051,7 @@ impl<'a> WitParser<'a> {
                         } else {
                             // Package-qualified path `ns:pkg/iface@ver;`
                             self.pos = saved;
-                            let raw = self.read_until(&[b';']);
+                            let raw = self.read_until(b";");
                             self.expect(b';')?;
                             let iface_name = extract_wit_interface_name(&raw);
                             world.import_interfaces.insert(iface_name, None);
@@ -4075,7 +4075,7 @@ impl<'a> WitParser<'a> {
                             let _ = self.parse_interface_body()?;
                         } else {
                             self.pos = saved;
-                            let _ = self.read_until(&[b';']);
+                            let _ = self.read_until(b";");
                             self.expect(b';')?;
                         }
                     } else {
@@ -4098,7 +4098,7 @@ impl<'a> WitParser<'a> {
             let head = self.read_ident()?;
             match head.as_str() {
                 "package" => {
-                    let _ = self.read_until(&[b';']);
+                    let _ = self.read_until(b";");
                     self.expect(b';')?;
                 }
                 "interface" => {
