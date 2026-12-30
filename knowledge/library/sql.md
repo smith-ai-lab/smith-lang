@@ -12,6 +12,7 @@ built:
   - "single pure-Smith `<Fs>`-backed storage and query engine: `open(path)` persists to `path` with an append-only checksummed WAL (`<path>.wal`) over `<Fs, Alloc>` (initializing empty if missing, appending O(1) framed commits for `insert`, `update`, `upsert`, `delete`, and `create_index` without rewriting `path`, ignoring truncated or corrupted WAL tails on crash recovery, compacting atomically via `<path>.ckpt` automatically or via `checkpoint(path)`, and rejecting corrupted base files cleanly); `open_ro(path)` opens an existing database read-only under `<SqlRo>` without creating, checkpointing, or modifying any files on disk (replaying valid WAL frames in memory and rejecting missing or corrupted files cleanly); `memory` and `memory_ro` run the same engine in a private in-memory store without intercepting the caller's `<Fs>`; `read_only` bridges an active `<Sql>` handler to `<SqlRo>` with runtime write refusal; plus `render_sqlite` (`?`) and `render_postgres` (`$1, $2, ...`) dialect renderers for `SELECT` (including `INNER JOIN` / `LEFT JOIN` with table-qualified column aliases, column and aggregate projections, `DISTINCT`, `GROUP BY`, `HAVING`, multi-column `ORDER BY`, `LIMIT`, `OFFSET`, `IN`, `LIKE`, `COALESCE`), `COUNT`, `SUM`, `MIN`, `MAX`, `INSERT`, `UPDATE`, `ON CONFLICT` (`DO NOTHING` / `DO UPDATE`), `DELETE`, `CREATE INDEX`, and `RETURNING *`"
   - "primary and secondary single-column and composite-column sorted B+ tree indexes (`create_primary_index`, `create_unique_index`, `create_index`, `create_index_columns`) maintained across `insert`, `update`, `upsert`, `delete`, nested `transaction` commit/rollback, WAL replay, and checkpointing, with automatic O(log N) / O(log N + k) execution for equality, composite-prefix, range (`>=`, `>`, `<=`, `<`), `ORDER BY ... [ASC|DESC] LIMIT k`, and equijoin key lookups"
   - "`host`, the WebAssembly host handler, which renders SQL requests as JSON and exchanges them through the module's `sql.send` and `sql.take` imports"
+  - "built-in WAL v2 replication, snapshot backup, and point-in-time recovery (PITR): `SMWL` v2 WAL frames carry monotonic 64-bit sequence numbers and millisecond timestamps with full v1 read compatibility (`inspect_wal`); `pub effect BackupSink` (`put`, `put_if_absent`, `get`, `list`, `remove`) with `memory_backup_sink`, `fail_next_backup_puts`, and S3/R2-compatible `s3_backup_sink` over `std.fetch` (`If-None-Match: *` conditional puts); generation-tagged continuous incremental WAL shipping and atomic checkpoint snapshots (`open_replicated`, `open_replicated_with`, `backup`, `start_replicator`, `sync_replicator`, `flush_replicator`, `replication_status`, `prune_backups`) with a non-blocking exponential-backoff retry queue, `std.telemetry` lag metrics (`wal_replication_lag_bytes`, `last_replicated_epoch`, `wal_last_replicated_seq`), and retention pruning; plus `sql.restore` (`.latest`, `.at_seq`, `.at_timestamp_ms`) with end-to-end FNV-1a checksum verification"
 ---
 
 # SQL queries
@@ -214,6 +215,33 @@ Because queries target the `Sql` effect, the same `<Sql>` function runs unchange
 - `sql.render_postgres(stmt)` renders any `Statement` into `Rendered(sql, params)` with `$1, $2, ...` placeholders.
 - Convenience helpers `render_query_sqlite`, `render_query_postgres`, `render_fragment_sqlite`, and `render_fragment_postgres` render a `Query` or `Fragment` directly.
 
+## Continuous WAL replication, backup, and point-in-time recovery
+
+`std.sql` includes built-in continuous WAL replication, atomic checksummed snapshot backups, and point-in-time recovery (PITR) over a swappable `BackupSink` effect:
+
+```
+pub effect BackupSink {
+  pub fn put(key: str, data: List[Byte]) -> Result[(), BackupError] <Alloc>
+  pub fn put_if_absent(key: str, data: List[Byte]) -> Result[(), BackupError] <Alloc>
+  pub fn get(key: str) -> Result[List[Byte], BackupError] <Alloc>
+  pub fn list(prefix: str) -> Result[List[BackupObject], BackupError] <Alloc>
+  pub fn remove(key: str) -> Result[(), BackupError] <Alloc>
+}
+```
+
+- **WAL v2 frames (`SMWL` v2 with v1 read compatibility)**: Each WAL frame carries a monotonic 64-bit sequence number (`seq: u64`) and millisecond timestamp (`timestamp_ms: u64`) covered by the frame's FNV-1a checksum (`SMWF` + `seq` + `timestamp_ms` + `len` + payload + `crc32` + `ENDF`). Existing `SMWL` v1 WAL files remain fully readable during crash recovery, `inspect_wal`, and restore.
+- **Swappable `BackupSink` handlers**:
+  - `sql.memory_backup_sink(initial) { ... }` provides an in-memory object store for deterministic testing with `fs.memory`, paired with `sql.fail_next_backup_puts(count) { ... }` to simulate transient outages.
+  - `sql.s3_backup_sink(s3_config(endpoint, bucket, prefix: ..., auth_header: ...)) { ... }` ships objects to S3 or Cloudflare R2 over [`Fetch`](fetch.md), sending `If-None-Match: *` on `put_if_absent` (mapping HTTP 412/409 to `BackupError.already_exists` and HTTP 429/5xx/network errors to `BackupError.transient`).
+- **Generation IDs and split-brain protection**: Every WAL segment (`generations/<gen_id>/wal/<epoch>_<first_seq>_<last_seq>_<last_ts>.smwl`) and snapshot (`generations/<gen_id>/snapshots/<epoch>_<seq>_<ts>.smdb`) is tagged with a generation ID from `BackupConfig` and uploaded with `put_if_absent`. Overlapping instances during rolling deploys cannot silently overwrite each other's WAL streams; conflicts are counted in `ReplicationStatus.conflict_count` and logged via `std.telemetry`.
+- **Non-blocking incremental replication, retry queue, and lag telemetry**:
+  - `sql.open_replicated(path, config) { ... }` and `sql.open_replicated_with(path, mut rep) { ... }` ship only newly appended WAL frames on each commit and upload an atomic FNV-1a checksummed snapshot on checkpoint.
+  - Transient `BackupSink` errors never block or fail SQL commits: failed uploads remain in the replicator's retry queue with bounded exponential backoff (`base_backoff_ms`, `max_backoff_ms`, `max_retries`) and are drained automatically on subsequent commits or explicitly via `sql.flush_replicator(mut rep)`.
+  - Every replication cycle emits structured [`std.telemetry`](telemetry.md) `Log` metrics (`sql.wal.replication_metrics`) carrying `wal_replication_lag_bytes`, `last_replicated_epoch`, `wal_last_replicated_seq`, and `pending_uploads`.
+  - `sql.start_replicator(path, config)` and `sql.sync_replicator(mut rep)` incrementally ship new WAL bytes and checkpoints from an existing `sql.open(path)` database; `sql.backup(path, config)` uploads an atomic snapshot directly.
+- **Retention pruning**: Whenever a new snapshot is uploaded (or when `sql.prune_backups(config)` is called), superseded snapshots and compacted WAL segments older than `config.retention_ms` are automatically pruned while keeping at least `config.min_snapshots_to_keep` snapshots and the PITR anchor snapshot needed for the retention window.
+- **Latest and point-in-time recovery (`sql.restore`)**: `sql.restore(path, target; gen_id: ...)` reconstructs a clean local database at `path` from the latest eligible snapshot and WAL segments for `.latest`, `.at_seq(seq)`, or `.at_timestamp_ms(ts_ms)`, verifying FNV-1a checksums end-to-end and rejecting any corrupted snapshot or WAL frame with `.err(.storage(...))`.
+
 ## The forms
 
 | Written | Is |
@@ -252,8 +280,17 @@ Because queries target the `Sql` effect, the same `<Sql>` function runs unchange
 | `with sql.open(path)` / `sql.open(path) { ... }` | Persistent `<Fs, Alloc>`-backed `<Sql>` handler with append-only WAL and crash recovery |
 | `with sql.open_ro(path)` / `sql.open_ro(path) { ... }` | Read-only `<Fs, Alloc>`-backed `<SqlRo>` handler; replays WAL in memory without modifying disk |
 | `sql.checkpoint(path)` | Atomically compact `<path>.wal` into `path` and clear the WAL |
+| `sql.inspect_wal(bytes)` | Strictly parse and verify all frames in a `SMWL` v1 or v2 WAL buffer |
+| `sql.memory_backup_sink(initial) { ... }` | In-memory `<BackupSink>` handler for deterministic tests |
+| `sql.fail_next_backup_puts(n) { ... }` | Fault-injection `<BackupSink>` wrapper simulating `n` transient put failures |
+| `sql.s3_backup_sink(cfg) { ... }` | S3 / Cloudflare R2 `<BackupSink>` handler over `<Fetch>` with `If-None-Match: *` |
+| `sql.open_replicated(path, cfg) { ... }` / `open_replicated_with` | Persistent `<Sql>` handler with continuous WAL replication, checkpoint snapshots, retry queue, telemetry, and pruning |
+| `sql.backup(path, cfg)` | Upload an atomic checksummed snapshot of `path` to `<BackupSink>` with pruning and telemetry |
+| `sql.start_replicator`, `sql.sync_replicator`, `sql.flush_replicator`, `sql.prune_backups` | Incremental WAL replicator, non-blocking retry queue flush, and retention pruning |
+| `sql.restore(path, .latest \| .at_seq(s) \| .at_timestamp_ms(ts))` | Reconstruct a clean local database from snapshot + WAL with end-to-end FNV-1a verification |
 | `sql.memory { ... }` | In-memory `<Sql>` engine without intercepting the caller's `<Fs>` |
 | `sql.memory_ro { ... }` | Empty immutable in-memory `<SqlRo>` handler |
 | `sql.read_only { ... }` | Bridge an active `<Sql>` handler to `<SqlRo>` with defensive runtime write refusal |
 | `sql.host { ... }` | WebAssembly host `<Sql>` handler over `sql.send` / `sql.take` imports |
 | `sql.render_sqlite(stmt)`, `sql.render_postgres(stmt)` | Dialect-specific SQL rendering (`?` vs `$1, $2, ...`) |
+
