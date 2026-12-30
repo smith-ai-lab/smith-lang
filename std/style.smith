@@ -1,0 +1,1478 @@
+use std.bits (bit_and, bit_xor, shift_right)
+use std.int (wrapping_mul)
+use std.list (push)
+use std.set (Set, insert as set_insert)
+use std.text (Text, append, append_ascii, finish, from_utf8, new as new_text)
+use std.view
+
+// --- Color types and tokens ---
+
+pub struct Rgba {
+  pub r: Byte
+  pub g: Byte
+  pub b: Byte
+  pub a: Byte
+}
+
+pub struct ColorToken {
+  pub name: str
+  pub light: Rgba
+  pub dark: Option[Rgba]
+}
+
+pub enum Color {
+  rgba: Rgba
+  token: ColorToken
+}
+
+pub fn rgb(r: Byte, g: Byte, b: Byte) -> Color {
+  .rgba(Rgba(r: r, g: g, b: b, a: 255))
+}
+
+pub fn rgba(r: Byte, g: Byte, b: Byte, a: Byte) -> Color {
+  .rgba(Rgba(r: r, g: g, b: b, a: a))
+}
+
+pub fn transparent() -> Color {
+  .rgba(Rgba(r: 0, g: 0, b: 0, a: 0))
+}
+
+fn hex_nibble(b: Byte) -> Option[0..16] {
+  if b >= '0' and b <= '9' {
+    .some(b - '0')
+  } else if b >= 'a' and b <= 'f' {
+    .some(b - 'a' + 10)
+  } else if b >= 'A' and b <= 'F' {
+    .some(b - 'A' + 10)
+  } else {
+    .none
+  }
+}
+
+fn hex_pair(hi: Byte, lo: Byte) -> Option[Byte] {
+  match hex_nibble(hi) {
+    .some(h) {
+      match hex_nibble(lo) {
+        .some(l) { .some(h * 16 + l) }
+        .none { .none }
+      }
+    }
+    .none { .none }
+  }
+}
+
+fn parse_hex_rgba(raw: str) -> Rgba {
+  bs = raw.bytes
+  start: Nat = if bs.size > 0 and bs[0] == '#' { 1 } else { 0 }
+  len = if bs.size >= start { bs.size - start } else { 0 }
+  if len == 3 and start + 3 <= bs.size {
+    match hex_pair(bs[start], bs[start]) {
+      .some(r) {
+        match hex_pair(bs[start + 1], bs[start + 1]) {
+          .some(g) {
+            match hex_pair(bs[start + 2], bs[start + 2]) {
+              .some(b) { return Rgba(r: r, g: g, b: b, a: 255) }
+              .none { }
+            }
+          }
+          .none { }
+        }
+      }
+      .none { }
+    }
+  } else if len == 4 and start + 4 <= bs.size {
+    match hex_pair(bs[start], bs[start]) {
+      .some(r) {
+        match hex_pair(bs[start + 1], bs[start + 1]) {
+          .some(g) {
+            match hex_pair(bs[start + 2], bs[start + 2]) {
+              .some(b) {
+                match hex_pair(bs[start + 3], bs[start + 3]) {
+                  .some(a) { return Rgba(r: r, g: g, b: b, a: a) }
+                  .none { }
+                }
+              }
+              .none { }
+            }
+          }
+          .none { }
+        }
+      }
+      .none { }
+    }
+  } else if len == 6 and start + 6 <= bs.size {
+    match hex_pair(bs[start], bs[start + 1]) {
+      .some(r) {
+        match hex_pair(bs[start + 2], bs[start + 3]) {
+          .some(g) {
+            match hex_pair(bs[start + 4], bs[start + 5]) {
+              .some(b) { return Rgba(r: r, g: g, b: b, a: 255) }
+              .none { }
+            }
+          }
+          .none { }
+        }
+      }
+      .none { }
+    }
+  } else if len == 8 and start + 8 <= bs.size {
+    match hex_pair(bs[start], bs[start + 1]) {
+      .some(r) {
+        match hex_pair(bs[start + 2], bs[start + 3]) {
+          .some(g) {
+            match hex_pair(bs[start + 4], bs[start + 5]) {
+              .some(b) {
+                match hex_pair(bs[start + 6], bs[start + 7]) {
+                  .some(a) { return Rgba(r: r, g: g, b: b, a: a) }
+                  .none { }
+                }
+              }
+              .none { }
+            }
+          }
+          .none { }
+        }
+      }
+      .none { }
+    }
+  }
+  Rgba(r: 0, g: 0, b: 0, a: 0)
+}
+
+pub fn hex(raw: str) -> Color {
+  .rgba(parse_hex_rgba(raw))
+}
+
+pub fn resolve_color(c: Color; dark: bool = false) -> Rgba {
+  match c {
+    .rgba(v) { v }
+    .token(tok) {
+      if dark {
+        match tok.dark {
+          .some(d) { d }
+          .none { tok.light }
+        }
+      } else {
+        tok.light
+      }
+    }
+  }
+}
+
+pub fn css_color(name: str, light: Color; dark: Option[Color] = .none) -> Color {
+  light_rgba = resolve_color(light)
+  dark_rgba: Option[Rgba] = match dark {
+    .some(d) { .some(resolve_color(d, dark: true)) }
+    .none { .none }
+  }
+  .token(ColorToken(name: name, light: light_rgba, dark: dark_rgba))
+}
+
+// --- Length types and tokens ---
+
+pub enum LengthVal {
+  px: f32
+  rem: f32
+  pct: f32
+  auto_len
+  zero
+}
+
+pub struct LengthToken {
+  pub name: str
+  pub value: LengthVal
+}
+
+pub enum Length {
+  val: LengthVal
+  token: LengthToken
+}
+
+pub fn px(n: f32) -> Length {
+  .val(.px(n))
+}
+
+pub fn rem(n: f32) -> Length {
+  .val(.rem(n))
+}
+
+pub fn pct(n: f32) -> Length {
+  .val(.pct(n))
+}
+
+pub fn auto_len() -> Length {
+  .val(.auto_len)
+}
+
+pub fn zero() -> Length {
+  .val(.zero)
+}
+
+fn unwrap_length_val(l: Length) -> LengthVal {
+  match l {
+    .val(v) { v }
+    .token(tok) { tok.value }
+  }
+}
+
+pub fn css_length(name: str, value: Length) -> Length {
+  .token(LengthToken(name: name, value: unwrap_length_val(value)))
+}
+
+pub fn resolve_length_px(l: Length; root_px: f32 = 16.0) -> Option[f32] {
+  match unwrap_length_val(l) {
+    .px(v) { .some(v) }
+    .rem(v) { .some(v * root_px) }
+    .zero { .some(0.0) }
+    .pct(_) { .none }
+    .auto_len { .none }
+  }
+}
+
+// --- Edges ---
+
+pub struct Edges {
+  pub top: Length
+  pub right: Length
+  pub bottom: Length
+  pub left: Length
+}
+
+pub fn all(l: Length) -> Edges {
+  Edges(top: l, right: l, bottom: l, left: l)
+}
+
+pub fn xy(x: Length, y: Length) -> Edges {
+  Edges(top: y, right: x, bottom: y, left: x)
+}
+
+pub fn trbl(t: Length, r: Length, b: Length, l: Length) -> Edges {
+  Edges(top: t, right: r, bottom: b, left: l)
+}
+
+// --- Layout, typography, visual, and motion enums ---
+
+pub enum Display {
+  block
+  flex
+  inline_flex
+  grid
+  none
+}
+
+pub enum FlexDir {
+  row
+  column
+}
+
+pub enum Justify {
+  start
+  center
+  end
+  between
+  around
+}
+
+pub enum Align {
+  start
+  center
+  end
+  stretch
+}
+
+pub enum Position {
+  static_pos
+  relative
+  absolute
+  fixed
+  sticky
+}
+
+pub enum Overflow {
+  visible
+  hidden
+  auto_scroll
+  scroll
+}
+
+pub enum FontWeight {
+  normal
+  medium
+  semibold
+  bold
+  num: u16
+}
+
+pub enum Filter {
+  blur: f32
+  saturate: f32
+  glass: (f32, f32)
+}
+
+pub fn blur(px_val: f32) -> Filter {
+  .blur(px_val)
+}
+
+pub fn saturate(pct_val: f32) -> Filter {
+  .saturate(pct_val)
+}
+
+pub fn glass(blur_px: f32, sat_pct: f32) -> Filter {
+  .glass((blur_px, sat_pct))
+}
+
+pub enum Shadow {
+  none
+  sm
+  md
+  lg
+  glass
+  custom: str
+}
+
+pub enum Transition {
+  none
+  all: u32
+  colors: u32
+  transform: u32
+  opacity: u32
+}
+
+// --- Typed Style and VariantStyle ---
+
+pub struct VariantStyle {
+  pub display: Option[Display] = .none
+  pub flex_dir: Option[FlexDir] = .none
+  pub justify: Option[Justify] = .none
+  pub align: Option[Align] = .none
+  pub gap: Option[Length] = .none
+  pub flex_grow: Option[f32] = .none
+  pub flex_shrink: Option[f32] = .none
+  pub grid_cols: Option[u16] = .none
+  pub col_span: Option[u16] = .none
+  pub width: Option[Length] = .none
+  pub height: Option[Length] = .none
+  pub min_width: Option[Length] = .none
+  pub min_height: Option[Length] = .none
+  pub max_width: Option[Length] = .none
+  pub max_height: Option[Length] = .none
+  pub padding: Option[Edges] = .none
+  pub margin: Option[Edges] = .none
+  pub position: Option[Position] = .none
+  pub top: Option[Length] = .none
+  pub right: Option[Length] = .none
+  pub bottom: Option[Length] = .none
+  pub left: Option[Length] = .none
+  pub z_index: Option[i32] = .none
+  pub overflow_x: Option[Overflow] = .none
+  pub overflow_y: Option[Overflow] = .none
+  pub font_size: Option[Length] = .none
+  pub font_weight: Option[FontWeight] = .none
+  pub line_height: Option[f32] = .none
+  pub color: Option[Color] = .none
+  pub bg: Option[Color] = .none
+  pub border_width: Option[Length] = .none
+  pub border_color: Option[Color] = .none
+  pub radius: Option[Length] = .none
+  pub opacity: Option[f32] = .none
+  pub backdrop_filter: Option[Filter] = .none
+  pub box_shadow: Option[Shadow] = .none
+  pub scale: Option[f32] = .none
+  pub transition: Option[Transition] = .none
+  pub outline_width: Option[Length] = .none
+  pub outline_color: Option[Color] = .none
+}
+
+pub struct Style {
+  pub display: Option[Display] = .none
+  pub flex_dir: Option[FlexDir] = .none
+  pub justify: Option[Justify] = .none
+  pub align: Option[Align] = .none
+  pub gap: Option[Length] = .none
+  pub flex_grow: Option[f32] = .none
+  pub flex_shrink: Option[f32] = .none
+  pub grid_cols: Option[u16] = .none
+  pub col_span: Option[u16] = .none
+  pub width: Option[Length] = .none
+  pub height: Option[Length] = .none
+  pub min_width: Option[Length] = .none
+  pub min_height: Option[Length] = .none
+  pub max_width: Option[Length] = .none
+  pub max_height: Option[Length] = .none
+  pub padding: Option[Edges] = .none
+  pub margin: Option[Edges] = .none
+  pub position: Option[Position] = .none
+  pub top: Option[Length] = .none
+  pub right: Option[Length] = .none
+  pub bottom: Option[Length] = .none
+  pub left: Option[Length] = .none
+  pub z_index: Option[i32] = .none
+  pub overflow_x: Option[Overflow] = .none
+  pub overflow_y: Option[Overflow] = .none
+  pub font_size: Option[Length] = .none
+  pub font_weight: Option[FontWeight] = .none
+  pub line_height: Option[f32] = .none
+  pub color: Option[Color] = .none
+  pub bg: Option[Color] = .none
+  pub border_width: Option[Length] = .none
+  pub border_color: Option[Color] = .none
+  pub radius: Option[Length] = .none
+  pub opacity: Option[f32] = .none
+  pub backdrop_filter: Option[Filter] = .none
+  pub box_shadow: Option[Shadow] = .none
+  pub scale: Option[f32] = .none
+  pub transition: Option[Transition] = .none
+  pub outline_width: Option[Length] = .none
+  pub outline_color: Option[Color] = .none
+  pub hover: Option[VariantStyle] = .none
+  pub focus: Option[VariantStyle] = .none
+  pub focus_visible: Option[VariantStyle] = .none
+  pub active: Option[VariantStyle] = .none
+  pub dark: Option[VariantStyle] = .none
+  pub reduced_motion: Option[VariantStyle] = .none
+  pub sm: Option[VariantStyle] = .none
+  pub md: Option[VariantStyle] = .none
+  pub lg: Option[VariantStyle] = .none
+}
+
+// --- Sheet internals ---
+
+enum VariantKind {
+  base
+  hover
+  focus
+  focus_visible
+  active
+  dark
+  reduced_motion
+  sm
+  md
+  lg
+}
+
+struct TokenDecl {
+  name: str
+  light_css: str
+  dark_css: Option[str]
+}
+
+struct ModeDecl {
+  selector: str
+  prop: str
+  value: str
+}
+
+struct AtomicRule {
+  variant: VariantKind
+  class_name: str
+  decl: str
+}
+
+pub struct Sheet {
+  layer: str
+  prefix: str
+  tokens: List[TokenDecl]
+  seen_tokens: Set[str]
+  modes: List[ModeDecl]
+  seen_modes: Set[str]
+  rules: List[AtomicRule]
+  seen_rules: Set[str]
+}
+
+pub fn new_sheet(; layer: str = "", prefix: str = "") -> Sheet {
+  Sheet(
+    layer: layer,
+    prefix: prefix,
+    tokens: [],
+    seen_tokens: [],
+    modes: [],
+    seen_modes: [],
+    rules: [],
+    seen_rules: [],
+  )
+}
+
+// --- Formatting helpers ---
+
+fn hex_digit(n: Byte) -> 0..128 {
+  v = bit_and(n, 15)
+  if v < 10 { '0' + v } else { 'a' + (v - 10) }
+}
+
+fn append_hex_byte(t: mut Text, b: Byte) <Alloc> {
+  append_ascii(mut t, hex_digit(shift_right(b, 4)))
+  append_ascii(mut t, hex_digit(b))
+}
+
+fn format_rgba_css(c: Rgba) -> str <Alloc> {
+  if c.a == 0 and c.r == 0 and c.g == 0 and c.b == 0 {
+    return "transparent"
+  }
+  if c.a == 255 {
+    mut t = new_text()
+    append_ascii(mut t, '#')
+    append_hex_byte(mut t, c.r)
+    append_hex_byte(mut t, c.g)
+    append_hex_byte(mut t, c.b)
+    return finish(take t)
+  }
+  alpha_f: f32 = float(c.a) / 255.0
+  alpha_s = format_num_css(alpha_f)
+  "rgba({c.r}, {c.g}, {c.b}, {alpha_s})"
+}
+
+fn format_rgba_class(c: Rgba) -> str <Alloc> {
+  if c.a == 0 and c.r == 0 and c.g == 0 and c.b == 0 {
+    return "transparent"
+  }
+  mut t = new_text()
+  append_hex_byte(mut t, c.r)
+  append_hex_byte(mut t, c.g)
+  append_hex_byte(mut t, c.b)
+  if c.a != 255 {
+    append_hex_byte(mut t, c.a)
+  }
+  finish(take t)
+}
+
+fn slice_str(s: str, from: Nat, end: Nat) -> str {
+  if from <= end and end <= s.size {
+    match from_utf8(s.bytes[from..end]) {
+      .ok(sub) { sub }
+      .err(_) { "" }
+    }
+  } else {
+    ""
+  }
+}
+
+fn format_num_css(v: f32) -> str <Alloc> {
+  s = "{v}"
+  bs = s.bytes
+  if bs.size >= 2 and bs[bs.size - 2] == '.' and bs[bs.size - 1] == '0' {
+    return slice_str(s, 0, bs.size - 2)
+  }
+  s
+}
+
+fn format_num_class(v: f32) -> str <Alloc> {
+  s = format_num_css(v)
+  bs = s.bytes
+  mut t = new_text()
+  loop i in 0..bs.size {
+    b = bs[i]
+    if b == '-' and i == 0 {
+      append(mut t, "neg-")
+    } else if b == '.' {
+      append_ascii(mut t, '_')
+    } else if b < 128 {
+      append_ascii(mut t, b)
+    }
+  }
+  finish(take t)
+}
+
+fn normalize_prop_name(raw: str) -> str <Alloc> {
+  bs = raw.bytes
+  if bs.size >= 2 and bs[0] == '-' and bs[1] == '-' {
+    raw
+  } else {
+    "--{raw}"
+  }
+}
+
+fn token_slug(raw: str) -> str <Alloc> {
+  bs = raw.bytes
+  start: Nat = if bs.size >= 2 and bs[0] == '-' and bs[1] == '-' { 2 } else { 0 }
+  mut t = new_text()
+  if start <= bs.size {
+    loop i in start..bs.size {
+      b = bs[i]
+      if (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '-' or b == '_' {
+        append_ascii(mut t, b)
+      } else {
+        append_ascii(mut t, '-')
+      }
+    }
+  }
+  finish(take t)
+}
+
+fn format_length_val_css(v: LengthVal) -> str <Alloc> {
+  match v {
+    .px(n) { "{format_num_css(n)}px" }
+    .rem(n) { "{format_num_css(n)}rem" }
+    .pct(n) { "{format_num_css(n)}%" }
+    .auto_len { "auto" }
+    .zero { "0" }
+  }
+}
+
+fn format_length_val_class(v: LengthVal) -> str <Alloc> {
+  match v {
+    .px(n) { "{format_num_class(n)}px" }
+    .rem(n) { "{format_num_class(n)}rem" }
+    .pct(n) { "{format_num_class(n)}pct" }
+    .auto_len { "auto" }
+    .zero { "0" }
+  }
+}
+
+// --- Token & rule registration ---
+
+fn register_color_token(s: mut Sheet, tok: ColorToken) -> str <Alloc> {
+  prop = normalize_prop_name(tok.name)
+  added = set_insert(mut s.seen_tokens, prop)
+  if added {
+    light_css = format_rgba_css(tok.light)
+    dark_css: Option[str] = match tok.dark {
+      .some(d) { .some(format_rgba_css(d)) }
+      .none { .none }
+    }
+    push(mut s.tokens, TokenDecl(name: prop, light_css: light_css, dark_css: dark_css))
+  }
+  prop
+}
+
+fn register_length_token(s: mut Sheet, tok: LengthToken) -> str <Alloc> {
+  prop = normalize_prop_name(tok.name)
+  added = set_insert(mut s.seen_tokens, prop)
+  if added {
+    light_css = format_length_val_css(tok.value)
+    push(mut s.tokens, TokenDecl(name: prop, light_css: light_css, dark_css: .none))
+  }
+  prop
+}
+
+fn color_pair(s: mut Sheet, c: Color) -> (str, str) <Alloc> {
+  match c {
+    .rgba(v) { (format_rgba_class(v), format_rgba_css(v)) }
+    .token(tok) {
+      prop = register_color_token(mut s, tok)
+      slug = token_slug(prop)
+      (slug, "var({prop})")
+    }
+  }
+}
+
+fn length_pair(s: mut Sheet, l: Length) -> (str, str) <Alloc> {
+  match l {
+    .val(v) { (format_length_val_class(v), format_length_val_css(v)) }
+    .token(tok) {
+      prop = register_length_token(mut s, tok)
+      slug = token_slug(prop)
+      (slug, "var({prop})")
+    }
+  }
+}
+
+fn variant_prefix(v: VariantKind) -> str {
+  match v {
+    .base { "" }
+    .hover { "hover:" }
+    .focus { "focus:" }
+    .focus_visible { "focus-visible:" }
+    .active { "active:" }
+    .dark { "dark:" }
+    .reduced_motion { "motion-reduce:" }
+    .sm { "sm:" }
+    .md { "md:" }
+    .lg { "lg:" }
+  }
+}
+
+fn variant_key(v: VariantKind) -> str {
+  match v {
+    .base { "b" }
+    .hover { "h" }
+    .focus { "f" }
+    .focus_visible { "fv" }
+    .active { "a" }
+    .dark { "d" }
+    .reduced_motion { "rm" }
+    .sm { "sm" }
+    .md { "md" }
+    .lg { "lg" }
+  }
+}
+
+fn add_rule(s: mut Sheet, classes: mut List[str], variant: VariantKind, raw_name: str, decl: str) <Alloc> {
+  vp = variant_prefix(variant)
+  cls = "{vp}{s.prefix}{raw_name}"
+  key = "{variant_key(variant)}|{cls}"
+  added = set_insert(mut s.seen_rules, key)
+  if added {
+    push(mut s.rules, AtomicRule(variant: variant, class_name: cls, decl: decl))
+  }
+  push(mut classes, cls)
+}
+
+fn add_length_rule(s: mut Sheet, classes: mut List[str], variant: VariantKind, cls_prefix: str, css_prop: str, l: Length) <Alloc> {
+  pair = length_pair(mut s, l)
+  (c, val) = pair
+  add_rule(mut s, mut classes, variant, "{cls_prefix}{c}", "{css_prop}: {val}")
+}
+
+fn add_color_rule(s: mut Sheet, classes: mut List[str], variant: VariantKind, cls_prefix: str, css_prop: str, col: Color) <Alloc> {
+  pair = color_pair(mut s, col)
+  (c, val) = pair
+  add_rule(mut s, mut classes, variant, "{cls_prefix}{c}", "{css_prop}: {val}")
+}
+
+fn add_edges_rules(s: mut Sheet, classes: mut List[str], variant: VariantKind, short: str, css_prop: str, e: Edges) <Alloc> {
+  if e.top == e.right and e.right == e.bottom and e.bottom == e.left {
+    add_length_rule(mut s, mut classes, variant, "{short}-", css_prop, e.top)
+  } else if e.top == e.bottom and e.left == e.right {
+    py = length_pair(mut s, e.top)
+    (cy, vy) = py
+    px_pair = length_pair(mut s, e.left)
+    (cx, vx) = px_pair
+    add_rule(mut s, mut classes, variant, "{short}y-{cy}", "{css_prop}-top: {vy}; {css_prop}-bottom: {vy}")
+    add_rule(mut s, mut classes, variant, "{short}x-{cx}", "{css_prop}-left: {vx}; {css_prop}-right: {vx}")
+  } else {
+    add_length_rule(mut s, mut classes, variant, "{short}t-", "{css_prop}-top", e.top)
+    add_length_rule(mut s, mut classes, variant, "{short}r-", "{css_prop}-right", e.right)
+    add_length_rule(mut s, mut classes, variant, "{short}b-", "{css_prop}-bottom", e.bottom)
+    add_length_rule(mut s, mut classes, variant, "{short}l-", "{css_prop}-left", e.left)
+  }
+}
+
+fn overflow_pair(o: Overflow) -> (str, str) {
+  match o {
+    .visible { ("visible", "visible") }
+    .hidden { ("hidden", "hidden") }
+    .auto_scroll { ("auto", "auto") }
+    .scroll { ("scroll", "scroll") }
+  }
+}
+
+fn emit_variant_fields(s: mut Sheet, classes: mut List[str], variant: VariantKind, v: VariantStyle) <Alloc> {
+  match v.display {
+    .some(.block) { add_rule(mut s, mut classes, variant, "block", "display: block") }
+    .some(.flex) { add_rule(mut s, mut classes, variant, "flex", "display: flex") }
+    .some(.inline_flex) { add_rule(mut s, mut classes, variant, "inline-flex", "display: inline-flex") }
+    .some(.grid) { add_rule(mut s, mut classes, variant, "grid", "display: grid") }
+    .some(.none) { add_rule(mut s, mut classes, variant, "hidden", "display: none") }
+    .none { }
+  }
+  match v.flex_dir {
+    .some(.row) { add_rule(mut s, mut classes, variant, "flex-row", "flex-direction: row") }
+    .some(.column) { add_rule(mut s, mut classes, variant, "flex-col", "flex-direction: column") }
+    .none { }
+  }
+  match v.justify {
+    .some(.start) { add_rule(mut s, mut classes, variant, "justify-start", "justify-content: flex-start") }
+    .some(.center) { add_rule(mut s, mut classes, variant, "justify-center", "justify-content: center") }
+    .some(.end) { add_rule(mut s, mut classes, variant, "justify-end", "justify-content: flex-end") }
+    .some(.between) { add_rule(mut s, mut classes, variant, "justify-between", "justify-content: space-between") }
+    .some(.around) { add_rule(mut s, mut classes, variant, "justify-around", "justify-content: space-around") }
+    .none { }
+  }
+  match v.align {
+    .some(.start) { add_rule(mut s, mut classes, variant, "items-start", "align-items: flex-start") }
+    .some(.center) { add_rule(mut s, mut classes, variant, "items-center", "align-items: center") }
+    .some(.end) { add_rule(mut s, mut classes, variant, "items-end", "align-items: flex-end") }
+    .some(.stretch) { add_rule(mut s, mut classes, variant, "items-stretch", "align-items: stretch") }
+    .none { }
+  }
+  match v.gap {
+    .some(l) { add_length_rule(mut s, mut classes, variant, "gap-", "gap", l) }
+    .none { }
+  }
+  match v.flex_grow {
+    .some(g) { add_rule(mut s, mut classes, variant, "grow-{format_num_class(g)}", "flex-grow: {format_num_css(g)}") }
+    .none { }
+  }
+  match v.flex_shrink {
+    .some(sh) { add_rule(mut s, mut classes, variant, "shrink-{format_num_class(sh)}", "flex-shrink: {format_num_css(sh)}") }
+    .none { }
+  }
+  match v.grid_cols {
+    .some(n) { add_rule(mut s, mut classes, variant, "grid-cols-{n}", "grid-template-columns: repeat({n}, minmax(0, 1fr))") }
+    .none { }
+  }
+  match v.col_span {
+    .some(n) { add_rule(mut s, mut classes, variant, "col-span-{n}", "grid-column: span {n} / span {n}") }
+    .none { }
+  }
+  match v.width {
+    .some(l) { add_length_rule(mut s, mut classes, variant, "w-", "width", l) }
+    .none { }
+  }
+  match v.height {
+    .some(l) { add_length_rule(mut s, mut classes, variant, "h-", "height", l) }
+    .none { }
+  }
+  match v.min_width {
+    .some(l) { add_length_rule(mut s, mut classes, variant, "min-w-", "min-width", l) }
+    .none { }
+  }
+  match v.min_height {
+    .some(l) { add_length_rule(mut s, mut classes, variant, "min-h-", "min-height", l) }
+    .none { }
+  }
+  match v.max_width {
+    .some(l) { add_length_rule(mut s, mut classes, variant, "max-w-", "max-width", l) }
+    .none { }
+  }
+  match v.max_height {
+    .some(l) { add_length_rule(mut s, mut classes, variant, "max-h-", "max-height", l) }
+    .none { }
+  }
+  match v.padding {
+    .some(e) { add_edges_rules(mut s, mut classes, variant, "p", "padding", e) }
+    .none { }
+  }
+  match v.margin {
+    .some(e) { add_edges_rules(mut s, mut classes, variant, "m", "margin", e) }
+    .none { }
+  }
+  match v.position {
+    .some(.static_pos) { add_rule(mut s, mut classes, variant, "static", "position: static") }
+    .some(.relative) { add_rule(mut s, mut classes, variant, "relative", "position: relative") }
+    .some(.absolute) { add_rule(mut s, mut classes, variant, "absolute", "position: absolute") }
+    .some(.fixed) { add_rule(mut s, mut classes, variant, "fixed", "position: fixed") }
+    .some(.sticky) { add_rule(mut s, mut classes, variant, "sticky", "position: sticky") }
+    .none { }
+  }
+  match v.top {
+    .some(l) { add_length_rule(mut s, mut classes, variant, "top-", "top", l) }
+    .none { }
+  }
+  match v.right {
+    .some(l) { add_length_rule(mut s, mut classes, variant, "right-", "right", l) }
+    .none { }
+  }
+  match v.bottom {
+    .some(l) { add_length_rule(mut s, mut classes, variant, "bottom-", "bottom", l) }
+    .none { }
+  }
+  match v.left {
+    .some(l) { add_length_rule(mut s, mut classes, variant, "left-", "left", l) }
+    .none { }
+  }
+  match v.z_index {
+    .some(z) {
+      zcls = if z < 0 { "z-neg-{-z}" } else { "z-{z}" }
+      add_rule(mut s, mut classes, variant, zcls, "z-index: {z}")
+    }
+    .none { }
+  }
+  match v.overflow_x {
+    .some(o) {
+      (c, val) = overflow_pair(o)
+      add_rule(mut s, mut classes, variant, "overflow-x-{c}", "overflow-x: {val}")
+    }
+    .none { }
+  }
+  match v.overflow_y {
+    .some(o) {
+      (c, val) = overflow_pair(o)
+      add_rule(mut s, mut classes, variant, "overflow-y-{c}", "overflow-y: {val}")
+    }
+    .none { }
+  }
+  match v.font_size {
+    .some(l) { add_length_rule(mut s, mut classes, variant, "fs-", "font-size", l) }
+    .none { }
+  }
+  match v.font_weight {
+    .some(.normal) { add_rule(mut s, mut classes, variant, "font-normal", "font-weight: 400") }
+    .some(.medium) { add_rule(mut s, mut classes, variant, "font-medium", "font-weight: 500") }
+    .some(.semibold) { add_rule(mut s, mut classes, variant, "font-semibold", "font-weight: 600") }
+    .some(.bold) { add_rule(mut s, mut classes, variant, "font-bold", "font-weight: 700") }
+    .some(.num(n)) { add_rule(mut s, mut classes, variant, "font-w-{n}", "font-weight: {n}") }
+    .none { }
+  }
+  match v.line_height {
+    .some(lh) { add_rule(mut s, mut classes, variant, "leading-{format_num_class(lh)}", "line-height: {format_num_css(lh)}") }
+    .none { }
+  }
+  match v.color {
+    .some(col) { add_color_rule(mut s, mut classes, variant, "text-", "color", col) }
+    .none { }
+  }
+  match v.bg {
+    .some(col) { add_color_rule(mut s, mut classes, variant, "bg-", "background-color", col) }
+    .none { }
+  }
+  match v.border_width {
+    .some(l) {
+      pair = length_pair(mut s, l)
+      (c, val) = pair
+      add_rule(mut s, mut classes, variant, "border-w-{c}", "border-width: {val}; border-style: solid")
+    }
+    .none { }
+  }
+  match v.border_color {
+    .some(col) { add_color_rule(mut s, mut classes, variant, "border-", "border-color", col) }
+    .none { }
+  }
+  match v.radius {
+    .some(l) { add_length_rule(mut s, mut classes, variant, "rounded-", "border-radius", l) }
+    .none { }
+  }
+  match v.opacity {
+    .some(op) { add_rule(mut s, mut classes, variant, "opacity-{format_num_class(op)}", "opacity: {format_num_css(op)}") }
+    .none { }
+  }
+  match v.backdrop_filter {
+    .some(.blur(b)) {
+      add_rule(mut s, mut classes, variant, "backdrop-blur-{format_num_class(b)}px", "backdrop-filter: blur({format_num_css(b)}px)")
+    }
+    .some(.saturate(sat)) {
+      add_rule(mut s, mut classes, variant, "backdrop-saturate-{format_num_class(sat)}pct", "backdrop-filter: saturate({format_num_css(sat)}%)")
+    }
+    .some(.glass(pair)) {
+      (b, sat) = pair
+      add_rule(
+        mut s,
+        mut classes,
+        variant,
+        "backdrop-glass-{format_num_class(b)}px-{format_num_class(sat)}pct",
+        "backdrop-filter: blur({format_num_css(b)}px) saturate({format_num_css(sat)}%)",
+      )
+    }
+    .none { }
+  }
+  match v.box_shadow {
+    .some(.none) { add_rule(mut s, mut classes, variant, "shadow-none", "box-shadow: none") }
+    .some(.sm) { add_rule(mut s, mut classes, variant, "shadow-sm", "box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.05)") }
+    .some(.md) { add_rule(mut s, mut classes, variant, "shadow-md", "box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1)") }
+    .some(.lg) { add_rule(mut s, mut classes, variant, "shadow-lg", "box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.15)") }
+    .some(.glass) { add_rule(mut s, mut classes, variant, "shadow-glass", "box-shadow: 0 8px 32px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.12)") }
+    .some(.custom(raw)) { add_rule(mut s, mut classes, variant, "shadow-{fnv1a_hex(raw)}", "box-shadow: {raw}") }
+    .none { }
+  }
+  match v.scale {
+    .some(sc) { add_rule(mut s, mut classes, variant, "scale-{format_num_class(sc)}", "transform: scale({format_num_css(sc)})") }
+    .none { }
+  }
+  match v.transition {
+    .some(.none) { add_rule(mut s, mut classes, variant, "transition-none", "transition: none") }
+    .some(.all(ms)) { add_rule(mut s, mut classes, variant, "transition-all-{ms}ms", "transition: all {ms}ms ease") }
+    .some(.colors(ms)) { add_rule(mut s, mut classes, variant, "transition-colors-{ms}ms", "transition: color {ms}ms ease, background-color {ms}ms ease, border-color {ms}ms ease") }
+    .some(.transform(ms)) { add_rule(mut s, mut classes, variant, "transition-transform-{ms}ms", "transition: transform {ms}ms ease") }
+    .some(.opacity(ms)) { add_rule(mut s, mut classes, variant, "transition-opacity-{ms}ms", "transition: opacity {ms}ms ease") }
+    .none { }
+  }
+  match v.outline_width {
+    .some(l) {
+      pair = length_pair(mut s, l)
+      (c, val) = pair
+      add_rule(mut s, mut classes, variant, "outline-w-{c}", "outline-width: {val}; outline-style: solid")
+    }
+    .none { }
+  }
+  match v.outline_color {
+    .some(col) { add_color_rule(mut s, mut classes, variant, "outline-", "outline-color", col) }
+    .none { }
+  }
+}
+
+fn style_base_variant(st: Style) -> VariantStyle {
+  VariantStyle(
+    display: st.display,
+    flex_dir: st.flex_dir,
+    justify: st.justify,
+    align: st.align,
+    gap: st.gap,
+    flex_grow: st.flex_grow,
+    flex_shrink: st.flex_shrink,
+    grid_cols: st.grid_cols,
+    col_span: st.col_span,
+    width: st.width,
+    height: st.height,
+    min_width: st.min_width,
+    min_height: st.min_height,
+    max_width: st.max_width,
+    max_height: st.max_height,
+    padding: st.padding,
+    margin: st.margin,
+    position: st.position,
+    top: st.top,
+    right: st.right,
+    bottom: st.bottom,
+    left: st.left,
+    z_index: st.z_index,
+    overflow_x: st.overflow_x,
+    overflow_y: st.overflow_y,
+    font_size: st.font_size,
+    font_weight: st.font_weight,
+    line_height: st.line_height,
+    color: st.color,
+    bg: st.bg,
+    border_width: st.border_width,
+    border_color: st.border_color,
+    radius: st.radius,
+    opacity: st.opacity,
+    backdrop_filter: st.backdrop_filter,
+    box_shadow: st.box_shadow,
+    scale: st.scale,
+    transition: st.transition,
+    outline_width: st.outline_width,
+    outline_color: st.outline_color,
+  )
+}
+
+pub fn class_of(s: mut Sheet, style: Style) -> str <Alloc> {
+  mut classes: List[str] = []
+  emit_variant_fields(mut s, mut classes, .base, style_base_variant(style))
+  match style.hover {
+    .some(v) { emit_variant_fields(mut s, mut classes, .hover, v) }
+    .none { }
+  }
+  match style.focus {
+    .some(v) { emit_variant_fields(mut s, mut classes, .focus, v) }
+    .none { }
+  }
+  match style.focus_visible {
+    .some(v) { emit_variant_fields(mut s, mut classes, .focus_visible, v) }
+    .none { }
+  }
+  match style.active {
+    .some(v) { emit_variant_fields(mut s, mut classes, .active, v) }
+    .none { }
+  }
+  match style.dark {
+    .some(v) { emit_variant_fields(mut s, mut classes, .dark, v) }
+    .none { }
+  }
+  match style.reduced_motion {
+    .some(v) { emit_variant_fields(mut s, mut classes, .reduced_motion, v) }
+    .none { }
+  }
+  match style.sm {
+    .some(v) { emit_variant_fields(mut s, mut classes, .sm, v) }
+    .none { }
+  }
+  match style.md {
+    .some(v) { emit_variant_fields(mut s, mut classes, .md, v) }
+    .none { }
+  }
+  match style.lg {
+    .some(v) { emit_variant_fields(mut s, mut classes, .lg, v) }
+    .none { }
+  }
+  mut t = new_text()
+  loop i in 0..classes.size {
+    if i > 0 {
+      append_ascii(mut t, ' ')
+    }
+    append(mut t, classes[i])
+  }
+  finish(take t)
+}
+
+pub fn mode_color(s: mut Sheet, selector: str, token: Color, value: Color) <Alloc> {
+  match token {
+    .token(tok) {
+      prop = register_color_token(mut s, tok)
+      val_css = format_rgba_css(resolve_color(value))
+      key = "{selector}|{prop}|{val_css}"
+      added = set_insert(mut s.seen_modes, key)
+      if added {
+        push(mut s.modes, ModeDecl(selector: selector, prop: prop, value: val_css))
+      }
+    }
+    .rgba(_) { }
+  }
+}
+
+pub fn mode_length(s: mut Sheet, selector: str, token: Length, value: Length) <Alloc> {
+  match token {
+    .token(tok) {
+      prop = register_length_token(mut s, tok)
+      val_css = format_length_val_css(unwrap_length_val(value))
+      key = "{selector}|{prop}|{val_css}"
+      added = set_insert(mut s.seen_modes, key)
+      if added {
+        push(mut s.modes, ModeDecl(selector: selector, prop: prop, value: val_css))
+      }
+    }
+    .val(_) { }
+  }
+}
+
+// --- CSS emission and escaping ---
+
+fn append_escaped_selector(t: mut Text, cls: str) <Alloc> {
+  bs = cls.bytes
+  loop i in 0..bs.size {
+    b = bs[i]
+    if b == ':' or b == '.' or b == '%' or b == '/' or b == '#' or b == '(' or b == ')' or b == '[' or b == ']' {
+      append_ascii(mut t, '\\')
+    }
+    if b < 128 {
+      append_ascii(mut t, b)
+    }
+  }
+}
+
+fn emit_rules_for(t: mut Text, rules: List[AtomicRule], kind: VariantKind, pseudo: str, prefix_sel: str) <Alloc> {
+  loop r in rules {
+    if r.variant == kind {
+      append(mut t, prefix_sel)
+      append_ascii(mut t, '.')
+      append_escaped_selector(mut t, r.class_name)
+      append(mut t, pseudo)
+      append(mut t, " \{ ")
+      append(mut t, r.decl)
+      append(mut t, "; \}\n")
+    }
+  }
+}
+
+fn has_rules_for(rules: List[AtomicRule], kind: VariantKind) -> bool {
+  mut found = false
+  loop r in rules {
+    if r.variant == kind {
+      found = true
+      break
+    }
+  }
+  found
+}
+
+fn emit_media_rules(t: mut Text, rules: List[AtomicRule], kind: VariantKind, query: str) <Alloc> {
+  if has_rules_for(rules, kind) {
+    append(mut t, "@media ")
+    append(mut t, query)
+    append(mut t, " \{\n")
+    loop r in rules {
+      if r.variant == kind {
+        append(mut t, "  .")
+        append_escaped_selector(mut t, r.class_name)
+        append(mut t, " \{ ")
+        append(mut t, r.decl)
+        append(mut t, "; \}\n")
+      }
+    }
+    append(mut t, "\}\n")
+  }
+}
+
+fn emit_sheet_body(t: mut Text, s: Sheet) <Alloc> {
+  if s.tokens.size > 0 {
+    append(mut t, ":root \{\n")
+    loop tok in s.tokens {
+      append(mut t, "  ")
+      append(mut t, tok.name)
+      append(mut t, ": ")
+      append(mut t, tok.light_css)
+      append(mut t, ";\n")
+    }
+    append(mut t, "\}\n")
+
+    mut has_dark_tokens = false
+    loop tok in s.tokens {
+      match tok.dark_css {
+        .some(_) {
+          has_dark_tokens = true
+          break
+        }
+        .none { }
+      }
+    }
+    if has_dark_tokens {
+      append(mut t, "@media (prefers-color-scheme: dark) \{\n  :root \{\n")
+      loop tok in s.tokens {
+        match tok.dark_css {
+          .some(d) {
+            append(mut t, "    ")
+            append(mut t, tok.name)
+            append(mut t, ": ")
+            append(mut t, d)
+            append(mut t, ";\n")
+          }
+          .none { }
+        }
+      }
+      append(mut t, "  \}\n\}\n:root.dark \{\n")
+      loop tok in s.tokens {
+        match tok.dark_css {
+          .some(d) {
+            append(mut t, "  ")
+            append(mut t, tok.name)
+            append(mut t, ": ")
+            append(mut t, d)
+            append(mut t, ";\n")
+          }
+          .none { }
+        }
+      }
+      append(mut t, "\}\n")
+    }
+  }
+
+  loop m in s.modes {
+    append(mut t, m.selector)
+    append(mut t, " \{ ")
+    append(mut t, m.prop)
+    append(mut t, ": ")
+    append(mut t, m.value)
+    append(mut t, "; \}\n")
+  }
+
+  emit_rules_for(mut t, s.rules, .base, "", "")
+  emit_rules_for(mut t, s.rules, .hover, ":hover", "")
+  emit_rules_for(mut t, s.rules, .focus, ":focus", "")
+  emit_rules_for(mut t, s.rules, .focus_visible, ":focus-visible", "")
+  emit_rules_for(mut t, s.rules, .active, ":active", "")
+
+  if has_rules_for(s.rules, .dark) {
+    emit_media_rules(mut t, s.rules, .dark, "(prefers-color-scheme: dark)")
+    emit_rules_for(mut t, s.rules, .dark, "", ":root.dark ")
+  }
+
+  emit_media_rules(mut t, s.rules, .reduced_motion, "(prefers-reduced-motion: reduce)")
+  emit_media_rules(mut t, s.rules, .sm, "(min-width: 640px)")
+  emit_media_rules(mut t, s.rules, .md, "(min-width: 768px)")
+  emit_media_rules(mut t, s.rules, .lg, "(min-width: 1024px)")
+}
+
+pub fn css(s: Sheet) -> str <Alloc> {
+  mut t = new_text()
+  if s.layer.size > 0 {
+    append(mut t, "@layer ")
+    append(mut t, s.layer)
+    append(mut t, " \{\n")
+    emit_sheet_body(mut t, s)
+    append(mut t, "\}\n")
+  } else {
+    emit_sheet_body(mut t, s)
+  }
+  finish(take t)
+}
+
+// --- Deterministic FNV-1a 64-bit content hashing ---
+
+fn fnv1a_hex(data: str) -> str <Alloc> {
+  mut h: u64 = 0xcbf2_9ce4_8422_2325
+  prime: u64 = 0x0000_0100_0000_01b3
+  bs = data.bytes
+  loop i in 0..bs.size {
+    b: u64 = bs[i]
+    h = bit_xor(h, b)
+    h = wrapping_mul(h, prime)
+  }
+  mut t = new_text()
+  loop i in 0..16 {
+    shift: Byte = (15 - i) * 4
+    nib: Byte = bit_and(shift_right(h, shift), 15)
+    append_ascii(mut t, hex_digit(nib))
+  }
+  finish(take t)
+}
+
+pub fn hash(s: Sheet) -> str <Alloc> {
+  fnv1a_hex(css(s))
+}
+
+pub fn asset_path(s: Sheet; prefix: str = "/assets/app") -> str <Alloc> {
+  h = hash(s)
+  "{prefix}.{h}.css"
+}
+
+// --- std.view integration (zero CSS parsing, concrete light/dark resolution) ---
+
+fn pick_opt[T](base: Option[T], ov: Option[T]) -> Option[T]
+  requires Copy[T]
+{
+  match ov {
+    .some(v) { .some(v) }
+    .none { base }
+  }
+}
+
+fn to_view_color(c: Color, dark: bool) -> view.Color {
+  r = resolve_color(c, dark: dark)
+  view.Color(r: r.r, g: r.g, b: r.b, a: r.a)
+}
+
+fn to_view_edges(e: Edges, root_px: f32) -> view.Edges {
+  top = match resolve_length_px(e.top, root_px: root_px) {
+    .some(v) { v }
+    .none { 0.0 }
+  }
+  right = match resolve_length_px(e.right, root_px: root_px) {
+    .some(v) { v }
+    .none { 0.0 }
+  }
+  bottom = match resolve_length_px(e.bottom, root_px: root_px) {
+    .some(v) { v }
+    .none { 0.0 }
+  }
+  left = match resolve_length_px(e.left, root_px: root_px) {
+    .some(v) { v }
+    .none { 0.0 }
+  }
+  view.Edges(top: top, right: right, bottom: bottom, left: left)
+}
+
+pub fn to_view_style(style: Style; dark: bool = false, root_px: f32 = 16.0) -> view.Style {
+  ov = if dark {
+    match style.dark {
+      .some(d) { d }
+      .none { VariantStyle() }
+    }
+  } else {
+    VariantStyle()
+  }
+
+  disp = match pick_opt(style.display, ov.display) {
+    .some(.block) { view.Display.block }
+    .some(.flex) { view.Display.flex }
+    .some(.inline_flex) { view.Display.flex }
+    .some(.grid) { view.Display.block }
+    .some(.none) { view.Display.none }
+    .none { view.Display.block }
+  }
+
+  fdir = match pick_opt(style.flex_dir, ov.flex_dir) {
+    .some(.row) { view.FlexDirection.row }
+    .some(.column) { view.FlexDirection.column }
+    .none { view.FlexDirection.row }
+  }
+
+  just = match pick_opt(style.justify, ov.justify) {
+    .some(.start) { view.JustifyContent.start }
+    .some(.center) { view.JustifyContent.center }
+    .some(.end) { view.JustifyContent.end }
+    .some(.between) { view.JustifyContent.space_between }
+    .some(.around) { view.JustifyContent.space_around }
+    .none { view.JustifyContent.start }
+  }
+
+  al = match pick_opt(style.align, ov.align) {
+    .some(.start) { view.AlignItems.start }
+    .some(.center) { view.AlignItems.center }
+    .some(.end) { view.AlignItems.end }
+    .some(.stretch) { view.AlignItems.stretch }
+    .none { view.AlignItems.stretch }
+  }
+
+  fgrow = match pick_opt(style.flex_grow, ov.flex_grow) {
+    .some(v) { v }
+    .none { 0.0 }
+  }
+
+  fshrink = match pick_opt(style.flex_shrink, ov.flex_shrink) {
+    .some(v) { v }
+    .none { 1.0 }
+  }
+
+  gap_px = match pick_opt(style.gap, ov.gap) {
+    .some(l) {
+      match resolve_length_px(l, root_px: root_px) {
+        .some(v) { v }
+        .none { 0.0 }
+      }
+    }
+    .none { 0.0 }
+  }
+
+  w = match pick_opt(style.width, ov.width) {
+    .some(l) { resolve_length_px(l, root_px: root_px) }
+    .none { .none }
+  }
+
+  h = match pick_opt(style.height, ov.height) {
+    .some(l) { resolve_length_px(l, root_px: root_px) }
+    .none { .none }
+  }
+
+  min_w = match pick_opt(style.min_width, ov.min_width) {
+    .some(l) { resolve_length_px(l, root_px: root_px) }
+    .none { .none }
+  }
+
+  min_h = match pick_opt(style.min_height, ov.min_height) {
+    .some(l) { resolve_length_px(l, root_px: root_px) }
+    .none { .none }
+  }
+
+  max_w = match pick_opt(style.max_width, ov.max_width) {
+    .some(l) { resolve_length_px(l, root_px: root_px) }
+    .none { .none }
+  }
+
+  max_h = match pick_opt(style.max_height, ov.max_height) {
+    .some(l) { resolve_length_px(l, root_px: root_px) }
+    .none { .none }
+  }
+
+  pad = match pick_opt(style.padding, ov.padding) {
+    .some(e) { to_view_edges(e, root_px) }
+    .none { view.Edges(top: 0.0, right: 0.0, bottom: 0.0, left: 0.0) }
+  }
+
+  mar = match pick_opt(style.margin, ov.margin) {
+    .some(e) { to_view_edges(e, root_px) }
+    .none { view.Edges(top: 0.0, right: 0.0, bottom: 0.0, left: 0.0) }
+  }
+
+  fg: Option[view.Color] = match pick_opt(style.color, ov.color) {
+    .some(c) { .some(to_view_color(c, dark)) }
+    .none { .none }
+  }
+
+  bg_col: Option[view.Color] = match pick_opt(style.bg, ov.bg) {
+    .some(c) { .some(to_view_color(c, dark)) }
+    .none { .none }
+  }
+
+  bw = match pick_opt(style.border_width, ov.border_width) {
+    .some(l) {
+      match resolve_length_px(l, root_px: root_px) {
+        .some(v) { v }
+        .none { 0.0 }
+      }
+    }
+    .none { 0.0 }
+  }
+
+  bc: Option[view.Color] = match pick_opt(style.border_color, ov.border_color) {
+    .some(c) { .some(to_view_color(c, dark)) }
+    .none { .none }
+  }
+
+  fs = match pick_opt(style.font_size, ov.font_size) {
+    .some(l) {
+      match resolve_length_px(l, root_px: root_px) {
+        .some(v) { v }
+        .none { 16.0 }
+      }
+    }
+    .none { 16.0 }
+  }
+
+  op = match pick_opt(style.opacity, ov.opacity) {
+    .some(v) { v }
+    .none { 1.0 }
+  }
+
+  view.Style(
+    display: disp,
+    flex_direction: fdir,
+    justify_content: just,
+    align_items: al,
+    flex_grow: fgrow,
+    flex_shrink: fshrink,
+    gap: gap_px,
+    width: w,
+    height: h,
+    min_width: min_w,
+    min_height: min_h,
+    max_width: max_w,
+    max_height: max_h,
+    padding: pad,
+    margin: mar,
+    color: fg,
+    background: bg_col,
+    border_width: bw,
+    border_color: bc,
+    font_size: fs,
+    opacity: op,
+  )
+}
