@@ -7152,43 +7152,27 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
     /// written with `pub` at the start of a line, as `fn`, `struct`, `enum`,
     /// `trait`, or `effect`, and the operations of an effect that are exported
     /// are its indented `pub fn` lines, so the names are read off those lines.
-    fn homes(&self) -> &HashMap<std::borrow::Cow<'a, str>, &'a str> {
-        self.homes.get_or_init(|| {
-            fn scan<'b, 'a>(
-                source: &'b str,
-                module: &'a str,
-                homes: &mut HashMap<std::borrow::Cow<'a, str>, &'a str>,
-                make: impl Fn(&'b str) -> std::borrow::Cow<'a, str>,
-            ) {
-                let mut in_effect = false;
-                for line in source.lines() {
-                    let operation = in_effect.then(|| line.trim_start().strip_prefix("pub fn "));
-                    in_effect &= line != "}";
-                    let Some(rest) = operation.flatten().or_else(|| {
-                        let rest = [
-                            "pub fn ",
-                            "pub struct ",
-                            "pub enum ",
-                            "pub trait ",
-                            "pub effect ",
-                        ]
-                        .into_iter()
-                        .find_map(|start| line.strip_prefix(start))?;
-                        in_effect = line.starts_with("pub effect ");
-                        Some(rest)
-                    }) else {
+    fn home_of(&self, name: &str) -> Option<&'a str> {
+        if self.library.include_std && self.library.overrides.is_empty() {
+            static BUILTIN_HOMES: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+            let homes = BUILTIN_HOMES.get_or_init(|| {
+                let mut homes = HashMap::with_capacity(1200);
+                for module in library_names() {
+                    let Some(source) = library_source(module) else {
                         continue;
                     };
-                    let end = rest
-                        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-                        .unwrap_or(rest.len());
-                    let name = &rest[..end];
-                    if !homes.contains_key(name) {
-                        homes.insert(make(name), module);
-                    }
+                    scan_export_homes(source, module, &mut homes, |n| n);
                 }
-            }
-            let mut homes = HashMap::new();
+                homes
+            });
+            return homes.get(name).copied();
+        }
+        self.homes().get(name).copied()
+    }
+
+    fn homes(&self) -> &HashMap<std::borrow::Cow<'a, str>, &'a str> {
+        self.homes.get_or_init(|| {
+            let mut homes = HashMap::with_capacity(1200);
             let mut key = String::with_capacity(32);
             for module in self.library.module_names() {
                 key.clear();
@@ -7199,9 +7183,9 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
                 };
                 match source {
                     std::borrow::Cow::Borrowed(s) => {
-                        scan(s, module, &mut homes, std::borrow::Cow::Borrowed)
+                        scan_export_homes(s, module, &mut homes, std::borrow::Cow::Borrowed)
                     }
-                    std::borrow::Cow::Owned(s) => scan(&s, module, &mut homes, |n| {
+                    std::borrow::Cow::Owned(s) => scan_export_homes(&s, module, &mut homes, |n| {
                         std::borrow::Cow::Owned(n.to_string())
                     }),
                 }
@@ -8087,10 +8071,49 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
                 .with_fix(format!("write `pub` before `{name}` in `{}`", read.label));
         }
         let mut error = Error::new(pos, format!("`{module}` has no name `{name}`"));
-        if let Some(home) = self.homes().get(name).copied() {
+        if let Some(home) = self.home_of(name) {
             error = error.with_fix(format!("write `use std.{home} ({name})`"));
         }
         error
+    }
+}
+
+/// Scans the exported item names of one standard library module source into
+/// `homes`, preserving the first module that exports each name.
+fn scan_export_homes<'b, 'a, K>(
+    source: &'b str,
+    module: &'a str,
+    homes: &mut HashMap<K, &'a str>,
+    make: impl Fn(&'b str) -> K,
+) where
+    K: Eq + std::hash::Hash + std::borrow::Borrow<str>,
+{
+    let mut in_effect = false;
+    for line in source.lines() {
+        let operation = in_effect.then(|| line.trim_start().strip_prefix("pub fn "));
+        in_effect &= line != "}";
+        let Some(rest) = operation.flatten().or_else(|| {
+            let rest = [
+                "pub fn ",
+                "pub struct ",
+                "pub enum ",
+                "pub trait ",
+                "pub effect ",
+            ]
+            .into_iter()
+            .find_map(|start| line.strip_prefix(start))?;
+            in_effect = line.starts_with("pub effect ");
+            Some(rest)
+        }) else {
+            continue;
+        };
+        let end = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let name = &rest[..end];
+        if !homes.contains_key(name) {
+            homes.insert(make(name), module);
+        }
     }
 }
 
