@@ -1,7 +1,7 @@
 use std.bits (bit_and, bit_or, bit_xor, shift_right)
 use std.deserialize (Deserialize, Problem, ReadError, Reader, read)
 use std.fs (Error as FsError, Fs, WriteFile, close_write, create_file, read_all, write as fs_write, write_all)
-use std.int (narrow, wrapping_mul, wrapping_shift_left)
+use std.int (checked_add, narrow, wrapping_mul, wrapping_shift_left)
 use std.json (describe as describe_json, encode as encode_json, from_json)
 use std.list (freeze, push)
 use std.serialize (Serialize, Writer, write)
@@ -107,6 +107,14 @@ pub struct InListExpr {
   pub values: List[Value]
 }
 
+// Aggregate functions supported in grouped projections and HAVING predicates.
+pub enum AggFunc {
+  count_all
+  sum: str
+  min: str
+  max: str
+}
+
 // Structured SQL predicate or assignment expression built at compile time.
 pub enum Expr {
   column: str
@@ -120,12 +128,15 @@ pub enum Expr {
   in_list: InListExpr
   like: PairExpr
   coalesce: PairExpr
+  agg: AggFunc
 }
 
-// One projected column in `SELECT "source" [AS "alias"]`.
+// One projected column in `SELECT "source" [AS "alias"]` or an aggregate
+// projection such as `COUNT(*) AS "n"` / `SUM("amount") AS "total"`.
 pub struct SelectColumn {
   pub source: str
   pub alias: str
+  pub agg: Option[AggFunc] = .none
 }
 
 // One `ORDER BY` clause.
@@ -158,9 +169,21 @@ pub struct Query[Row] {
   pub columns: List[SelectColumn]
   pub distinct: bool
   pub filters: List[Expr]
+  pub group_by: List[str] = []
+  pub having: List[Expr] = []
   pub orders: List[OrderBy]
   pub limit: Option[Nat]
   pub offset: Option[Nat]
+  marker: Option[Row]
+}
+
+// A typed grouped query builder created by `sql.group_by`.
+// Chain with `|> sql.having { ... }` and `|> sql.select_group { ... }`.
+pub struct GroupedQuery[Row] {
+  pub table: str
+  pub filters: List[Expr]
+  pub group_by: List[str]
+  pub having: List[Expr]
   marker: Option[Row]
 }
 
@@ -192,9 +215,32 @@ pub struct SelectPlan {
   pub columns: List[SelectColumn] = []
   pub distinct: bool = false
   pub filters: List[Expr]
+  pub group_by: List[str] = []
+  pub having: List[Expr] = []
   pub orders: List[OrderBy]
   pub limit: Option[Nat]
   pub offset: Option[Nat] = .none
+}
+
+pub struct CountPlan {
+  pub table: str
+  pub columns: List[SelectColumn] = []
+  pub distinct: bool = false
+  pub filters: List[Expr]
+  pub group_by: List[str] = []
+  pub having: List[Expr] = []
+}
+
+pub struct SumPlan {
+  pub table: str
+  pub column: str
+  pub filters: List[Expr]
+}
+
+pub struct MinPlan {
+  pub table: str
+  pub column: str
+  pub filters: List[Expr]
 }
 
 pub struct MaxPlan {
@@ -238,6 +284,9 @@ pub struct IndexPlan {
 
 pub enum Statement {
   select: SelectPlan
+  count: CountPlan
+  sum: SumPlan
+  min: MinPlan
   max: MaxPlan
   insert: InsertPlan
   update: UpdatePlan
@@ -302,6 +351,8 @@ pub fn from[Row](t: Table[Row]) -> Query[Row] {
     columns: [],
     distinct: false,
     filters: [],
+    group_by: [],
+    having: [],
     orders: [],
     limit: .none,
     offset: .none,
@@ -309,7 +360,7 @@ pub fn from[Row](t: Table[Row]) -> Query[Row] {
   )
 }
 
-// Compile-time SQL predicate helpers for use inside `sql.where`.
+// Compile-time SQL predicate helpers for use inside `sql.where` and `sql.having`.
 // Each also has a pure Smith implementation matching SQLite semantics.
 pub fn in_list[T: Eq](value: T, values: List[T]) -> bool {
   loop i in 0..values.size {
@@ -331,6 +382,43 @@ pub fn coalesce[T: Copy](value: Option[T], fallback: T) -> T {
   }
 }
 
+// Compile-time SQL aggregate helpers for use inside `sql.having` and `sql.select_group`.
+pub fn agg_count() -> Nat {
+  0
+}
+
+pub fn agg_sum[T: Copy](value: T) -> T {
+  value
+}
+
+pub fn agg_min[T: Copy](value: T) -> T {
+  value
+}
+
+pub fn agg_max[T: Copy](value: T) -> T {
+  value
+}
+
+fn lower_single_column(fn_name: str, key: Code[()]) -> Code[str] {
+  if __code_kind(key) != "fn" {
+    return __code_error("`{fn_name}` requires a column projection lambda written inline as `\{ u -> u.field \}`")
+  }
+  params = __code_fn_params(key)
+  if params.size != 1 {
+    return __code_error("`{fn_name}` projection lambda must take exactly one row parameter")
+  }
+  (param_name, _) = params[0]
+  body = __code_fn_body(key)
+  if __code_kind(body) != "field" {
+    return __code_error("`{fn_name}` requires a single column projection `\{ u -> u.field \}`")
+  }
+  args = __code_args(body)
+  if args.size != 1 or __code_kind(args[0]) != "name" or __code_label(args[0]) != param_name {
+    return __code_error("`{fn_name}` requires a single column projection `\{ u -> u.field \}`")
+  }
+  __code_cast(__code_label(body))
+}
+
 // Filter rows with a predicate lambda. Typechecks `predicate` against `Row`
 // and lowers it into a structured `Expr` at compile time.
 pub fn where[Row: Discard](q: Code[Query[Row]], predicate: Code[fn(Row) -> bool]) -> Code[Query[Row]] {
@@ -346,8 +434,128 @@ pub fn where[Row: Discard](q: Code[Query[Row]], predicate: Code[fn(Row) -> bool]
   if __code_kind(body) == "bind" {
     return __code_error("`sql.where` predicate must be a single SQL expression with no local bindings or mutations")
   }
-  expr = lower_predicate(body, param_name, 256)
+  expr = lower_predicate("sql.where", body, param_name, false, 256)
   code { where_ast(run(q), run(expr)) }
+}
+
+// Group rows by a single column `{ r -> r.category }` or composite tuple
+// `{ r -> (r.household_id, r.category) }` checked at compile time.
+// Chain with `|> sql.having { ... }` and `|> sql.select_group { ... }`.
+pub fn group_by[Row: Discard, K](
+  q: Code[Query[Row]],
+  key: Code[fn(Row) -> K],
+) -> Code[GroupedQuery[Row]] {
+  cols = lower_index_columns("sql.group_by", __code_cast(key))
+  code { group_by_ast(run(q), run(cols)) }
+}
+
+// Filter grouped rows with a compile-time checked `HAVING` predicate over
+// group key columns and aggregates (`sql.agg_count()`, `sql.agg_sum(r.col)`,
+// `sql.agg_min(r.col)`, `sql.agg_max(r.col)`).
+pub fn having[Row: Discard](
+  q: Code[GroupedQuery[Row]],
+  predicate: Code[fn(Row) -> bool],
+) -> Code[GroupedQuery[Row]] {
+  if __code_kind(predicate) != "fn" {
+    return __code_error("`sql.having` requires a predicate lambda written inline as `\{ g -> ... \}`")
+  }
+  params = __code_fn_params(predicate)
+  if params.size != 1 {
+    return __code_error("`sql.having` predicate lambda must take exactly one row parameter")
+  }
+  (param_name, _) = params[0]
+  body: Code[bool] = __code_cast(__code_fn_body(predicate))
+  if __code_kind(body) == "bind" {
+    return __code_error("`sql.having` predicate must be a single SQL expression with no local bindings or mutations")
+  }
+  expr = lower_predicate("sql.having", body, param_name, true, 256)
+  code { having_ast(run(q), run(expr)) }
+}
+
+// Project grouped rows into a typed output struct at compile time, e.g.
+// `|> sql.select_group { e -> CategoryTotal(category: e.category, n: sql.agg_count(), total: sql.agg_sum(e.amount)) }`.
+// Returns `Query[Out]` so `order_by`, `limit`, `offset`, `all()`, `one()`, and `count()` chain directly.
+pub fn select_group[Row: Discard, Out: Discard](
+  q: Code[GroupedQuery[Row]],
+  projection: Code[fn(Row) -> Out],
+) -> Code[Query[Out]] {
+  if __code_kind(projection) != "fn" {
+    return __code_error("`sql.select_group` requires a struct projection lambda written inline as `\{ e -> Summary(cat: e.cat, n: sql.agg_count()) \}`")
+  }
+  params = __code_fn_params(projection)
+  if params.size != 1 {
+    return __code_error("`sql.select_group` projection lambda must take exactly one row parameter")
+  }
+  (param_name, _) = params[0]
+  body = __code_fn_body(projection)
+  if __code_kind(body) == "bind" {
+    return __code_error("`sql.select_group` body must be a single struct projection with no local bindings")
+  }
+  if __code_kind(body) != "make" {
+    return __code_error("`sql.select_group` requires a struct projection such as `\{ e -> Summary(cat: e.cat, n: sql.agg_count()) \}`")
+  }
+  fields = __code_make_fields(body)
+  if fields.size == 0 {
+    return __code_error("`sql.select_group` requires a struct projection with at least one column")
+  }
+  mut acc: Code[List[SelectColumn]] = code { empty_select_columns() }
+  loop i in 0..fields.size {
+    (alias_name, fval) = fields[i]
+    dst_col: Code[str] = __code_cast(alias_name)
+    fkind = __code_kind(fval)
+    if fkind == "field" {
+      fargs = __code_args(fval)
+      if fargs.size != 1 or __code_kind(fargs[0]) != "name" or __code_label(fargs[0]) != param_name {
+        return __code_error("`sql.select_group` field `{alias_name}` must be a direct column `{param_name}.col` or an aggregate (`sql.agg_count()`, `sql.agg_sum(...)`, `sql.agg_min(...)`, `sql.agg_max(...)`)")
+      }
+      src_col: Code[str] = __code_cast(__code_label(fval))
+      acc = code { append_select_column(run(acc), run(src_col), run(dst_col)) }
+    } else if fkind == "call" {
+      flabel = __code_label(fval)
+      fargs = __code_args(fval)
+      if flabel == "agg_count@std.sql" or flabel == "sql.agg_count" or flabel == "agg_count" {
+        if fargs.size != 0 {
+          return __code_error("`sql.agg_count()` takes no arguments")
+        }
+        acc = code { append_select_agg_count(run(acc), run(dst_col)) }
+      } else if flabel == "agg_sum@std.sql" or flabel == "sql.agg_sum" or flabel == "agg_sum" {
+        if fargs.size != 1 or __code_kind(fargs[0]) != "field" {
+          return __code_error("`sql.agg_sum` requires a direct column argument `{param_name}.col`")
+        }
+        cargs = __code_args(fargs[0])
+        if cargs.size != 1 or __code_kind(cargs[0]) != "name" or __code_label(cargs[0]) != param_name {
+          return __code_error("`sql.agg_sum` requires a direct column argument `{param_name}.col`")
+        }
+        src_col: Code[str] = __code_cast(__code_label(fargs[0]))
+        acc = code { append_select_agg_sum(run(acc), run(src_col), run(dst_col)) }
+      } else if flabel == "agg_min@std.sql" or flabel == "sql.agg_min" or flabel == "agg_min" {
+        if fargs.size != 1 or __code_kind(fargs[0]) != "field" {
+          return __code_error("`sql.agg_min` requires a direct column argument `{param_name}.col`")
+        }
+        cargs = __code_args(fargs[0])
+        if cargs.size != 1 or __code_kind(cargs[0]) != "name" or __code_label(cargs[0]) != param_name {
+          return __code_error("`sql.agg_min` requires a direct column argument `{param_name}.col`")
+        }
+        src_col: Code[str] = __code_cast(__code_label(fargs[0]))
+        acc = code { append_select_agg_min(run(acc), run(src_col), run(dst_col)) }
+      } else if flabel == "agg_max@std.sql" or flabel == "sql.agg_max" or flabel == "agg_max" {
+        if fargs.size != 1 or __code_kind(fargs[0]) != "field" {
+          return __code_error("`sql.agg_max` requires a direct column argument `{param_name}.col`")
+        }
+        cargs = __code_args(fargs[0])
+        if cargs.size != 1 or __code_kind(cargs[0]) != "name" or __code_label(cargs[0]) != param_name {
+          return __code_error("`sql.agg_max` requires a direct column argument `{param_name}.col`")
+        }
+        src_col: Code[str] = __code_cast(__code_label(fargs[0]))
+        acc = code { append_select_agg_max(run(acc), run(src_col), run(dst_col)) }
+      } else {
+        return __code_error("`sql.select_group` field `{alias_name}` cannot call `{flabel}`; use `{param_name}.col` or `sql.agg_count()` / `sql.agg_sum(...)` / `sql.agg_min(...)` / `sql.agg_max(...)`")
+      }
+    } else {
+      return __code_error("`sql.select_group` field `{alias_name}` must be a direct column `{param_name}.col` or an aggregate (`sql.agg_count()`, `sql.agg_sum(...)`, `sql.agg_min(...)`, `sql.agg_max(...)`)")
+    }
+  }
+  code { select_group_ast(run(q), run(acc), run(projection)) }
 }
 
 // Order rows by a column projection lambda. Chaining multiple `order_by` calls
@@ -358,23 +566,7 @@ pub fn order_by[Row: Discard, K](
   direction: Code[Direction],
   key: Code[fn(Row) -> K],
 ) -> Code[Query[Row]] {
-  if __code_kind(key) != "fn" {
-    return __code_error("`sql.order_by` requires a column projection lambda written inline as `\{ u -> u.field \}`")
-  }
-  params = __code_fn_params(key)
-  if params.size != 1 {
-    return __code_error("`sql.order_by` projection lambda must take exactly one row parameter")
-  }
-  (param_name, _) = params[0]
-  body = __code_fn_body(key)
-  if __code_kind(body) != "field" {
-    return __code_error("`sql.order_by` requires a single column projection `\{ u -> u.field \}`")
-  }
-  args = __code_args(body)
-  if args.size != 1 or __code_kind(args[0]) != "name" or __code_label(args[0]) != param_name {
-    return __code_error("`sql.order_by` requires a single column projection `\{ u -> u.field \}`")
-  }
-  col_name: Code[str] = __code_cast(__code_label(body))
+  col_name = lower_single_column("sql.order_by", __code_cast(key))
   code { order_by_ast(run(q), run(direction), run(col_name)) }
 }
 
@@ -426,6 +618,8 @@ pub fn distinct[Row](q: Query[Row]) -> Query[Row] <Alloc> {
     columns: clone_select_columns(q.columns),
     distinct: true,
     filters: clone_exprs(q.filters),
+    group_by: clone_strings(q.group_by),
+    having: clone_exprs(q.having),
     orders: clone_orders(q.orders),
     limit: q.limit,
     offset: q.offset,
@@ -439,6 +633,8 @@ pub fn limit[Row](q: Query[Row], count: Nat) -> Query[Row] <Alloc> {
     columns: clone_select_columns(q.columns),
     distinct: q.distinct,
     filters: clone_exprs(q.filters),
+    group_by: clone_strings(q.group_by),
+    having: clone_exprs(q.having),
     orders: clone_orders(q.orders),
     limit: .some(count),
     offset: q.offset,
@@ -452,6 +648,8 @@ pub fn offset[Row](q: Query[Row], count: Nat) -> Query[Row] <Alloc> {
     columns: clone_select_columns(q.columns),
     distinct: q.distinct,
     filters: clone_exprs(q.filters),
+    group_by: clone_strings(q.group_by),
+    having: clone_exprs(q.having),
     orders: clone_orders(q.orders),
     limit: q.limit,
     offset: .some(count),
@@ -465,6 +663,8 @@ pub fn to_statement[Row](q: Query[Row]) -> Statement <Alloc> {
     columns: clone_select_columns(q.columns),
     distinct: q.distinct,
     filters: clone_exprs(q.filters),
+    group_by: clone_strings(q.group_by),
+    having: clone_exprs(q.having),
     orders: clone_orders(q.orders),
     limit: q.limit,
     offset: q.offset,
@@ -493,6 +693,58 @@ pub fn one[Row](q: Query[Row]) -> Result[Row, Error] <Sql, Alloc>
   }
 }
 
+// Count matching rows (respecting `where`, `distinct`, and `group_by`/`having`).
+// Returns `.ok(0)` on an empty or untouched table.
+pub fn count[Row](q: Query[Row]) -> Result[Nat, Error] <Sql, Alloc> {
+  rows = try query(.count(CountPlan(
+    table: q.table,
+    columns: clone_select_columns(q.columns),
+    distinct: q.distinct,
+    filters: clone_exprs(q.filters),
+    group_by: clone_strings(q.group_by),
+    having: clone_exprs(q.having),
+  )))
+  if rows.size == 0 {
+    return .ok(0)
+  }
+  cols = rows[0].columns
+  if cols.size == 0 {
+    return .ok(0)
+  }
+  match cols[0].value {
+    .null { .ok(0) }
+    _ { decode_scalar(cols[0]) }
+  }
+}
+
+// Compute the sum of non-null values of a projected column across matching rows.
+// Returns `.ok(.none)` when no rows match (or all values are null), and
+// `.ok(.some(value))` otherwise.
+pub fn sum[Row: Discard, K](
+  q: Code[Query[Row]],
+  key: Code[fn(Row) -> K],
+) -> Code[Result[Option[K], Error]]
+  requires Deserialize[K]
+  requires Discard[K]
+{
+  col_name = lower_single_column("sql.sum", __code_cast(key))
+  code { sum_ast(run(q), run(col_name), run(key)) }
+}
+
+// Compute the minimum non-null value of a projected column across matching rows.
+// Returns `.ok(.none)` when no rows match (or all values are null), and
+// `.ok(.some(value))` otherwise.
+pub fn min[Row: Discard, K](
+  q: Code[Query[Row]],
+  key: Code[fn(Row) -> K],
+) -> Code[Result[Option[K], Error]]
+  requires Deserialize[K]
+  requires Discard[K]
+{
+  col_name = lower_single_column("sql.min", __code_cast(key))
+  code { min_ast(run(q), run(col_name), run(key)) }
+}
+
 // Compute the maximum non-null value of a projected column across matching rows.
 // Returns `.ok(.none)` when no rows match (or all values are null), and
 // `.ok(.some(value))` otherwise.
@@ -503,23 +755,7 @@ pub fn max[Row: Discard, K](
   requires Deserialize[K]
   requires Discard[K]
 {
-  if __code_kind(key) != "fn" {
-    return __code_error("`sql.max` requires a column projection lambda written inline as `\{ u -> u.field \}`")
-  }
-  params = __code_fn_params(key)
-  if params.size != 1 {
-    return __code_error("`sql.max` projection lambda must take exactly one row parameter")
-  }
-  (param_name, _) = params[0]
-  body = __code_fn_body(key)
-  if __code_kind(body) != "field" {
-    return __code_error("`sql.max` requires a single column projection `\{ u -> u.field \}`")
-  }
-  args = __code_args(body)
-  if args.size != 1 or __code_kind(args[0]) != "name" or __code_label(args[0]) != param_name {
-    return __code_error("`sql.max` requires a single column projection `\{ u -> u.field \}`")
-  }
-  col_name: Code[str] = __code_cast(__code_label(body))
+  col_name = lower_single_column("sql.max", __code_cast(key))
   code { max_ast(run(q), run(col_name), run(key)) }
 }
 
@@ -800,71 +1036,71 @@ pub fn exec_fragment(f: Fragment) -> Result[Nat, Error] <Sql, Alloc> {
 
 // --- Compile-time predicate lowering over `Code[T]` ---
 
-fn lower_predicate(body: Code[bool], param: str, fuel: Nat) -> Code[Expr]
+fn lower_predicate(fn_name: str, body: Code[bool], param: str, allow_agg: bool, fuel: Nat) -> Code[Expr]
   decreases fuel
 {
   if fuel == 0 {
-    return __code_error("`sql.where` predicate exceeded maximum nesting depth")
+    return __code_error("`{fn_name}` predicate exceeded maximum nesting depth")
   }
   match body {
     code { run(a) == run(b) } {
-      lhs = lower_operand(__code_cast(a), param, fuel - 1)
-      rhs = lower_operand(__code_cast(b), param, fuel - 1)
+      lhs = lower_operand(fn_name, __code_cast(a), param, allow_agg, fuel - 1)
+      rhs = lower_operand(fn_name, __code_cast(b), param, allow_agg, fuel - 1)
       code { cmp_expr(.eq, run(lhs), run(rhs)) }
     }
     code { run(a) != run(b) } {
-      lhs = lower_operand(__code_cast(a), param, fuel - 1)
-      rhs = lower_operand(__code_cast(b), param, fuel - 1)
+      lhs = lower_operand(fn_name, __code_cast(a), param, allow_agg, fuel - 1)
+      rhs = lower_operand(fn_name, __code_cast(b), param, allow_agg, fuel - 1)
       code { cmp_expr(.ne, run(lhs), run(rhs)) }
     }
     code { run(a) < run(b) } {
-      lhs = lower_operand(__code_cast(a), param, fuel - 1)
-      rhs = lower_operand(__code_cast(b), param, fuel - 1)
+      lhs = lower_operand(fn_name, __code_cast(a), param, allow_agg, fuel - 1)
+      rhs = lower_operand(fn_name, __code_cast(b), param, allow_agg, fuel - 1)
       code { cmp_expr(.lt, run(lhs), run(rhs)) }
     }
     code { run(a) <= run(b) } {
-      lhs = lower_operand(__code_cast(a), param, fuel - 1)
-      rhs = lower_operand(__code_cast(b), param, fuel - 1)
+      lhs = lower_operand(fn_name, __code_cast(a), param, allow_agg, fuel - 1)
+      rhs = lower_operand(fn_name, __code_cast(b), param, allow_agg, fuel - 1)
       code { cmp_expr(.lte, run(lhs), run(rhs)) }
     }
     code { run(a) > run(b) } {
-      lhs = lower_operand(__code_cast(a), param, fuel - 1)
-      rhs = lower_operand(__code_cast(b), param, fuel - 1)
+      lhs = lower_operand(fn_name, __code_cast(a), param, allow_agg, fuel - 1)
+      rhs = lower_operand(fn_name, __code_cast(b), param, allow_agg, fuel - 1)
       code { cmp_expr(.gt, run(lhs), run(rhs)) }
     }
     code { run(a) >= run(b) } {
-      lhs = lower_operand(__code_cast(a), param, fuel - 1)
-      rhs = lower_operand(__code_cast(b), param, fuel - 1)
+      lhs = lower_operand(fn_name, __code_cast(a), param, allow_agg, fuel - 1)
+      rhs = lower_operand(fn_name, __code_cast(b), param, allow_agg, fuel - 1)
       code { cmp_expr(.gte, run(lhs), run(rhs)) }
     }
     code { run(a) and run(b) } {
-      lhs = lower_predicate(__code_cast(a), param, fuel - 1)
-      rhs = lower_predicate(__code_cast(b), param, fuel - 1)
+      lhs = lower_predicate(fn_name, __code_cast(a), param, allow_agg, fuel - 1)
+      rhs = lower_predicate(fn_name, __code_cast(b), param, allow_agg, fuel - 1)
       code { and_expr(run(lhs), run(rhs)) }
     }
     code { run(a) or run(b) } {
-      lhs = lower_predicate(__code_cast(a), param, fuel - 1)
-      rhs = lower_predicate(__code_cast(b), param, fuel - 1)
+      lhs = lower_predicate(fn_name, __code_cast(a), param, allow_agg, fuel - 1)
+      rhs = lower_predicate(fn_name, __code_cast(b), param, allow_agg, fuel - 1)
       code { or_expr(run(lhs), run(rhs)) }
     }
     code { not run(inner) } {
-      sub = lower_predicate(__code_cast(inner), param, fuel - 1)
+      sub = lower_predicate(fn_name, __code_cast(inner), param, allow_agg, fuel - 1)
       code { not_expr(run(sub)) }
     }
     _ {
       if __code_kind(body) == "match" {
-        return __code_error("`if` and `match` expressions cannot be lowered to SQL inside `sql.where`")
+        return __code_error("`if` and `match` expressions cannot be lowered to SQL inside `{fn_name}`")
       }
-      lower_operand(__code_cast(body), param, fuel - 1)
+      lower_operand(fn_name, __code_cast(body), param, allow_agg, fuel - 1)
     }
   }
 }
 
-fn lower_operand(expr: Code[()], param: str, fuel: Nat) -> Code[Expr]
+fn lower_operand(fn_name: str, expr: Code[()], param: str, allow_agg: bool, fuel: Nat) -> Code[Expr]
   decreases fuel
 {
   if fuel == 0 {
-    return __code_error("`sql.where` predicate exceeded maximum nesting depth")
+    return __code_error("`{fn_name}` predicate exceeded maximum nesting depth")
   }
   kind = __code_kind(expr)
   label = __code_label(expr)
@@ -875,7 +1111,7 @@ fn lower_operand(expr: Code[()], param: str, fuel: Nat) -> Code[Expr]
       return code { col_expr(run(col)) }
     }
     if args.size == 1 and references_param(args[0], param, fuel - 1) {
-      return __code_error("nested field access on the row parameter cannot be lowered to SQL inside `sql.where`")
+      return __code_error("nested field access on the row parameter cannot be lowered to SQL inside `{fn_name}`")
     }
     v: Code[Int] = __code_cast(expr)
     return code { param_expr(run(v)) }
@@ -902,7 +1138,7 @@ fn lower_operand(expr: Code[()], param: str, fuel: Nat) -> Code[Expr]
         return code { param_expr(run(v)) }
       }
     }
-    return __code_error("this enum value cannot be lowered to SQL inside `sql.where`")
+    return __code_error("this enum value cannot be lowered to SQL inside `{fn_name}`")
   }
   if kind == "literal" {
     tk = __code_type_kind(__code_type(expr))
@@ -918,15 +1154,60 @@ fn lower_operand(expr: Code[()], param: str, fuel: Nat) -> Code[Expr]
       u: Code[u64] = __code_cast(expr)
       return code { lit_uint(run(u)) }
     }
-    return __code_error("this expression cannot be lowered to SQL inside `sql.where`")
+    return __code_error("this expression cannot be lowered to SQL inside `{fn_name}`")
   }
   if kind == "call" {
+    if allow_agg {
+      if label == "agg_count@std.sql" or label == "sql.agg_count" or label == "agg_count" {
+        args = __code_args(expr)
+        if args.size != 0 {
+          return __code_error("`sql.agg_count()` takes no arguments")
+        }
+        return code { agg_count_expr() }
+      }
+      if label == "agg_sum@std.sql" or label == "sql.agg_sum" or label == "agg_sum" {
+        args = __code_args(expr)
+        if args.size != 1 or __code_kind(args[0]) != "field" {
+          return __code_error("`sql.agg_sum` requires a direct column argument `{param}.col`")
+        }
+        cargs = __code_args(args[0])
+        if cargs.size != 1 or __code_kind(cargs[0]) != "name" or __code_label(cargs[0]) != param {
+          return __code_error("`sql.agg_sum` requires a direct column argument `{param}.col`")
+        }
+        col: Code[str] = __code_cast(__code_label(args[0]))
+        return code { agg_sum_expr(run(col)) }
+      }
+      if label == "agg_min@std.sql" or label == "sql.agg_min" or label == "agg_min" {
+        args = __code_args(expr)
+        if args.size != 1 or __code_kind(args[0]) != "field" {
+          return __code_error("`sql.agg_min` requires a direct column argument `{param}.col`")
+        }
+        cargs = __code_args(args[0])
+        if cargs.size != 1 or __code_kind(cargs[0]) != "name" or __code_label(cargs[0]) != param {
+          return __code_error("`sql.agg_min` requires a direct column argument `{param}.col`")
+        }
+        col: Code[str] = __code_cast(__code_label(args[0]))
+        return code { agg_min_expr(run(col)) }
+      }
+      if label == "agg_max@std.sql" or label == "sql.agg_max" or label == "agg_max" {
+        args = __code_args(expr)
+        if args.size != 1 or __code_kind(args[0]) != "field" {
+          return __code_error("`sql.agg_max` requires a direct column argument `{param}.col`")
+        }
+        cargs = __code_args(args[0])
+        if cargs.size != 1 or __code_kind(cargs[0]) != "name" or __code_label(cargs[0]) != param {
+          return __code_error("`sql.agg_max` requires a direct column argument `{param}.col`")
+        }
+        col: Code[str] = __code_cast(__code_label(args[0]))
+        return code { agg_max_expr(run(col)) }
+      }
+    }
     if label == "in_list@std.sql" or label == "sql.in_list" or label == "in_list" {
       args = __code_args(expr)
       if args.size != 2 {
         return __code_error("`sql.in_list` requires two arguments: `sql.in_list(col, values)`")
       }
-      target = lower_operand(args[0], param, fuel - 1)
+      target = lower_operand(fn_name, args[0], param, allow_agg, fuel - 1)
       if references_param(args[1], param, fuel - 1) {
         return __code_error("second argument to `sql.in_list` cannot reference the row parameter")
       }
@@ -944,7 +1225,7 @@ fn lower_operand(expr: Code[()], param: str, fuel: Nat) -> Code[Expr]
         return code { in_list_expr(run(target), run(acc)) }
       }
       if __code_kind(args[1]) == "call" {
-        return __code_error("function call `{__code_label(args[1])}` cannot be lowered as the list argument to `sql.in_list` inside `sql.where`")
+        return __code_error("function call `{__code_label(args[1])}` cannot be lowered as the list argument to `sql.in_list` inside `{fn_name}`")
       }
       vs: Code[List[Int]] = __code_cast(args[1])
       return code { in_list_expr(run(target), param_list_expr(run(vs))) }
@@ -954,8 +1235,8 @@ fn lower_operand(expr: Code[()], param: str, fuel: Nat) -> Code[Expr]
       if args.size != 2 {
         return __code_error("`sql.like` requires two arguments: `sql.like(col, pattern)`")
       }
-      target = lower_operand(args[0], param, fuel - 1)
-      pattern = lower_param_or_operand(args[1], param, fuel - 1)
+      target = lower_operand(fn_name, args[0], param, allow_agg, fuel - 1)
+      pattern = lower_param_or_operand(fn_name, args[1], param, allow_agg, fuel - 1)
       return code { like_expr(run(target), run(pattern)) }
     }
     if label == "coalesce@std.sql" or label == "sql.coalesce" or label == "coalesce" {
@@ -963,26 +1244,26 @@ fn lower_operand(expr: Code[()], param: str, fuel: Nat) -> Code[Expr]
       if args.size != 2 {
         return __code_error("`sql.coalesce` requires two arguments: `sql.coalesce(col, fallback)`")
       }
-      primary = lower_operand(args[0], param, fuel - 1)
-      fallback = lower_param_or_operand(args[1], param, fuel - 1)
+      primary = lower_operand(fn_name, args[0], param, allow_agg, fuel - 1)
+      fallback = lower_param_or_operand(fn_name, args[1], param, allow_agg, fuel - 1)
       return code { coalesce_expr(run(primary), run(fallback)) }
     }
     if label == "[]" or label == "slice" {
-      return __code_error("indexing cannot be lowered to SQL inside `sql.where`")
+      return __code_error("indexing cannot be lowered to SQL inside `{fn_name}`")
     }
     if label == "interp" {
-      return __code_error("interpolated strings cannot be lowered to SQL inside `sql.where`; bind values as parameters instead")
+      return __code_error("interpolated strings cannot be lowered to SQL inside `{fn_name}`; bind values as parameters instead")
     }
-    return __code_error("function call `{label}` cannot be lowered to SQL inside `sql.where`")
+    return __code_error("function call `{label}` cannot be lowered to SQL inside `{fn_name}`")
   }
-  __code_error("this expression cannot be lowered to SQL inside `sql.where`")
+  __code_error("this expression cannot be lowered to SQL inside `{fn_name}`")
 }
 
-fn lower_param_or_operand(expr: Code[()], param: str, fuel: Nat) -> Code[Expr]
+fn lower_param_or_operand(fn_name: str, expr: Code[()], param: str, allow_agg: bool, fuel: Nat) -> Code[Expr]
   decreases fuel
 {
   if fuel == 0 {
-    return __code_error("`sql.where` predicate exceeded maximum nesting depth")
+    return __code_error("`{fn_name}` predicate exceeded maximum nesting depth")
   }
   kind = __code_kind(expr)
   label = __code_label(expr)
@@ -1005,7 +1286,7 @@ fn lower_param_or_operand(expr: Code[()], param: str, fuel: Nat) -> Code[Expr]
     b: Code[bool] = __code_cast(expr)
     return code { param_expr(run(b)) }
   }
-  lower_operand(expr, param, fuel - 1)
+  lower_operand(fn_name, expr, param, allow_agg, fuel - 1)
 }
 
 fn references_param(expr: Code[()], param: str, fuel: Nat) -> bool
@@ -1228,9 +1509,33 @@ fn where_ast[Row](q: Query[Row], expr: take Expr) -> Query[Row] <Alloc> {
     columns: clone_select_columns(q.columns),
     distinct: q.distinct,
     filters: filters,
+    group_by: clone_strings(q.group_by),
+    having: clone_exprs(q.having),
     orders: clone_orders(q.orders),
     limit: q.limit,
     offset: q.offset,
+    marker: .none,
+  )
+}
+
+fn group_by_ast[Row](q: Query[Row], group_cols: List[str]) -> GroupedQuery[Row] <Alloc> {
+  GroupedQuery(
+    table: q.table,
+    filters: clone_exprs(q.filters),
+    group_by: clone_strings(group_cols),
+    having: clone_exprs(q.having),
+    marker: .none,
+  )
+}
+
+fn having_ast[Row](q: GroupedQuery[Row], expr: take Expr) -> GroupedQuery[Row] <Alloc> {
+  mut having_list = clone_exprs(q.having)
+  push(mut having_list, take expr)
+  GroupedQuery(
+    table: q.table,
+    filters: clone_exprs(q.filters),
+    group_by: clone_strings(q.group_by),
+    having: having_list,
     marker: .none,
   )
 }
@@ -1243,6 +1548,8 @@ fn order_by_ast[Row](q: Query[Row], direction: Direction, column: str) -> Query[
     columns: clone_select_columns(q.columns),
     distinct: q.distinct,
     filters: clone_exprs(q.filters),
+    group_by: clone_strings(q.group_by),
+    having: clone_exprs(q.having),
     orders: orders,
     limit: q.limit,
     offset: q.offset,
@@ -1256,7 +1563,31 @@ fn empty_select_columns() -> List[SelectColumn] {
 
 fn append_select_column(xs: List[SelectColumn], source: str, alias: str) -> List[SelectColumn] <Alloc> {
   mut acc = clone_select_columns(xs)
-  push(mut acc, SelectColumn(source: source, alias: alias))
+  push(mut acc, SelectColumn(source: source, alias: alias, agg: .none))
+  acc
+}
+
+fn append_select_agg_count(xs: List[SelectColumn], alias: str) -> List[SelectColumn] <Alloc> {
+  mut acc = clone_select_columns(xs)
+  push(mut acc, SelectColumn(source: "", alias: alias, agg: .some(.count_all)))
+  acc
+}
+
+fn append_select_agg_sum(xs: List[SelectColumn], source: str, alias: str) -> List[SelectColumn] <Alloc> {
+  mut acc = clone_select_columns(xs)
+  push(mut acc, SelectColumn(source: source, alias: alias, agg: .some(.sum(source))))
+  acc
+}
+
+fn append_select_agg_min(xs: List[SelectColumn], source: str, alias: str) -> List[SelectColumn] <Alloc> {
+  mut acc = clone_select_columns(xs)
+  push(mut acc, SelectColumn(source: source, alias: alias, agg: .some(.min(source))))
+  acc
+}
+
+fn append_select_agg_max(xs: List[SelectColumn], source: str, alias: str) -> List[SelectColumn] <Alloc> {
+  mut acc = clone_select_columns(xs)
+  push(mut acc, SelectColumn(source: source, alias: alias, agg: .some(.max(source))))
   acc
 }
 
@@ -1270,9 +1601,30 @@ fn select_ast[Row, Out](
     columns: clone_select_columns(columns),
     distinct: q.distinct,
     filters: clone_exprs(q.filters),
+    group_by: clone_strings(q.group_by),
+    having: clone_exprs(q.having),
     orders: clone_orders(q.orders),
     limit: q.limit,
     offset: q.offset,
+    marker: .none,
+  )
+}
+
+fn select_group_ast[Row, Out](
+  q: GroupedQuery[Row],
+  columns: List[SelectColumn],
+  _projection: fn(Row) -> Out,
+) -> Query[Out] <Alloc> {
+  Query(
+    table: q.table,
+    columns: clone_select_columns(columns),
+    distinct: false,
+    filters: clone_exprs(q.filters),
+    group_by: clone_strings(q.group_by),
+    having: clone_exprs(q.having),
+    orders: [],
+    limit: .none,
+    offset: .none,
     marker: .none,
   )
 }
@@ -1343,11 +1695,10 @@ fn decode_scalar[K](col: ColumnValue) -> Result[K, Error] <Alloc>
   }
 }
 
-fn max_ast[Row, K](q: Query[Row], column: str, _key: fn(Row) -> K) -> Result[Option[K], Error] <Sql, Alloc>
+fn decode_opt_scalar_rows[K](rows: List[RowData]) -> Result[Option[K], Error] <Alloc>
   requires Deserialize[K]
   requires Discard[K]
 {
-  rows = try query(.max(MaxPlan(table: q.table, column: column, filters: clone_exprs(q.filters))))
   if rows.size == 0 {
     return .ok(.none)
   }
@@ -1362,6 +1713,30 @@ fn max_ast[Row, K](q: Query[Row], column: str, _key: fn(Row) -> K) -> Result[Opt
       .ok(.some(take v))
     }
   }
+}
+
+fn sum_ast[Row, K](q: Query[Row], column: str, _key: fn(Row) -> K) -> Result[Option[K], Error] <Sql, Alloc>
+  requires Deserialize[K]
+  requires Discard[K]
+{
+  rows = try query(.sum(SumPlan(table: q.table, column: column, filters: clone_exprs(q.filters))))
+  decode_opt_scalar_rows(rows)
+}
+
+fn min_ast[Row, K](q: Query[Row], column: str, _key: fn(Row) -> K) -> Result[Option[K], Error] <Sql, Alloc>
+  requires Deserialize[K]
+  requires Discard[K]
+{
+  rows = try query(.min(MinPlan(table: q.table, column: column, filters: clone_exprs(q.filters))))
+  decode_opt_scalar_rows(rows)
+}
+
+fn max_ast[Row, K](q: Query[Row], column: str, _key: fn(Row) -> K) -> Result[Option[K], Error] <Sql, Alloc>
+  requires Deserialize[K]
+  requires Discard[K]
+{
+  rows = try query(.max(MaxPlan(table: q.table, column: column, filters: clone_exprs(q.filters))))
+  decode_opt_scalar_rows(rows)
 }
 
 fn col_expr(name: str) -> Expr {
@@ -1440,6 +1815,22 @@ fn like_expr(left: take Expr, right: take Expr) -> Expr {
 
 fn coalesce_expr(left: take Expr, right: take Expr) -> Expr {
   .coalesce(PairExpr(left: left, right: right))
+}
+
+fn agg_count_expr() -> Expr {
+  .agg(.count_all)
+}
+
+fn agg_sum_expr(col: str) -> Expr {
+  .agg(.sum(col))
+}
+
+fn agg_min_expr(col: str) -> Expr {
+  .agg(.min(col))
+}
+
+fn agg_max_expr(col: str) -> Expr {
+  .agg(.max(col))
 }
 
 // --- Value conversion & row serialization / deserialization ---
@@ -1937,6 +2328,57 @@ fn render_expr(r: mut Renderer, e: Expr) <Alloc> {
       render_expr(mut r, p.right)
       append(mut r.buf, ")")
     }
+    .agg(a) {
+      render_agg_func(mut r, a)
+    }
+  }
+}
+
+fn render_agg_func(r: mut Renderer, a: AggFunc) <Alloc> {
+  match a {
+    .count_all { append(mut r.buf, "COUNT(*)") }
+    .sum(col) {
+      append(mut r.buf, "SUM(")
+      append_ident(mut r, col)
+      append(mut r.buf, ")")
+    }
+    .min(col) {
+      append(mut r.buf, "MIN(")
+      append_ident(mut r, col)
+      append(mut r.buf, ")")
+    }
+    .max(col) {
+      append(mut r.buf, "MAX(")
+      append_ident(mut r, col)
+      append(mut r.buf, ")")
+    }
+  }
+}
+
+fn render_select_columns(r: mut Renderer, columns: List[SelectColumn]) <Alloc> {
+  if columns.size == 0 {
+    append(mut r.buf, "*")
+  } else {
+    loop i in 0..columns.size {
+      if i > 0 {
+        append(mut r.buf, ", ")
+      }
+      col = columns[i]
+      match col.agg {
+        .some(a) {
+          render_agg_func(mut r, a)
+          append(mut r.buf, " AS ")
+          append_ident(mut r, col.alias)
+        }
+        .none {
+          append_ident(mut r, col.source)
+          if col.source != col.alias {
+            append(mut r.buf, " AS ")
+            append_ident(mut r, col.alias)
+          }
+        }
+      }
+    }
   }
 }
 
@@ -1948,6 +2390,30 @@ fn render_filters(r: mut Renderer, filters: List[Expr]) <Alloc> {
         append(mut r.buf, " AND ")
       }
       render_expr(mut r, filters[i])
+    }
+  }
+}
+
+fn render_group_by(r: mut Renderer, group_by: List[str]) <Alloc> {
+  if group_by.size > 0 {
+    append(mut r.buf, " GROUP BY ")
+    loop i in 0..group_by.size {
+      if i > 0 {
+        append(mut r.buf, ", ")
+      }
+      append_ident(mut r, group_by[i])
+    }
+  }
+}
+
+fn render_having(r: mut Renderer, having: List[Expr]) <Alloc> {
+  if having.size > 0 {
+    append(mut r.buf, " HAVING ")
+    loop i in 0..having.size {
+      if i > 0 {
+        append(mut r.buf, " AND ")
+      }
+      render_expr(mut r, having[i])
     }
   }
 }
@@ -1972,24 +2438,12 @@ pub fn render_statement(dialect: Dialect, stmt: Statement) -> Rendered <Alloc> {
       } else {
         append(mut r.buf, "SELECT ")
       }
-      if plan.columns.size == 0 {
-        append(mut r.buf, "*")
-      } else {
-        loop i in 0..plan.columns.size {
-          if i > 0 {
-            append(mut r.buf, ", ")
-          }
-          col = plan.columns[i]
-          append_ident(mut r, col.source)
-          if col.source != col.alias {
-            append(mut r.buf, " AS ")
-            append_ident(mut r, col.alias)
-          }
-        }
-      }
+      render_select_columns(mut r, plan.columns)
       append(mut r.buf, " FROM ")
       append_ident(mut r, plan.table)
       render_filters(mut r, plan.filters)
+      render_group_by(mut r, plan.group_by)
+      render_having(mut r, plan.having)
       if plan.orders.size > 0 {
         append(mut r.buf, " ORDER BY ")
         loop i in 0..plan.orders.size {
@@ -2014,6 +2468,48 @@ pub fn render_statement(dialect: Dialect, stmt: Statement) -> Rendered <Alloc> {
         }
         (.none, .none) {}
       }
+    }
+    .count(plan) {
+      if plan.group_by.size > 0 {
+        append(mut r.buf, "SELECT COUNT(*) FROM (")
+        if plan.distinct {
+          append(mut r.buf, "SELECT DISTINCT ")
+        } else {
+          append(mut r.buf, "SELECT ")
+        }
+        render_select_columns(mut r, plan.columns)
+        append(mut r.buf, " FROM ")
+        append_ident(mut r, plan.table)
+        render_filters(mut r, plan.filters)
+        render_group_by(mut r, plan.group_by)
+        render_having(mut r, plan.having)
+        append(mut r.buf, ") AS \"_grouped\"")
+      } else if plan.distinct {
+        append(mut r.buf, "SELECT COUNT(*) FROM (SELECT DISTINCT ")
+        render_select_columns(mut r, plan.columns)
+        append(mut r.buf, " FROM ")
+        append_ident(mut r, plan.table)
+        render_filters(mut r, plan.filters)
+        append(mut r.buf, ") AS \"_distinct\"")
+      } else {
+        append(mut r.buf, "SELECT COUNT(*) FROM ")
+        append_ident(mut r, plan.table)
+        render_filters(mut r, plan.filters)
+      }
+    }
+    .sum(plan) {
+      append(mut r.buf, "SELECT SUM(")
+      append_ident(mut r, plan.column)
+      append(mut r.buf, ") FROM ")
+      append_ident(mut r, plan.table)
+      render_filters(mut r, plan.filters)
+    }
+    .min(plan) {
+      append(mut r.buf, "SELECT MIN(")
+      append_ident(mut r, plan.column)
+      append(mut r.buf, ") FROM ")
+      append_ident(mut r, plan.table)
+      render_filters(mut r, plan.filters)
     }
     .max(plan) {
       append(mut r.buf, "SELECT MAX(")
@@ -4255,6 +4751,24 @@ fn push_expr(buf: mut List[Byte], e: Expr) <Alloc> {
       push_expr(mut buf, p.left)
       push_expr(mut buf, p.right)
     }
+    .agg(a) {
+      push(mut buf, 11)
+      match a {
+        .count_all { push(mut buf, 0) }
+        .sum(col) {
+          push(mut buf, 1)
+          push_str(mut buf, col)
+        }
+        .min(col) {
+          push(mut buf, 2)
+          push_str(mut buf, col)
+        }
+        .max(col) {
+          push(mut buf, 3)
+          push_str(mut buf, col)
+        }
+      }
+    }
   }
 }
 
@@ -4755,6 +5269,30 @@ fn read_expr(d: mut ByteDecoder, fuel: Nat) -> Result[Expr, Error] <Alloc>
       .err(e) { return .err(e) }
     }
     .ok(.coalesce(PairExpr(left: left, right: right)))
+  } else if tag == 11 {
+    sub_res = read_byte(mut d)
+    sub = match sub_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    if sub == 0 {
+      .ok(.agg(.count_all))
+    } else if sub == 1 or sub == 2 or sub == 3 {
+      col_res = read_str(mut d)
+      col = match col_res {
+        .ok(v) { v }
+        .err(e) { return .err(e) }
+      }
+      if sub == 1 {
+        .ok(.agg(.sum(col)))
+      } else if sub == 2 {
+        .ok(.agg(.min(col)))
+      } else {
+        .ok(.agg(.max(col)))
+      }
+    } else {
+      .err(.storage("unknown aggregate tag in WAL"))
+    }
   } else {
     .err(.storage("unknown expression tag in WAL"))
   }
@@ -5237,6 +5775,7 @@ fn eval_assign_value(e: Expr, row: RowData, incoming: Option[RowData]) -> Value 
     .both(_) { .boolean(eval_bool_with_incoming(e, row, incoming, 256)) }
     .either(_) { .boolean(eval_bool_with_incoming(e, row, incoming, 256)) }
     .negate(_) { .boolean(eval_bool_with_incoming(e, row, incoming, 256)) }
+    .agg(_) { .null }
   }
 }
 
@@ -5948,6 +6487,397 @@ fn engine_append_wal(
   .ok((has_base, wal_has_header, wal_offset, wal_frames, epoch))
 }
 
+fn sum_column_rows(rows: List[RowData], column: str) -> Result[Value, Error] {
+  mut has_val = false
+  mut is_unsigned = false
+  mut acc_int: Int = 0
+  mut acc_uint: u64 = 0
+  loop i in 0..rows.size {
+    v = lookup_column(rows[i], column)
+    match v {
+      .null {}
+      .integer(n) {
+        if not has_val {
+          has_val = true
+          is_unsigned = false
+          acc_int = n
+        } else if not is_unsigned {
+          match checked_add(acc_int, n) {
+            .some(s) { acc_int = s }
+            .none { return .err(.query("integer overflow in SUM")) }
+          }
+        } else if acc_uint <= 9223372036854775807 {
+          base_i: Int = acc_uint
+          is_unsigned = false
+          match checked_add(base_i, n) {
+            .some(s) { acc_int = s }
+            .none { return .err(.query("integer overflow in SUM")) }
+          }
+        } else if n >= 0 {
+          nu: u64 = n
+          match checked_add(acc_uint, nu) {
+            .some(s) { acc_uint = s }
+            .none { return .err(.query("integer overflow in SUM")) }
+          }
+        } else if n > -9223372036854775808 {
+          mag: u64 = -n
+          if acc_uint >= mag {
+            acc_uint = acc_uint - mag
+          } else {
+            return .err(.query("integer overflow in SUM"))
+          }
+        } else {
+          mag: u64 = 9223372036854775808
+          if acc_uint >= mag {
+            acc_uint = acc_uint - mag
+          } else {
+            return .err(.query("integer overflow in SUM"))
+          }
+        }
+      }
+      .unsigned(u) {
+        if not has_val {
+          has_val = true
+          is_unsigned = true
+          acc_uint = u
+        } else if is_unsigned {
+          match checked_add(acc_uint, u) {
+            .some(s) { acc_uint = s }
+            .none { return .err(.query("integer overflow in SUM")) }
+          }
+        } else if u <= 9223372036854775807 {
+          ui: Int = u
+          match checked_add(acc_int, ui) {
+            .some(s) { acc_int = s }
+            .none { return .err(.query("integer overflow in SUM")) }
+          }
+        } else if acc_int >= 0 {
+          base_u: u64 = acc_int
+          is_unsigned = true
+          match checked_add(base_u, u) {
+            .some(s) { acc_uint = s }
+            .none { return .err(.query("integer overflow in SUM")) }
+          }
+        } else {
+          return .err(.query("integer overflow in SUM"))
+        }
+      }
+      _ {
+        return .err(.query("SUM requires numeric values"))
+      }
+    }
+  }
+  if not has_val {
+    .ok(.null)
+  } else if is_unsigned {
+    .ok(.unsigned(acc_uint))
+  } else {
+    .ok(.integer(acc_int))
+  }
+}
+
+fn min_column_rows(rows: List[RowData], column: str) -> Value {
+  mut best: Value = .null
+  mut has_best = false
+  loop i in 0..rows.size {
+    v = lookup_column(rows[i], column)
+    match v {
+      .null {}
+      _ {
+        if not has_best or compare_values(v, best) == .less {
+          best = v
+          has_best = true
+        }
+      }
+    }
+  }
+  best
+}
+
+fn max_column_rows(rows: List[RowData], column: str) -> Value {
+  mut best: Value = .null
+  mut has_best = false
+  loop i in 0..rows.size {
+    v = lookup_column(rows[i], column)
+    match v {
+      .null {}
+      _ {
+        if not has_best or compare_values(v, best) == .greater {
+          best = v
+          has_best = true
+        }
+      }
+    }
+  }
+  best
+}
+
+fn eval_agg_func(a: AggFunc, rows: List[RowData]) -> Result[Value, Error] {
+  match a {
+    .count_all { .ok(.unsigned(rows.size)) }
+    .sum(col) { sum_column_rows(rows, col) }
+    .min(col) { .ok(min_column_rows(rows, col)) }
+    .max(col) { .ok(max_column_rows(rows, col)) }
+  }
+}
+
+fn eval_group_value(e: Expr, group_rows: List[RowData], fuel: Nat) -> Result[Value, Error] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 {
+    return .ok(.null)
+  }
+  match e {
+    .column(name) {
+      if group_rows.size == 0 {
+        .ok(.null)
+      } else {
+        .ok(lookup_column(group_rows[0], name))
+      }
+    }
+    .literal(v) { .ok(v) }
+    .param(v) { .ok(v) }
+    .agg(a) { eval_agg_func(a, group_rows) }
+    .coalesce(p) {
+      lv = try eval_group_value(p.left, group_rows, fuel - 1)
+      match lv {
+        .null { eval_group_value(p.right, group_rows, fuel - 1) }
+        _ { .ok(lv) }
+      }
+    }
+    _ { .ok(.null) }
+  }
+}
+
+fn eval_group_bool(e: Expr, group_rows: List[RowData], fuel: Nat) -> Result[bool, Error] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 {
+    return .ok(false)
+  }
+  match e {
+    .column(name) {
+      if group_rows.size == 0 {
+        .ok(false)
+      } else {
+        match lookup_column(group_rows[0], name) {
+          .boolean(b) { .ok(b) }
+          _ { .ok(false) }
+        }
+      }
+    }
+    .literal(.boolean(b)) { .ok(b) }
+    .param(.boolean(b)) { .ok(b) }
+    .coalesce(_) {
+      v = try eval_group_value(e, group_rows, fuel - 1)
+      match v {
+        .boolean(b) { .ok(b) }
+        _ { .ok(false) }
+      }
+    }
+    .compare(c) {
+      lv = try eval_group_value(c.left, group_rows, fuel - 1)
+      rv = try eval_group_value(c.right, group_rows, fuel - 1)
+      match c.op {
+        .eq { .ok(compare_values(lv, rv) == .equal) }
+        .ne { .ok(compare_values(lv, rv) != .equal) }
+        _ {
+          match (lv, rv) {
+            (.null, _) { .ok(false) }
+            (_, .null) { .ok(false) }
+            _ {
+              ord = compare_values(lv, rv)
+              match c.op {
+                .lt { .ok(ord == .less) }
+                .lte { .ok(ord == .less or ord == .equal) }
+                .gt { .ok(ord == .greater) }
+                .gte { .ok(ord == .greater or ord == .equal) }
+                _ { .ok(false) }
+              }
+            }
+          }
+        }
+      }
+    }
+    .in_list(il) {
+      if il.values.size == 0 {
+        .ok(false)
+      } else {
+        tv = try eval_group_value(il.target, group_rows, fuel - 1)
+        match tv {
+          .null { .ok(false) }
+          _ {
+            mut found = false
+            loop i in 0..il.values.size {
+              match il.values[i] {
+                .null {}
+                v {
+                  if compare_values(tv, v) == .equal {
+                    found = true
+                    break
+                  }
+                }
+              }
+            }
+            .ok(found)
+          }
+        }
+      }
+    }
+    .like(p) {
+      lv = try eval_group_value(p.left, group_rows, fuel - 1)
+      rv = try eval_group_value(p.right, group_rows, fuel - 1)
+      match (lv, rv) {
+        (.text(s), .text(pat)) { .ok(sql_like_match(s, pat)) }
+        _ { .ok(false) }
+      }
+    }
+    .both(p) {
+      l = try eval_group_bool(p.left, group_rows, fuel - 1)
+      if not l {
+        .ok(false)
+      } else {
+        eval_group_bool(p.right, group_rows, fuel - 1)
+      }
+    }
+    .either(p) {
+      l = try eval_group_bool(p.left, group_rows, fuel - 1)
+      if l {
+        .ok(true)
+      } else {
+        eval_group_bool(p.right, group_rows, fuel - 1)
+      }
+    }
+    .negate(inner) {
+      b = try eval_group_bool(inner, group_rows, fuel - 1)
+      .ok(not b)
+    }
+    _ { .ok(false) }
+  }
+}
+
+fn matches_all_having(group_rows: List[RowData], having: List[Expr]) -> Result[bool, Error] <Alloc> {
+  loop i in 0..having.size {
+    ok = try eval_group_bool(having[i], group_rows, 256)
+    if not ok {
+      return .ok(false)
+    }
+  }
+  .ok(true)
+}
+
+struct GroupBucket {
+  key: List[Value]
+  rows: List[RowData]
+}
+
+fn value_lists_equal(a: List[Value], b: List[Value]) -> bool {
+  if a.size != b.size {
+    return false
+  }
+  loop i in 0..a.size {
+    if compare_values(a[i], b[i]) != .equal {
+      return false
+    }
+  }
+  true
+}
+
+fn row_group_key(row: RowData, group_by: List[str]) -> List[Value] <Alloc> {
+  mut key: List[Value] = []
+  loop i in 0..group_by.size {
+    push(mut key, lookup_column(row, group_by[i]))
+  }
+  key
+}
+
+fn execute_grouped_rows(
+  matched: List[RowData],
+  columns: List[SelectColumn],
+  group_by: List[str],
+  having: List[Expr],
+  distinct: bool,
+  orders: List[OrderBy],
+  offset: Option[Nat],
+  limit: Option[Nat],
+) -> Result[List[RowData], Error] <Alloc> {
+  mut buckets: List[GroupBucket] = []
+  loop i in 0..matched.size {
+    row = matched[i]
+    key = row_group_key(row, group_by)
+    mut found = false
+    loop b in 0..buckets.size {
+      if value_lists_equal(buckets[b].key, key) {
+        mut brows = clone_rows(buckets[b].rows)
+        push(mut brows, clone_row(row))
+        buckets[b] = GroupBucket(key: clone_values(buckets[b].key), rows: brows)
+        found = true
+        break
+      }
+    }
+    if not found {
+      mut group_rows: List[RowData] = []
+      push(mut group_rows, clone_row(row))
+      push(mut buckets, GroupBucket(key: key, rows: group_rows))
+    }
+  }
+
+  mut projected: List[RowData] = []
+  loop b in 0..buckets.size {
+    grows = buckets[b].rows
+    keep = try matches_all_having(grows, having)
+    if keep {
+      if columns.size == 0 {
+        if grows.size > 0 {
+          push(mut projected, clone_row(grows[0]))
+        }
+      } else {
+        mut out_cols: List[ColumnValue] = []
+        loop c in 0..columns.size {
+          col = columns[c]
+          val = match col.agg {
+            .some(a) { try eval_agg_func(a, grows) }
+            .none {
+              if grows.size > 0 {
+                lookup_column(grows[0], col.source)
+              } else {
+                .null
+              }
+            }
+          }
+          push(mut out_cols, ColumnValue(name: col.alias, value: val))
+        }
+        push(mut projected, RowData(columns: out_cols))
+      }
+    }
+  }
+
+  ordered = sort_rows(projected, orders)
+  deduped = if distinct {
+    dedup_rows(ordered)
+  } else {
+    ordered
+  }
+  .ok(slice_offset_limit(deduped, offset, limit))
+}
+
+fn collect_filtered_rows(data: DbData, table_idx: Nat, filters: List[Expr]) -> List[RowData] <Alloc> {
+  mut matched: List[RowData] = []
+  loop i in 0..data.rows.size {
+    if i < data.row_table.size and data.row_table[i] == table_idx {
+      match data.rows[i] {
+        .some(row) {
+          if matches_all(row, filters) {
+            push(mut matched, clone_row(row))
+          }
+        }
+        .none {}
+      }
+    }
+  }
+  matched
+}
+
 fn engine_query(state: DbState, stmt: Statement) -> Result[List[RowData], Error] <Alloc> {
   match stmt {
     .select(plan) {
@@ -5957,28 +6887,100 @@ fn engine_query(state: DbState, stmt: Statement) -> Result[List[RowData], Error]
           if idx >= state.data.tables.size {
             return .ok([])
           }
+          if plan.group_by.size > 0 {
+            matched = collect_filtered_rows(state.data, idx, plan.filters)
+            return execute_grouped_rows(
+              matched,
+              plan.columns,
+              plan.group_by,
+              plan.having,
+              plan.distinct,
+              plan.orders,
+              plan.offset,
+              plan.limit,
+            )
+          }
           resolved_orders = resolve_orders(plan.orders, plan.columns)
           match choose_index_plan(state.data, idx, plan.filters, resolved_orders, plan.limit) {
             .empty { .ok([]) }
             .index_scan(scan) { .ok(execute_index_select(state.data, plan, scan)) }
             .full_scan {
-              mut matched: List[RowData] = []
-              loop i in 0..state.data.rows.size {
-                if i < state.data.row_table.size and state.data.row_table[i] == idx {
-                  match state.data.rows[i] {
-                    .some(row) {
-                      if matches_all(row, plan.filters) {
-                        push(mut matched, clone_row(row))
-                      }
-                    }
-                    .none {}
-                  }
-                }
-              }
+              matched = collect_filtered_rows(state.data, idx, plan.filters)
               ordered = sort_rows(matched, resolved_orders)
               .ok(finalize_select_rows(ordered, plan))
             }
           }
+        }
+      }
+    }
+    .count(plan) {
+      match find_table(state.data.tables, plan.table) {
+        .none {
+          .ok([RowData(columns: [ColumnValue(name: "count", value: .unsigned(0))])])
+        }
+        .some(idx) {
+          if idx >= state.data.tables.size {
+            return .ok([RowData(columns: [ColumnValue(name: "count", value: .unsigned(0))])])
+          }
+          matched = collect_filtered_rows(state.data, idx, plan.filters)
+          n = if plan.group_by.size > 0 {
+            grouped = try execute_grouped_rows(
+              matched,
+              plan.columns,
+              plan.group_by,
+              plan.having,
+              plan.distinct,
+              [],
+              .none,
+              .none,
+            )
+            grouped.size
+          } else if plan.distinct {
+            projected = if plan.columns.size == 0 {
+              matched
+            } else {
+              mut acc: List[RowData] = []
+              loop i in 0..matched.size {
+                push(mut acc, project_row(matched[i], plan.columns))
+              }
+              acc
+            }
+            deduped = dedup_rows(projected)
+            deduped.size
+          } else {
+            matched.size
+          }
+          .ok([RowData(columns: [ColumnValue(name: "count", value: .unsigned(n))])])
+        }
+      }
+    }
+    .sum(plan) {
+      match find_table(state.data.tables, plan.table) {
+        .none {
+          .ok([RowData(columns: [ColumnValue(name: "sum", value: .null)])])
+        }
+        .some(idx) {
+          if idx >= state.data.tables.size {
+            return .ok([RowData(columns: [ColumnValue(name: "sum", value: .null)])])
+          }
+          matched = collect_filtered_rows(state.data, idx, plan.filters)
+          total = try sum_column_rows(matched, plan.column)
+          .ok([RowData(columns: [ColumnValue(name: "sum", value: total)])])
+        }
+      }
+    }
+    .min(plan) {
+      match find_table(state.data.tables, plan.table) {
+        .none {
+          .ok([RowData(columns: [ColumnValue(name: "min", value: .null)])])
+        }
+        .some(idx) {
+          if idx >= state.data.tables.size {
+            return .ok([RowData(columns: [ColumnValue(name: "min", value: .null)])])
+          }
+          matched = collect_filtered_rows(state.data, idx, plan.filters)
+          best = min_column_rows(matched, plan.column)
+          .ok([RowData(columns: [ColumnValue(name: "min", value: best)])])
         }
       }
     }
@@ -5991,29 +6993,8 @@ fn engine_query(state: DbState, stmt: Statement) -> Result[List[RowData], Error]
           if idx >= state.data.tables.size {
             return .ok([RowData(columns: [ColumnValue(name: "max", value: .null)])])
           }
-          mut best: Value = .null
-          mut has_best = false
-          loop i in 0..state.data.rows.size {
-            if i < state.data.row_table.size and state.data.row_table[i] == idx {
-              match state.data.rows[i] {
-                .some(row) {
-                  if matches_all(row, plan.filters) {
-                    v = lookup_column(row, plan.column)
-                    match v {
-                      .null {}
-                      _ {
-                        if not has_best or compare_values(v, best) == .greater {
-                          best = v
-                          has_best = true
-                        }
-                      }
-                    }
-                  }
-                }
-                .none {}
-              }
-            }
-          }
+          matched = collect_filtered_rows(state.data, idx, plan.filters)
+          best = max_column_rows(matched, plan.column)
           .ok([RowData(columns: [ColumnValue(name: "max", value: best)])])
         }
       }
@@ -6783,6 +7764,7 @@ fn clone_expr(e: Expr) -> Expr <Alloc> {
     .in_list(il) { .in_list(InListExpr(target: clone_expr(il.target), values: clone_values(il.values))) }
     .like(p) { .like(PairExpr(left: clone_expr(p.left), right: clone_expr(p.right))) }
     .coalesce(p) { .coalesce(PairExpr(left: clone_expr(p.left), right: clone_expr(p.right))) }
+    .agg(a) { .agg(a) }
   }
 }
 
@@ -6835,6 +7817,8 @@ fn clone_query[Row](q: Query[Row]) -> Query[Row] <Alloc> {
     columns: clone_select_columns(q.columns),
     distinct: q.distinct,
     filters: clone_exprs(q.filters),
+    group_by: clone_strings(q.group_by),
+    having: clone_exprs(q.having),
     orders: clone_orders(q.orders),
     limit: q.limit,
     offset: q.offset,
