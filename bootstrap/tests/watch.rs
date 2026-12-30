@@ -443,6 +443,15 @@ enum Change {
     Break(usize),
 }
 
+/// Replaces a watched file atomically so `smith --watch` never observes a
+/// truncated empty file between `open(O_TRUNC)` and `write`.
+fn rewrite(path: &Path, contents: impl AsRef<[u8]>) {
+    let name = path.file_name().unwrap().to_string_lossy();
+    let temp = path.with_file_name(format!(".{name}.tmp"));
+    std::fs::write(&temp, contents).unwrap();
+    std::fs::rename(&temp, path).unwrap();
+}
+
 fn requests_sent_across_changes_are_answered_whole_by_the_old_program_or_the_new() {
     if !runs_here() {
         return;
@@ -468,12 +477,12 @@ fn requests_sent_across_changes_are_answered_whole_by_the_old_program_or_the_new
                 let expected = match change {
                     Change::Text => {
                         let text = format!("v{}", step + 1);
-                        std::fs::write(dir.join("main.smith"), page(&text)).unwrap();
+                        rewrite(&dir.join("main.smith"), page(&text));
                         built.push(text.clone());
                         Some(text)
                     }
                     Change::Break(which) => {
-                        std::fs::write(dir.join("main.smith"), BREAKS[*which]).unwrap();
+                        rewrite(&dir.join("main.smith"), BREAKS[*which]);
                         None
                     }
                 };
