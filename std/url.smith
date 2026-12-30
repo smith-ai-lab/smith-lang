@@ -1,0 +1,176 @@
+use std.bits (bit_and, shift_right)
+use std.list (freeze, push)
+use std.text (Text, append_ascii, finish, from_utf8, new)
+
+// Whether `b` is an RFC 3986 unreserved byte (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`).
+fn is_unreserved(b: Byte) -> bool {
+  (b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z') or (b >= '0' and b <= '9') or b == '-' or b == '_' or b == '.' or b == '~'
+}
+
+// The uppercase ASCII hex digit for a nibble in `0..16`.
+fn hex_upper(n: 0..16) -> 0..128 {
+  if n < 10 { 48 + n } else { 55 + n }
+}
+
+// The numeric value `0..16` of an ASCII hex digit, or `.none`.
+fn hex_value(b: Byte) -> Option[0..16] {
+  if b >= '0' and b <= '9' {
+    v: 0..16 = b - '0'
+    .some(v)
+  } else if b >= 'A' and b <= 'F' {
+    v: 0..16 = b - 'A' + 10
+    .some(v)
+  } else if b >= 'a' and b <= 'f' {
+    v: 0..16 = b - 'a' + 10
+    .some(v)
+  } else {
+    .none
+  }
+}
+
+fn encode_with(s: str, space_as_plus: bool) -> str <Alloc> {
+  mut built = new()
+  loop b in s {
+    if b < 128 and is_unreserved(b) {
+      append_ascii(mut built, b)
+    } else if space_as_plus and b == ' ' {
+      append_ascii(mut built, '+')
+    } else {
+      append_ascii(mut built, '%')
+      append_ascii(mut built, hex_upper(shift_right(b, 4)))
+      append_ascii(mut built, hex_upper(bit_and(b, 15)))
+    }
+  }
+  finish(take built)
+}
+
+// Percent-encodes `s` according to RFC 3986, leaving unreserved bytes
+// (`A-Za-z0-9-_.~`) untouched and encoding all other bytes as uppercase `%XX`.
+pub fn percent_encode(s: str) -> str <Alloc> {
+  encode_with(s, false)
+}
+
+// Encodes `s` for `application/x-www-form-urlencoded`, leaving RFC 3986
+// unreserved bytes untouched, writing `' '` as `'+'`, and encoding all other
+// bytes as uppercase `%XX`.
+pub fn form_encode(s: str) -> str <Alloc> {
+  encode_with(s, true)
+}
+
+// Decodes `s.bytes[from..to]`, optionally mapping `'+'` to `' '`.
+// Malformed or truncated `%` sequences preserve the literal `'%'`.
+// If the decoded bytes are not valid UTF-8, returns the original slice text.
+fn decode_range(s: str, from: Nat, to: Nat, plus_as_space: bool) -> str <Alloc>
+  requires from <= to and to <= s.size
+{
+  mut bytes: List[Byte] = []
+  mut i: Nat = from
+  loop decreases to - i {
+    if i >= to { break }
+    b = s[i]
+    if b == '%' and to - i >= 3 {
+      match hex_value(s[i + 1]) {
+        .some(hi) {
+          match hex_value(s[i + 2]) {
+            .some(lo) {
+              decoded: Byte = hi * 16 + lo
+              push(mut bytes, decoded)
+              i = i + 3
+            }
+            .none {
+              push(mut bytes, '%')
+              i = i + 1
+            }
+          }
+        }
+        .none {
+          push(mut bytes, '%')
+          i = i + 1
+        }
+      }
+    } else if plus_as_space and b == '+' {
+      push(mut bytes, ' ')
+      i = i + 1
+    } else {
+      push(mut bytes, b)
+      i = i + 1
+    }
+  }
+  match from_utf8(freeze(take bytes)) {
+    .ok(text) { text }
+    .err(_) {
+      match from_utf8(s.bytes[from..to]) {
+        .ok(raw) { raw }
+        .err(_) { "" }
+      }
+    }
+  }
+}
+
+// Percent-decodes `s`, decoding valid `%XX` hex escapes into UTF-8 text.
+// Malformed or truncated `%` sequences preserve the literal `'%'`.
+pub fn percent_decode(s: str) -> str <Alloc> {
+  decode_range(s, 0, s.size, false)
+}
+
+// Decodes an `application/x-www-form-urlencoded` component, treating `'+'` as
+// `' '` and decoding valid `%XX` hex escapes into UTF-8 text.
+pub fn form_decode(s: str) -> str <Alloc> {
+  decode_range(s, 0, s.size, true)
+}
+
+fn push_pair(pairs: mut List[(str, str)], qs: str, from: Nat, end: Nat) <Alloc>
+  requires from <= end and end <= qs.size
+{
+  if from >= end { return }
+  mut eq: Nat = end
+  loop j in from..end
+    invariant from <= eq and eq <= end
+  {
+    if eq == end and qs[j] == '=' {
+      eq = j
+    }
+  }
+  if eq < end {
+    key = decode_range(qs, from, eq, true)
+    val = decode_range(qs, eq + 1, end, true)
+    push(mut pairs, (key, val))
+  } else {
+    key = decode_range(qs, from, end, true)
+    push(mut pairs, (key, ""))
+  }
+}
+
+// Parses a URL query string (with optional leading `'?'`) or an
+// `application/x-www-form-urlencoded` body into decoded `(key, value)` pairs.
+pub fn parse_query(qs: str) -> List[(str, str)] <Alloc> {
+  mut pairs: List[(str, str)] = []
+  start: Nat = if qs.size > 0 and qs[0] == '?' { 1 } else { 0 }
+  mut from: Nat = start
+  if start <= qs.size {
+    loop i in start..qs.size
+      invariant from <= i
+    {
+      if qs[i] == '&' {
+        push_pair(mut pairs, qs, from, i)
+        from = i + 1
+      }
+    }
+    if from <= qs.size {
+      push_pair(mut pairs, qs, from, qs.size)
+    }
+  }
+  pairs
+}
+
+// Returns the first decoded value for `name` in `qs`, or `.none` if absent.
+pub fn query_param(qs: str, name: str) -> Option[str] <Alloc> {
+  pairs = parse_query(qs)
+  loop i in 0..pairs.size {
+    (k, v) = pairs[i]
+    if k == name {
+      return .some(v)
+    }
+  }
+  .none
+}
