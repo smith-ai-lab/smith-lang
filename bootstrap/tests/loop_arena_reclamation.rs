@@ -36,6 +36,18 @@ pub const ONCE: &[Test] = &[
         "nested_loops_and_early_exits_reclaim_without_corruption",
         nested_loops_and_early_exits_reclaim_without_corruption,
     ),
+    (
+        "nested_loops_and_early_exits_escaping_carry_ring_into_outer_releasing_loop",
+        nested_loops_and_early_exits_escaping_carry_ring_into_outer_releasing_loop,
+    ),
+    (
+        "overwritten_loop_carried_muts_conditional_depth2_shift_does_not_uaf",
+        overwritten_loop_carried_muts_conditional_depth2_shift_does_not_uaf,
+    ),
+    (
+        "escaping_loop_values_option_str_aliased_from_helper_does_not_uaf",
+        escaping_loop_values_option_str_aliased_from_helper_does_not_uaf,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -277,6 +289,108 @@ fn main() <Console, Alloc> {
 "#;
     let (stdout, _) = run_checked(source);
     assert_eq!(String::from_utf8_lossy(&stdout), "cell_9_7|row_12|170\n");
+}
+
+/// Regression test (Finding 1): an inner loop's `CarryRing` escaping into an
+/// outer releasing loop's carried `mut` (`kept = inner`) must move into
+/// `results` rather than `temporaries`, so the outer loop's `release_above`
+/// does not free `kept` while live.
+fn nested_loops_and_early_exits_escaping_carry_ring_into_outer_releasing_loop() {
+    let source = r#"use std.console (Console, print)
+use std.int (wrapping_add)
+
+fn main() <Console, Alloc> {
+  mut kept: str = "init"
+  mut acc: u64 = 0
+  loop i in 0..8 {
+    tmp = "outer_tmp_{i}_0123456789"
+    acc = wrapping_add(acc, tmp.size)
+    mut inner: str = "inner_init"
+    loop j in 0..6 {
+      inner = "inner_{i}_{j}_payload"
+    }
+    if i == 2 {
+      kept = inner
+    }
+  }
+  print("{kept}|{acc}")
+}
+"#;
+    let (stdout, _) = run_checked(source);
+    assert_eq!(String::from_utf8_lossy(&stdout), "inner_2_5_payload|176\n");
+}
+
+/// Regression test (Finding 2): a 3-slot shift register where `prev` is only
+/// conditionally shifted (`if i == 1 { prev = cur }`) while `cur` updates every
+/// round must NOT rotate and free slot 2 when `prev` did not shift.
+fn overwritten_loop_carried_muts_conditional_depth2_shift_does_not_uaf() {
+    let source = r#"use std.console (Console, print)
+
+fn main() <Console, Alloc> {
+  mut prev: str = "p0"
+  mut cur: str = "c0"
+  loop i in 0..12 {
+    if i == 1 {
+      prev = cur
+    }
+    cur = "gen_{i}_payload_0123456789"
+  }
+  mut prev2: str = "p0"
+  mut cur2: str = "c0"
+  loop i in 0..12 {
+    if i == 1 or i == 5 {
+      prev2 = cur2
+    }
+    cur2 = "gen2_{i}_payload_0123456789"
+  }
+  print("{prev}|{cur}|{prev2}|{cur2}")
+}
+"#;
+    let (stdout, _) = run_checked(source);
+    assert_eq!(
+        String::from_utf8_lossy(&stdout),
+        "gen_0_payload_0123456789|gen_11_payload_0123456789|gen2_4_payload_0123456789|gen2_11_payload_0123456789\n"
+    );
+}
+
+/// Regression test (Findings 3 & 4): a loop-carried `Option[str]` populated
+/// via a multi-result helper function aliasing an overwritten `str` must not
+/// be freed while live.
+fn escaping_loop_values_option_str_aliased_from_helper_does_not_uaf() {
+    let source = r#"use std.console (Console, print)
+
+fn make_pair(i: u64, keep: bool) -> (str, Option[str]) <Alloc> {
+  s = "val_{i}_payload_0123456789"
+  if keep {
+    (s, .some(s))
+  } else {
+    (s, .none)
+  }
+}
+
+fn main() <Console, Alloc> {
+  mut cur: str = "init"
+  mut saved: Option[str] = .none
+  loop i in 0..12 {
+    (next, maybe) = make_pair(i, i == 2)
+    cur = next
+    match maybe {
+      .some(v) { saved = .some(v) }
+      .none {}
+    }
+  }
+  saved_s = match saved {
+    .some(v) { v }
+    .none { "missing" }
+  }
+  print("{saved_s}|{cur}")
+}
+"#;
+    let (stdout, _) = run_checked(source);
+    assert_eq!(
+        String::from_utf8_lossy(&stdout),
+        "val_2_payload_0123456789|val_11_payload_0123456789\n"
+    );
 }
 
 /// Verifies loop reclamation produces identical output to the evaluator on
