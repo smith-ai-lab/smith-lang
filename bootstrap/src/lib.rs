@@ -7,6 +7,7 @@ mod comments;
 pub mod core;
 pub mod diag;
 mod divide;
+pub mod fmt;
 mod function_args;
 mod hash;
 mod item_notes;
