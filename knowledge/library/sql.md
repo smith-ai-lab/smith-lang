@@ -5,11 +5,11 @@ description: The Sql effect, linear Tx transactions, the typed |> query builder 
 status: partial
 built:
   - "`std.sql` with `pub effect Sql` (`query`, `execute`, `begin`, `commit`, `rollback`), linear `Tx` (`without Copy` and `without Discard`), `make_tx`, `tx_id`, `release_tx`, and `transaction`"
-  - "typed `|>` query and mutation builder (`table`, `from`, `where`, `select`, `distinct`, `group_by`, `having`, `select_group`, `order_by` with chained multi-column tie-breakers, `limit`, `offset`, `all`, `one`, `count`, `sum`, `min`, `max`, `insert`, `insert_returning`, `update`, `update_returning`, `upsert`, `do_nothing`, `do_update`, `apply`, `returning`, `delete`) over plain row structs using `Serialize` and `Deserialize`"
-  - "pure-Smith `Code[T]` compile-time predicate, projection, aggregate, and struct-update lowering in `sql.where` (`u.field`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `and`, `or`, `not`, `sql.in_list`, `sql.like`, `sql.coalesce`, literals, `.none`, and outer-scope captured variables bound as `Value` parameters), `sql.select` (`{ r -> Summary(id: r.id, title: r.title) }`), `sql.group_by` (`{ r -> r.col }` or composite `{ r -> (r.a, r.b) }`), `sql.having` (with `sql.agg_count()`, `sql.agg_sum(r.col)`, `sql.agg_min(r.col)`, `sql.agg_max(r.col)`), `sql.select_group` (`{ r -> GroupOut(k: r.k, n: sql.agg_count(), total: sql.agg_sum(r.v)) }`), `sql.order_by` (`{ u -> u.field }`), `sql.sum` / `sql.min` / `sql.max` (`{ u -> u.field }`), `sql.update` / `sql.update_returning` (`{ t -> Row(..t, field: expr) }`), `sql.upsert` (`on_conflict: { r -> r.id }` or composite `{ r -> (r.a, r.b, r.c) }`), `sql.do_update` (`{ existing, incoming -> Row(..existing, field: incoming.field) }`), and `sql.create_index` / `sql.create_unique_index` / `sql.create_primary_index` (`{ u -> u.field }` or composite `{ u -> (u.a, u.b) }`), with compile-time refusal of unsupported expressions"
+  - "typed `|>` query and mutation builder (`table`, `from`, `inner_join`, `left_join`, `where`, `select`, `distinct`, `group_by`, `having`, `select_group`, `order_by` with chained multi-column tie-breakers, `limit`, `offset`, `all`, `one`, `count`, `sum`, `min`, `max`, `insert`, `insert_returning`, `update`, `update_returning`, `upsert`, `do_nothing`, `do_update`, `apply`, `returning`, `delete`) over plain row structs using `Serialize` and `Deserialize`"
+  - "pure-Smith `Code[T]` compile-time predicate, join, projection, aggregate, and struct-update lowering in `sql.inner_join` / `sql.left_join` (`{ a, b -> a.id == b.a_id }`, chained `{ (a, b), c -> ... }`), `sql.where` (`u.field`, tuple-destructured `{ (a, b) -> ... }`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `and`, `or`, `not`, `sql.in_list`, `sql.like`, `sql.coalesce`, literals, `.none` including `b == .none` / `b != .none` on `LEFT JOIN` rows, and outer-scope captured variables bound as `Value` parameters), `sql.select` (`{ r -> Summary(id: r.id, title: r.title) }` and joined `{ (a, b) -> ... }`), `sql.group_by` (`{ r -> r.col }` or composite `{ r -> (r.a, r.b) }`), `sql.having` (with `sql.agg_count()`, `sql.agg_sum(r.col)`, `sql.agg_min(r.col)`, `sql.agg_max(r.col)`), `sql.select_group` (`{ r -> GroupOut(k: r.k, n: sql.agg_count(), total: sql.agg_sum(r.v)) }`), `sql.order_by` (`{ u -> u.field }` and joined `{ (a, b) -> b.field }`), `sql.sum` / `sql.min` / `sql.max` (`{ u -> u.field }` and joined `{ (a, b) -> b.field }`), `sql.update` / `sql.update_returning` (`{ t -> Row(..t, field: expr) }`), `sql.upsert` (`on_conflict: { r -> r.id }` or composite `{ r -> (r.a, r.b, r.c) }`), `sql.do_update` (`{ existing, incoming -> Row(..existing, field: incoming.field) }`), and `sql.create_index` / `sql.create_unique_index` / `sql.create_primary_index` (`{ u -> u.field }` or composite `{ u -> (u.a, u.b) }`), with compile-time refusal of unsupported expressions"
   - "parameterized `Fragment` escape hatch (`fragment`, `text` as pure-Smith `Code[T]` functions refusing dynamic or interpolated SQL strings at compile time, plus `param`, `append_fragment`, `query_fragment`, `exec_fragment`)"
-  - "single pure-Smith `<Fs>`-backed storage and query engine: `open(path)` persists to `path` with an append-only checksummed WAL (`<path>.wal`) over `<Fs, Alloc>` (initializing empty if missing, appending O(1) framed commits for `insert`, `update`, `upsert`, `delete`, and `create_index` without rewriting `path`, ignoring truncated or corrupted WAL tails on crash recovery, compacting atomically via `<path>.ckpt` automatically or via `checkpoint(path)`, and rejecting corrupted base files cleanly), and `memory` runs the same `<Fs>`-backed engine in a private `fs.memory` scoped inside its `<Sql>` handler operations without intercepting the caller's `<Fs>`; plus `render_sqlite` (`?`) and `render_postgres` (`$1, $2, ...`) dialect renderers for `SELECT` (including column and aggregate projections, `DISTINCT`, `GROUP BY`, `HAVING`, multi-column `ORDER BY`, `LIMIT`, `OFFSET`, `IN`, `LIKE`, `COALESCE`), `COUNT`, `SUM`, `MIN`, `MAX`, `INSERT`, `UPDATE`, `ON CONFLICT` (`DO NOTHING` / `DO UPDATE`), `DELETE`, `CREATE INDEX`, and `RETURNING *`"
-  - "primary and secondary single-column and composite-column sorted B+ tree indexes (`create_primary_index`, `create_unique_index`, `create_index`, `create_index_columns`) maintained across `insert`, `update`, `upsert`, `delete`, nested `transaction` commit/rollback, WAL replay, and checkpointing, with automatic O(log N) / O(log N + k) execution for equality, composite-prefix, range (`>=`, `>`, `<=`, `<`), and `ORDER BY ... [ASC|DESC] LIMIT k` queries"
+  - "single pure-Smith `<Fs>`-backed storage and query engine: `open(path)` persists to `path` with an append-only checksummed WAL (`<path>.wal`) over `<Fs, Alloc>` (initializing empty if missing, appending O(1) framed commits for `insert`, `update`, `upsert`, `delete`, and `create_index` without rewriting `path`, ignoring truncated or corrupted WAL tails on crash recovery, compacting atomically via `<path>.ckpt` automatically or via `checkpoint(path)`, and rejecting corrupted base files cleanly), and `memory` runs the same `<Fs>`-backed engine in a private `fs.memory` scoped inside its `<Sql>` handler operations without intercepting the caller's `<Fs>`; plus `render_sqlite` (`?`) and `render_postgres` (`$1, $2, ...`) dialect renderers for `SELECT` (including `INNER JOIN` / `LEFT JOIN` with table-qualified column aliases, column and aggregate projections, `DISTINCT`, `GROUP BY`, `HAVING`, multi-column `ORDER BY`, `LIMIT`, `OFFSET`, `IN`, `LIKE`, `COALESCE`), `COUNT`, `SUM`, `MIN`, `MAX`, `INSERT`, `UPDATE`, `ON CONFLICT` (`DO NOTHING` / `DO UPDATE`), `DELETE`, `CREATE INDEX`, and `RETURNING *`"
+  - "primary and secondary single-column and composite-column sorted B+ tree indexes (`create_primary_index`, `create_unique_index`, `create_index`, `create_index_columns`) maintained across `insert`, `update`, `upsert`, `delete`, nested `transaction` commit/rollback, WAL replay, and checkpointing, with automatic O(log N) / O(log N + k) execution for equality, composite-prefix, range (`>=`, `>`, `<=`, `<`), `ORDER BY ... [ASC|DESC] LIMIT k`, and equijoin key lookups"
   - "`host`, the WebAssembly host handler, which renders SQL requests as JSON and exchanges them through the module's `sql.send` and `sql.take` imports"
 ---
 
@@ -103,6 +103,32 @@ A custom handler creates a `Tx` with `make_tx(id)`, inspects it with `tx_id(tx)`
 - `sql.group_by` accepts a single column `{ e -> e.category }` or composite tuple `{ e -> (e.household_id, e.category) }` checked at compile time and returns a `GroupedQuery[Row]`. Chain with optional `|> sql.having { g -> ... }` (which supports group key columns plus `sql.agg_count()`, `sql.agg_sum(g.col)`, `sql.agg_min(g.col)`, and `sql.agg_max(g.col)`) and `|> sql.select_group { e -> CategoryTotal(category: e.category, n: sql.agg_count(), total: sql.agg_sum(e.amount)) }` to produce a `Query[Out]` that chains directly with `order_by`, `limit`, `offset`, `all()`, `one()`, and `count()`.
 - `sql.delete()` and `sql.update()` on an untouched or empty table return `.ok(0)` (and `.ok([])` for `sql.update_returning()`).
 
+## Joins
+
+`sql.inner_join` and `sql.left_join` combine tables with compile-time typechecked `ON` predicates, producing typed tuple rows:
+
+```
+// INNER JOIN -> Query[(User, Purchase)]
+pairs = try (sql.from(users)
+  |> sql.inner_join(orders) { u, o -> u.id == o.user_id }
+  |> sql.where { (u, o) -> u.active and o.amount >= min_amount }
+  |> sql.order_by(.desc) { (u, o) -> o.amount }
+  |> sql.all())
+
+// LEFT JOIN -> Query[(User, Option[Purchase])]
+all_users = try (sql.from(users)
+  |> sql.left_join(orders) { u, o -> u.id == o.user_id }
+  |> sql.where { (u, o) -> u.active and o == .none }
+  |> sql.order_by(.asc) { (u, _) -> u.id }
+  |> sql.all())
+```
+
+- `q |> sql.inner_join(other) { a, b -> ... }` produces `Query[(A, B)]`, dropping unmatched rows. `q |> sql.left_join(other) { a, b -> ... }` produces `Query[(A, Option[B])]`, emitting `.some(b)` for matched right rows and `.none` when no right row matches (or when `other` is empty).
+- Chaining joins nests tuples to the left: joining `Query[(A, B)]` with `Table[C]` produces `Query[((A, B), C)]` (or `Query[((A, B), Option[C])]`), and destructuring patterns (`{ (u, o), p -> ... }`, `{ ((u, o), p) -> ... }`) work in `inner_join`, `left_join`, `where`, `order_by`, `select`, `sum`, `min`, and `max`.
+- Inside `sql.where` over a `LEFT JOIN`, `o == .none` and `o != .none` test whether the right-side row is absent or present.
+- `render_sqlite` and `render_postgres` assign deterministic table aliases (`"t0"`, `"t1"`, `"t2"`, ...) and emit table-qualified column references (`"t0"."id"`, `"t1"."id"`) so identical column names across joined tables and self-joins never collide.
+- In `sql.open` and `sql.memory`, equijoin predicates (`l.key == r.key`) automatically use matching B+ tree indexes on the right-hand table when present, matching full-scan semantics identically.
+
 ## Updates, upserts, and returning
 
 `sql.update`, `sql.update_returning`, and `sql.do_update` reuse Smith's [base-first struct update syntax](../language/structs.md#updating-a-struct) (`Row(..base, field: expr)`) so only explicitly overridden fields appear in `SET` and unmentioned columns (such as `created_at`) are never clobbered:
@@ -184,6 +210,8 @@ Because queries target the `Sql` effect, the same `<Sql>` function runs unchange
 | --- | --- |
 | `t: sql.Table[Row] = sql.table("name")` | A typed handle for table `"name"` |
 | `sql.from(t)` | A `Query[Row]` reading from `t` |
+| `q \|> sql.inner_join(other) { a, b -> ... }` | A compile-time checked `INNER JOIN` producing `Query[(A, B)]` |
+| `q \|> sql.left_join(other) { a, b -> ... }` | A compile-time checked `LEFT JOIN` producing `Query[(A, Option[B])]` |
 | `q \|> sql.where { u -> ... }` | A compile-time typechecked and lowered SQL `WHERE` predicate |
 | `sql.in_list(u.col, xs)`, `sql.like(u.col, pat)`, `sql.coalesce(u.col, v)` | Compile-time `IN`, `LIKE`, and `COALESCE` helpers inside `sql.where` |
 | `q \|> sql.select { r -> Summary(id: r.id, title: r.name) }` | Compile-time checked column projection returning `Query[Summary]` |
@@ -191,7 +219,7 @@ Because queries target the `Sql` effect, the same `<Sql>` function runs unchange
 | `q \|> sql.order_by(.asc) { u -> u.col }` | A compile-time checked `ORDER BY` clause (`.asc` or `.desc`); chain to append tie-breakers |
 | `q \|> sql.limit(n)`, `q \|> sql.offset(n)` | `LIMIT n` and `OFFSET n` pagination clauses |
 | `q \|> sql.all()`, `q \|> sql.one()` | Execute a `SELECT` and decode rows via `Deserialize` |
-| `q \|> sql.count()` | Execute a `SELECT COUNT(*)` aggregate (respecting `where`, `distinct`, `group_by`/`having`) returning `Result[Nat, Error]` |
+| `q \|> sql.count()` | Execute a `SELECT COUNT(*)` aggregate (respecting `where`, `distinct`, `joins`, and `group_by`/`having`) returning `Result[Nat, Error]` |
 | `q \|> sql.sum { u -> u.col }`, `q \|> sql.min { u -> u.col }`, `q \|> sql.max { u -> u.col }` | Execute `SELECT SUM/MIN/MAX("col")` and return `Result[Option[K], Error]` |
 | `q \|> sql.group_by { e -> e.col }` / `{ e -> (e.a, e.b) }` | Group rows by a single column or composite tuple, returning `GroupedQuery[Row]` |
 | `gq \|> sql.having { g -> ... }` | Compile-time checked `HAVING` predicate over group columns and `sql.agg_count()` / `agg_sum` / `agg_min` / `agg_max` |
