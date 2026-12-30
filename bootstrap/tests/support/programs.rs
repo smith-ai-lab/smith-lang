@@ -98,7 +98,6 @@ enum Kind {
     GenericParameter,
     ExpressionNotBuilt,
     Operator,
-    StatementNotBuilt,
     NoClosingParenthesis,
     TokenAfterStatement,
     NoClosingBrace,
@@ -158,7 +157,6 @@ const KINDS: &[Kind] = &[
     Kind::GenericParameter,
     Kind::ExpressionNotBuilt,
     Kind::Operator,
-    Kind::StatementNotBuilt,
     Kind::NoClosingParenthesis,
     Kind::TokenAfterStatement,
     Kind::NoClosingBrace,
@@ -255,8 +253,7 @@ impl Kind {
     fn ends_main(self) -> bool {
         matches!(
             self,
-            Kind::StatementNotBuilt
-                | Kind::NoClosingParenthesis
+            Kind::NoClosingParenthesis
                 | Kind::TokenAfterStatement
                 | Kind::UnknownName
                 | Kind::DefinedTwice
@@ -1568,17 +1565,6 @@ fn main_statement(
 ) {
     let no_console = None;
     match kind {
-        Kind::StatementNotBuilt => {
-            let (before, rest) = *b.g.pick(&[
-                ("x ", "+= \"a\""),
-                ("x.y ", "-= \"a\""),
-                ("x ", "*= \"a\""),
-                ("x ", "/= \"a\""),
-            ]);
-            b.push(before);
-            b.mark(NOT_BUILT, None);
-            b.push(rest);
-        }
         Kind::NoClosingParenthesis => {
             b.push("print(\"a\" ");
             b.mark("expected", None);
