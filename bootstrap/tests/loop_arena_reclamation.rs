@@ -1,0 +1,368 @@
+//! Automatic per-iteration loop scratch reclamation and overwritten
+//! loop-carried `mut` storage reclamation (`#1932`):
+//! - Iteration-local temporaries (`str`, `List`, and boxed arrays) allocated
+//!   inside a `loop` without `with arena()` are reclaimed at every back-edge
+//!   and loop exit, even when other values in the same loop escape the round.
+//! - Loop-carried `mut` variables overwritten on later rounds (direct
+//!   overwrites, conditional overwrites, and 1-step shift registers) reclaim
+//!   or reuse their dead previous storage in bounded memory.
+//! - Values that escape a loop (kept across conditional branches, accumulated
+//!   in an outer `List`, returned after `break`, or chained in a recursive
+//!   structure) remain valid and uncorrupted under poison-on-free checking and
+//!   across every runnable target.
+
+use smith::scalar::{self, handler};
+use smith::target::Target;
+use smith::{compile, lower};
+
+use crate::Test;
+use crate::clock::output_within;
+use crate::targets::{runnable, runs_as};
+
+pub const ONCE: &[Test] = &[
+    (
+        "loop_temporaries_reclaim_in_bounded_memory_without_with_arena",
+        loop_temporaries_reclaim_in_bounded_memory_without_with_arena,
+    ),
+    (
+        "overwritten_loop_carried_muts_reclaim_in_bounded_memory",
+        overwritten_loop_carried_muts_reclaim_in_bounded_memory,
+    ),
+    (
+        "escaping_loop_values_remain_intact_under_reclamation",
+        escaping_loop_values_remain_intact_under_reclamation,
+    ),
+    (
+        "nested_loops_and_early_exits_reclaim_without_corruption",
+        nested_loops_and_early_exits_reclaim_without_corruption,
+    ),
+];
+
+pub const MACHINE: &[Test] = &[
+    (
+        "loop_reclamation_matches_evaluator_on_every_runnable_target",
+        loop_reclamation_matches_evaluator_on_every_runnable_target,
+    ),
+    (
+        "large_multimegabyte_arrays_in_loop_run_cleanly_on_host",
+        large_multimegabyte_arrays_in_loop_run_cleanly_on_host,
+    ),
+];
+
+/// Lowers `source`, checks well-formedness, runs both plain and poisoned
+/// (`poison_freed` + freed-frame checking), and returns `(stdout, peak_bytes)`.
+fn run_checked(source: &str) -> (Vec<u8>, usize) {
+    let mut program = lower(source.as_bytes())
+        .unwrap_or_else(|e| panic!("failed to compile:\n{e:?}\n--- source ---\n{source}"));
+    assert_eq!(scalar::check(&program), Ok(()), "malformed IR for:\n{source}");
+    let (plain, peak) = scalar::run_peak_memory(&program, usize::MAX);
+    assert_eq!(plain.status, 0, "plain run failed for:\n{source}");
+    let passed = scalar::passes(&program);
+    assert_eq!(
+        scalar::run(&passed).stdout,
+        plain.stdout,
+        "passes output differed for:\n{source}"
+    );
+    handler::poison_freed(&mut program);
+    assert_eq!(scalar::check(&program), Ok(()));
+    let (poisoned, _) = scalar::run_poisoning_freed_frames(&program, usize::MAX);
+    assert_eq!(poisoned.status, 0, "poisoned run failed for:\n{source}");
+    assert_eq!(
+        poisoned.stdout, plain.stdout,
+        "poisoned output differed for:\n{source}"
+    );
+    (plain.stdout, peak)
+}
+
+/// Temporary strings, `List`s, and boxed arrays allocated inside a loop without
+/// `with arena()` stay in bounded constant peak memory across 10x more rounds,
+/// even when the loop also updates a carried `mut`.
+fn loop_temporaries_reclaim_in_bounded_memory_without_with_arena() {
+    let make = |n: usize| {
+        format!(
+            r#"use std.console (Console, print)
+use std.int (wrapping_add)
+use std.list (push)
+
+fn make_box(seed: f32) -> [4, 4, 2]f32 <Alloc> {{
+  for i, j, k {{ seed + float(i) + float(j) + float(k) }}
+}}
+
+fn sum_box(b: [4, 4, 2]f32) -> f32 {{
+  b[0, 0, 0] + b[3, 3, 1]
+}}
+
+fn main() <Console, Alloc> {{
+  mut acc: u64 = 0
+  mut last_s: str = "init"
+  loop i in 0..{n} {{
+    tmp_s = "temporary_payload_{{i}}_padding_0123456789"
+    mut tmp_xs: List[u64] = []
+    push(mut tmp_xs, i)
+    push(mut tmp_xs, wrapping_add(i, 1))
+    tmp_arr = make_box(float(i))
+    _v = sum_box(tmp_arr)
+    acc = wrapping_add(acc, wrapping_add(tmp_s.size, tmp_xs.size))
+    last_s = "carried_{{i}}"
+  }}
+  print("{{acc}} {{last_s}}")
+}}
+"#
+        )
+    };
+    let (out_small, peak_small) = run_checked(&make(10));
+    let (out_large, peak_large) = run_checked(&make(80));
+    assert!(
+        String::from_utf8_lossy(&out_small).contains("carried_9"),
+        "unexpected small output: {:?}",
+        String::from_utf8_lossy(&out_small)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_large).contains("carried_79"),
+        "unexpected large output: {:?}",
+        String::from_utf8_lossy(&out_large)
+    );
+    assert_eq!(
+        peak_small, peak_large,
+        "peak memory grew with iterations: 10 rounds = {peak_small} B, 80 rounds = {peak_large} B"
+    );
+}
+
+/// Overwritten loop-carried `mut` variables holding `str`, `List`, and boxed
+/// arrays — including conditional overwrites and 1-step shift registers
+/// (`prev = cur; cur = fresh`) — stay in bounded constant peak memory.
+fn overwritten_loop_carried_muts_reclaim_in_bounded_memory() {
+    let make = |n: usize| {
+        format!(
+            r#"use std.console (Console, print)
+use std.int (wrapping_add)
+use std.list (push)
+
+fn next_frame(prev: [4, 4, 2]f32, step: u64) -> [4, 4, 2]f32 <Alloc> {{
+  base = prev[0, 0, 0] * 0.0 + float(step)
+  for i, j, k {{ base + float(i) + float(j) + float(k) }}
+}}
+
+fn make_list(step: u64) -> List[u64] <Alloc> {{
+  mut xs: List[u64] = []
+  loop j in 0..4 {{
+    push(mut xs, wrapping_add(step, j))
+  }}
+  xs
+}}
+
+fn main() <Console, Alloc> {{
+  mut frame: [4, 4, 2]f32 = for _i, _j, _k {{ 0.0 }}
+  mut prev_s: str = "init_prev"
+  mut cur_s: str = "init_cur"
+  mut xs: List[u64] = []
+  loop i in 0..{n} {{
+    frame = next_frame(frame, i)
+    xs = make_list(i)
+    if i % 2 == 0 {{
+      prev_s = cur_s
+      cur_s = "even_step_{{i}}_payload_0123456789"
+    }}
+  }}
+  print("{{prev_s}}|{{cur_s}}|{{xs.size}}|{{frame[0, 0, 0]}}")
+}}
+"#
+        )
+    };
+    let (out_small, peak_small) = run_checked(&make(10));
+    let (out_large, peak_large) = run_checked(&make(80));
+    assert!(
+        String::from_utf8_lossy(&out_small)
+            .starts_with("even_step_6_payload_0123456789|even_step_8_payload_0123456789|4|"),
+        "unexpected small output: {:?}",
+        String::from_utf8_lossy(&out_small)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_large)
+            .starts_with("even_step_76_payload_0123456789|even_step_78_payload_0123456789|4|"),
+        "unexpected large output: {:?}",
+        String::from_utf8_lossy(&out_large)
+    );
+    assert_eq!(
+        peak_small, peak_large,
+        "peak memory grew with overwritten muts: 10 rounds = {peak_small} B, 80 rounds = {peak_large} B"
+    );
+}
+
+/// Values that escape a loop — returned after `break`, accumulated in an outer
+/// `List[str]`, or retained in a `mut` across conditional branches while
+/// another `mut` is overwritten every round — remain valid and uncorrupted.
+fn escaping_loop_values_remain_intact_under_reclamation() {
+    let source = r#"use std.console (Console, print)
+use std.list (push)
+
+fn find_after_break() -> str <Alloc> {
+  mut best: str = "none"
+  loop i in 0..40 {
+    _scratch = "discarded_{i}_0123456789"
+    best = "best_{i}"
+    if i == 25 {
+      break
+    }
+  }
+  best
+}
+
+fn main() <Console, Alloc> {
+  found = find_after_break()
+  mut history: List[str] = []
+  mut kept: str = "init"
+  mut fast: str = "init"
+  loop i in 0..60 {
+    _tmp = "tmp_{i}_abcdefghijklmnopqrstuvwxyz"
+    fast = "fast_{i}"
+    if i == 10 {
+      kept = "kept_{i}"
+    }
+    if i % 15 == 0 {
+      push(mut history, "hist_{i}")
+    }
+  }
+  if history.size == 4 {
+    print("{found}|{kept}|{fast}|{history.size}|{history[0]}|{history[3]}")
+  }
+}
+"#;
+    let (stdout, _) = run_checked(source);
+    assert_eq!(
+        String::from_utf8_lossy(&stdout),
+        "best_25|kept_10|fast_59|4|hist_0|hist_45\n"
+    );
+}
+
+/// Nested loops, conditional skips, `break`, early `return`, and `with arena()`
+/// inside loops compose cleanly without corrupting live values.
+fn nested_loops_and_early_exits_reclaim_without_corruption() {
+    let source = r#"use std.alloc (arena)
+use std.console (Console, print)
+use std.int (wrapping_add)
+
+fn early_return_from_loop(target: u64) -> str <Alloc> {
+  mut cur: str = "none"
+  loop i in 0..30 {
+    cur = "row_{i}"
+    if i == target {
+      return cur
+    }
+  }
+  cur
+}
+
+fn main() <Console, Alloc> {
+  mut outer: str = "start"
+  mut total: u64 = 0
+  loop i in 0..10 {
+    mut inner: str = "inner_init"
+    loop j in 0..10 {
+      if j != 3 {
+        inner = "cell_{i}_{j}"
+      }
+      if j == 7 {
+        break
+      }
+    }
+    outer = inner
+    with arena()
+    scoped = "scoped_{i}_{outer}"
+    total = wrapping_add(total, scoped.size)
+  }
+  ret = early_return_from_loop(12)
+  print("{outer}|{ret}|{total}")
+}
+"#;
+    let (stdout, _) = run_checked(source);
+    assert_eq!(String::from_utf8_lossy(&stdout), "cell_9_7|row_12|170\n");
+}
+
+/// Verifies loop reclamation produces identical output to the evaluator on
+/// every runnable backend target.
+fn loop_reclamation_matches_evaluator_on_every_runnable_target() {
+    let source = r#"use std.console (Console, print)
+use std.list (push)
+
+fn main() <Console, Alloc> {
+  mut prev: str = "p0"
+  mut cur: str = "c0"
+  mut kept: List[str] = []
+  loop i in 0..50 {
+    _tmp = "scratch_{i}_0123456789"
+    if i % 3 == 0 {
+      prev = cur
+      cur = "gen_{i}"
+    }
+    if i == 10 or i == 40 {
+      push(mut kept, "keep_{i}")
+    }
+  }
+  if kept.size == 2 {
+    print("{prev}|{cur}|{kept[0]}|{kept[1]}")
+  }
+}
+"#;
+    let program = lower(source.as_bytes()).expect("compiles");
+    let said = scalar::run(&scalar::passes(&program));
+    assert_eq!(
+        String::from_utf8_lossy(&said.stdout),
+        "gen_45|gen_48|keep_10|keep_40\n"
+    );
+    for &target in &runnable() {
+        runs_as(source.as_bytes(), target, &said);
+    }
+}
+
+/// Compiles and runs a native program with real multi-megabyte arrays
+/// (`[480, 640, 3]f32` = 3.69 MB and `[560, 1280, 4]u8` = 2.87 MB) across 80
+/// iterations (would leak > 500 MB if unreclaimed) and verifies clean exit and
+/// exact checksum.
+fn large_multimegabyte_arrays_in_loop_run_cleanly_on_host() {
+    let Some(target) = Target::host() else {
+        return;
+    };
+    let source = r#"use std.console (Console, print)
+use std.int (wrapping_add)
+
+fn make_frame(val: f32) -> [480, 640, 3]f32 <Alloc> {
+  for _i, _j, _k { val }
+}
+
+fn make_hud(val: u8) -> [560, 1280, 4]u8 <Alloc> {
+  for _i, _j, _k { val }
+}
+
+fn main() <Console, Alloc> {
+  mut frame: [480, 640, 3]f32 = make_frame(0.0)
+  mut acc: u64 = 0
+  loop i in 0..80 {
+    frame = make_frame(float(i))
+    hud = make_hud(1)
+    if hud[0, 0, 0] == 1 {
+      acc = wrapping_add(acc, 1)
+    }
+  }
+  print("{acc} {frame[0, 0, 0]}")
+}
+"#;
+    let bytes = compile(source.as_bytes(), target).expect("compiles");
+    let dir = std::env::temp_dir().join(format!(
+        "smith-loop-reclaim-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let bin = dir.join("program");
+    std::fs::write(&bin, &bytes).expect("write binary");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod binary");
+    }
+    let out = output_within(&mut std::process::Command::new(&bin), false).expect("run binary");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "program exited with {:?}", out.status);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "80 79.0\n");
+}
