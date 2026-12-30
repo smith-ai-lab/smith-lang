@@ -161,6 +161,18 @@ pub const ONCE: &[Test] = &[
         "sql_join_compile_time_refusals",
         sql_join_compile_time_refusals,
     ),
+    (
+        "sql_ro_open_ro_memory_ro_and_read_only_queries_and_indexes",
+        sql_ro_open_ro_memory_ro_and_read_only_queries_and_indexes,
+    ),
+    (
+        "sql_ro_open_ro_refuses_missing_and_corrupted_files_cleanly",
+        sql_ro_open_ro_refuses_missing_and_corrupted_files_cleanly,
+    ),
+    (
+        "sql_ro_compile_time_refusal_of_writes_and_transactions",
+        sql_ro_compile_time_refusal_of_writes_and_transactions,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -238,18 +250,18 @@ fn find_by_name(users: sql.Table[User], target: str) -> Result[List[User], sql.E
 fn render_with_sqlite[T](body: fn() -> T <Sql>) -> (T, str, Nat) <Alloc> {
   mut last_sql = ""
   mut last_count: Nat = 0
-  res = sql.Sql(
-    query: fn(stmt) {
-      r = sql.render_sqlite(stmt)
-      last_sql = r.sql
-      last_count = r.params.size
-      .ok([])
-    },
+  res = sql.SqlWrite(
     execute: fn(stmt) {
       r = sql.render_sqlite(stmt)
       last_sql = r.sql
       last_count = r.params.size
       .ok(0)
+    },
+    query_write: fn(stmt) {
+      r = sql.render_sqlite(stmt)
+      last_sql = r.sql
+      last_count = r.params.size
+      .ok([])
     },
     begin: { .ok(sql.make_tx(1)) },
     commit: fn(tx) {
@@ -260,7 +272,12 @@ fn render_with_sqlite[T](body: fn() -> T <Sql>) -> (T, str, Nat) <Alloc> {
       _ = sql.release_tx(take tx)
       .ok(())
     },
-    body: body,
+    body: {
+      sql.SqlRo(
+        query: fn(stmt) { sql.query_write(stmt) },
+        body: body,
+      )
+    },
   )
   (res, last_sql, last_count)
 }
@@ -268,18 +285,18 @@ fn render_with_sqlite[T](body: fn() -> T <Sql>) -> (T, str, Nat) <Alloc> {
 fn render_with_postgres[T](body: fn() -> T <Sql>) -> (T, str, Nat) <Alloc> {
   mut last_sql = ""
   mut last_count: Nat = 0
-  res = sql.Sql(
-    query: fn(stmt) {
-      r = sql.render_postgres(stmt)
-      last_sql = r.sql
-      last_count = r.params.size
-      .ok([])
-    },
+  res = sql.SqlWrite(
     execute: fn(stmt) {
       r = sql.render_postgres(stmt)
       last_sql = r.sql
       last_count = r.params.size
       .ok(0)
+    },
+    query_write: fn(stmt) {
+      r = sql.render_postgres(stmt)
+      last_sql = r.sql
+      last_count = r.params.size
+      .ok([])
     },
     begin: { .ok(sql.make_tx(1)) },
     commit: fn(tx) {
@@ -290,7 +307,12 @@ fn render_with_postgres[T](body: fn() -> T <Sql>) -> (T, str, Nat) <Alloc> {
       _ = sql.release_tx(take tx)
       .ok(())
     },
-    body: body,
+    body: {
+      sql.SqlRo(
+        query: fn(stmt) { sql.query_write(stmt) },
+        body: body,
+      )
+    },
   )
   (res, last_sql, last_count)
 }
@@ -1974,18 +1996,18 @@ fn max_id_in_group(entries: sql.Table[Entry], group: str) -> Result[Option[Int],
 fn render_with_sqlite[T](body: fn() -> T <Sql>) -> (T, str, Nat) <Alloc> {
   mut last_sql = ""
   mut last_count: Nat = 0
-  res = sql.Sql(
-    query: fn(stmt) {
-      r = sql.render_sqlite(stmt)
-      last_sql = r.sql
-      last_count = r.params.size
-      .ok([])
-    },
+  res = sql.SqlWrite(
     execute: fn(stmt) {
       r = sql.render_sqlite(stmt)
       last_sql = r.sql
       last_count = r.params.size
       .ok(0)
+    },
+    query_write: fn(stmt) {
+      r = sql.render_sqlite(stmt)
+      last_sql = r.sql
+      last_count = r.params.size
+      .ok([])
     },
     begin: { .ok(sql.make_tx(1)) },
     commit: fn(tx) {
@@ -1996,7 +2018,12 @@ fn render_with_sqlite[T](body: fn() -> T <Sql>) -> (T, str, Nat) <Alloc> {
       _ = sql.release_tx(take tx)
       .ok(())
     },
-    body: body,
+    body: {
+      sql.SqlRo(
+        query: fn(stmt) { sql.query_write(stmt) },
+        body: body,
+      )
+    },
   )
   (res, last_sql, last_count)
 }
@@ -2004,18 +2031,18 @@ fn render_with_sqlite[T](body: fn() -> T <Sql>) -> (T, str, Nat) <Alloc> {
 fn render_with_postgres[T](body: fn() -> T <Sql>) -> (T, str, Nat) <Alloc> {
   mut last_sql = ""
   mut last_count: Nat = 0
-  res = sql.Sql(
-    query: fn(stmt) {
-      r = sql.render_postgres(stmt)
-      last_sql = r.sql
-      last_count = r.params.size
-      .ok([])
-    },
+  res = sql.SqlWrite(
     execute: fn(stmt) {
       r = sql.render_postgres(stmt)
       last_sql = r.sql
       last_count = r.params.size
       .ok(0)
+    },
+    query_write: fn(stmt) {
+      r = sql.render_postgres(stmt)
+      last_sql = r.sql
+      last_count = r.params.size
+      .ok([])
     },
     begin: { .ok(sql.make_tx(1)) },
     commit: fn(tx) {
@@ -2026,7 +2053,12 @@ fn render_with_postgres[T](body: fn() -> T <Sql>) -> (T, str, Nat) <Alloc> {
       _ = sql.release_tx(take tx)
       .ok(())
     },
-    body: body,
+    body: {
+      sql.SqlRo(
+        query: fn(stmt) { sql.query_write(stmt) },
+        body: body,
+      )
+    },
   )
   (res, last_sql, last_count)
 }
@@ -2732,14 +2764,14 @@ struct User {
 
 fn capture_sqlite(body: fn() -> Result[(), sql.Error] <Sql>) -> str <Alloc> {
   mut last_sql = ""
-  _ = sql.Sql(
-    query: fn(stmt) {
-      last_sql = sql.render_sqlite(stmt).sql
-      .ok([])
-    },
+  _ = sql.SqlWrite(
     execute: fn(stmt) {
       last_sql = sql.render_sqlite(stmt).sql
       .ok(0)
+    },
+    query_write: fn(stmt) {
+      last_sql = sql.render_sqlite(stmt).sql
+      .ok([])
     },
     begin: { .ok(sql.make_tx(1)) },
     commit: fn(tx) {
@@ -2750,21 +2782,26 @@ fn capture_sqlite(body: fn() -> Result[(), sql.Error] <Sql>) -> str <Alloc> {
       _ = sql.release_tx(take tx)
       .ok(())
     },
-    body: body,
+    body: {
+      sql.SqlRo(
+        query: fn(stmt) { sql.query_write(stmt) },
+        body: body,
+      )
+    },
   )
   last_sql
 }
 
 fn capture_postgres(body: fn() -> Result[(), sql.Error] <Sql>) -> str <Alloc> {
   mut last_sql = ""
-  _ = sql.Sql(
-    query: fn(stmt) {
-      last_sql = sql.render_postgres(stmt).sql
-      .ok([])
-    },
+  _ = sql.SqlWrite(
     execute: fn(stmt) {
       last_sql = sql.render_postgres(stmt).sql
       .ok(0)
+    },
+    query_write: fn(stmt) {
+      last_sql = sql.render_postgres(stmt).sql
+      .ok([])
     },
     begin: { .ok(sql.make_tx(1)) },
     commit: fn(tx) {
@@ -2775,7 +2812,12 @@ fn capture_postgres(body: fn() -> Result[(), sql.Error] <Sql>) -> str <Alloc> {
       _ = sql.release_tx(take tx)
       .ok(())
     },
-    body: body,
+    body: {
+      sql.SqlRo(
+        query: fn(stmt) { sql.query_write(stmt) },
+        body: body,
+      )
+    },
   )
   last_sql
 }
@@ -3809,16 +3851,16 @@ struct Finding {
 }
 
 fn capture(dialect: sql.Dialect, body: fn() -> () <Sql>) <Console, Alloc> {
-  sql.Sql(
-    query: fn(stmt) {
-      r = sql.render_statement(dialect, stmt)
-      print("Q:{r.sql}|{r.params.size}")
-      .ok([])
-    },
+  sql.SqlWrite(
     execute: fn(stmt) {
       r = sql.render_statement(dialect, stmt)
       print("E:{r.sql}|{r.params.size}")
       .ok(0)
+    },
+    query_write: fn(stmt) {
+      r = sql.render_statement(dialect, stmt)
+      print("Q:{r.sql}|{r.params.size}")
+      .ok([])
     },
     begin: { .ok(sql.make_tx(1)) },
     commit: fn(tx) {
@@ -3829,7 +3871,16 @@ fn capture(dialect: sql.Dialect, body: fn() -> () <Sql>) <Console, Alloc> {
       _ = sql.release_tx(take tx)
       .ok(())
     },
-    body: body,
+    body: {
+      sql.SqlRo(
+        query: fn(stmt) {
+          r = sql.render_statement(dialect, stmt)
+          print("Q:{r.sql}|{r.params.size}")
+          .ok([])
+        },
+        body: body,
+      )
+    },
   )
 }
 
@@ -4791,17 +4842,9 @@ fn run_agg_suite(prefix: str) <Sql, Console, Alloc> {
 fn capture_render(dialect: sql.Dialect, body: fn() -> () <Sql>) -> (str, Nat) <Alloc> {
   mut last_sql = ""
   mut last_params: Nat = 0
-  sql.Sql(
-    query: fn(stmt) {
-      r = match dialect {
-        .sqlite { sql.render_sqlite(stmt) }
-        .postgres { sql.render_postgres(stmt) }
-      }
-      last_sql = r.sql
-      last_params = r.params.size
-      .ok([])
-    },
+  sql.SqlWrite(
     execute: fn(_) { .ok(0) },
+    query_write: fn(_) { .ok([]) },
     begin: { .ok(sql.make_tx(1)) },
     commit: fn(tx) {
       _ = sql.release_tx(take tx)
@@ -4811,7 +4854,20 @@ fn capture_render(dialect: sql.Dialect, body: fn() -> () <Sql>) -> (str, Nat) <A
       _ = sql.release_tx(take tx)
       .ok(())
     },
-    body: body,
+    body: {
+      sql.SqlRo(
+        query: fn(stmt) {
+          r = match dialect {
+            .sqlite { sql.render_sqlite(stmt) }
+            .postgres { sql.render_postgres(stmt) }
+          }
+          last_sql = r.sql
+          last_params = r.params.size
+          .ok([])
+        },
+        body: body,
+      )
+    },
   )
   (last_sql, last_params)
 }
@@ -5819,3 +5875,412 @@ fn main() <Alloc> {
 "#;
     check_refused(local_bind_in_on, &["sql.inner_join"]);
 }
+
+fn sql_ro_open_ro_memory_ro_and_read_only_queries_and_indexes() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs (Fs, memory as fs_memory, read_all)
+use std.sql
+use std.sql (Sql, SqlRo)
+
+struct User {
+  id: Int
+  name: str
+  dept: str
+  age: Int
+}
+
+struct Purchase {
+  id: Int
+  user_id: Int
+  amount: Int
+}
+
+struct NameOnly {
+  name: str
+}
+
+struct DeptStat {
+  dept: str
+  n: Nat
+  total: Int
+}
+
+fn run_ro_suite(
+  label: str,
+  users: sql.Table[User],
+  orders: sql.Table[Purchase],
+) -> Result[(), sql.Error] <SqlRo, Console, Alloc> {
+  // where + order_by + limit + offset + all (using B+ tree index when present)
+  paged = try (sql.from(users)
+    |> sql.where { u -> u.age >= 20 }
+    |> sql.order_by(.asc) { u -> u.age }
+    |> sql.offset(1)
+    |> sql.limit(2)
+    |> sql.all())
+  if paged.size == 2 {
+    print("{label}:paged={paged.size}:{paged[0].name},{paged[1].name}")
+  }
+
+  // one (hit and not_found)
+  bob = try (sql.from(users) |> sql.where { u -> u.id == 2 } |> sql.one())
+  print("{label}:one={bob.name}")
+  miss = match (sql.from(users) |> sql.where { u -> u.id == 99 } |> sql.one()) {
+    .err(.not_found(_)) { "not_found" }
+    _ { "unexpected" }
+  }
+  print("{label}:miss={miss}")
+
+  // count, sum, min, max
+  cnt = try (sql.from(users) |> sql.where { u -> u.dept == "eng" } |> sql.count())
+  s = try (sql.from(users) |> sql.where { u -> u.dept == "eng" } |> sql.sum { u -> u.age })
+  lo = try (sql.from(users) |> sql.min { u -> u.age })
+  hi = try (sql.from(users) |> sql.max { u -> u.age })
+  sv = match s {
+    .some(v) { "{v}" }
+    .none { "none" }
+  }
+  lv = match lo {
+    .some(v) { "{v}" }
+    .none { "none" }
+  }
+  hv = match hi {
+    .some(v) { "{v}" }
+    .none { "none" }
+  }
+  print("{label}:agg={cnt},{sv},{lv},{hv}")
+
+  // select + distinct
+  depts = try (sql.from(users)
+    |> sql.select { u -> NameOnly(name: u.dept) }
+    |> sql.distinct()
+    |> sql.order_by(.asc) { r -> r.name }
+    |> sql.all())
+  if depts.size == 2 {
+    print("{label}:distinct={depts.size}:{depts[0].name},{depts[1].name}")
+  }
+
+  // group_by + having + select_group
+  stats = try (sql.from(users)
+    |> sql.group_by { u -> u.dept }
+    |> sql.having { g -> sql.agg_count() >= 1 }
+    |> sql.select_group { u -> DeptStat(dept: u.dept, n: sql.agg_count(), total: sql.agg_sum(u.age)) }
+    |> sql.order_by(.asc) { r -> r.dept }
+    |> sql.all())
+  if stats.size == 2 {
+    print("{label}:grp={stats[0].dept}:{stats[0].n}:{stats[0].total},{stats[1].dept}:{stats[1].n}:{stats[1].total}")
+  }
+
+  // inner_join + left_join
+  inner = try (sql.from(users)
+    |> sql.inner_join(orders) { u, o -> u.id == o.user_id }
+    |> sql.order_by(.asc) { (_, o) -> o.id }
+    |> sql.all())
+  left_unmatched = try (sql.from(users)
+    |> sql.left_join(orders) { u, o -> u.id == o.user_id }
+    |> sql.where { (_, o) -> o == .none }
+    |> sql.order_by(.asc) { (u, _) -> u.id }
+    |> sql.all())
+  if left_unmatched.size == 1 {
+    (unmatched_user, _) = left_unmatched[0]
+    print("{label}:joins={inner.size},{left_unmatched.size}:{unmatched_user.name}")
+  }
+
+  // Defensive runtime refusal when a write Statement is sent directly to SqlRo.query
+  w_ins = match sql.query(.insert(sql.InsertPlan(table: "users", row: sql.RowData(columns: []), returning: false))) {
+    .err(.query(_)) { "ok" }
+    _ { "bad" }
+  }
+  w_upd = match sql.query(.update(sql.UpdatePlan(table: "users", assignments: [], filters: [], returning: false))) {
+    .err(.query(_)) { "ok" }
+    _ { "bad" }
+  }
+  w_ups = match sql.query(.upsert(sql.UpsertPlan(
+    table: "users",
+    row: sql.RowData(columns: []),
+    conflict_columns: ["id"],
+    action: .do_nothing,
+    returning: false,
+  ))) {
+    .err(.query(_)) { "ok" }
+    _ { "bad" }
+  }
+  w_del = match sql.query(.delete(sql.DeletePlan(table: "users", filters: []))) {
+    .err(.query(_)) { "ok" }
+    _ { "bad" }
+  }
+  w_idx = match sql.query(.create_index(sql.IndexPlan(table: "users", name: "i", columns: ["id"], unique: false))) {
+    .err(.query(_)) { "ok" }
+    _ { "bad" }
+  }
+  print("{label}:refuse={w_ins},{w_upd},{w_ups},{w_del},{w_idx}")
+  .ok(())
+}
+
+fn seed(users: sql.Table[User], orders: sql.Table[Purchase]) -> Result[(), sql.Error] <Sql, Alloc> {
+  try sql.create_primary_index(users, "pk_users") { u -> u.id }
+  try sql.create_index(orders, "idx_orders_uid") { o -> o.user_id }
+  try sql.insert(users, User(id: 1, name: "Ada", dept: "eng", age: 30))
+  try sql.insert(users, User(id: 2, name: "Bob", dept: "eng", age: 25))
+  try sql.insert(users, User(id: 3, name: "Cy", dept: "ops", age: 40))
+  try sql.insert(orders, Purchase(id: 10, user_id: 1, amount: 100))
+  try sql.insert(orders, Purchase(id: 11, user_id: 2, amount: 250))
+  .ok(())
+}
+
+fn bytes_equal(a: List[Byte], b: List[Byte]) -> bool {
+  if a.size != b.size {
+    return false
+  }
+  loop i in 0..a.size {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+fn run_disk_test(users: sql.Table[User], orders: sql.Table[Purchase]) <Fs, Console, Alloc> {
+  _ = sql.open("/ro.db") {
+    _ = seed(users, orders)
+  }
+  base_before = match read_all("/ro.db") {
+    .ok(b) { b }
+    .err(_) { [] }
+  }
+  wal_before = match read_all("/ro.db.wal") {
+    .ok(b) { b }
+    .err(_) { [] }
+  }
+
+  // Open read-only without checkpointing: replays WAL in memory, leaves disk untouched
+  _ = sql.open_ro("/ro.db") {
+    _ = run_ro_suite("open_ro", users, orders)
+  }
+
+  base_after = match read_all("/ro.db") {
+    .ok(b) { b }
+    .err(_) { [] }
+  }
+  wal_after = match read_all("/ro.db.wal") {
+    .ok(b) { b }
+    .err(_) { [] }
+  }
+  print("unchanged={bytes_equal(base_before, base_after)},{bytes_equal(wal_before, wal_after)}")
+}
+
+fn main() <Console, Alloc> {
+  users: sql.Table[User] = sql.table("users")
+  orders: sql.Table[Purchase] = sql.table("orders")
+
+  // 1. open_ro over fs.memory (with uncheckpointed WAL + indexes)
+  fs_memory([]) {
+    run_disk_test(users, orders)
+  }
+
+  // 2. read_only bridging an active sql.memory (<Sql>) handler to <SqlRo>
+  sql.memory {
+    _ = seed(users, orders)
+    _ = sql.read_only {
+      _ = run_ro_suite("read_only", users, orders)
+    }
+  }
+
+  // 3. memory_ro against an empty immutable in-memory database
+  sql.memory_ro {
+    empty_rows = match (sql.from(users) |> sql.where { u -> u.age >= 0 } |> sql.all()) {
+      .ok(rs) { rs.size }
+      .err(_) { 999 }
+    }
+    empty_cnt = match (sql.from(users) |> sql.count()) {
+      .ok(n) { n }
+      .err(_) { 999 }
+    }
+    empty_max = match (sql.from(users) |> sql.max { u -> u.age }) {
+      .ok(.none) { "none" }
+      _ { "bad" }
+    }
+    mem_refuse = match sql.query(.delete(sql.DeletePlan(table: "users", filters: []))) {
+      .err(.query(_)) { "ok" }
+      _ { "bad" }
+    }
+    print("memory_ro={empty_rows},{empty_cnt},{empty_max},{mem_refuse}")
+  }
+}
+"#;
+    let out = run_eval(source);
+    let expected = "\
+open_ro:paged=2:Ada,Cy
+open_ro:one=Bob
+open_ro:miss=not_found
+open_ro:agg=2,55,25,40
+open_ro:distinct=2:eng,ops
+open_ro:grp=eng:2:55,ops:1:40
+open_ro:joins=2,1:Cy
+open_ro:refuse=ok,ok,ok,ok,ok
+unchanged=true,true
+read_only:paged=2:Ada,Cy
+read_only:one=Bob
+read_only:miss=not_found
+read_only:agg=2,55,25,40
+read_only:distinct=2:eng,ops
+read_only:grp=eng:2:55,ops:1:40
+read_only:joins=2,1:Cy
+read_only:refuse=ok,ok,ok,ok,ok
+memory_ro=0,0,none,ok
+";
+    assert_eq!(out, expected);
+}
+
+fn sql_ro_open_ro_refuses_missing_and_corrupted_files_cleanly() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs (Fs, memory as fs_memory, read_all, write_all)
+use std.sql
+
+struct Item {
+  id: Int
+}
+
+fn check_missing_and_corrupt() <Fs, Console, Alloc> {
+  items: sql.Table[Item] = sql.table("items")
+
+  missing_open = sql.open_ro("/nope.db") {
+    sql.from(items) |> sql.all()
+  }
+  missing_res = match missing_open {
+    .err(.storage(_)) { "storage_err" }
+    _ { "unexpected" }
+  }
+  no_base = match read_all("/nope.db") {
+    .err(.missing(_)) { "missing" }
+    _ { "exists" }
+  }
+  no_wal = match read_all("/nope.db.wal") {
+    .err(.missing(_)) { "missing" }
+    _ { "exists" }
+  }
+  print("missing={missing_res},{no_base},{no_wal}")
+
+  _ = write_all("/bad.db", [1, 2, 3, 4, 5])
+  corrupt_open = sql.open_ro("/bad.db") {
+    sql.from(items) |> sql.all()
+  }
+  corrupt_res = match corrupt_open {
+    .err(.storage(_)) { "storage_err" }
+    _ { "unexpected" }
+  }
+  still_bad = match read_all("/bad.db") {
+    .ok(b) { b.size }
+    _ { 0 }
+  }
+  no_bad_wal = match read_all("/bad.db.wal") {
+    .err(.missing(_)) { "missing" }
+    _ { "exists" }
+  }
+  print("corrupt={corrupt_res},{still_bad},{no_bad_wal}")
+}
+
+fn main() <Console, Alloc> {
+  fs_memory([]) {
+    check_missing_and_corrupt()
+  }
+}
+"#;
+    let out = run_eval(source);
+    let expected = "\
+missing=storage_err,missing,missing
+corrupt=storage_err,5,missing
+";
+    assert_eq!(out, expected);
+}
+
+fn sql_ro_compile_time_refusal_of_writes_and_transactions() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "insert",
+            "try sql.insert(users, User(id: 1, name: \"Ada\"))",
+        ),
+        (
+            "insert_returning",
+            "_ = try sql.insert_returning(users, User(id: 1, name: \"Ada\"))",
+        ),
+        (
+            "update",
+            "_ = try (sql.from(users) |> sql.where { u -> u.id == 1 } |> sql.update { u -> User(..u, name: \"B\") })",
+        ),
+        (
+            "update_returning",
+            "_ = try (sql.from(users) |> sql.where { u -> u.id == 1 } |> sql.update_returning { u -> User(..u, name: \"B\") })",
+        ),
+        (
+            "upsert_do_nothing",
+            "_ = try (sql.upsert(users, User(id: 1, name: \"Ada\"), on_conflict: { u -> u.id }) |> sql.do_nothing())",
+        ),
+        (
+            "upsert_apply",
+            "_ = try (sql.upsert(users, User(id: 1, name: \"Ada\"), on_conflict: { u -> u.id }) |> sql.do_update { e, i -> User(..e, name: i.name) } |> sql.apply())",
+        ),
+        (
+            "upsert_returning",
+            "_ = try (sql.upsert(users, User(id: 1, name: \"Ada\"), on_conflict: { u -> u.id }) |> sql.do_update { e, i -> User(..e, name: i.name) } |> sql.returning())",
+        ),
+        (
+            "delete",
+            "_ = try (sql.from(users) |> sql.where { u -> u.id == 1 } |> sql.delete())",
+        ),
+        (
+            "create_index",
+            "try sql.create_index(users, \"idx_name\") { u -> u.name }",
+        ),
+        (
+            "transaction",
+            "_ = try sql.transaction { .ok(()) }",
+        ),
+        (
+            "exec_fragment",
+            "_ = try sql.exec_fragment(sql.fragment(\"DELETE FROM users\"))",
+        ),
+    ];
+
+    for (label, stmt) in cases {
+        let source = format!(
+            r#"
+use std.sql
+use std.sql (SqlRo)
+
+struct User {{
+  id: Int
+  name: str
+}}
+
+fn bad_ro(users: sql.Table[User]) -> Result[(), sql.Error] <SqlRo, Alloc> {{
+  {stmt}
+  .ok(())
+}}
+
+fn main() <Alloc> {{
+  users: sql.Table[User] = sql.table("users")
+  _ = sql.memory_ro {{ bad_ro(users) }}
+}}
+"#
+        );
+        let err = check(source.as_bytes()).expect_err(&format!(
+            "expected compile-time refusal for `{label}` inside `<SqlRo>`"
+        ));
+        assert!(
+            err.iter().all(|e| !e.unbuilt),
+            "expected real refusal (not unbuilt) for `{label}`, got {err:?}"
+        );
+        let combined = err
+            .iter()
+            .map(|e| e.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            combined.contains("SqlWrite"),
+            "expected diagnostic mentioning `SqlWrite` for `{label}`, got:\n{combined}"
+        );
+    }
+}
+

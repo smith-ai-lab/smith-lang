@@ -339,14 +339,24 @@ pub enum Dialect {
   postgres
 }
 
-// The `Sql` effect separates query authoring from backend execution.
-pub effect Sql {
+// The read-only SQL effect: carries only `query` and refuses write statements
+// both at compile time (write builders require `SqlWrite` / `Sql`) and
+// defensively at runtime.
+pub effect SqlRo {
   pub fn query(stmt: Statement) -> Result[List[RowData], Error] <Alloc>
+}
+
+// The write and transaction SQL effect, combined with `SqlRo` into `Sql`.
+pub effect SqlWrite {
   pub fn execute(stmt: Statement) -> Result[Nat, Error] <Alloc>
+  pub fn query_write(stmt: Statement) -> Result[List[RowData], Error] <Alloc>
   pub fn begin() -> Result[Tx, Error]
   pub fn commit(tx: take Tx) -> Result[(), Error]
   pub fn rollback(tx: take Tx) -> Result[(), Error]
 }
+
+// The full read-write SQL effect group separating query authoring from backend execution.
+pub effects Sql = <SqlRo, SqlWrite>
 
 // Run `body` inside a transaction, committing on `.ok` and rolling back on `.err`.
 pub fn transaction[T](body: fn() -> Result[T, Error]) -> Result[T, Error] <Sql>
@@ -929,7 +939,7 @@ pub fn to_statement[Row](q: Query[Row]) -> Statement <Alloc> {
   ))
 }
 
-pub fn all[Row](q: Query[Row]) -> Result[List[Row], Error] <Sql, Alloc>
+pub fn all[Row](q: Query[Row]) -> Result[List[Row], Error] <SqlRo, Alloc>
   requires Deserialize[Row]
   requires Discard[Row]
 {
@@ -937,7 +947,7 @@ pub fn all[Row](q: Query[Row]) -> Result[List[Row], Error] <Sql, Alloc>
   decode_rows(rows)
 }
 
-pub fn one[Row](q: Query[Row]) -> Result[Row, Error] <Sql, Alloc>
+pub fn one[Row](q: Query[Row]) -> Result[Row, Error] <SqlRo, Alloc>
   requires Deserialize[Row]
   requires Discard[Row]
 {
@@ -953,7 +963,7 @@ pub fn one[Row](q: Query[Row]) -> Result[Row, Error] <Sql, Alloc>
 
 // Count matching rows (respecting `where`, `distinct`, `joins`, and `group_by`/`having`).
 // Returns `.ok(0)` on an empty or untouched table.
-pub fn count[Row](q: Query[Row]) -> Result[Nat, Error] <Sql, Alloc> {
+pub fn count[Row](q: Query[Row]) -> Result[Nat, Error] <SqlRo, Alloc> {
   rows = try query(.count(CountPlan(
     table: q.table,
     joins: clone_joins(q.joins),
@@ -1063,7 +1073,7 @@ pub fn insert_returning[Row](t: Table[Row], row: Row) -> Result[List[Row], Error
   requires Discard[Row]
 {
   data = encode_row(row)
-  rows = try query(.insert(InsertPlan(table: t.name, row: data, returning: true)))
+  rows = try query_write(.insert(InsertPlan(table: t.name, row: data, returning: true)))
   decode_rows(rows)
 }
 
@@ -1148,7 +1158,7 @@ pub fn returning[Row](u: Upsert[Row]) -> Result[List[Row], Error] <Sql, Alloc>
   requires Deserialize[Row]
   requires Discard[Row]
 {
-  rows = try query(upsert_to_statement(u, true))
+  rows = try query_write(upsert_to_statement(u, true))
   decode_rows(rows)
 }
 
@@ -1306,14 +1316,14 @@ pub fn append_fragment(f: Fragment, other: Fragment) -> Fragment <Alloc> {
 }
 
 pub trait QueryFragment[Row] {
-  fn query_fragment(f: Fragment) -> Result[List[Row], Error] <Sql, Alloc>
+  fn query_fragment(f: Fragment) -> Result[List[Row], Error] <SqlRo, Alloc>
 }
 
 impl[Row] QueryFragment[Row]
   requires Deserialize[Row]
   requires Discard[Row]
 {
-  fn query_fragment(f: Fragment) -> Result[List[Row], Error] <Sql, Alloc> {
+  fn query_fragment(f: Fragment) -> Result[List[Row], Error] <SqlRo, Alloc> {
     rows = try query(.fragment(clone_fragment(f)))
     decode_rows(rows)
   }
@@ -2243,7 +2253,7 @@ fn update_returning_ast[Row](q: Query[Row], assignments: List[Assignment]) -> Re
   requires Deserialize[Row]
   requires Discard[Row]
 {
-  rows = try query(.update(UpdatePlan(
+  rows = try query_write(.update(UpdatePlan(
     table: q.table,
     assignments: clone_assignments(assignments),
     filters: clone_exprs(q.filters),
@@ -2311,7 +2321,7 @@ fn sum_ast[Row, K](
   column: str,
   slot_opt: Option[Nat],
   _key: fn(Row) -> K,
-) -> Result[Option[K], Error] <Sql, Alloc>
+) -> Result[Option[K], Error] <SqlRo, Alloc>
   requires Deserialize[K]
   requires Discard[K]
 {
@@ -2335,7 +2345,7 @@ fn min_ast[Row, K](
   column: str,
   slot_opt: Option[Nat],
   _key: fn(Row) -> K,
-) -> Result[Option[K], Error] <Sql, Alloc>
+) -> Result[Option[K], Error] <SqlRo, Alloc>
   requires Deserialize[K]
   requires Discard[K]
 {
@@ -2359,7 +2369,7 @@ fn max_ast[Row, K](
   column: str,
   slot_opt: Option[Nat],
   _key: fn(Row) -> K,
-) -> Result[Option[K], Error] <Sql, Alloc>
+) -> Result[Option[K], Error] <SqlRo, Alloc>
   requires Deserialize[K]
   requires Discard[K]
 {
@@ -7227,6 +7237,81 @@ fn engine_load_raw(path: str) -> Result[LoadedDb, Error] <Fs, Alloc> {
   ))
 }
 
+// Read-only loader for `open_ro`: requires an existing base file (or valid
+// checkpoint staging file), replays any valid WAL frames in memory, and never
+// creates, checkpoints, or modifies any file on disk.
+fn engine_load_raw_ro(path: str) -> Result[LoadedDb, Error] <Fs, Alloc> {
+  mut data = empty_db_data()
+  mut epoch: u32 = 0
+  mut has_base = false
+  mut wal_dirty = false
+
+  match read_all(path) {
+    .ok(bytes) {
+      match decode_db_with_epoch(take bytes) {
+        .ok((decoded_data, decoded_epoch)) {
+          data = decoded_data
+          epoch = decoded_epoch
+          has_base = true
+        }
+        .err(base_err) {
+          match try_load_ckpt(path) {
+            .some((ckpt_data, ckpt_epoch)) {
+              data = ckpt_data
+              epoch = ckpt_epoch
+              has_base = false
+              wal_dirty = true
+            }
+            .none {
+              return .err(base_err)
+            }
+          }
+        }
+      }
+    }
+    .err(.missing(_)) {
+      match try_load_ckpt(path) {
+        .some((ckpt_data, ckpt_epoch)) {
+          data = ckpt_data
+          epoch = ckpt_epoch
+          has_base = false
+          wal_dirty = true
+        }
+        .none {
+          return .err(fs_error_to_sql(.missing(path)))
+        }
+      }
+    }
+    .err(e) {
+      return .err(fs_error_to_sql(e))
+    }
+  }
+
+  mut wal_frames: Nat = 0
+  match read_all(wal_path_for(path)) {
+    .ok(wal_bytes) {
+      (replayed, frames, had_tail) = replay_wal(data, epoch, wal_bytes)
+      data = replayed
+      wal_frames = frames
+      if had_tail {
+        wal_dirty = true
+      }
+    }
+    .err(.missing(_)) {}
+    .err(e) {
+      return .err(fs_error_to_sql(e))
+    }
+  }
+
+  .ok(LoadedDb(
+    data: data,
+    epoch: epoch,
+    has_base: has_base,
+    wal_frames: wal_frames,
+    wal_dirty: wal_dirty,
+  ))
+}
+
 fn engine_checkpoint_tables(path: str, data: DbData, epoch: u32) -> Result[u32, Error] <Fs, Alloc> {
   next_epoch = next_checkpoint_epoch(epoch)
   snap_bytes = encode_db_with_epoch(data, next_epoch)
@@ -8867,6 +8952,25 @@ fn engine_rollback_step(state_in: take DbState, tx: take Tx) -> (DbState, Result
   (state, ans)
 }
 
+fn is_write_statement(stmt: Statement) -> bool {
+  match stmt {
+    .insert(_) { true }
+    .update(_) { true }
+    .upsert(_) { true }
+    .delete(_) { true }
+    .create_index(_) { true }
+    _ { false }
+  }
+}
+
+fn engine_query_ro(state: DbState, stmt: Statement) -> Result[List[RowData], Error] <Alloc> {
+  if is_write_statement(stmt) {
+    .err(.query("write statement refused in read-only SQL handler"))
+  } else {
+    engine_query(state, stmt)
+  }
+}
+
 // Open (or initialize) a database file at `path` over `<Fs>` and run `body`
 // with `<Sql>` handled. Committed writes append framed WAL entries to
 // `<path>.wal` in O(1) without rewriting `<path>`, auto-checkpointing into
@@ -8896,14 +9000,14 @@ pub fn open[T](path: str, body: fn() -> T <Sql>) -> Result[T, Error] <Fs, Alloc>
     wal_offset: 0,
     wal_frames: 0,
   )
-  val = Sql(
-    query: fn(stmt) {
-      (next, ans) = engine_query_step(path, wal_file, take state, stmt)
+  val = SqlWrite(
+    execute: fn(stmt) {
+      (next, ans) = engine_execute_step(path, wal_file, take state, stmt)
       state = next
       ans
     },
-    execute: fn(stmt) {
-      (next, ans) = engine_execute_step(path, wal_file, take state, stmt)
+    query_write: fn(stmt) {
+      (next, ans) = engine_query_step(path, wal_file, take state, stmt)
       state = next
       ans
     },
@@ -8922,9 +9026,44 @@ pub fn open[T](path: str, body: fn() -> T <Sql>) -> Result[T, Error] <Fs, Alloc>
       state = next
       ans
     },
-    body: body,
+    body: {
+      SqlRo(
+        query: fn(stmt) {
+          if is_write_statement(stmt) {
+            .err(.query("write statement refused in read-only SQL handler"))
+          } else {
+            query_write(stmt)
+          }
+        },
+        body: body,
+      )
+    },
   )
   close_write(take wal_file)
+  .ok(take val)
+}
+
+// Open an existing database file at `path` read-only over `<Fs>` and run `body`
+// with only `<SqlRo>` handled. Replays any valid WAL frames in memory without
+// creating, checkpointing, or modifying any file on disk; refuses missing or
+// corrupted database files cleanly.
+pub fn open_ro[T](path: str, body: fn() -> T <SqlRo>) -> Result[T, Error] <Fs, Alloc> {
+  loaded = try engine_load_raw_ro(path)
+  state = DbState(
+    data: loaded.data,
+    snapshots: [],
+    pending_ops: [],
+    next_tx: 1,
+    epoch: loaded.epoch,
+    has_base: loaded.has_base,
+    wal_has_header: false,
+    wal_offset: 0,
+    wal_frames: loaded.wal_frames,
+  )
+  val = SqlRo(
+    query: fn(stmt) { engine_query_ro(state, stmt) },
+    body: body,
+  )
   .ok(take val)
 }
 
@@ -9050,14 +9189,14 @@ fn mem_commit_step(state_in: take DbState, tx: take Tx) -> (DbState, Result[(), 
 // caller's outer `<Fs>`.
 pub fn memory[T](body: fn() -> T <Sql>) -> T <Alloc> {
   mut state = empty_mem_state()
-  Sql(
-    query: fn(stmt) {
-      (next, ans) = mem_query_step(take state, stmt)
+  SqlWrite(
+    execute: fn(stmt) {
+      (next, ans) = mem_execute_step(take state, stmt)
       state = next
       ans
     },
-    execute: fn(stmt) {
-      (next, ans) = mem_execute_step(take state, stmt)
+    query_write: fn(stmt) {
+      (next, ans) = mem_query_step(take state, stmt)
       state = next
       ans
     },
@@ -9075,6 +9214,42 @@ pub fn memory[T](body: fn() -> T <Sql>) -> T <Alloc> {
       (next, ans) = engine_rollback_step(take state, take tx)
       state = next
       ans
+    },
+    body: {
+      SqlRo(
+        query: fn(stmt) {
+          if is_write_statement(stmt) {
+            .err(.query("write statement refused in read-only SQL handler"))
+          } else {
+            query_write(stmt)
+          }
+        },
+        body: body,
+      )
+    },
+  )
+}
+
+// Run `body` against an empty immutable in-memory SQL engine with only
+// `<SqlRo>` handled.
+pub fn memory_ro[T](body: fn() -> T <SqlRo>) -> T <Alloc> {
+  state = empty_mem_state()
+  SqlRo(
+    query: fn(stmt) { engine_query_ro(state, stmt) },
+    body: body,
+  )
+}
+
+// Bridge an existing `<Sql>` (or `<SqlRo>`) handler to `<SqlRo>`, enforcing
+// read-only execution and defensively refusing write statements at runtime.
+pub fn read_only[T](body: fn() -> T <SqlRo>) -> T <SqlRo, Alloc> {
+  SqlRo(
+    query: fn(stmt) {
+      if is_write_statement(stmt) {
+        .err(.query("write statement refused in read-only SQL handler"))
+      } else {
+        query(stmt)
+      }
     },
     body: body,
   )
@@ -9184,13 +9359,24 @@ fn host_rollback(tx: take Tx) -> Result[(), Error] <Alloc> {
 // sending each rendered SQL request as JSON through the host's `sql.send` and
 // `sql.take` imports and decoding the host's JSON response.
 pub fn host[T](body: fn() -> T <Sql>) -> T <Alloc> {
-  Sql(
-    query: fn(stmt) { host_query(stmt) },
+  SqlWrite(
     execute: fn(stmt) { host_execute(stmt) },
+    query_write: fn(stmt) { host_query(stmt) },
     begin: { host_begin() },
     commit: fn(tx) { host_commit(take tx) },
     rollback: fn(tx) { host_rollback(take tx) },
-    body: body,
+    body: {
+      SqlRo(
+        query: fn(stmt) {
+          if is_write_statement(stmt) {
+            .err(.query("write statement refused in read-only SQL handler"))
+          } else {
+            host_query(stmt)
+          }
+        },
+        body: body,
+      )
+    },
   )
 }
 
