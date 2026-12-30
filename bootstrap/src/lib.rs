@@ -22,6 +22,8 @@ pub mod timings;
 mod values;
 pub mod wasm_decode;
 pub use wasm_decode as bytecode_decode;
+pub mod wasm_lower;
+pub use wasm_lower as bytecode_lower;
 pub mod work;
 
 use target::Target;
