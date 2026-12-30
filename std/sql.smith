@@ -869,6 +869,14 @@ fn lower_assign_expr(
   if fuel == 0 {
     return __code_error("`{fn_name}` assignment exceeded maximum nesting depth")
   }
+  b_expr: Code[bool] = __code_cast(expr)
+  match b_expr {
+    code { not run(inner) } {
+      sub = lower_assign_expr(fn_name, __code_cast(inner), existing_param, incoming_param, has_incoming, fuel - 1)
+      return code { not_expr(run(sub)) }
+    }
+    _ {}
+  }
   kind = __code_kind(expr)
   label = __code_label(expr)
   if kind == "field" {
@@ -4407,6 +4415,71 @@ fn apply_delete(db: mut DbData, plan: DeletePlan) -> Nat <Alloc> {
   removed
 }
 
+fn eval_scalar_with_incoming(e: Expr, row: RowData, incoming: Option[RowData]) -> Value {
+  match e {
+    .column(name) { lookup_column(row, name) }
+    .excluded(name) {
+      match incoming {
+        .some(inc) { lookup_column(inc, name) }
+        .none { .null }
+      }
+    }
+    .literal(v) { v }
+    .param(v) { v }
+    _ { .null }
+  }
+}
+
+fn eval_bool_with_incoming(e: Expr, row: RowData, incoming: Option[RowData], fuel: Nat) -> bool <Alloc>
+  decreases fuel
+{
+  if fuel == 0 {
+    return false
+  }
+  match e {
+    .column(name) {
+      match lookup_column(row, name) {
+        .boolean(b) { b }
+        _ { false }
+      }
+    }
+    .excluded(name) {
+      match incoming {
+        .some(inc) {
+          match lookup_column(inc, name) {
+            .boolean(b) { b }
+            _ { false }
+          }
+        }
+        .none { false }
+      }
+    }
+    .literal(.boolean(b)) { b }
+    .param(.boolean(b)) { b }
+    .compare(c) {
+      lv = eval_scalar_with_incoming(c.left, row, incoming)
+      rv = eval_scalar_with_incoming(c.right, row, incoming)
+      ord = compare_values(lv, rv)
+      match c.op {
+        .eq { ord == .equal }
+        .ne { ord != .equal }
+        .lt { ord == .less }
+        .lte { ord == .less or ord == .equal }
+        .gt { ord == .greater }
+        .gte { ord == .greater or ord == .equal }
+      }
+    }
+    .both(p) {
+      eval_bool_with_incoming(p.left, row, incoming, fuel - 1) and eval_bool_with_incoming(p.right, row, incoming, fuel - 1)
+    }
+    .either(p) {
+      eval_bool_with_incoming(p.left, row, incoming, fuel - 1) or eval_bool_with_incoming(p.right, row, incoming, fuel - 1)
+    }
+    .negate(inner) { not eval_bool_with_incoming(inner, row, incoming, fuel - 1) }
+    _ { false }
+  }
+}
+
 fn eval_assign_value(e: Expr, row: RowData, incoming: Option[RowData]) -> Value <Alloc> {
   match e {
     .column(name) { lookup_column(row, name) }
@@ -4418,10 +4491,10 @@ fn eval_assign_value(e: Expr, row: RowData, incoming: Option[RowData]) -> Value 
     }
     .literal(v) { v }
     .param(v) { v }
-    .compare(_) { .boolean(eval_bool(e, row)) }
-    .both(_) { .boolean(eval_bool(e, row)) }
-    .either(_) { .boolean(eval_bool(e, row)) }
-    .negate(_) { .boolean(eval_bool(e, row)) }
+    .compare(_) { .boolean(eval_bool_with_incoming(e, row, incoming, 256)) }
+    .both(_) { .boolean(eval_bool_with_incoming(e, row, incoming, 256)) }
+    .either(_) { .boolean(eval_bool_with_incoming(e, row, incoming, 256)) }
+    .negate(_) { .boolean(eval_bool_with_incoming(e, row, incoming, 256)) }
   }
 }
 
