@@ -729,15 +729,21 @@ impl Regioned {
 
 /// Computes, for each block of `f`, the instruction index up to which `frame`
 /// remains live when reached from `(def_block, def_ins)` without passing a
-/// `RegionFree` or `RegionMove` of `frame`.
+/// `RegionFree` or `RegionMove` of `frame` (or any value aliased with `frame`,
+/// such as the original `RegionNew` when `frame` was reloaded from a closure
+/// frame). Any block reachable on a path that has already closed `frame`
+/// without re-entering `def_block` is marked not live.
 fn region_live_end(
     f: &Function,
     frame: Value,
     def_block: usize,
     def_ins: usize,
+    group_of: &[usize],
 ) -> Vec<Option<usize>> {
+    let frame_group = group_of[frame.0];
     let mut live_end: Vec<Option<usize>> = vec![None; f.blocks.len()];
     let mut work = vec![(def_block, def_ins)];
+    let mut dead_work: Vec<usize> = Vec::new();
     while let Some((b, from)) = work.pop() {
         if from == 0 && live_end[b].is_some() {
             continue;
@@ -750,7 +756,7 @@ fn region_live_end(
                 Op::System {
                     call: System::RegionFree | System::RegionMove,
                     args,
-                } if args[0] == frame
+                } if group_of[args[0].0] == frame_group
             ) {
                 end = from + idx;
                 closed = true;
@@ -758,10 +764,27 @@ fn region_live_end(
             }
         }
         live_end[b] = Some(end);
-        if !closed {
+        if closed {
+            for jump in jumps(&f.blocks[b].end) {
+                if jump.block != def_block {
+                    dead_work.push(jump.block);
+                }
+            }
+        } else {
             for jump in jumps(&f.blocks[b].end) {
                 work.push((jump.block, 0));
             }
+        }
+    }
+    let mut dead_entry = vec![false; f.blocks.len()];
+    while let Some(b) = dead_work.pop() {
+        if dead_entry[b] || b == def_block {
+            continue;
+        }
+        dead_entry[b] = true;
+        live_end[b] = None;
+        for jump in jumps(&f.blocks[b].end) {
+            dead_work.push(jump.block);
         }
     }
     live_end
@@ -786,6 +809,7 @@ pub fn regioned_if(f: &Function, tasks: bool) -> Regioned {
 pub fn regioned(f: &Function) -> Regioned {
     let (mut groups, constant) = grouped(f);
     let n = f.types.len();
+    let group_of: Vec<usize> = (0..n).map(|v| groups.find(v)).collect();
     let mut numbers: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
     let mut at_of: Vec<Option<(usize, usize)>> = vec![None; n];
     for (b, block) in f.blocks.iter().enumerate() {
@@ -813,7 +837,7 @@ pub fn regioned(f: &Function) -> Regioned {
             let (b, k) = at_of[args[0].0].expect("a frame that is made");
             let entry = frames.entry(depth).or_default();
             if !entry.iter().any(|rf| rf.frame == args[0]) {
-                let live_end = region_live_end(f, args[0], b, k);
+                let live_end = region_live_end(f, args[0], b, k, &group_of);
                 entry.push(RegionFrame {
                     frame: args[0],
                     def_block: b,

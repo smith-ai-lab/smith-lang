@@ -173,6 +173,10 @@ pub const ONCE: &[Test] = &[
         "sql_ro_compile_time_refusal_of_writes_and_transactions",
         sql_ro_compile_time_refusal_of_writes_and_transactions,
     ),
+    (
+        "sql_memory_reentrant_region_call_inside_spawn_and_empty_tx_return",
+        sql_memory_reentrant_region_call_inside_spawn_and_empty_tx_return,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -187,6 +191,10 @@ pub const MACHINE: &[Test] = &[
     (
         "index_sublinear_scaling_multi_thousand_rows_native",
         index_sublinear_scaling_multi_thousand_rows_native,
+    ),
+    (
+        "sql_memory_reentrant_region_call_native",
+        sql_memory_reentrant_region_call_native,
     ),
 ];
 
@@ -6283,4 +6291,170 @@ fn main() <Alloc> {{
         );
     }
 }
+
+const REENTRANT_REGION_SQL_SOURCE: &str = r#"
+use std.console (Console, print)
+use std.list (push)
+use std.sql
+use std.sql (Sql)
+use std.task (join, spawn, tasks)
+
+effect Store {
+  fn put(s: str) -> () <Alloc>
+  fn get_all() -> List[str] <Alloc>
+}
+
+fn with_store[T](body: fn() -> T <Store, Alloc>) -> T <Alloc> {
+  mut items: List[str] = []
+  Store(
+    put: fn(s: str) {
+      push(mut items, "{s}!")
+    },
+    get_all: {
+      items
+    },
+    body: body,
+  )
+}
+
+fn make_and_put(n: Int) -> str <Store, Alloc> {
+  x = "value-{n}-abcdef-0123456789"
+  y = "other-{n}-ghijkl-9876543210"
+  put("OVERWRITTEN-{n}-XXXXXXXXXXXXXXXX")
+  put("OVERWRITTEN-{n}-YYYYYYYYYYYYYYYY")
+  if n > 0 {
+    "{x}:{y}"
+  } else {
+    "{y}:{x}"
+  }
+}
+
+struct TaskRow {
+  task_id: str
+  etag: str
+  assignee: Option[str]
+  deleted_at: Option[str]
+}
+
+struct AssigneeUpdate {
+  task_id: str
+  etag: str
+  assignee: Option[str]
+}
+
+fn migrate_empty(tasks_t: sql.Table[TaskRow]) -> Result[Nat, sql.Error] <Sql, Alloc> {
+  rows = try (sql.from(tasks_t)
+    |> sql.where { t -> t.deleted_at == .none }
+    |> sql.all())
+  mut to_update: List[AssigneeUpdate] = []
+  loop row in rows {
+    match row.assignee {
+      .some(cur) {
+        push(mut to_update, AssigneeUpdate(task_id: row.task_id, etag: "e2", assignee: .some(cur)))
+      }
+      .none { () }
+    }
+  }
+  if to_update.size == 0 {
+    return .ok(0)
+  }
+  try sql.transaction {
+    loop upd in to_update {
+      tid = upd.task_id
+      next_etag = upd.etag
+      next_a = upd.assignee
+      _ = try (sql.from(tasks_t)
+        |> sql.where { t -> t.task_id == tid }
+        |> sql.update { t -> TaskRow(..t, etag: next_etag, assignee: next_a) })
+    }
+    .ok(())
+  }
+  .ok(to_update.size)
+}
+
+fn run_in_task() -> str <Alloc> {
+  stored = with_store {
+    v1 = make_and_put(42)
+    put(v1)
+    v2 = make_and_put(99)
+    put(v2)
+    get_all()
+  }
+  tasks_t: sql.Table[TaskRow] = sql.table("tasks")
+  sql_out = sql.memory {
+    n = match migrate_empty(tasks_t) {
+      .ok(v) { v }
+      .err(_) { 999 }
+    }
+    _ = sql.insert(tasks_t, TaskRow(
+      task_id: "t1",
+      etag: "e1",
+      assignee: .some("Alice"),
+      deleted_at: .none,
+    ))
+    after = match (sql.from(tasks_t) |> sql.where { t -> t.task_id == "t1" } |> sql.all()) {
+      .ok(rs) { rs.size }
+      .err(_) { 999 }
+    }
+    "{n}:{after}"
+  }
+  if stored.size == 6 {
+    "{stored[0]}|{stored[1]}|{stored[2]}|{stored[3]}|{stored[4]}|{stored[5]}|{sql_out}"
+  } else {
+    "bad-size:{stored.size}"
+  }
+}
+
+fn main() <Console, Alloc> {
+  with tasks()
+  t = spawn { run_in_task() }
+  print(join(take t))
+}
+"#;
+
+const REENTRANT_REGION_SQL_EXPECTED: &str = "\
+OVERWRITTEN-42-XXXXXXXXXXXXXXXX!|OVERWRITTEN-42-YYYYYYYYYYYYYYYY!|value-42-abcdef-0123456789:other-42-ghijkl-9876543210!|OVERWRITTEN-99-XXXXXXXXXXXXXXXX!|OVERWRITTEN-99-YYYYYYYYYYYYYYYY!|value-99-abcdef-0123456789:other-99-ghijkl-9876543210!|0:1
+";
+
+fn sql_memory_reentrant_region_call_inside_spawn_and_empty_tx_return() {
+    let mut program = lower(REENTRANT_REGION_SQL_SOURCE.as_bytes()).unwrap_or_else(|e| {
+        panic!("expected program to compile, got errors:\n{e:#?}")
+    });
+    let outcome = scalar::run(&program);
+    assert_eq!(outcome.status, 0, "unpoisoned evaluator failed: {outcome:?}");
+    let out = String::from_utf8(outcome.stdout).unwrap();
+    assert_eq!(out, REENTRANT_REGION_SQL_EXPECTED);
+
+    smith::scalar::handler::poison_freed(&mut program);
+    let poisoned = scalar::run(&program);
+    assert_eq!(
+        poisoned.status, 0,
+        "poisoned evaluator failed: {poisoned:?}"
+    );
+    let poisoned_out = String::from_utf8(poisoned.stdout).unwrap();
+    assert_eq!(poisoned_out, REENTRANT_REGION_SQL_EXPECTED);
+}
+
+fn sql_memory_reentrant_region_call_native() {
+    let runnable: Vec<Target> = targets::runnable();
+    for target in runnable {
+        let bytes = targets::build(REENTRANT_REGION_SQL_SOURCE.as_bytes(), target)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        targets::record(target, &[&bytes]);
+        if targets::fingerprinting() {
+            continue;
+        }
+        let out = output_of(&bytes, &[]);
+        assert!(
+            out.status.success(),
+            "{} ended with {} and said {:?}",
+            target.name(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(stdout, REENTRANT_REGION_SQL_EXPECTED);
+    }
+}
+
 
