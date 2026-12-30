@@ -1,7 +1,6 @@
 use std.bits (bit_and, shift_right)
 use std.int (clamp, wrapping_add, wrapping_mul)
 use std.list (push)
-use std.text (append_ascii, finish, new)
 
 // A point in time and a span of time, which are two types and not two numbers.
 // Both hold milliseconds, from 0 to one below 2^62, so that a point and a span
@@ -393,18 +392,18 @@ pub fn format_date(d: CivilDate) -> str <Alloc> {
   m1: 0..10 = d.month % 10
   d0: 0..10 = d.day / 10
   d1: 0..10 = d.day % 10
-  mut buf = new()
-  append_ascii(mut buf, 48 + y0)
-  append_ascii(mut buf, 48 + y1)
-  append_ascii(mut buf, 48 + y2)
-  append_ascii(mut buf, 48 + y3)
-  append_ascii(mut buf, 45)
-  append_ascii(mut buf, 48 + m0)
-  append_ascii(mut buf, 48 + m1)
-  append_ascii(mut buf, 45)
-  append_ascii(mut buf, 48 + d0)
-  append_ascii(mut buf, 48 + d1)
-  finish(take buf)
+  mut buf: List[Byte] = []
+  push(mut buf, 48 + y0)
+  push(mut buf, 48 + y1)
+  push(mut buf, 48 + y2)
+  push(mut buf, 48 + y3)
+  push(mut buf, 45)
+  push(mut buf, 48 + m0)
+  push(mut buf, 48 + m1)
+  push(mut buf, 45)
+  push(mut buf, 48 + d0)
+  push(mut buf, 48 + d1)
+  __finish(take buf)
 }
 
 // ---------------------------------------------------------------------------
