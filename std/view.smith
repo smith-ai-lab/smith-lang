@@ -3,6 +3,7 @@ use std.float (abs, cos, sin, sqrt)
 use std.gpu (Frame, Pipeline, Vec2, Vec4, clear as gpu_clear, draw as gpu_draw, mesh as gpu_mesh, offscreen as gpu_offscreen, pipeline as gpu_pipeline, vec2, vec4)
 use std.list (push, with_capacity)
 use std.text (append, encode, finish, from_utf8, new as new_text)
+use std.ui (SwapMode as UiSwapMode, Ui)
 use std.window (Win, Window, next_event as win_next_event, open as win_open, render as win_render, request_redraw as win_request_redraw)
 
 // --- DOM types ---
@@ -3385,4 +3386,763 @@ pub fn run_window[batch: Pos = 60](
   }
   .ok(())
 }
+
+// --- Hypermedia Host: DOM Fragment Patching, Mutation, Actions, SSE, and Native `Ui` ---
+
+pub enum SwapMode {
+  inner_html
+  outer_html
+  before_end
+  after_begin
+  delete
+}
+
+pub enum HyperAction {
+  get: str
+  post: str
+  client_event: (str, str)
+  navigate: str
+}
+
+pub struct ActionSpec {
+  pub action: HyperAction
+  pub target: str
+  pub swap: SwapMode
+}
+
+pub fn parse_swap_mode(s: str) -> SwapMode {
+  trimmed = trim_slice(s, 0, s.size)
+  if eq_ci(trimmed, "outerhtml") or eq_ci(trimmed, "outer") {
+    .outer_html
+  } else if eq_ci(trimmed, "beforeend") or eq_ci(trimmed, "before_end") {
+    .before_end
+  } else if eq_ci(trimmed, "afterbegin") or eq_ci(trimmed, "after_begin") {
+    .after_begin
+  } else if eq_ci(trimmed, "delete") {
+    .delete
+  } else {
+    .inner_html
+  }
+}
+
+fn clone_node_at(node: Node, depth: Nat) -> Node <Alloc>
+  decreases depth
+{
+  if depth == 0 {
+    return .text("")
+  }
+  match node {
+    .text(t) { .text(t) }
+    .element(el) {
+      mut kids: List[Node] = with_capacity(el.children.size)
+      loop i in 0..el.children.size {
+        push(mut kids, clone_node_at(el.children[i], depth - 1))
+      }
+      .element(Element(tag: el.tag, attrs: clone_attrs(el.attrs), children: kids))
+    }
+  }
+}
+
+fn clone_node(node: Node) -> Node <Alloc> {
+  clone_node_at(node, 256)
+}
+
+fn clone_nodes(nodes: List[Node]) -> List[Node] <Alloc> {
+  mut result: List[Node] = with_capacity(nodes.size)
+  loop i in 0..nodes.size {
+    push(mut result, clone_node(nodes[i]))
+  }
+  result
+}
+
+fn normalize_selector_id(selector: str) -> str {
+  trimmed = trim_slice(selector, 0, selector.size)
+  if trimmed.size > 0 and trimmed[0] == '#' {
+    slice_str(trimmed, 1, trimmed.size)
+  } else {
+    trimmed
+  }
+}
+
+fn element_matches_id(el: Element, target_id: str) -> bool {
+  if target_id.size == 0 {
+    false
+  } else {
+    match element_attr(el, "id") {
+      .some(v) { v == target_id }
+      .none { false }
+    }
+  }
+}
+
+fn parse_fragment(html: str) -> Result[List[Node], ParseError] <Alloc> {
+  mut i: Nat = skip_trivia(html, 0)
+  mut nodes: List[Node] = []
+  loop decreases html.size - i {
+    if i >= html.size { break }
+    if starts_at(html, i, "<!--") or starts_at(html, i, "<!") {
+      next_i = skip_trivia(html, i)
+      if next_i <= i { break }
+      i = next_i
+    } else if starts_at(html, i, "</") {
+      cl = try parse_closing_tag(html, i)
+      return .err(.unexpected_closing_tag(cl.tag))
+    } else if html[i] == '<' {
+      parsed = try parse_element(html, i)
+      if parsed.next <= i or parsed.next > html.size {
+        return .err(.unexpected_eof(i))
+      }
+      push(mut nodes, take parsed.node)
+      i = skip_trivia(html, parsed.next)
+    } else {
+      mut text_end: Nat = i + 1
+      loop decreases html.size - text_end {
+        if text_end >= html.size { break }
+        if html[text_end] == '<' { break }
+        text_end = text_end + 1
+      }
+      if text_end <= i or text_end > html.size { break }
+      raw = slice_str(html, i, text_end)
+      if not is_all_ws(raw) {
+        push(mut nodes, .text(unescape_entities(raw)))
+      }
+      i = skip_trivia(html, text_end)
+    }
+  }
+  .ok(nodes)
+}
+
+fn apply_swap_to_element_children(
+  el: Element,
+  mode: SwapMode,
+  frag: List[Node],
+) -> Node <Alloc> {
+  match mode {
+    .inner_html {
+      .element(Element(tag: el.tag, attrs: clone_attrs(el.attrs), children: clone_nodes(frag)))
+    }
+    .before_end {
+      mut kids = clone_nodes(el.children)
+      loop i in 0..frag.size {
+        push(mut kids, clone_node(frag[i]))
+      }
+      .element(Element(tag: el.tag, attrs: clone_attrs(el.attrs), children: kids))
+    }
+    .after_begin {
+      mut kids = clone_nodes(frag)
+      loop i in 0..el.children.size {
+        push(mut kids, clone_node(el.children[i]))
+      }
+      .element(Element(tag: el.tag, attrs: clone_attrs(el.attrs), children: kids))
+    }
+    .outer_html {
+      if frag.size == 0 {
+        .text("")
+      } else if frag.size == 1 {
+        clone_node(frag[0])
+      } else {
+        .element(Element(tag: "div", attrs: [], children: clone_nodes(frag)))
+      }
+    }
+    .delete {
+      .text("")
+    }
+  }
+}
+
+fn patch_node_children(
+  node: Node,
+  target_id: str,
+  mode: SwapMode,
+  frag: List[Node],
+  depth: Nat,
+) -> Node <Alloc>
+  decreases depth
+{
+  if depth == 0 {
+    return clone_node(node)
+  }
+  match node {
+    .text(t) { .text(t) }
+    .element(el) {
+      mut kids: List[Node] = with_capacity(el.children.size)
+      loop i in 0..el.children.size {
+        child = el.children[i]
+        match child {
+          .text(t) {
+            push(mut kids, .text(t))
+          }
+          .element(cel) {
+            if element_matches_id(cel, target_id) {
+              match mode {
+                .outer_html {
+                  loop j in 0..frag.size {
+                    push(mut kids, clone_node(frag[j]))
+                  }
+                }
+                .delete {
+                  // Omit matched element from parent's children.
+                }
+                _ {
+                  push(mut kids, apply_swap_to_element_children(cel, mode, frag))
+                }
+              }
+            } else {
+              push(mut kids, patch_node_children(child, target_id, mode, frag, depth - 1))
+            }
+          }
+        }
+      }
+      .element(Element(tag: el.tag, attrs: clone_attrs(el.attrs), children: kids))
+    }
+  }
+}
+
+// Finds the element matching `selector` (`#id` or plain `id`) and applies `mode`
+// with the parsed HTML fragment `fragment_html`.
+pub fn patch_node(
+  root: Node,
+  selector: str,
+  mode: SwapMode,
+  fragment_html: str,
+) -> Result[Node, ParseError] <Alloc> {
+  frag: List[Node] = match mode {
+    .delete { [] }
+    _ { try parse_fragment(fragment_html) }
+  }
+  target_id = normalize_selector_id(selector)
+  if target_id.size == 0 {
+    return .ok(clone_node(root))
+  }
+  match root {
+    .text(t) { .ok(.text(t)) }
+    .element(el) {
+      if element_matches_id(el, target_id) {
+        .ok(apply_swap_to_element_children(el, mode, frag))
+      } else {
+        .ok(patch_node_children(root, target_id, mode, frag, 256))
+      }
+    }
+  }
+}
+
+fn set_node_text_rec(node: Node, target_id: str, value: str, depth: Nat) -> Node <Alloc>
+  decreases depth
+{
+  if depth == 0 {
+    return clone_node(node)
+  }
+  match node {
+    .text(t) { .text(t) }
+    .element(el) {
+      if element_matches_id(el, target_id) {
+        kids: List[Node] = if value.size > 0 { [.text(value)] } else { [] }
+        .element(Element(tag: el.tag, attrs: clone_attrs(el.attrs), children: kids))
+      } else {
+        mut kids: List[Node] = with_capacity(el.children.size)
+        loop i in 0..el.children.size {
+          push(mut kids, set_node_text_rec(el.children[i], target_id, value, depth - 1))
+        }
+        .element(Element(tag: el.tag, attrs: clone_attrs(el.attrs), children: kids))
+      }
+    }
+  }
+}
+
+// Replaces the children of the element matching `selector` (`#id` or `id`) with a text node.
+pub fn set_node_text(root: Node, selector: str, value: str) -> Node <Alloc> {
+  target_id = normalize_selector_id(selector)
+  if target_id.size == 0 {
+    clone_node(root)
+  } else {
+    set_node_text_rec(root, target_id, value, 256)
+  }
+}
+
+fn upsert_attr(attrs: List[Attr], name: str, value: str) -> List[Attr] <Alloc> {
+  mut result: List[Attr] = with_capacity(attrs.size + 1)
+  mut replaced = false
+  loop i in 0..attrs.size {
+    a = attrs[i]
+    if not replaced and eq_ci_str(a.name, name) {
+      push(mut result, Attr(name: a.name, value: value))
+      replaced = true
+    } else {
+      push(mut result, Attr(name: a.name, value: a.value))
+    }
+  }
+  if not replaced {
+    push(mut result, Attr(name: name, value: value))
+  }
+  result
+}
+
+fn set_node_attr_rec(node: Node, target_id: str, name: str, value: str, depth: Nat) -> Node <Alloc>
+  decreases depth
+{
+  if depth == 0 {
+    return clone_node(node)
+  }
+  match node {
+    .text(t) { .text(t) }
+    .element(el) {
+      next_attrs = if element_matches_id(el, target_id) {
+        upsert_attr(el.attrs, name, value)
+      } else {
+        clone_attrs(el.attrs)
+      }
+      mut kids: List[Node] = with_capacity(el.children.size)
+      loop i in 0..el.children.size {
+        push(mut kids, set_node_attr_rec(el.children[i], target_id, name, value, depth - 1))
+      }
+      .element(Element(tag: el.tag, attrs: next_attrs, children: kids))
+    }
+  }
+}
+
+// Sets or updates attribute `name` to `value` on the element matching `selector` (`#id` or `id`).
+pub fn set_node_attr(root: Node, selector: str, name: str, value: str) -> Node <Alloc> {
+  target_id = normalize_selector_id(selector)
+  if target_id.size == 0 or name.size == 0 {
+    clone_node(root)
+  } else {
+    set_node_attr_rec(root, target_id, name, value, 256)
+  }
+}
+
+fn split_ws_tokens(s: str) -> List[str] <Alloc> {
+  mut result: List[str] = []
+  mut i: Nat = 0
+  loop decreases s.size - i {
+    if i >= s.size { break }
+    mut lo: Nat = i
+    loop decreases s.size - lo {
+      if lo >= s.size { break }
+      if not is_ws(s[lo]) { break }
+      lo = lo + 1
+    }
+    if lo >= s.size { break }
+    mut hi: Nat = lo
+    loop decreases s.size - hi {
+      if hi >= s.size { break }
+      if is_ws(s[hi]) { break }
+      hi = hi + 1
+    }
+    if hi <= lo or hi <= i or hi > s.size { break }
+    push(mut result, slice_str(s, lo, hi))
+    i = hi
+  }
+  result
+}
+
+fn join_space_tokens(tokens: List[str]) -> str <Alloc> {
+  mut buf = new_text()
+  loop i in 0..tokens.size {
+    if i > 0 {
+      append(mut buf, " ")
+    }
+    append(mut buf, tokens[i])
+  }
+  finish(take buf)
+}
+
+fn add_node_class_rec(node: Node, target_id: str, cls: str, depth: Nat) -> Node <Alloc>
+  decreases depth
+{
+  if depth == 0 {
+    return clone_node(node)
+  }
+  match node {
+    .text(t) { .text(t) }
+    .element(el) {
+      next_attrs = if element_matches_id(el, target_id) {
+        existing = match element_attr(el, "class") {
+          .some(v) { v }
+          .none { "" }
+        }
+        tokens = split_ws_tokens(existing)
+        mut found = false
+        loop i in 0..tokens.size {
+          if tokens[i] == cls {
+            found = true
+            break
+          }
+        }
+        if found {
+          clone_attrs(el.attrs)
+        } else {
+          mut next_tokens: List[str] = with_capacity(tokens.size + 1)
+          loop i in 0..tokens.size {
+            push(mut next_tokens, tokens[i])
+          }
+          push(mut next_tokens, cls)
+          upsert_attr(el.attrs, "class", join_space_tokens(next_tokens))
+        }
+      } else {
+        clone_attrs(el.attrs)
+      }
+      mut kids: List[Node] = with_capacity(el.children.size)
+      loop i in 0..el.children.size {
+        push(mut kids, add_node_class_rec(el.children[i], target_id, cls, depth - 1))
+      }
+      .element(Element(tag: el.tag, attrs: next_attrs, children: kids))
+    }
+  }
+}
+
+// Adds CSS class `class_name` to the element matching `selector` (`#id` or `id`) if not already present.
+pub fn add_node_class(root: Node, selector: str, class_name: str) -> Node <Alloc> {
+  target_id = normalize_selector_id(selector)
+  cls = trim_slice(class_name, 0, class_name.size)
+  if target_id.size == 0 or cls.size == 0 {
+    clone_node(root)
+  } else {
+    add_node_class_rec(root, target_id, cls, 256)
+  }
+}
+
+fn remove_node_class_rec(node: Node, target_id: str, cls: str, depth: Nat) -> Node <Alloc>
+  decreases depth
+{
+  if depth == 0 {
+    return clone_node(node)
+  }
+  match node {
+    .text(t) { .text(t) }
+    .element(el) {
+      next_attrs = if element_matches_id(el, target_id) {
+        match element_attr(el, "class") {
+          .none { clone_attrs(el.attrs) }
+          .some(existing) {
+            tokens = split_ws_tokens(existing)
+            mut kept: List[str] = []
+            loop i in 0..tokens.size {
+              if tokens[i] != cls {
+                push(mut kept, tokens[i])
+              }
+            }
+            upsert_attr(el.attrs, "class", join_space_tokens(kept))
+          }
+        }
+      } else {
+        clone_attrs(el.attrs)
+      }
+      mut kids: List[Node] = with_capacity(el.children.size)
+      loop i in 0..el.children.size {
+        push(mut kids, remove_node_class_rec(el.children[i], target_id, cls, depth - 1))
+      }
+      .element(Element(tag: el.tag, attrs: next_attrs, children: kids))
+    }
+  }
+}
+
+// Removes CSS class `class_name` from the element matching `selector` (`#id` or `id`).
+pub fn remove_node_class(root: Node, selector: str, class_name: str) -> Node <Alloc> {
+  target_id = normalize_selector_id(selector)
+  cls = trim_slice(class_name, 0, class_name.size)
+  if target_id.size == 0 or cls.size == 0 {
+    clone_node(root)
+  } else {
+    remove_node_class_rec(root, target_id, cls, 256)
+  }
+}
+
+fn starts_with_ci(s: str, lower_prefix: str) -> bool {
+  if s.size < lower_prefix.size {
+    false
+  } else {
+    mut ok = true
+    loop i in 0..lower_prefix.size {
+      if lowered(s[i]) != lower_prefix[i] {
+        ok = false
+        break
+      }
+    }
+    ok
+  }
+}
+
+fn first_hit_attr(hit: Hit, a: str, b: str, c: str) -> Option[str] {
+  match hit_attr(hit, a) {
+    .some(v) { .some(v) }
+    .none {
+      match hit_attr(hit, b) {
+        .some(v) { .some(v) }
+        .none { hit_attr(hit, c) }
+      }
+    }
+  }
+}
+
+fn first_element_attr(el: Element, a: str, b: str, c: str) -> Option[str] {
+  match element_attr(el, a) {
+    .some(v) { .some(v) }
+    .none {
+      match element_attr(el, b) {
+        .some(v) { .some(v) }
+        .none { element_attr(el, c) }
+      }
+    }
+  }
+}
+
+// Extracts a declarative hypermedia action from a `Hit` in priority order:
+// 1. `data-smith-click` (client event + optional `data-smith-arg`)
+// 2. `data-on-click` (`post:<url>`, `get:<url>`, or client event)
+// 3. `hx-post` / `data-hx-post`
+// 4. `hx-get` / `data-hx-get`
+// 5. `href` (navigation)
+pub fn extract_action(hit: Hit) -> Option[ActionSpec] {
+  target = match first_hit_attr(hit, "data-target", "hx-target", "data-hx-target") {
+    .some(v) { v }
+    .none { hit.id }
+  }
+  swap = match first_hit_attr(hit, "data-swap", "hx-swap", "data-hx-swap") {
+    .some(v) { parse_swap_mode(v) }
+    .none { .inner_html }
+  }
+  match hit_attr(hit, "data-smith-click") {
+    .some(ev) {
+      arg = match hit_attr(hit, "data-smith-arg") {
+        .some(v) { v }
+        .none { "" }
+      }
+      return .some(ActionSpec(action: .client_event((ev, arg)), target: target, swap: swap))
+    }
+    .none { }
+  }
+  match hit_attr(hit, "data-on-click") {
+    .some(raw) {
+      trimmed = trim_slice(raw, 0, raw.size)
+      act: HyperAction = if starts_with_ci(trimmed, "post:") {
+        .post(slice_str(trimmed, 5, trimmed.size))
+      } else if starts_with_ci(trimmed, "get:") {
+        .get(slice_str(trimmed, 4, trimmed.size))
+      } else {
+        arg = match hit_attr(hit, "data-smith-arg") {
+          .some(v) { v }
+          .none { "" }
+        }
+        .client_event((trimmed, arg))
+      }
+      return .some(ActionSpec(action: act, target: target, swap: swap))
+    }
+    .none { }
+  }
+  hx_target = match first_hit_attr(hit, "hx-target", "data-hx-target", "data-target") {
+    .some(v) { v }
+    .none { hit.id }
+  }
+  hx_swap = match first_hit_attr(hit, "hx-swap", "data-hx-swap", "data-swap") {
+    .some(v) { parse_swap_mode(v) }
+    .none { .inner_html }
+  }
+  match hit_attr(hit, "hx-post") {
+    .some(url) {
+      return .some(ActionSpec(action: .post(url), target: hx_target, swap: hx_swap))
+    }
+    .none { }
+  }
+  match hit_attr(hit, "data-hx-post") {
+    .some(url) {
+      return .some(ActionSpec(action: .post(url), target: hx_target, swap: hx_swap))
+    }
+    .none { }
+  }
+  match hit_attr(hit, "hx-get") {
+    .some(url) {
+      return .some(ActionSpec(action: .get(url), target: hx_target, swap: hx_swap))
+    }
+    .none { }
+  }
+  match hit_attr(hit, "data-hx-get") {
+    .some(url) {
+      return .some(ActionSpec(action: .get(url), target: hx_target, swap: hx_swap))
+    }
+    .none { }
+  }
+  match hit_attr(hit, "href") {
+    .some(url) {
+      return .some(ActionSpec(action: .navigate(url), target: target, swap: swap))
+    }
+    .none { }
+  }
+  .none
+}
+
+fn element_matches_sse_event(el: Element, event_name: str) -> bool {
+  if event_name.size == 0 {
+    false
+  } else {
+    match first_element_attr(el, "data-sse-swap", "sse-swap", "data-sse-event") {
+      .some(v) { trim_slice(v, 0, v.size) == event_name }
+      .none { false }
+    }
+  }
+}
+
+fn element_sse_swap_mode(el: Element, fallback: SwapMode) -> SwapMode {
+  match first_element_attr(el, "data-swap", "hx-swap", "data-hx-swap") {
+    .some(v) { parse_swap_mode(v) }
+    .none { fallback }
+  }
+}
+
+struct SseBinding {
+  found: bool
+  explicit_target: str
+  mode: SwapMode
+}
+
+fn find_sse_binding(node: Node, event_name: str, fallback: SwapMode, depth: Nat) -> SseBinding <Alloc>
+  decreases depth
+{
+  if depth == 0 {
+    return SseBinding(found: false, explicit_target: "", mode: fallback)
+  }
+  match node {
+    .text(_) { SseBinding(found: false, explicit_target: "", mode: fallback) }
+    .element(el) {
+      if element_matches_sse_event(el, event_name) {
+        tgt = match first_element_attr(el, "data-target", "hx-target", "data-hx-target") {
+          .some(v) { v }
+          .none { "" }
+        }
+        return SseBinding(
+          found: true,
+          explicit_target: tgt,
+          mode: element_sse_swap_mode(el, fallback),
+        )
+      }
+      loop i in 0..el.children.size {
+        b = find_sse_binding(el.children[i], event_name, fallback, depth - 1)
+        if b.found {
+          return b
+        }
+      }
+      SseBinding(found: false, explicit_target: "", mode: fallback)
+    }
+  }
+}
+
+fn patch_sse_direct_children(
+  node: Node,
+  event_name: str,
+  fallback: SwapMode,
+  frag: List[Node],
+  depth: Nat,
+) -> Node <Alloc>
+  decreases depth
+{
+  if depth == 0 {
+    return clone_node(node)
+  }
+  match node {
+    .text(t) { .text(t) }
+    .element(el) {
+      mut kids: List[Node] = with_capacity(el.children.size)
+      loop i in 0..el.children.size {
+        child = el.children[i]
+        match child {
+          .text(t) { push(mut kids, .text(t)) }
+          .element(cel) {
+            if element_matches_sse_event(cel, event_name) {
+              mode = element_sse_swap_mode(cel, fallback)
+              match mode {
+                .outer_html {
+                  loop j in 0..frag.size {
+                    push(mut kids, clone_node(frag[j]))
+                  }
+                }
+                .delete { }
+                _ {
+                  push(mut kids, apply_swap_to_element_children(cel, mode, frag))
+                }
+              }
+            } else {
+              push(mut kids, patch_sse_direct_children(child, event_name, fallback, frag, depth - 1))
+            }
+          }
+        }
+      }
+      .element(Element(tag: el.tag, attrs: clone_attrs(el.attrs), children: kids))
+    }
+  }
+}
+
+// Applies an incoming Server-Sent Events HTML fragment directly to a live `Node` tree.
+// Matches elements carrying `data-sse-swap`, `sse-swap`, or `data-sse-event` equal to
+// `event_name` (respecting `data-swap` / `hx-swap` and optional `data-target` / `hx-target`),
+// falling back to `default_target` or an element whose `id` equals `event_name`.
+pub fn apply_sse_swap(
+  root: Node,
+  event_name: str,
+  data_html: str;
+  default_target: str = "",
+  default_swap: SwapMode = .inner_html,
+) -> Result[Node, ParseError] <Alloc> {
+  binding = find_sse_binding(root, event_name, default_swap, 256)
+  if binding.found {
+    if binding.explicit_target.size > 0 {
+      return patch_node(root, binding.explicit_target, binding.mode, data_html)
+    }
+    frag: List[Node] = match binding.mode {
+      .delete { [] }
+      _ { try parse_fragment(data_html) }
+    }
+    return match root {
+      .text(t) { .ok(.text(t)) }
+      .element(el) {
+        if element_matches_sse_event(el, event_name) {
+          .ok(apply_swap_to_element_children(el, binding.mode, frag))
+        } else {
+          .ok(patch_sse_direct_children(root, event_name, default_swap, frag, 256))
+        }
+      }
+    }
+  }
+  if default_target.size > 0 {
+    patch_node(root, default_target, default_swap, data_html)
+  } else if event_name.size > 0 {
+    patch_node(root, event_name, default_swap, data_html)
+  } else {
+    .ok(clone_node(root))
+  }
+}
+
+fn from_ui_swap_mode(mode: UiSwapMode) -> SwapMode {
+  match mode {
+    .inner { .inner_html }
+    .outer { .outer_html }
+    .before_end { .before_end }
+    .after_begin { .after_begin }
+    .delete { .delete }
+  }
+}
+
+// Handles `std.ui.Ui` (`render`, `swap`, `set_attr`) directly against a live `std.view.Node`
+// tree, returning `(updated_root, result)` with zero web browser and zero JavaScript.
+pub fn with_ui[R](root: Node, body: fn() -> R <Ui, Alloc>) -> (Node, R) <Alloc> {
+  mut cur = clone_node(root)
+  res = Ui(
+    render: fn(html) {
+      match parse(html) {
+        .ok(next_doc) { cur = next_doc }
+        .err(_) { }
+      }
+    },
+    swap: fn(target, mode, html) {
+      match patch_node(cur, target, from_ui_swap_mode(mode), html) {
+        .ok(next_doc) { cur = next_doc }
+        .err(_) { }
+      }
+    },
+    set_attr: fn(target, name, value) {
+      cur = set_node_attr(cur, target, name, value)
+    },
+    body: body,
+  )
+  (cur, res)
+}
+
 
