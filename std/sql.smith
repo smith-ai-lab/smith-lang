@@ -441,7 +441,7 @@ pub fn update_returning[Row](
 // Start a typed upsert (`INSERT ... ON CONFLICT (...)`) with a single-column
 // `{ r -> r.id }` or composite tuple `{ r -> (r.a, r.b) }` conflict key.
 // Chain with `|> sql.do_nothing()`, `|> sql.do_update { existing, incoming -> ... }`,
-// `|> sql.exec()`, or `|> sql.returning()`.
+// `|> sql.apply()`, or `|> sql.returning()`.
 pub fn upsert[Row, K](
   t: Code[Table[Row]],
   row: Code[Row],
@@ -488,7 +488,7 @@ pub fn upsert_to_statement[Row](u: Upsert[Row], returning: bool) -> Statement <A
 }
 
 // Execute a configured upsert without `RETURNING`, returning affected row count.
-pub fn exec[Row](u: Upsert[Row]) -> Result[Nat, Error] <Sql, Alloc> {
+pub fn apply[Row](u: Upsert[Row]) -> Result[Nat, Error] <Sql, Alloc> {
   execute(upsert_to_statement(u, false))
 }
 
