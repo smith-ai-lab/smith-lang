@@ -1,5 +1,9 @@
-use std.list (push)
-use std.text (Text, append, append_ascii, encode, finish, from_utf8, new as new_text)
+use std.bits (bit_and, bit_or, shift_left, shift_right)
+use std.float (abs, cos, sin, sqrt)
+use std.gpu (Frame, Pipeline, Vec2, Vec4, clear as gpu_clear, draw as gpu_draw, mesh as gpu_mesh, offscreen as gpu_offscreen, pipeline as gpu_pipeline, vec2, vec4)
+use std.list (push, with_capacity)
+use std.text (append, encode, finish, from_utf8, new as new_text)
+use std.window (Win, Window, next_event as win_next_event, open as win_open, render as win_render, request_redraw as win_request_redraw)
 
 // --- DOM types ---
 
@@ -1298,7 +1302,7 @@ fn clamp_dim(val: f32, min_v: Option[f32], max_v: Option[f32]) -> f32 {
   max_f32(0.0, res)
 }
 
-fn parse_viewbox_size(vb: str) -> Option[(f32, f32)] {
+fn parse_viewbox(vb: str) -> Option[(f32, f32, f32, f32)] {
   mut v0: f32 = 0.0
   mut v1: f32 = 0.0
   mut v2: f32 = 0.0
@@ -1347,9 +1351,19 @@ fn parse_viewbox_size(vb: str) -> Option[(f32, f32)] {
     }
   }
   if count >= 4 and v2 >= 0.0 and v3 >= 0.0 {
-    .some((v2, v3))
+    .some((v0, v1, v2, v3))
   } else {
     .none
+  }
+}
+
+fn parse_viewbox_size(vb: str) -> Option[(f32, f32)] {
+  match parse_viewbox(vb) {
+    .some(q) {
+      (_, _, vw, vh) = q
+      .some((vw, vh))
+    }
+    .none { .none }
   }
 }
 
@@ -2092,3 +2106,1283 @@ pub fn hit_test(box: LayoutBox, x: f32, y: f32) -> Option[Hit] <Alloc> {
     }
   }
 }
+
+// --- 2D Paint List & Vertex Builder ---
+
+// A 2D colored triangle vertex in normalized device coordinates (`[-1, 1]`).
+pub struct PaintVertex {
+  pub pos: Vec2
+  pub color: Vec4
+}
+
+struct PaintUniforms {
+  scale: f32
+}
+
+struct PaintInter {
+  color: Vec4
+}
+
+struct SvgTransform {
+  tx: f32
+  ty: f32
+  sx: f32
+  sy: f32
+}
+
+fn clamp01(x: f32) -> f32 {
+  if x > 0.0 {
+    if x < 1.0 { x } else { 1.0 }
+  } else {
+    0.0
+  }
+}
+
+fn box_attr(box: LayoutBox, name: str) -> Option[str] {
+  mut found: Option[str] = .none
+  loop a in box.attrs {
+    if eq_ci_str(a.name, name) {
+      found = .some(a.value)
+      break
+    }
+  }
+  found
+}
+
+fn color_to_vec4(c: Color, opacity: f32, monochrome: bool) -> Vec4 {
+  r: f32 = float(c.r) / 255.0
+  g: f32 = float(c.g) / 255.0
+  b: f32 = float(c.b) / 255.0
+  a: f32 = clamp01((float(c.a) / 255.0) * clamp01(opacity))
+  if a <= 0.001 {
+    return vec4(0.0, 0.0, 0.0, 0.0)
+  }
+  if monochrome {
+    lum = clamp01(0.2126 * r + 0.7152 * g + 0.0722 * b)
+    if lum <= 0.001 {
+      // True Black `#000000`: skip quad so optical waveguides remain transparent.
+      vec4(0.0, 0.0, 0.0, 0.0)
+    } else {
+      vec4(0.0, lum, 0.0, a)
+    }
+  } else {
+    vec4(r, g, b, a)
+  }
+}
+
+fn px_to_ndc(x: f32, y: f32, vw: f32, vh: f32) -> Vec2 {
+  nx = if vw > 0.0 { (x / vw) * 2.0 - 1.0 } else { -1.0 }
+  ny = if vh > 0.0 { 1.0 - (y / vh) * 2.0 } else { 1.0 }
+  vec2(nx, ny)
+}
+
+fn emit_tri(
+  verts: mut List[PaintVertex],
+  x0: f32,
+  y0: f32,
+  x1: f32,
+  y1: f32,
+  x2: f32,
+  y2: f32,
+  vw: f32,
+  vh: f32,
+  col: Vec4,
+) <Alloc> {
+  if col.w <= 0.001 {
+    return
+  }
+  push(mut verts, PaintVertex(pos: px_to_ndc(x0, y0, vw, vh), color: col))
+  push(mut verts, PaintVertex(pos: px_to_ndc(x1, y1, vw, vh), color: col))
+  push(mut verts, PaintVertex(pos: px_to_ndc(x2, y2, vw, vh), color: col))
+}
+
+fn emit_quad(
+  verts: mut List[PaintVertex],
+  x: f32,
+  y: f32,
+  w: f32,
+  h: f32,
+  vw: f32,
+  vh: f32,
+  col: Vec4,
+) <Alloc> {
+  if w <= 0.0 or h <= 0.0 or col.w <= 0.001 {
+    return
+  }
+  x1 = x + w
+  y1 = y + h
+  emit_tri(mut verts, x, y, x1, y, x1, y1, vw, vh, col)
+  emit_tri(mut verts, x, y, x1, y1, x, y1, vw, vh, col)
+}
+
+fn emit_line_seg(
+  verts: mut List[PaintVertex],
+  x0: f32,
+  y0: f32,
+  x1: f32,
+  y1: f32,
+  sw: f32,
+  vw: f32,
+  vh: f32,
+  col: Vec4,
+) <Alloc> {
+  if sw <= 0.0 or col.w <= 0.001 {
+    return
+  }
+  dx = x1 - x0
+  dy = y1 - y0
+  len_sq = dx * dx + dy * dy
+  if len_sq <= 0.000001 {
+    half = sw * 0.5
+    emit_quad(mut verts, x0 - half, y0 - half, sw, sw, vw, vh, col)
+    return
+  }
+  inv_len = 1.0 / sqrt(len_sq)
+  nx = -dy * inv_len * (sw * 0.5)
+  ny = dx * inv_len * (sw * 0.5)
+  ax = x0 + nx
+  ay = y0 + ny
+  bx = x0 - nx
+  by = y0 - ny
+  cx = x1 - nx
+  cy = y1 - ny
+  dxp = x1 + nx
+  dyp = y1 + ny
+  emit_tri(mut verts, ax, ay, bx, by, cx, cy, vw, vh, col)
+  emit_tri(mut verts, ax, ay, cx, cy, dxp, dyp, vw, vh, col)
+}
+
+// --- Built-in 5x7 bitmap glyph font ---
+
+fn p5(r0: 0..32, r1: 0..32, r2: 0..32, r3: 0..32, r4: 0..32, r5: 0..32, r6: 0..32) -> u64 {
+  a0: u64 = r0
+  a1: u64 = r1
+  a2: u64 = r2
+  a3: u64 = r3
+  a4: u64 = r4
+  a5: u64 = r5
+  a6: u64 = r6
+  bit_or(
+    shift_left(a0, 30),
+    bit_or(
+      shift_left(a1, 25),
+      bit_or(
+        shift_left(a2, 20),
+        bit_or(
+          shift_left(a3, 15),
+          bit_or(shift_left(a4, 10), bit_or(shift_left(a5, 5), a6)),
+        ),
+      ),
+    ),
+  )
+}
+
+fn glyph_5x7(b: Byte) -> u64 {
+  c = if b >= 'a' and b <= 'z' { b - 32 } else { b }
+  if c == 'A' {
+    p5(14, 17, 17, 31, 17, 17, 17)
+  } else if c == 'B' {
+    p5(30, 17, 17, 30, 17, 17, 30)
+  } else if c == 'C' {
+    p5(14, 17, 16, 16, 16, 17, 14)
+  } else if c == 'D' {
+    p5(30, 17, 17, 17, 17, 17, 30)
+  } else if c == 'E' {
+    p5(31, 16, 16, 30, 16, 16, 31)
+  } else if c == 'F' {
+    p5(31, 16, 16, 30, 16, 16, 16)
+  } else if c == 'G' {
+    p5(14, 17, 16, 23, 17, 17, 14)
+  } else if c == 'H' {
+    p5(17, 17, 17, 31, 17, 17, 17)
+  } else if c == 'I' {
+    p5(14, 4, 4, 4, 4, 4, 14)
+  } else if c == 'J' {
+    p5(7, 2, 2, 2, 18, 18, 12)
+  } else if c == 'K' {
+    p5(17, 18, 20, 24, 20, 18, 17)
+  } else if c == 'L' {
+    p5(16, 16, 16, 16, 16, 16, 31)
+  } else if c == 'M' {
+    p5(17, 27, 21, 21, 17, 17, 17)
+  } else if c == 'N' {
+    p5(17, 25, 21, 19, 17, 17, 17)
+  } else if c == 'O' {
+    p5(14, 17, 17, 17, 17, 17, 14)
+  } else if c == 'P' {
+    p5(30, 17, 17, 30, 16, 16, 16)
+  } else if c == 'Q' {
+    p5(14, 17, 17, 17, 21, 18, 13)
+  } else if c == 'R' {
+    p5(30, 17, 17, 30, 20, 18, 17)
+  } else if c == 'S' {
+    p5(15, 16, 16, 14, 1, 1, 30)
+  } else if c == 'T' {
+    p5(31, 4, 4, 4, 4, 4, 4)
+  } else if c == 'U' {
+    p5(17, 17, 17, 17, 17, 17, 14)
+  } else if c == 'V' {
+    p5(17, 17, 17, 17, 17, 10, 4)
+  } else if c == 'W' {
+    p5(17, 17, 17, 21, 21, 27, 17)
+  } else if c == 'X' {
+    p5(17, 17, 10, 4, 10, 17, 17)
+  } else if c == 'Y' {
+    p5(17, 17, 10, 4, 4, 4, 4)
+  } else if c == 'Z' {
+    p5(31, 1, 2, 4, 8, 16, 31)
+  } else if c == '0' {
+    p5(14, 17, 19, 21, 25, 17, 14)
+  } else if c == '1' {
+    p5(4, 12, 4, 4, 4, 4, 14)
+  } else if c == '2' {
+    p5(14, 17, 1, 6, 8, 16, 31)
+  } else if c == '3' {
+    p5(30, 1, 1, 14, 1, 1, 30)
+  } else if c == '4' {
+    p5(2, 6, 10, 18, 31, 2, 2)
+  } else if c == '5' {
+    p5(31, 16, 30, 1, 1, 17, 14)
+  } else if c == '6' {
+    p5(14, 16, 30, 17, 17, 17, 14)
+  } else if c == '7' {
+    p5(31, 1, 2, 4, 8, 8, 8)
+  } else if c == '8' {
+    p5(14, 17, 17, 14, 17, 17, 14)
+  } else if c == '9' {
+    p5(14, 17, 17, 15, 1, 2, 12)
+  } else if c == '!' {
+    p5(4, 4, 4, 4, 4, 0, 4)
+  } else if c == '.' {
+    p5(0, 0, 0, 0, 0, 12, 12)
+  } else if c == ',' {
+    p5(0, 0, 0, 0, 4, 4, 8)
+  } else if c == ':' {
+    p5(0, 4, 4, 0, 4, 4, 0)
+  } else if c == ';' {
+    p5(0, 4, 4, 0, 4, 4, 8)
+  } else if c == '-' {
+    p5(0, 0, 0, 31, 0, 0, 0)
+  } else if c == '+' {
+    p5(0, 4, 4, 31, 4, 4, 0)
+  } else if c == '=' {
+    p5(0, 0, 31, 0, 31, 0, 0)
+  } else if c == '/' {
+    p5(1, 2, 2, 4, 8, 8, 16)
+  } else if c == '%' {
+    p5(25, 26, 2, 4, 8, 11, 19)
+  } else if c == '#' {
+    p5(10, 31, 10, 10, 31, 10, 0)
+  } else if c == '&' {
+    p5(12, 18, 20, 8, 21, 18, 13)
+  } else if c == '(' {
+    p5(2, 4, 8, 8, 8, 4, 2)
+  } else if c == ')' {
+    p5(8, 4, 2, 2, 2, 4, 8)
+  } else if c == '[' {
+    p5(14, 8, 8, 8, 8, 8, 14)
+  } else if c == ']' {
+    p5(14, 2, 2, 2, 2, 2, 14)
+  } else if c == '<' {
+    p5(2, 4, 8, 16, 8, 4, 2)
+  } else if c == '>' {
+    p5(8, 4, 2, 1, 2, 4, 8)
+  } else if c == '?' {
+    p5(14, 17, 2, 4, 4, 0, 4)
+  } else if c == '_' {
+    p5(0, 0, 0, 0, 0, 0, 31)
+  } else if c == '"' {
+    p5(10, 10, 0, 0, 0, 0, 0)
+  } else if c == '\'' {
+    p5(4, 4, 0, 0, 0, 0, 0)
+  } else if c == '*' {
+    p5(0, 10, 4, 31, 4, 10, 0)
+  } else if c == '@' {
+    p5(14, 17, 23, 21, 23, 16, 14)
+  } else if c > 32 and c < 127 {
+    // Fallback box for any remaining printable ASCII symbol.
+    p5(31, 17, 17, 17, 17, 17, 31)
+  } else {
+    0
+  }
+}
+
+fn emit_glyph(
+  verts: mut List[PaintVertex],
+  b: Byte,
+  gx: f32,
+  gy: f32,
+  char_w: f32,
+  font_size: f32,
+  vw: f32,
+  vh: f32,
+  col: Vec4,
+) <Alloc> {
+  bits = glyph_5x7(b)
+  if bits == 0 {
+    return
+  }
+  px_w = char_w / 6.0
+  px_h = font_size / 8.0
+  loop row in 0..7 {
+    ry = gy + float(row) * px_h
+    mut run_start: 0..6 = 5
+    loop col_idx in 0..5 {
+      sh: Byte = (6 - row) * 5 + (4 - col_idx)
+      on = bit_and(shift_right(bits, sh), 1) == 1
+      if on {
+        if run_start == 5 {
+          run_start = col_idx
+        }
+      } else if run_start < 5 {
+        run_len = col_idx - run_start
+        emit_quad(
+          mut verts,
+          gx + float(run_start) * px_w,
+          ry,
+          float(run_len) * px_w,
+          px_h,
+          vw,
+          vh,
+          col,
+        )
+        run_start = 5
+      }
+    }
+    if run_start < 5 {
+      run_len = 5 - run_start
+      emit_quad(
+        mut verts,
+        gx + float(run_start) * px_w,
+        ry,
+        float(run_len) * px_w,
+        px_h,
+        vw,
+        vh,
+        col,
+      )
+    }
+  }
+}
+
+fn emit_text_box(
+  verts: mut List[PaintVertex],
+  box: LayoutBox,
+  fg: Vec4,
+  vw: f32,
+  vh: f32,
+) <Alloc> {
+  if fg.w <= 0.001 {
+    return
+  }
+  s = box.text
+  (lo, hi) = trim_bounds(s, 0, s.size)
+  if lo >= hi or hi > s.size {
+    return
+  }
+  font_size = box.style.font_size
+  char_w = font_size * 0.6
+  line_h = font_size * 1.25
+  max_w = box.rect.width
+  mut cur_w: f32 = 0.0
+  mut cur_y: f32 = box.rect.y
+  mut pos: Nat = lo
+
+  loop decreases hi - pos {
+    if pos >= hi { break }
+    match next_token_range(s, pos, hi) {
+      .none { break }
+      .some((w_lo, w_hi)) {
+        word_chars = count_codepoints(s, w_lo, w_hi)
+        word_w = float(word_chars) * char_w
+        if cur_w > 0.0 {
+          if max_w > 0.0 and cur_w + char_w + word_w > max_w {
+            cur_y = cur_y + line_h
+            cur_w = 0.0
+          } else {
+            cur_w = cur_w + char_w
+          }
+        }
+        if w_lo <= w_hi and w_hi <= s.size {
+          loop idx in w_lo..w_hi {
+            b = s[idx]
+            if b < 128 or b >= 192 {
+              if max_w > char_w and cur_w > 0.0 and cur_w + char_w > max_w {
+                cur_y = cur_y + line_h
+                cur_w = 0.0
+              }
+              emit_glyph(mut verts, b, box.rect.x + cur_w, cur_y, char_w, font_size, vw, vh, fg)
+              cur_w = cur_w + char_w
+            }
+          }
+        }
+        if w_hi <= pos or w_hi > hi { break }
+        pos = w_hi
+      }
+    }
+  }
+}
+
+// --- Inline `<svg>` tessellation ---
+
+fn identity_svg_transform() -> SvgTransform {
+  SvgTransform(tx: 0.0, ty: 0.0, sx: 1.0, sy: 1.0)
+}
+
+fn compose_svg_transform(parent: SvgTransform, local: SvgTransform) -> SvgTransform {
+  SvgTransform(
+    tx: parent.tx + local.tx * parent.sx,
+    ty: parent.ty + local.ty * parent.sy,
+    sx: parent.sx * local.sx,
+    sy: parent.sy * local.sy,
+  )
+}
+
+fn apply_svg_x(xf: SvgTransform, x: f32) -> f32 {
+  xf.tx + x * xf.sx
+}
+
+fn apply_svg_y(xf: SvgTransform, y: f32) -> f32 {
+  xf.ty + y * xf.sy
+}
+
+fn parse_two_f32s(s: str, from: Nat, end: Nat) -> (Nat, f32, f32) {
+  mut count: 0..3 = 0
+  mut v0: f32 = 0.0
+  mut v1: f32 = 0.0
+  mut pos: Nat = from
+  loop decreases end - pos {
+    if pos >= end or pos >= s.size { break }
+    mut lo: Nat = pos
+    loop decreases end - lo {
+      if lo >= end or lo >= s.size { break }
+      b = s[lo]
+      if not is_ws(b) and b != ',' { break }
+      lo = lo + 1
+    }
+    if lo >= end or lo >= s.size { break }
+    mut hi: Nat = lo + 1
+    loop decreases end - hi {
+      if hi >= end or hi >= s.size { break }
+      b = s[hi]
+      if is_ws(b) or b == ',' { break }
+      hi = hi + 1
+    }
+    match parse_f32_slice(s, lo, hi) {
+      .some(v) {
+        if count == 0 {
+          v0 = v
+          count = 1
+        } else if count == 1 {
+          v1 = v
+          count = 2
+        }
+      }
+      .none { }
+    }
+    if hi > pos and hi <= end {
+      pos = hi
+    } else {
+      break
+    }
+  }
+  (count, v0, v1)
+}
+
+fn parse_svg_transform(s: str) -> SvgTransform {
+  mut xf = identity_svg_transform()
+  mut pos: Nat = 0
+  loop decreases s.size - pos {
+    if pos >= s.size { break }
+    mut lo: Nat = pos
+    loop decreases s.size - lo {
+      if lo >= s.size { break }
+      b = s[lo]
+      if is_ascii_letter(b) { break }
+      lo = lo + 1
+    }
+    if lo >= s.size { break }
+    mut name_end: Nat = lo
+    loop decreases s.size - name_end {
+      if name_end >= s.size { break }
+      if not is_ascii_letter(s[name_end]) { break }
+      name_end = name_end + 1
+    }
+    mut open_p: Nat = name_end
+    loop decreases s.size - open_p {
+      if open_p >= s.size { break }
+      if s[open_p] == '(' { break }
+      open_p = open_p + 1
+    }
+    if open_p >= s.size { break }
+    mut close_p: Nat = open_p + 1
+    loop decreases s.size - close_p {
+      if close_p >= s.size { break }
+      if s[close_p] == ')' { break }
+      close_p = close_p + 1
+    }
+    if close_p >= s.size { break }
+    fname = slice_str(s, lo, name_end)
+    (cnt, a0, a1) = parse_two_f32s(s, open_p + 1, close_p)
+    if eq_ci(fname, "translate") {
+      dx = if cnt >= 1 { a0 } else { 0.0 }
+      dy = if cnt >= 2 { a1 } else { 0.0 }
+      xf = compose_svg_transform(xf, SvgTransform(tx: dx, ty: dy, sx: 1.0, sy: 1.0))
+    } else if eq_ci(fname, "scale") {
+      sx = if cnt >= 1 { a0 } else { 1.0 }
+      sy = if cnt >= 2 { a1 } else { sx }
+      xf = compose_svg_transform(xf, SvgTransform(tx: 0.0, ty: 0.0, sx: sx, sy: sy))
+    }
+    next_pos = close_p + 1
+    if next_pos > pos and next_pos <= s.size {
+      pos = next_pos
+    } else {
+      break
+    }
+  }
+  xf
+}
+
+fn svg_f32_attr(box: LayoutBox, name: str, fallback: f32) -> f32 {
+  match box_attr(box, name) {
+    .some(v) {
+      match parse_f32(v) {
+        .some(n) { n }
+        .none { fallback }
+      }
+    }
+    .none { fallback }
+  }
+}
+
+fn svg_paint_color(
+  box: LayoutBox,
+  attr_name: str,
+  default_color: Option[Color],
+  opacity: f32,
+  monochrome: bool,
+) -> Option[Vec4] {
+  match box_attr(box, attr_name) {
+    .some(v) {
+      trimmed = trim_slice(v, 0, v.size)
+      if eq_ci(trimmed, "none") or eq_ci(trimmed, "transparent") {
+        .none
+      } else {
+        match parse_color(trimmed) {
+          .some(c) {
+            vc = color_to_vec4(c, opacity, monochrome)
+            if vc.w > 0.001 { .some(vc) } else { .none }
+          }
+          .none { .none }
+        }
+      }
+    }
+    .none {
+      match default_color {
+        .some(c) {
+          vc = color_to_vec4(c, opacity, monochrome)
+          if vc.w > 0.001 { .some(vc) } else { .none }
+        }
+        .none { .none }
+      }
+    }
+  }
+}
+
+fn skip_path_sep(s: str, from: Nat) -> Nat {
+  mut p: Nat = from
+  loop decreases s.size - p {
+    if p >= s.size { break }
+    b = s[p]
+    if not is_ws(b) and b != ',' { break }
+    p = p + 1
+  }
+  p
+}
+
+fn is_path_num_start(b: Byte) -> bool {
+  is_ascii_digit(b) or b == '-' or b == '+' or b == '.'
+}
+
+fn next_path_number(s: str, from: Nat) -> Option[(f32, Nat)] {
+  p = skip_path_sep(s, from)
+  if p >= s.size {
+    return .none
+  }
+  if not is_path_num_start(s[p]) {
+    return .none
+  }
+  mut hi: Nat = p
+  if s[hi] == '-' or s[hi] == '+' {
+    hi = hi + 1
+  }
+  mut seen_dot = false
+  loop decreases s.size - hi {
+    if hi >= s.size { break }
+    b = s[hi]
+    if is_ascii_digit(b) {
+      hi = hi + 1
+    } else if b == '.' and not seen_dot {
+      seen_dot = true
+      hi = hi + 1
+    } else {
+      break
+    }
+  }
+  match parse_f32_slice(s, p, hi) {
+    .some(v) { .some((v, hi)) }
+    .none { .none }
+  }
+}
+
+fn flush_svg_subpath(
+  verts: mut List[PaintVertex],
+  pts: List[Vec2],
+  closed: bool,
+  fill_col: Option[Vec4],
+  stroke_col: Option[Vec4],
+  sw: f32,
+  vw: f32,
+  vh: f32,
+) <Alloc> {
+  if pts.size == 0 {
+    return
+  }
+  match fill_col {
+    .some(fc) {
+      if pts.size >= 3 {
+        p0 = pts[0]
+        loop i in 1..pts.size - 1 {
+          p1 = pts[i]
+          p2 = pts[i + 1]
+          emit_tri(mut verts, p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, vw, vh, fc)
+        }
+      }
+    }
+    .none { }
+  }
+  match stroke_col {
+    .some(sc) {
+      if pts.size >= 2 and sw > 0.0 {
+        loop i in 0..pts.size - 1 {
+          a = pts[i]
+          b = pts[i + 1]
+          emit_line_seg(mut verts, a.x, a.y, b.x, b.y, sw, vw, vh, sc)
+        }
+        if closed and pts.size >= 3 {
+          last = pts[pts.size - 1]
+          first = pts[0]
+          emit_line_seg(mut verts, last.x, last.y, first.x, first.y, sw, vw, vh, sc)
+        }
+      }
+    }
+    .none { }
+  }
+}
+
+fn emit_svg_path(
+  verts: mut List[PaintVertex],
+  d: str,
+  xf: SvgTransform,
+  fill_col: Option[Vec4],
+  stroke_col: Option[Vec4],
+  sw: f32,
+  vw: f32,
+  vh: f32,
+) <Alloc> {
+  mut pts: List[Vec2] = []
+  mut cur_x: f32 = 0.0
+  mut cur_y: f32 = 0.0
+  mut start_x: f32 = 0.0
+  mut start_y: f32 = 0.0
+  mut cmd: Byte = 0
+  mut pos: Nat = 0
+
+  loop decreases d.size - pos {
+    p0 = skip_path_sep(d, pos)
+    if p0 < pos or p0 >= d.size { break }
+    b = d[p0]
+    if is_ascii_letter(b) {
+      cmd = b
+      pos = p0 + 1
+      if cmd == 'Z' or cmd == 'z' {
+        flush_svg_subpath(mut verts, pts, true, fill_col, stroke_col, sw, vw, vh)
+        pts = []
+        cur_x = start_x
+        cur_y = start_y
+        cmd = 0
+      }
+    } else if cmd == 0 {
+      pos = p0 + 1
+    } else if cmd == 'M' or cmd == 'm' or cmd == 'L' or cmd == 'l' {
+      match next_path_number(d, p0) {
+        .some((nx, p1)) {
+          match next_path_number(d, p1) {
+            .some((ny, p2)) {
+              if cmd == 'M' or cmd == 'm' {
+                if pts.size > 0 {
+                  flush_svg_subpath(mut verts, pts, false, fill_col, stroke_col, sw, vw, vh)
+                  pts = []
+                }
+                if cmd == 'm' {
+                  cur_x = cur_x + nx
+                  cur_y = cur_y + ny
+                  cmd = 'l'
+                } else {
+                  cur_x = nx
+                  cur_y = ny
+                  cmd = 'L'
+                }
+                start_x = cur_x
+                start_y = cur_y
+              } else if cmd == 'l' {
+                cur_x = cur_x + nx
+                cur_y = cur_y + ny
+              } else {
+                cur_x = nx
+                cur_y = ny
+              }
+              push(mut pts, vec2(apply_svg_x(xf, cur_x), apply_svg_y(xf, cur_y)))
+              if p2 > pos and p2 <= d.size { pos = p2 } else { break }
+            }
+            .none { break }
+          }
+        }
+        .none { break }
+      }
+    } else if cmd == 'H' or cmd == 'h' {
+      match next_path_number(d, p0) {
+        .some((nx, p1)) {
+          cur_x = if cmd == 'h' { cur_x + nx } else { nx }
+          push(mut pts, vec2(apply_svg_x(xf, cur_x), apply_svg_y(xf, cur_y)))
+          if p1 > pos and p1 <= d.size { pos = p1 } else { break }
+        }
+        .none { break }
+      }
+    } else if cmd == 'V' or cmd == 'v' {
+      match next_path_number(d, p0) {
+        .some((ny, p1)) {
+          cur_y = if cmd == 'v' { cur_y + ny } else { ny }
+          push(mut pts, vec2(apply_svg_x(xf, cur_x), apply_svg_y(xf, cur_y)))
+          if p1 > pos and p1 <= d.size { pos = p1 } else { break }
+        }
+        .none { break }
+      }
+    } else {
+      // Skip unsupported path command arguments safely.
+      pos = p0 + 1
+    }
+  }
+  if pts.size > 0 {
+    flush_svg_subpath(mut verts, pts, false, fill_col, stroke_col, sw, vw, vh)
+  }
+}
+
+fn emit_svg_node(
+  verts: mut List[PaintVertex],
+  box: LayoutBox,
+  parent_xf: SvgTransform,
+  parent_opacity: f32,
+  monochrome: bool,
+  vw: f32,
+  vh: f32,
+) <Alloc> {
+  match box.style.display {
+    .none { return }
+    .block { }
+    .flex { }
+  }
+  eff_op = clamp01(parent_opacity * box.style.opacity)
+  if eff_op <= 0.001 {
+    return
+  }
+  xf = match box_attr(box, "transform") {
+    .some(ts) { compose_svg_transform(parent_xf, parse_svg_transform(ts)) }
+    .none { parent_xf }
+  }
+  scale_avg = (abs(xf.sx) + abs(xf.sy)) * 0.5
+  raw_sw = svg_f32_attr(box, "stroke-width", 1.0)
+  sw = max_f32(0.0, raw_sw * scale_avg)
+  default_black: Option[Color] = .some(Color(r: 0, g: 0, b: 0, a: 255))
+
+  if eq_ci(box.tag, "rect") {
+    rx = svg_f32_attr(box, "x", 0.0)
+    ry = svg_f32_attr(box, "y", 0.0)
+    rw = svg_f32_attr(box, "width", 0.0)
+    rh = svg_f32_attr(box, "height", 0.0)
+    x0 = apply_svg_x(xf, rx)
+    y0 = apply_svg_y(xf, ry)
+    x1 = apply_svg_x(xf, rx + rw)
+    y1 = apply_svg_y(xf, ry + rh)
+    lx = min_f32(x0, x1)
+    ty = min_f32(y0, y1)
+    w = abs(x1 - x0)
+    h = abs(y1 - y0)
+    match svg_paint_color(box, "fill", default_black, eff_op, monochrome) {
+      .some(fc) { emit_quad(mut verts, lx, ty, w, h, vw, vh, fc) }
+      .none { }
+    }
+    match svg_paint_color(box, "stroke", .none, eff_op, monochrome) {
+      .some(sc) {
+        if sw > 0.0 and w > 0.0 and h > 0.0 {
+          emit_quad(mut verts, lx, ty, w, sw, vw, vh, sc)
+          emit_quad(mut verts, lx, ty + h - sw, w, sw, vw, vh, sc)
+          emit_quad(mut verts, lx, ty, sw, h, vw, vh, sc)
+          emit_quad(mut verts, lx + w - sw, ty, sw, h, vw, vh, sc)
+        }
+      }
+      .none { }
+    }
+  } else if eq_ci(box.tag, "circle") {
+    cx = apply_svg_x(xf, svg_f32_attr(box, "cx", 0.0))
+    cy = apply_svg_y(xf, svg_f32_attr(box, "cy", 0.0))
+    r = svg_f32_attr(box, "r", 0.0)
+    rx = r * abs(xf.sx)
+    ry = r * abs(xf.sy)
+    if rx > 0.0 and ry > 0.0 {
+      fill_col = svg_paint_color(box, "fill", default_black, eff_op, monochrome)
+      stroke_col = svg_paint_color(box, "stroke", .none, eff_op, monochrome)
+      tau: f32 = 6.28318530718
+      segs: Nat = 20
+      loop i in 0..segs {
+        a0 = tau * float(i) / float(segs)
+        a1 = tau * float(i + 1) / float(segs)
+        p0x = cx + rx * cos(a0)
+        p0y = cy + ry * sin(a0)
+        p1x = cx + rx * cos(a1)
+        p1y = cy + ry * sin(a1)
+        match fill_col {
+          .some(fc) { emit_tri(mut verts, cx, cy, p0x, p0y, p1x, p1y, vw, vh, fc) }
+          .none { }
+        }
+        match stroke_col {
+          .some(sc) { emit_line_seg(mut verts, p0x, p0y, p1x, p1y, sw, vw, vh, sc) }
+          .none { }
+        }
+      }
+    }
+  } else if eq_ci(box.tag, "line") {
+    x1 = apply_svg_x(xf, svg_f32_attr(box, "x1", 0.0))
+    y1 = apply_svg_y(xf, svg_f32_attr(box, "y1", 0.0))
+    x2 = apply_svg_x(xf, svg_f32_attr(box, "x2", 0.0))
+    y2 = apply_svg_y(xf, svg_f32_attr(box, "y2", 0.0))
+    match svg_paint_color(box, "stroke", .none, eff_op, monochrome) {
+      .some(sc) { emit_line_seg(mut verts, x1, y1, x2, y2, sw, vw, vh, sc) }
+      .none { }
+    }
+  } else if eq_ci(box.tag, "path") {
+    match box_attr(box, "d") {
+      .some(d) {
+        fill_col = svg_paint_color(box, "fill", default_black, eff_op, monochrome)
+        stroke_col = svg_paint_color(box, "stroke", .none, eff_op, monochrome)
+        emit_svg_path(mut verts, d, xf, fill_col, stroke_col, sw, vw, vh)
+      }
+      .none { }
+    }
+  } else {
+    loop child in box.children {
+      emit_svg_node(mut verts, child, xf, eff_op, monochrome, vw, vh)
+    }
+  }
+}
+
+fn paint_box(
+  verts: mut List[PaintVertex],
+  box: LayoutBox,
+  parent_color: Color,
+  parent_opacity: f32,
+  monochrome: bool,
+  vw: f32,
+  vh: f32,
+) <Alloc> {
+  match box.style.display {
+    .none { return }
+    .block { }
+    .flex { }
+  }
+  eff_op = clamp01(parent_opacity * box.style.opacity)
+  if eff_op <= 0.001 {
+    return
+  }
+  fg_color = match box.style.color {
+    .some(c) { c }
+    .none { parent_color }
+  }
+  r = box.rect
+
+  // 1. Background quad
+  match box.style.background {
+    .some(bg) {
+      bg_v = color_to_vec4(bg, eff_op, monochrome)
+      if bg_v.w > 0.001 {
+        emit_quad(mut verts, r.x, r.y, r.width, r.height, vw, vh, bg_v)
+      }
+    }
+    .none { }
+  }
+
+  // 2. Crisp 4-edge borders
+  if box.style.border_width > 0.0 {
+    bc = match box.style.border_color {
+      .some(c) { c }
+      .none { fg_color }
+    }
+    b_v = color_to_vec4(bc, eff_op, monochrome)
+    if b_v.w > 0.001 and r.width > 0.0 and r.height > 0.0 {
+      bw = min_f32(box.style.border_width, min_f32(r.width * 0.5, r.height * 0.5))
+      emit_quad(mut verts, r.x, r.y, r.width, bw, vw, vh, b_v)
+      emit_quad(mut verts, r.x, r.y + r.height - bw, r.width, bw, vw, vh, b_v)
+      inner_h = max_f32(0.0, r.height - 2.0 * bw)
+      emit_quad(mut verts, r.x, r.y + bw, bw, inner_h, vw, vh, b_v)
+      emit_quad(mut verts, r.x + r.width - bw, r.y + bw, bw, inner_h, vw, vh, b_v)
+    }
+  }
+
+  // 3. Text node glyphs
+  if box.tag.size == 0 and box.text.size > 0 {
+    fg_v = color_to_vec4(fg_color, eff_op, monochrome)
+    emit_text_box(mut verts, box, fg_v, vw, vh)
+    return
+  }
+
+  // 4. Inline `<svg>` primitives
+  if eq_ci(box.tag, "svg") {
+    svg_xf = match box_attr(box, "viewBox") {
+      .some(vb) {
+        match parse_viewbox(vb) {
+          .some(q) {
+            (min_x, min_y, vb_w, vb_h) = q
+            if vb_w > 0.0 and vb_h > 0.0 {
+              sx = r.width / vb_w
+              sy = r.height / vb_h
+              SvgTransform(tx: r.x - min_x * sx, ty: r.y - min_y * sy, sx: sx, sy: sy)
+            } else {
+              SvgTransform(tx: r.x, ty: r.y, sx: 1.0, sy: 1.0)
+            }
+          }
+          .none { SvgTransform(tx: r.x, ty: r.y, sx: 1.0, sy: 1.0) }
+        }
+      }
+      .none { SvgTransform(tx: r.x, ty: r.y, sx: 1.0, sy: 1.0) }
+    }
+    loop child in box.children {
+      emit_svg_node(mut verts, child, svg_xf, eff_op, monochrome, vw, vh)
+    }
+    return
+  }
+
+  // 5. Painter's order children
+  loop child in box.children {
+    paint_box(mut verts, child, fg_color, eff_op, monochrome, vw, vh)
+  }
+}
+
+// Walks a `LayoutBox` tree in painter's order and emits NDC triangles for backgrounds,
+// borders, 5x7 bitmap text glyphs, and inline `<svg>` primitives.
+// When `monochrome` is `true`, non-zero luminance pixels map to monochrome green while
+// True Black `#000000` backgrounds emit no quads (keeping optical AR waveguides transparent).
+pub fn build_paint_vertices(
+  root: LayoutBox,
+  viewport_w: f32,
+  viewport_h: f32;
+  monochrome: bool = false,
+) -> List[PaintVertex] <Alloc> {
+  mut verts: List[PaintVertex] = []
+  default_fg = Color(r: 255, g: 255, b: 255, a: 255)
+  paint_box(mut verts, root, default_fg, 1.0, monochrome, viewport_w, viewport_h)
+  verts
+}
+
+// --- `std.gpu` Pipeline, Offscreen & Waveguide Framebuffer Rendering ---
+
+fn make_paint_pipeline() -> Pipeline[PaintVertex, PaintUniforms] <Gpu> {
+  gpu_pipeline(
+    vertex: fn(v: PaintVertex, u: PaintUniforms) -> (Vec4, PaintInter) {
+      clip = vec4(v.pos.x * u.scale, v.pos.y * u.scale, 0.0, 1.0)
+      (clip, PaintInter(color: v.color))
+    },
+    fragment: fn(inter: PaintInter, _u: PaintUniforms) -> Vec4 {
+      inter.color
+    },
+  )
+}
+
+fn draw_paint_vertices[batch: Pos = 60](
+  frame: mut Frame,
+  pipe: Pipeline[PaintVertex, PaintUniforms],
+  verts: List[PaintVertex],
+) <Gpu> {
+  zero_v = PaintVertex(pos: vec2(0.0, 0.0), color: vec4(0.0, 0.0, 0.0, 0.0))
+  mut base: Nat = 0
+  loop decreases verts.size - base {
+    if base >= verts.size { break }
+    rem = verts.size - base
+    chunk: [batch]PaintVertex = for k {
+      if k < rem {
+        idx: Nat = base + k
+        verts[idx]
+      } else {
+        zero_v
+      }
+    }
+    m = gpu_mesh(chunk)
+    gpu_draw(mut frame, pipe, m, PaintUniforms(scale: 1.0))
+    if base + batch <= verts.size {
+      base = base + batch
+    } else {
+      base = verts.size
+    }
+  }
+}
+
+fn f32_floor_clamped(x: f32, limit: Pos) -> 0..limit {
+  if not (x > 0.0) {
+    return 0
+  }
+  bits: u32 = __f32_to_bits(x)
+  exp: u32 = bit_and(shift_right(bits, 23), 0xFF)
+  if exp < 127 {
+    return 0
+  }
+  if exp >= 158 {
+    return limit - 1
+  }
+  mant: u32 = bit_or(bit_and(bits, 0x7FFFFF), 0x800000)
+  e: u32 = exp - 127
+  val_nat: Nat = if e <= 23 {
+    s: Byte = 23 - e
+    shift_right(mant, s)
+  } else {
+    s: Byte = e - 23
+    shift_left(mant, s)
+  }
+  if val_nat < limit {
+    val_nat
+  } else {
+    limit - 1
+  }
+}
+
+fn rasterize_paint_vertices(
+  pixels: mut List[Vec4],
+  w: Pos,
+  h: Pos,
+  verts: List[PaintVertex],
+) {
+  w_cap: 1..1000001 = if w <= 1000000 { w } else { 1000000 }
+  h_cap: 1..1000001 = if h <= 1000000 { h } else { 1000000 }
+  fw: f32 = float(w_cap)
+  fh: f32 = float(h_cap)
+  mut i: Nat = 0
+  loop decreases verts.size - i {
+    if i + 2 >= verts.size { break }
+    v0 = verts[i]
+    v1 = verts[i + 1]
+    v2 = verts[i + 2]
+    src = v0.color
+    if src.w > 0.001 {
+      x0 = (v0.pos.x + 1.0) * 0.5 * fw
+      y0 = (1.0 - v0.pos.y) * 0.5 * fh
+      x1 = (v1.pos.x + 1.0) * 0.5 * fw
+      y1 = (1.0 - v1.pos.y) * 0.5 * fh
+      x2 = (v2.pos.x + 1.0) * 0.5 * fw
+      y2 = (1.0 - v2.pos.y) * 0.5 * fh
+      min_x = min_f32(x0, min_f32(x1, x2))
+      max_x = max_f32(x0, max_f32(x1, x2))
+      min_y = min_f32(y0, min_f32(y1, y2))
+      max_y = max_f32(y0, max_f32(y1, y2))
+      area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+      if abs(area) > 0.00001 and max_x >= 0.0 and min_x < fw and max_y >= 0.0 and min_y < fh {
+        c_lo: 0..1000001 = f32_floor_clamped(min_x, w_cap)
+        c_hi: 0..1000001 = f32_floor_clamped(max_x, w_cap)
+        r_lo: 0..1000001 = f32_floor_clamped(min_y, h_cap)
+        r_hi: 0..1000001 = f32_floor_clamped(max_y, h_cap)
+        a = clamp01(src.w)
+        inv = 1.0 - a
+        if r_lo <= r_hi and c_lo <= c_hi {
+          loop r in r_lo..r_hi + 1 {
+            py: f32 = float(r) + 0.5
+            r_val: 0..1000001 = if r <= 1000000 { r } else { 1000000 }
+            row_base = r_val * w_cap
+            loop c in c_lo..c_hi + 1 {
+              px: f32 = float(c) + 0.5
+              e0 = (x1 - x0) * (py - y0) - (y1 - y0) * (px - x0)
+              e1 = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1)
+              e2 = (x0 - x2) * (py - y2) - (y0 - y2) * (px - x2)
+              inside = if area > 0.0 {
+                e0 >= 0.0 and e1 >= 0.0 and e2 >= 0.0
+              } else {
+                e0 <= 0.0 and e1 <= 0.0 and e2 <= 0.0
+              }
+              if inside {
+                c_val: 0..1000001 = if c <= 1000000 { c } else { 1000000 }
+                idx: Nat = row_base + c_val
+                if idx < pixels.size {
+                  if a >= 0.999 {
+                    pixels[idx] = vec4(src.x, src.y, src.z, 1.0)
+                  } else {
+                    dst = pixels[idx]
+                    pixels[idx] = vec4(
+                      src.x * a + dst.x * inv,
+                      src.y * a + dst.y * inv,
+                      src.z * a + dst.z * inv,
+                      1.0,
+                    )
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    i = i + 3
+  }
+}
+
+// Renders a laid-out `LayoutBox` tree into an `[h, w]Vec4` offscreen framebuffer via `std.gpu`.
+pub fn render_offscreen[h: Pos, w: Pos](
+  root: LayoutBox;
+  clear: Vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+  monochrome: bool = false,
+) -> [h, w]Vec4 <Gpu, Alloc> {
+  verts = build_paint_vertices(root, float(w), float(h), monochrome: monochrome)
+  pipe = make_paint_pipeline()
+  _ = gpu_offscreen[h, w] { frame: mut Frame ->
+    gpu_clear(mut frame, clear)
+    draw_paint_vertices[60](mut frame, pipe, verts)
+  }
+  total: Nat = h * w
+  mut pixels: List[Vec4] = with_capacity(total)
+  loop _ in 0..total {
+    push(mut pixels, clear)
+  }
+  rasterize_paint_vertices(mut pixels, w, h, verts)
+  for r, c {
+    idx_wide = r * w + c
+    if idx_wide < pixels.size {
+      idx: Nat = idx_wide
+      pixels[idx]
+    } else {
+      clear
+    }
+  }
+}
+
+// Parses HTML/SVG, lays it out at `(w, h)`, and renders it into an `[h, w]Vec4` offscreen framebuffer.
+pub fn render_html_offscreen[h: Pos, w: Pos](
+  html_str: str;
+  clear: Vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+  monochrome: bool = false,
+) -> Result[[h, w]Vec4, ParseError] <Gpu, Alloc> {
+  match parse(html_str) {
+    .ok(root) {
+      box = layout(root, float(w), float(h))
+      .ok(render_offscreen[h, w](box, clear: clear, monochrome: monochrome))
+    }
+    .err(e) { .err(e) }
+  }
+}
+
+// Renders HTML/SVG directly into a True-Black `#000000` monochrome waveguide AR framebuffer.
+pub fn render_waveguide[h: Pos, w: Pos](
+  html_str: str,
+) -> Result[[h, w]Vec4, ParseError] <Gpu, Alloc> {
+  render_html_offscreen[h, w](
+    html_str,
+    clear: vec4(0.0, 0.0, 0.0, 1.0),
+    monochrome: true,
+  )
+}
+
+// --- Event-Driven `std.window` Shell (0 FPS at idle) ---
+
+// Opens a native `std.window`, renders `initial_html` on `.redraw`/`.resize`, and sleeps at
+// 0% CPU / 0 FPS when idle. Only schedules a redraw on `.resize` or when a left-button click
+// hits an element and `on_hit(hit)` returns `.some(next_html)`. Exits cleanly on `.close`
+// or `.key_down(.escape)`.
+pub fn run_window[batch: Pos = 60](
+  title: str,
+  width: u32,
+  height: u32,
+  initial_html: str,
+  on_hit: fn(Hit) -> Option[str] <Alloc>;
+  clear: Vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+  monochrome: bool = false,
+) -> Result[(), ParseError] <Window, Gpu, Alloc, Diverge> {
+  match parse(initial_html) {
+    .ok(_) { }
+    .err(e) { return .err(e) }
+  }
+  pipe = make_paint_pipeline()
+  win_open(title, width, height) { win: mut Win ->
+    mut doc = match parse(initial_html) {
+      .ok(n) { n }
+      .err(_) { .text("") }
+    }
+    mut vw: f32 = float(width)
+    mut vh: f32 = float(height)
+    mut cur_box = layout(doc, vw, vh)
+    mut ptr_x: f32 = 0.0
+    mut ptr_y: f32 = 0.0
+    loop {
+      ev = win_next_event(mut win)
+      match ev {
+        .close { break }
+        .key_down(k) {
+          match k {
+            .escape { break }
+            _ {}
+          }
+        }
+        .resize(sz) {
+          vw = float(sz.width)
+          vh = float(sz.height)
+          cur_box = layout(doc, vw, vh)
+          win_request_redraw(mut win)
+        }
+        .pointer_move(pt) {
+          ptr_x = pt.x
+          ptr_y = pt.y
+        }
+        .pointer_button(pb) {
+          if pb.pressed {
+            match pb.button {
+              .left {
+                match hit_test(cur_box, ptr_x, ptr_y) {
+                  .some(h) {
+                    match on_hit(h) {
+                      .some(next_html) {
+                        match parse(next_html) {
+                          .ok(next_doc) {
+                            doc = next_doc
+                            cur_box = layout(doc, vw, vh)
+                            win_request_redraw(mut win)
+                          }
+                          .err(_) { }
+                        }
+                      }
+                      .none { }
+                    }
+                  }
+                  .none { }
+                }
+              }
+              _ {}
+            }
+          }
+        }
+        .redraw {
+          verts = build_paint_vertices(cur_box, vw, vh, monochrome: monochrome)
+          win_render(mut win) { frame: mut Frame ->
+            gpu_clear(mut frame, clear)
+            draw_paint_vertices[batch](mut frame, pipe, verts)
+          }
+        }
+        _ {}
+      }
+    }
+  }
+  .ok(())
+}
+
