@@ -224,6 +224,113 @@ impl System for Linux {
             Raw::ProcessRead => 63,
             Raw::ProcessWrite => 64,
             Raw::ProcessClose => 57,
+            Raw::ProcessRss => {
+                // Read current RSS from `/proc/self/statm` (field 2 * 4096) via raw syscalls.
+                // Stack layout (160 bytes):
+                //   [sp+0..17]   "/proc/self/statm\0"
+                //   [sp+16..24]  NUL + saved read count
+                //   [sp+24..32]  saved fd
+                //   [sp+32..160] 128-byte read buffer
+                const X9: u32 = 9;
+                const X10: u32 = 10;
+                const X11: u32 = 11;
+                const X12: u32 = 12;
+                const X13: u32 = 13;
+                const X14: u32 = 14;
+                let fail = asm.label();
+                let skip_first = asm.label();
+                let parse_second = asm.label();
+                let parsed = asm.label();
+                let done = asm.label();
+
+                asm.reserve_stack(160);
+                let w0 = u64::from_le_bytes(*b"/proc/se");
+                let w1 = u64::from_le_bytes(*b"lf/statm");
+                asm.mov64(X9, w0);
+                asm.store(Place::Frame(0), X9, 8);
+                asm.mov64(X9, w1);
+                asm.store(Place::Frame(8), X9, 8);
+                asm.mov_w(X9, 0);
+                asm.store(Place::Frame(16), X9, 8);
+
+                // openat(AT_FDCWD = -100, "/proc/self/statm", O_RDONLY|O_CLOEXEC = 0x80000, 0)
+                asm.mov64(X0, -100i64 as u64);
+                asm.stack_address(X1, 0);
+                asm.mov64(X2, 0x80000);
+                asm.mov_w(X3, 0);
+                asm.mov_w(X8, 56);
+                asm.svc();
+                asm.mov_w(X9, 0);
+                asm.cmp(X0, X9);
+                asm.cond(LT, fail);
+                asm.store(Place::Frame(24), X0, 8);
+
+                // read(fd, buf = sp+32, 128)
+                asm.stack_address(X1, 32);
+                asm.mov_w(X2, 128);
+                asm.mov_w(X8, 63);
+                asm.svc();
+                asm.store(Place::Frame(16), X0, 8);
+
+                // close(fd)
+                asm.load(X0, 8, false, Place::Frame(24));
+                asm.mov_w(X8, 57);
+                asm.svc();
+
+                // Check read length > 0
+                asm.load(X1, 8, false, Place::Frame(16));
+                asm.mov_w(X9, 1);
+                asm.cmp(X1, X9);
+                asm.cond(LT, fail);
+
+                // X2 = ptr (sp+32), X3 = end (ptr + got), X11 = ' '
+                asm.stack_address(X2, 32);
+                asm.add(X3, X2, X1);
+                asm.mov_w(X11, u16::from(b' '));
+
+                // Skip first whitespace-separated field
+                asm.bind(skip_first);
+                asm.cmp(X2, X3);
+                asm.cond(arm64::GE, fail);
+                asm.load(X10, 1, false, Place::At(X2));
+                asm.add_or_sub_imm(false, X2, X2, 1);
+                asm.cmp(X10, X11);
+                asm.cond(arm64::NE, skip_first);
+
+                // Parse second field (resident pages) as unsigned decimal
+                // X9 = acc, X12 = 10, X13 = '0' (48), X14 = '9'+1 (58)
+                asm.mov_w(X9, 0);
+                asm.mov_w(X12, 10);
+                asm.mov_w(X13, u16::from(b'0'));
+                asm.mov_w(X14, u16::from(b'9' + 1));
+                asm.bind(parse_second);
+                asm.cmp(X2, X3);
+                asm.cond(arm64::GE, parsed);
+                asm.load(X10, 1, false, Place::At(X2));
+                asm.cmp(X10, X13);
+                asm.cond(LT, parsed);
+                asm.cmp(X10, X14);
+                asm.cond(arm64::GE, parsed);
+                asm.add_or_sub_imm(true, X10, X10, u32::from(b'0'));
+                // mul x9, x9, x12
+                asm.three(0x9b00_7c00, X9, X9, X12);
+                asm.add(X9, X9, X10);
+                asm.add_or_sub_imm(false, X2, X2, 1);
+                asm.branch(parse_second);
+
+                asm.bind(parsed);
+                asm.mov_w(X12, 4096);
+                // mul x0, x9, x12
+                asm.three(0x9b00_7c00, X0, X9, X12);
+                asm.branch(done);
+
+                asm.bind(fail);
+                asm.mov_w(X0, 0);
+
+                asm.bind(done);
+                asm.release_stack(160);
+                return;
+            }
             Raw::GpuRead => 63,
             Raw::GpuWrite => 64,
             Raw::GpuOpen => 56,

@@ -24,20 +24,17 @@ use viz (
   build_chrome_and_hud_vertices,
   build_minimap_vertices,
   build_minimap_vertices_multi,
-  build_profiler_overlay_vertices,
   compose_compute_heatmap_rgb,
   compose_surprise_rgb,
   compute_heat_color,
   compute_stage_budget,
   cycle_focal_agent,
-  draw_profiler_overlay_rgb,
   dream_match_pct,
   dream_metrics,
   dream_mse,
-  estimate_memory_mb,
   heat_color,
   init_profiler_history,
-  is_profiler_toggle_key,
+  live_rss_mb,
   pace_frame_60fps,
   patch_compute_level,
   profile_frame_stages,
@@ -47,6 +44,7 @@ use viz (
   profiler_sample_at,
   profiler_sample_total_ms,
   push_fixed_f32,
+  push_frame_time_sparkline,
   push_nat,
   push_sparkline,
   push_text,
@@ -56,7 +54,6 @@ use viz (
   run_agent_tick,
   run_window,
   run_window_agents,
-  toggle_profiler,
 )
 use world (WorldState, init_multi_world, init_world, make_obs, multi_set_phase, observe_agent, res_160x120, set_phase, uniform_obs)
 
@@ -140,6 +137,7 @@ fn default_telem() -> VizTelemetry {
     flow_ode_steps: 2,
     patch_deq_iters: base_deq,
     patch_ode_steps: base_ode,
+    prof_hist: init_profiler_history(),
   )
 }
 
@@ -1284,75 +1282,29 @@ fn test_profiler_history_ring_wraparound_average_and_stage_breakdown() -> Result
   expect { abs(profiler_avg_total_ms(h2) - 9.0) < 0.001 }
 }
 
-fn test_profiler_p_key_toggle_and_window_integration() -> Result[(), Failed] <Alloc, Diverge> {
-  // Off by default, toggles cleanly on 'p' / 'P', ignores unrelated keys.
-  try expect { not default_telem().show_profiler }
-  try expect { is_profiler_toggle_key(.char('p')) }
-  try expect { is_profiler_toggle_key(.char('P')) }
-  try expect { not is_profiler_toggle_key(.char('h')) }
-  try expect { not is_profiler_toggle_key(.space) }
-  try expect { toggle_profiler(false, .char('p')) }
-  try expect { not toggle_profiler(true, .char('P')) }
-  try expect { not toggle_profiler(false, .char('m')) }
+fn test_unified_hud_live_rss_stage_timings_and_frame_sparkline() -> Result[(), Failed] <Alloc> {
+  // 1. Live OS RSS readout via std.process.rss_bytes() is positive and finite.
+  rss_mb = live_rss_mb()
+  try expect { is_finite(rss_mb) and rss_mb > 0.0 }
 
-  // Pressing 'p' / 'P' toggles the Profiler HUD both live and while paused in run_window_agents.
-  mut step: u64 = 0
-  mut rendered: u64 = 0
-  mut redraw_requests: u64 = 0
-  mut closed = false
-  captured = capture {
-    gpu.cpu {
-      window.Window(
-        create: fn(_title, _w, _h) { window.handle(1) },
-        close: fn(_win) { closed = true },
-        next_event: fn(_win: mut window.Win) -> window.Event {
-          s = step
-          step = wrapping_add(s, 1)
-          match s {
-            0 { .redraw }
-            1 { .key_down(.char('p')) }
-            2 { .redraw }
-            3 { .key_down(.space) }
-            4 { .redraw }
-            5 { .key_down(.char('P')) }
-            6 { .redraw }
-            _ { .key_down(.escape) }
-          }
-        },
-        request_redraw: fn(_win: mut window.Win) {
-          redraw_requests = wrapping_add(redraw_requests, 1)
-        },
-        render: fn(_win: mut window.Win, _draw) {
-          rendered = wrapping_add(rendered, 1)
-        },
-        body: {
-          Time(
-            now: { instant(0) },
-            sleep: fn(_d) {},
-            body: { run_window_agents(42, 2) },
-          )
-        },
-      )
-    }
+  // 2. Compact 64-frame stacked frame-time sparkline (with 16.6 ms ref line)
+  //    emits bounded valid geometry for empty, partial, and full histories.
+  empty_hist = init_profiler_history()
+  mut part_hist = init_profiler_history()
+  mut full_hist = init_profiler_history()
+  loop i in 0..16 {
+    part_hist = record_profiler_sample(
+      part_hist,
+      ProfilerSample(render_obs_ms: 2.0, cortex_policy_ms: 6.0, flow_ms: 3.0, upload_present_ms: 1.5),
+    )
   }
-
-  // 2 live redraws (profiler off, then on) + 2 paused redraws (on, then toggled off).
-  try expect { rendered == 4 }
-  // 2 unpaused redraws + 'p' + space + 'P' = 5 redraw requests.
-  try expect { redraw_requests == 5 }
-  try expect { captured.stdout.size == 1 }
-  expect { closed }
-}
-
-fn test_profiler_hud_overlay_vertices_and_framebuffer_48x64_and_640x480() -> Result[(), Failed] <Alloc> {
-  mut hist: ProfilerHistory = init_profiler_history()
   loop i in 0..64 {
     obs_ms: f32 = 2.0 + float(i % 4)
     ai_ms: f32 = 6.0 + float(i % 5)
     flw_ms: f32 = 4.0 + float(i % 3)
     hud_ms: f32 = 3.0 + float(i % 2)
-    hist = record_profiler_sample(
-      hist,
+    full_hist = record_profiler_sample(
+      full_hist,
       ProfilerSample(
         render_obs_ms: obs_ms,
         cortex_policy_ms: ai_ms,
@@ -1362,91 +1314,38 @@ fn test_profiler_hud_overlay_vertices_and_framebuffer_48x64_and_640x480() -> Res
     )
   }
 
-  mem_48_1 = estimate_memory_mb(48, 64, 1)
-  mem_48_2 = estimate_memory_mb(48, 64, 2)
-  mem_480_2 = estimate_memory_mb(480, 640, 2)
-  try expect { mem_48_1 > 0.0 and mem_48_2 > mem_48_1 and mem_480_2 > mem_48_2 }
+  mut sp_empty: List[VizVertex] = []
+  push_frame_time_sparkline(mut sp_empty, 0.196, -0.976, 0.550, -0.894, empty_hist)
+  mut sp_part: List[VizVertex] = []
+  push_frame_time_sparkline(mut sp_part, 0.196, -0.976, 0.550, -0.894, part_hist)
+  mut sp_full: List[VizVertex] = []
+  push_frame_time_sparkline(mut sp_full, 0.196, -0.976, 0.550, -0.894, full_hist)
+  try expect { vertices_valid(sp_empty) and vertices_valid(sp_part) and vertices_valid(sp_full) }
+  try expect { sp_part.size > sp_empty.size }
+  try expect { sp_full.size > sp_part.size }
 
-  t_off = VizTelemetry(
-    ..default_telem(),
-    show_profiler: false,
-    agent_count: 2,
-    agent_ai_ms: [4, 3, 0, 0],
-    agent_settle_steps: [3, 4, 0, 0],
-    agent_plan_depths: [2, 2, 0, 0],
-    agent_deq_iters: [2, 3, 0, 0],
-    mem_mb: mem_48_2,
-  )
-  t_on = VizTelemetry(..t_off, show_profiler: true)
+  // 3. Single unified main HUD reflects live RSS, stage timings, and frame-time
+  //    sparkline directly in build_chrome_and_hud_vertices with zero popup needed.
+  w = init_world(42)
+  body: [8]f32 = for _ { 0.5 }
+  obs = make_obs(make_gradient_rgb_48(false), body)
+  pred = make_obs(make_gradient_rgb_48(true), body)
 
-  // 1. Vector GPU overlay emits 0 vertices when off, bounded valid geometry when on.
-  v_off = build_profiler_overlay_vertices(t_off, hist)
-  v_on = build_profiler_overlay_vertices(t_on, hist)
-  try expect { v_off.size == 0 }
-  try expect { vertices_valid(v_on) }
-  try expect { v_on.size > 400 and v_on.size < 12288 }
+  t_base = VizTelemetry(..default_telem(), mem_mb: 12.5, prof_hist: empty_hist)
+  t_mem = VizTelemetry(..t_base, mem_mb: 184.7)
+  t_prof = VizTelemetry(..t_mem, prof_hist: full_hist)
 
-  // 2. Direct framebuffer overlay at 48x64: untouched when off, renders 16.6 ms
-  //    reference line and stacked stage bars when on with zero OOB panics.
-  fb48: [48, 64, 3]f32 = for _r, _c, _ch { 0.5 }
-  out48_off = draw_profiler_overlay_rgb[48, 64](fb48, t_off, hist)
-  out48_on = draw_profiler_overlay_rgb[48, 64](fb48, t_on, hist)
+  v_base = build_chrome_and_hud_vertices(w, obs, pred, true, t_base)
+  v_mem = build_chrome_and_hud_vertices(w, obs, pred, true, t_mem)
+  v_prof = build_chrome_and_hud_vertices(w, obs, pred, true, t_prof)
 
-  mut off_diff48: f32 = 0.0
-  mut on_changed48: Nat = 0
-  mut ref_line_px48: Nat = 0
-  mut stage_bar_px48: Nat = 0
-  loop r in 0..48 {
-    loop c in 0..64 {
-      pr = out48_on[r, c, 0]
-      pg = out48_on[r, c, 1]
-      pb = out48_on[r, c, 2]
-      off_diff48 = off_diff48 + abs(out48_off[r, c, 0] - 0.5) + abs(out48_off[r, c, 1] - 0.5) + abs(out48_off[r, c, 2] - 0.5)
-      if abs(pr - 0.5) > 0.01 or abs(pg - 0.5) > 0.01 or abs(pb - 0.5) > 0.01 {
-        on_changed48 = wrapping_add(on_changed48, 1)
-      }
-      if pr > 0.95 and pg < 0.35 and pb < 0.35 {
-        ref_line_px48 = wrapping_add(ref_line_px48, 1)
-      }
-      if (pb > 0.90 and pg > 0.80 and pr < 0.25) or (pg > 0.88 and pr < 0.30 and pb < 0.55) {
-        stage_bar_px48 = wrapping_add(stage_bar_px48, 1)
-      }
-    }
-  }
-  // Corner outside panel stays untouched even when enabled.
-  try expect { abs(out48_on[0, 0, 0] - 0.5) < 0.0001 }
-  try expect { off_diff48 == 0.0 }
-  try expect { on_changed48 > 200 }
-  try expect { ref_line_px48 >= 32 }
-  try expect { stage_bar_px48 >= 64 }
-
-  // 3. Direct framebuffer overlay at 640x480 (h=480, w=640): untouched when off,
-  //    renders 16.6 ms reference line and stacked bars cleanly with zero OOB panics.
-  fb480: [480, 640, 3]f32 = for _r, _c, _ch { 0.4 }
-  out480_off = draw_profiler_overlay_rgb[480, 640](fb480, t_off, hist)
-  out480_on = draw_profiler_overlay_rgb[480, 640](fb480, t_on, hist)
-
-  try expect { abs(out480_off[240, 320, 0] - 0.4) < 0.0001 }
-  try expect { abs(out480_on[0, 0, 0] - 0.4) < 0.0001 }
-  try expect { abs(out480_on[240, 320, 0] - 0.4) > 0.05 }
-
-  mut ref_line_px480: Nat = 0
-  mut stage_bar_px480: Nat = 0
-  loop r in 0..480 {
-    // Sample a central vertical slice across the chart to verify ref line + bars quickly.
-    pr = out480_on[r, 320, 0]
-    pg = out480_on[r, 320, 1]
-    pb = out480_on[r, 320, 2]
-    if pr > 0.95 and pg < 0.35 and pb < 0.35 {
-      ref_line_px480 = wrapping_add(ref_line_px480, 1)
-    }
-    if (pb > 0.90 and pg > 0.80 and pr < 0.25) or (pg > 0.88 and pr < 0.30 and pb < 0.55) {
-      stage_bar_px480 = wrapping_add(stage_bar_px480, 1)
-    }
-  }
-  try expect { ref_line_px480 >= 1 }
-  expect { stage_bar_px480 >= 10 }
+  try expect { vertices_valid(v_base) and vertices_valid(v_mem) and vertices_valid(v_prof) }
+  try expect { v_prof.size < 10000 }
+  try expect { scene_l1_diff(v_base, v_mem) > 0.1 }
+  try expect { v_prof.size > v_mem.size }
+  expect { scene_l1_diff(v_mem, v_prof) > 0.5 }
 }
+
 
 
 

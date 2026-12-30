@@ -25,6 +25,10 @@ pub const ONCE: &[Test] = &[
         "boot_without_smith_on_path_convert_errors_and_report_errors",
         boot_without_smith_on_path_convert_errors_and_report_errors,
     ),
+    (
+        "process_rss_bytes_reports_nonzero_and_reflects_allocation",
+        process_rss_bytes_reports_nonzero_and_reflects_allocation,
+    ),
 ];
 
 fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
@@ -729,4 +733,106 @@ pub fn boot_missing_prog() -> Result[(), str] <Fs, Process, Alloc> {{
         stderr(&bad_report)
     );
 }
+
+fn process_rss_bytes_reports_nonzero_and_reflects_allocation() {
+    // 1. Small program: compiles across every target (native, non-machine, freestanding)
+    //    and reports non-zero RSS that grows after allocation in the evaluator.
+    let eval_source = r#"
+use std.console (Console, print)
+use std.list (push, with_capacity)
+use std.process (rss_bytes)
+
+fn main() <Console, Alloc> {
+  before = rss_bytes()
+  mut buf: List[u64] = with_capacity(2048)
+  loop i in 0..2048 {
+    push(mut buf, i)
+  }
+  after = rss_bytes()
+  keep = if buf.size > 2047 { buf[0] + buf[2047] } else { 0 }
+  print("{before}|{after}|{keep}")
+}
+"#;
+
+    let scalar = smith::lower(eval_source.as_bytes()).unwrap_or_else(|errors| {
+        panic!(
+            "lower failed:\n{}",
+            smith::diag::render("test.smith", eval_source.as_bytes(), &errors)
+        )
+    });
+    assert_eq!(smith::scalar::check(&scalar), Ok(()));
+    let evaluated = smith::scalar::run(&scalar);
+    let eval_out = String::from_utf8(evaluated.stdout).unwrap();
+    let eval_parts: Vec<u64> = eval_out
+        .trim()
+        .split('|')
+        .map(|s| s.parse::<u64>().unwrap_or_else(|e| panic!("bad int {s:?}: {e}")))
+        .collect();
+    assert_eq!(eval_parts.len(), 3, "unexpected eval output: {eval_out:?}");
+    assert!(
+        eval_parts[0] > 0,
+        "evaluator rss_bytes() must be > 0, got {}",
+        eval_parts[0]
+    );
+    assert!(
+        eval_parts[1] > eval_parts[0],
+        "evaluator rss_bytes() must grow after allocation: before={}, after={}",
+        eval_parts[0],
+        eval_parts[1]
+    );
+
+    // Every non-freestanding target compiles `rss_bytes()` cleanly, and freestanding
+    // targets compile a no-alloc `rss_bytes()` call cleanly too.
+    let bare_source = r#"
+use std.process (rss_bytes)
+
+fn main() {
+  _ = rss_bytes()
+}
+"#;
+    for &target in Target::ALL {
+        let src = if target.is_freestanding() {
+            bare_source
+        } else {
+            eval_source
+        };
+        smith::compile(src.as_bytes(), target)
+            .unwrap_or_else(|e| panic!("target {} failed to compile rss_bytes: {e:?}", target.name()));
+    }
+
+    // 2. Native execution on host: verify real OS RSS > 0 and that allocating &
+    //    touching a multi-megabyte buffer (8 MiB) measurably increases RSS.
+    if Target::host().is_some() {
+        let native_source = r#"
+use std.console (Console, print)
+use std.list (push, with_capacity)
+use std.process (rss_bytes)
+
+fn main() <Console, Alloc> {
+  before = rss_bytes()
+  mut buf: List[u64] = with_capacity(1048576)
+  loop i in 0..1048576 {
+    push(mut buf, i)
+  }
+  after = rss_bytes()
+  keep = if buf.size > 1048575 { buf[0] + buf[1048575] } else { 0 }
+  print("{before}|{after}|{keep}")
+}
+"#;
+        let out = run_compiled(native_source);
+        let parts: Vec<u64> = out
+            .trim()
+            .split('|')
+            .map(|s| s.parse::<u64>().unwrap_or_else(|e| panic!("bad int {s:?}: {e}")))
+            .collect();
+        assert_eq!(parts.len(), 3, "unexpected native output: {out:?}");
+        let (before, after) = (parts[0], parts[1]);
+        assert!(before > 0, "native rss_bytes() must be > 0, got {before}");
+        assert!(
+            after >= before + 4_000_000,
+            "native rss_bytes() must increase by >= 4 MiB after allocating 8 MiB: before={before}, after={after}"
+        );
+    }
+}
+
 

@@ -1377,7 +1377,7 @@ pub trait System {
         // every machine, and are never run where there is none: they give minus
         // the number of the error for a call the kernel does not have, and the
         // kernel is none that the program is built for, which is 0.
-        if call == Raw::Kind {
+        if call == Raw::Kind || call == Raw::ProcessRss {
             asm.mov32(RAX, 0);
             return;
         }

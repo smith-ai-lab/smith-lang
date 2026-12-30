@@ -22,7 +22,7 @@ const MACHINE: Machine = Machine {
 /// The executable for the program.
 pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
     let files = program.asks_the_files();
-    let process = program.asks_the_process();
+    let process = program.asks_the_process() || program.asks_process_rss();
     let (mut asm, data, parts) = match (files, process) {
         (true, true) => arm64::code::<Macos<true, true>>(program),
         (true, false) => arm64::code::<Macos<true, false>>(program),
@@ -496,6 +496,27 @@ impl<const FILES: bool, const PROCESS: bool> System for Macos<FILES, PROCESS> {
             asm.release_stack(16);
             return;
         }
+        if call == Raw::ProcessRss && PROCESS {
+            // Query current resident_size via task_info(task_self_trap(), MACH_TASK_BASIC_INFO, &info, &count).
+            // struct mach_task_basic_info (48 bytes): virtual_size (+0), resident_size (+8), ...
+            const X9: u32 = 9;
+            let done = asm.label();
+            asm.reserve_stack(64);
+            asm.mov_w(X9, 12); // MACH_TASK_BASIC_INFO_COUNT = 48 / 4 = 12
+            asm.store(Place::Frame(48), X9, 4);
+            asm.call(macho::TASK_SELF_TRAP);
+            asm.mov_w(X1, 20); // MACH_TASK_BASIC_INFO = 20
+            asm.stack_address(X2, 0);
+            asm.stack_address(X3, 48);
+            asm.call(macho::TASK_INFO);
+            asm.mov_w(X9, 0);
+            asm.cbnz_w(X0, done);
+            asm.load(X9, 8, false, Place::Frame(8));
+            asm.bind(done);
+            asm.mov(X0, X9);
+            asm.release_stack(64);
+            return;
+        }
         // macOS has no `epoll`, and what is built for it is never run there.
         // The calls of the files are `read`, `write`, and the wrappers that
         // only a program that asks for the files imports, which gives minus 38
@@ -528,6 +549,7 @@ impl<const FILES: bool, const PROCESS: bool> System for Macos<FILES, PROCESS> {
                 | Raw::ProcessWrite
                 | Raw::ProcessClose
                 | Raw::ProcessEnv
+                | Raw::ProcessRss
                 | Raw::GpuOpen
                 | Raw::GpuClose
                 | Raw::SqlSend

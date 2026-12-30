@@ -34,6 +34,11 @@ pub effect Process {
   pub fn run(program: str, args: Slice[str]) -> Result[i32, ProcessError]
 }
 
+// Current resident set size (RSS) of this process in bytes.
+pub fn rss_bytes() -> Nat {
+  count(__system(48, 0, 0, 0, 0, 0, 0))
+}
+
 fn on_macos() -> bool {
   __system(12) == 1
 }

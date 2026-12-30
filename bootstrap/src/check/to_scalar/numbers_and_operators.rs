@@ -1060,6 +1060,7 @@ impl<'a> Lowering<'a> {
                     TelemetryEmit,
                     TelemetrySpanEnter,
                     TelemetrySpanExit,
+                    ProcessRss,
                 ];
                 let raw = order[*magnitude as usize];
                 let call = form::System::Raw(raw);

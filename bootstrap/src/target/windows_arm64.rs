@@ -42,7 +42,7 @@ const SAVED: u32 = 8;
 pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
     let net = program.asks_the_network();
     let files = program.asks_the_files();
-    let process = program.asks_the_process();
+    let process = program.asks_the_process() || program.asks_process_rss();
     let gpu = program.uses_gpu_native();
     let prng = program.asks_for_entropy();
     let (asm, mut data, parts) = if gpu {
@@ -434,6 +434,28 @@ impl<
             asm.call(GET_ENVIRONMENT_VARIABLE);
             // mov w0, w0, zero-extending the 32-bit DWORD return into X0
             asm.word(0x2a00_03e0);
+            return;
+        }
+        if PROCESS && call == Raw::ProcessRss {
+            // Query WorkingSetSize via K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, 72).
+            // PROCESS_MEMORY_COUNTERS (72 bytes at sp+0): cb (+0), PageFaultCount (+4),
+            // PeakWorkingSetSize (+8), WorkingSetSize (+16).
+            let failed = asm.label();
+            let done = asm.label();
+            asm.reserve_stack(80);
+            asm.mov_w(X1, 72);
+            asm.store(Place::Frame(0), X1, 4);
+            asm.call(pe::GET_CURRENT_PROCESS);
+            asm.stack_address(X1, 0);
+            asm.mov_w(X2, 72);
+            asm.call(pe::K32_GET_PROCESS_MEMORY_INFO);
+            asm.cbz_w(X0, failed);
+            asm.load(X0, 8, false, Place::Frame(16));
+            asm.branch(done);
+            asm.bind(failed);
+            asm.mov_w(X0, 0);
+            asm.bind(done);
+            asm.release_stack(80);
             return;
         }
         if FILES && files_call(asm, call) {
