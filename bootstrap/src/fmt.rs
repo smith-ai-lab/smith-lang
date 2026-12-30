@@ -186,13 +186,6 @@ impl RawTok<'_> {
         }
     }
 
-    fn is_word_or_literal(&self) -> bool {
-        matches!(
-            self,
-            RawTok::Ident(_) | RawTok::Keyword(_) | RawTok::Literal(_) | RawTok::Interp(_)
-        )
-    }
-
     fn ends_value(&self) -> bool {
         matches!(
             self,
@@ -367,9 +360,9 @@ fn next_code_is_continuation(rest: &[&SourceLine<'_>]) -> bool {
 fn starts_continuation(tokens: &[RawTok<'_>]) -> bool {
     matches!(
         tokens.first(),
-        Some(RawTok::Keyword(
-            "requires" | "ensures" | "decreases" | "invariant"
-        )) | Some(RawTok::Punct("|>"))
+        Some(RawTok::Keyword("requires" | "ensures"))
+            | Some(RawTok::Ident("decreases" | "invariant"))
+            | Some(RawTok::Punct("|>"))
     )
 }
 
@@ -436,8 +429,10 @@ fn match_effect_list(tokens: &[RawTok<'_>], open: usize, is_effects_def: bool) -
     // Check what precedes `<`.
     if open > 0 {
         let prev = &tokens[open - 1];
-        let valid_prev = matches!(prev, RawTok::Punct(")" | "]") | RawTok::Ident(_))
-            || (is_effects_def && prev.is_punct("="));
+        let valid_prev = matches!(
+            prev,
+            RawTok::Punct(")" | "]") | RawTok::Ident(_) | RawTok::Literal(_)
+        ) || (is_effects_def && prev.is_punct("="));
         if !valid_prev {
             return None;
         }
@@ -483,8 +478,9 @@ fn match_effect_list(tokens: &[RawTok<'_>], open: usize, is_effects_def: bool) -
     // Check what follows `>`: an effect list is never followed by an operand.
     let valid_next = matches!(
         tokens.get(j + 1),
-        None | Some(RawTok::Punct("{" | "," | ")" | "]" | "="))
-            | Some(RawTok::Keyword("requires" | "ensures" | "decreases"))
+        None | Some(RawTok::Punct("{" | "," | ")" | "]" | "=" | ";" | "->"))
+            | Some(RawTok::Keyword("requires" | "ensures"))
+            | Some(RawTok::Ident("decreases"))
     );
     valid_next.then_some(j)
 }
@@ -496,33 +492,17 @@ fn format_inline_tokens(
     out: &mut String,
 ) {
     let is_use_line = tokens.first().is_some_and(|t| t.is_keyword("use"));
-    // Track `[` opened on this line to know whether a closing `]` belongs to `impl[...]`.
-    let mut bracket_is_impl: Vec<bool> = Vec::new();
     let mut prev_was_unary_minus = false;
 
     for i in 0..tokens.len() {
         let curr = &tokens[i];
         let curr_is_effect = effect_angles[i];
 
-        // Determine if `prev` was a `]` closing `impl[...]`.
-        let prev_closed_impl_generics = if i > 0 && tokens[i - 1].is_punct("]") {
-            if i - 1 < leading_closed_impl_generics.len() {
-                leading_closed_impl_generics[i - 1]
-            } else {
-                // Popped when we processed `tokens[i - 1]`; handled via `last_closed_impl` below.
-                false
-            }
-        } else {
-            false
-        };
-        let _ = prev_closed_impl_generics;
-
         // Track whether the immediately preceding token was a `]` closing `impl[...]`.
         let prev_is_impl_close = if i > 0 && tokens[i - 1].is_punct("]") {
             if i - 1 < leading_closed_impl_generics.len() {
                 leading_closed_impl_generics[i - 1]
             } else {
-                // Check inline matching `[` for `tokens[i - 1]`.
                 inline_bracket_was_impl(tokens, i - 1)
             }
         } else {
@@ -547,13 +527,6 @@ fn format_inline_tokens(
 
         // Update unary-minus state for the NEXT iteration.
         prev_was_unary_minus = curr.is_punct("-") && is_unary_minus(tokens, i);
-
-        if curr.is_punct("[") {
-            let is_impl = i > 0 && tokens[i - 1].is_keyword("impl");
-            bracket_is_impl.push(is_impl);
-        } else if curr.is_punct("]") {
-            bracket_is_impl.pop();
-        }
 
         emit_token(curr, out);
     }
@@ -656,7 +629,6 @@ fn needs_space(
 
     // Everything else (words, literals, binary operators, arrows, effect `<` before,
     // effect `>` after, `,`/`:`/`;` after, `}` after) gets a single space.
-    let _ = prev.is_word_or_literal();
     true
 }
 
