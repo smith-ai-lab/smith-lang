@@ -5,20 +5,30 @@
 //! sign-extension and saturating/trapping float-to-int conversions, parametric
 //! operations (`drop`, `select`), SSA-versioned locals (`local.get`,
 //! `local.set`, `local.tee`), direct function `call` (including recursion and
-//! multi-value returns), `nop`, `unreachable`, and structured control flow
-//! (`block`, `loop`, `if`/`else`, `br`, `br_if`, `br_table`, `return`)
-//! including multi-value blocks and polymorphic unreachable stacks.
+//! multi-value returns), `nop`, `unreachable`, structured control flow
+//! (`block`, `loop`, `if`/`else`, `br`, `br_if`, `br_table`, `return`),
+//! linear memory (`load`/`store` all widths & signs, `memory.size`,
+//! `memory.grow`, `memory.copy`, `memory.fill`, `memory.init`, `data.drop`),
+//! mutable & immutable globals (`global.get`, `global.set`), active/passive
+//! data segments, tables & active element segments (`call_indirect`,
+//! `table.size`), and `start` section initialization.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 use crate::scalar::{
-    Binary, Bits, Builder, Compare, FloatBinary, FloatBits, FloatCompare, Function, Program,
-    Rounding, Type, Value,
+    Binary, Bits, Builder, Compare, Constant, Datum, FloatBinary, FloatBits, FloatCompare,
+    Function, Op, Program, Rounding, Type, Value,
 };
 use crate::wasm_decode::{
-    BlockType, ExportKind, FuncBody, FuncType, ImportDesc, Instr, ValType, WasmModule,
+    BlockType, DataMode, ElemItems, ElemMode, ExportKind, FuncBody, FuncType, ImportDesc, Instr,
+    MemArg, ValType, WasmModule,
 };
+
+/// WebAssembly linear memory page size in bytes (64 KiB).
+const WASM_PAGE_BYTES: u64 = 65_536;
+/// Maximum number of 64 KiB pages in a 32-bit WebAssembly linear memory (4 GiB).
+const WASM_MAX_PAGES: u64 = 65_536;
 
 /// Error returned when lowering a decoded WebAssembly module to scalar IR fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,13 +70,25 @@ impl std::error::Error for LowerError {}
 /// scalar IR.
 #[derive(Clone, Debug)]
 pub struct LoweredModule {
-    /// Lowered scalar functions in the order of `WasmModule::functions`.
+    /// Lowered scalar functions: defined Wasm functions at
+    /// `0..WasmModule::functions.len()`, followed by any runtime helper
+    /// functions (memory grow/copy/fill/init, indirect-call dispatchers, and
+    /// instance initializer).
     pub functions: Vec<Function>,
+    /// Static read-only data blobs (for active/passive Wasm data segments).
+    pub data: Vec<Datum>,
     /// Exported defined functions as `(export_name, index_in_functions)`.
     pub exports: Vec<(String, usize)>,
     /// Entry function index (`start`, or exported `main` / `_start` with
     /// signature `() -> ()`), if present.
     pub entry: Option<usize>,
+    /// Instance initializer function index (`() -> Address`) when the module
+    /// has instance state (memories, globals, tables, data, or element
+    /// segments). When `Some(idx)`, every lowered Wasm function takes the
+    /// instance context `Address` returned by `init_fn` as its first parameter.
+    pub init_fn: Option<usize>,
+    /// Defined function index of the module's `start` section, if any.
+    pub start_fn: Option<usize>,
 }
 
 impl LoweredModule {
@@ -78,29 +100,439 @@ impl LoweredModule {
             .map(|(_, idx)| *idx)
     }
 
+    /// Returns `true` when lowered Wasm functions take an instance-context
+    /// pointer (`Type::Address`) as their first parameter.
+    pub fn takes_ctx(&self) -> bool {
+        self.init_fn.is_some()
+    }
+
     /// Converts this lowered module into a well-formed `scalar::Program`.
     ///
-    /// If the module has a `() -> ()` entry function (`start`, or exported
-    /// `main` / `_start`), it is used as `Program::main`. Otherwise, a trivial
-    /// empty `main` function is appended so `scalar::check` succeeds and any
+    /// For stateful modules (`init_fn.is_some()`), synthesizes an `<entry>`
+    /// `main() -> ()` that initializes the module instance (including running
+    /// any `start` function) and then invokes the exported `main` / `_start`
+    /// entry function if present and distinct from `start`.
+    ///
+    /// For stateless modules, uses `entry` directly as `Program::main`, or
+    /// appends a trivial empty `<entry>` so `scalar::check` succeeds and any
     /// lowered function can be invoked via `scalar::call`.
     pub fn into_program(mut self) -> Program {
-        let main = match self.entry {
-            Some(idx) => idx,
-            None => {
-                let mut b = Builder::new();
-                b.ret(Vec::new());
-                let f = b.finish(&[]).named("<entry>");
-                let idx = self.functions.len();
-                self.functions.push(f);
-                idx
+        let main = if let Some(init_idx) = self.init_fn {
+            let mut b = Builder::new();
+            let ctx = b.call(init_idx, Vec::new(), &[Type::Address])[0];
+            if let Some(entry_idx) = self.entry
+                && self.start_fn != Some(entry_idx)
+            {
+                let _ = b.call(entry_idx, vec![ctx], &[]);
+            }
+            b.ret(Vec::new());
+            let f = b.finish(&[]).named("<entry>");
+            let idx = self.functions.len();
+            self.functions.push(f);
+            idx
+        } else {
+            match self.entry {
+                Some(idx) => idx,
+                None => {
+                    let mut b = Builder::new();
+                    b.ret(Vec::new());
+                    let f = b.finish(&[]).named("<entry>");
+                    let idx = self.functions.len();
+                    self.functions.push(f);
+                    idx
+                }
             }
         };
         Program {
-            data: Vec::new(),
+            data: self.data,
             functions: self.functions,
             main,
         }
+    }
+}
+
+/// Evaluated constant value from a Wasm constant expression.
+#[derive(Clone, Copy, Debug)]
+enum ConstVal {
+    I32(u32),
+    I64(u64),
+    F32(u32),
+    F64(u64),
+    FuncRef(Option<u32>),
+}
+
+/// Layout of one linear memory inside the instance context struct.
+#[derive(Clone, Copy, Debug)]
+struct MemLayout {
+    base_off: u64,
+    bytes_off: u64,
+    max_pages_off: u64,
+}
+
+/// Layout of one table inside the instance context struct.
+#[derive(Clone, Copy, Debug)]
+struct TableLayout {
+    ptr_off: u64,
+    len_off: u64,
+}
+
+/// Module-wide state layout and canonical type mapping computed once before
+/// lowering functions.
+struct ModuleLayout {
+    needs_ctx: bool,
+    ctx_bytes: u64,
+    memories: Vec<MemLayout>,
+    global_offsets: Vec<u64>,
+    global_types: Vec<Type>,
+    global_inits: Vec<ConstVal>,
+    tables: Vec<TableLayout>,
+    /// Offset of the 1-byte `dropped` flag for each data segment in `ctx`.
+    data_dropped_offsets: Vec<u64>,
+    /// Index in `Program::data` for each non-empty data segment.
+    data_datum_indices: Vec<Option<usize>>,
+    /// Static `Datum` blobs for `Program::data`.
+    data: Vec<Datum>,
+    /// Maps Wasm type index -> canonical structural type ID.
+    canon_type_id: Vec<u32>,
+    /// For each canonical type ID, the list of defined function indices
+    /// (`0..module.functions.len()`) with that signature.
+    funcs_by_canon_type: Vec<Vec<usize>>,
+    /// For each defined function `def_idx`, its `(slot_in_type, canon_type_id)`.
+    func_dispatch_slot: Vec<(u32, u32)>,
+}
+
+impl ModuleLayout {
+    fn build(module: &WasmModule) -> Result<Self, LowerError> {
+        for imp in &module.imports {
+            match imp.desc {
+                ImportDesc::Func(_) => {}
+                ImportDesc::Memory(_) => {
+                    return Err(LowerError::module(
+                        "imported memories are not supported in core lowering",
+                    ));
+                }
+                ImportDesc::Global(_) => {
+                    return Err(LowerError::module(
+                        "imported globals are not supported in core lowering",
+                    ));
+                }
+                ImportDesc::Table(_) => {
+                    return Err(LowerError::module(
+                        "imported tables are not supported in core lowering",
+                    ));
+                }
+            }
+        }
+
+        let needs_ctx = !module.memories.is_empty()
+            || !module.globals.is_empty()
+            || !module.tables.is_empty()
+            || !module.data.is_empty()
+            || !module.elements.is_empty();
+
+        // Canonical structural type IDs: two FuncTypes with equal params and
+        // results share the same canonical ID (per Wasm call_indirect spec).
+        let mut unique_types: Vec<&FuncType> = Vec::new();
+        let mut canon_type_id = Vec::with_capacity(module.types.len());
+        for ft in &module.types {
+            if let Some(pos) = unique_types.iter().position(|&u| u == ft) {
+                canon_type_id.push(pos as u32);
+            } else {
+                let id = unique_types.len() as u32;
+                unique_types.push(ft);
+                canon_type_id.push(id);
+            }
+        }
+
+        let mut funcs_by_canon_type: Vec<Vec<usize>> = vec![Vec::new(); unique_types.len()];
+        let mut func_dispatch_slot = Vec::with_capacity(module.functions.len());
+        for (def_idx, &type_idx) in module.functions.iter().enumerate() {
+            let cid = *canon_type_id.get(type_idx as usize).ok_or_else(|| {
+                LowerError::func(def_idx, format!("type index {type_idx} out of bounds"))
+            })?;
+            let slot = funcs_by_canon_type[cid as usize].len() as u32;
+            funcs_by_canon_type[cid as usize].push(def_idx);
+            func_dispatch_slot.push((slot, cid));
+        }
+
+        let mut off: u64 = 0;
+
+        // Memories: 24 bytes each (base: Address, bytes: B64, max_pages: B64).
+        let mut memories = Vec::with_capacity(module.memories.len());
+        for _ in &module.memories {
+            let base_off = off;
+            let bytes_off = off + 8;
+            let max_pages_off = off + 16;
+            off += 24;
+            memories.push(MemLayout {
+                base_off,
+                bytes_off,
+                max_pages_off,
+            });
+        }
+
+        // Globals: 8 bytes each (aligned to 8).
+        let mut global_offsets = Vec::with_capacity(module.globals.len());
+        let mut global_types = Vec::with_capacity(module.globals.len());
+        let mut global_inits = Vec::with_capacity(module.globals.len());
+        for (gidx, g) in module.globals.iter().enumerate() {
+            let ty = lower_val_type(g.ty.val_type, 0)
+                .map_err(|e| LowerError::module(format!("global {gidx}: {}", e.message)))?;
+            let init_val = eval_const_expr(&g.init, &global_inits)?;
+            // Verify init value matches declared global type.
+            match (g.ty.val_type, init_val) {
+                (ValType::I32, ConstVal::I32(_))
+                | (ValType::I64, ConstVal::I64(_))
+                | (ValType::F32, ConstVal::F32(_))
+                | (ValType::F64, ConstVal::F64(_)) => {}
+                _ => {
+                    return Err(LowerError::module(format!(
+                        "global {gidx} initializer type mismatch"
+                    )));
+                }
+            }
+            global_offsets.push(off);
+            global_types.push(ty);
+            global_inits.push(init_val);
+            off += 8;
+        }
+
+        // Tables: 16 bytes each (ptr: Address, len: B64).
+        let mut tables = Vec::with_capacity(module.tables.len());
+        for _ in &module.tables {
+            let ptr_off = off;
+            let len_off = off + 8;
+            off += 16;
+            tables.push(TableLayout { ptr_off, len_off });
+        }
+
+        // Data segments: static Datum blobs + 1-byte dropped flags in ctx.
+        let mut data = Vec::new();
+        let mut data_datum_indices = Vec::with_capacity(module.data.len());
+        let mut data_dropped_offsets = Vec::with_capacity(module.data.len());
+        for seg in &module.data {
+            if seg.bytes.is_empty() {
+                data_datum_indices.push(None);
+            } else {
+                let didx = data.len();
+                data.push(Datum::from(seg.bytes.clone()));
+                data_datum_indices.push(Some(didx));
+            }
+            data_dropped_offsets.push(off);
+            off += 1;
+        }
+
+        // Ensure ctx_bytes is a non-zero multiple of 8 when needs_ctx is true.
+        let ctx_bytes = if needs_ctx {
+            off.next_multiple_of(8).max(8)
+        } else {
+            0
+        };
+
+        Ok(Self {
+            needs_ctx,
+            ctx_bytes,
+            memories,
+            global_offsets,
+            global_types,
+            global_inits,
+            tables,
+            data_dropped_offsets,
+            data_datum_indices,
+            data,
+            canon_type_id,
+            funcs_by_canon_type,
+            func_dispatch_slot,
+        })
+    }
+}
+
+fn eval_const_expr(expr: &[Instr], globals: &[ConstVal]) -> Result<ConstVal, LowerError> {
+    let mut val: Option<ConstVal> = None;
+    for instr in expr {
+        match instr {
+            Instr::End => break,
+            Instr::I32Const(n) => val = Some(ConstVal::I32(*n as u32)),
+            Instr::I64Const(n) => val = Some(ConstVal::I64(*n as u64)),
+            Instr::F32Const(bits) => val = Some(ConstVal::F32(*bits)),
+            Instr::F64Const(bits) => val = Some(ConstVal::F64(*bits)),
+            Instr::RefFunc(idx) => val = Some(ConstVal::FuncRef(Some(*idx))),
+            Instr::RefNull(_) => val = Some(ConstVal::FuncRef(None)),
+            Instr::GlobalGet(gidx) => {
+                let g = *globals.get(*gidx as usize).ok_or_else(|| {
+                    LowerError::module(format!("const expr global.get {gidx} out of bounds"))
+                })?;
+                val = Some(g);
+            }
+            other => {
+                return Err(LowerError::module(format!(
+                    "unsupported instruction {other:?} in constant expression"
+                )));
+            }
+        }
+    }
+    val.ok_or_else(|| LowerError::module("empty constant expression"))
+}
+
+fn eval_i32_offset(expr: &[Instr], globals: &[ConstVal]) -> Result<u64, LowerError> {
+    match eval_const_expr(expr, globals)? {
+        ConstVal::I32(n) => Ok(u64::from(n)),
+        other => Err(LowerError::module(format!(
+            "expected i32 offset in constant expression, got {other:?}"
+        ))),
+    }
+}
+
+/// Collects lazily synthesized runtime helper functions (memory grow/copy/fill/
+/// init and `call_indirect` dispatchers) appended after defined Wasm functions.
+struct ModuleHelpers<'a> {
+    module: &'a WasmModule,
+    layout: &'a ModuleLayout,
+    base_fn_idx: usize,
+    helpers: Vec<Function>,
+    grow_helpers: HashMap<u32, usize>,
+    copy_helpers: HashMap<(u32, u32), usize>,
+    fill_helpers: HashMap<u32, usize>,
+    mem_init_helpers: HashMap<(u32, u32), usize>,
+    indirect_helpers: HashMap<(u32, u32), usize>,
+}
+
+impl<'a> ModuleHelpers<'a> {
+    fn new(module: &'a WasmModule, layout: &'a ModuleLayout) -> Self {
+        Self {
+            module,
+            layout,
+            base_fn_idx: module.functions.len(),
+            helpers: Vec::new(),
+            grow_helpers: HashMap::new(),
+            copy_helpers: HashMap::new(),
+            fill_helpers: HashMap::new(),
+            mem_init_helpers: HashMap::new(),
+            indirect_helpers: HashMap::new(),
+        }
+    }
+
+    fn push_helper(&mut self, f: Function) -> usize {
+        let idx = self.base_fn_idx + self.helpers.len();
+        self.helpers.push(f);
+        idx
+    }
+
+    fn memory_grow_fn(&mut self, mem_idx: u32) -> Result<usize, LowerError> {
+        if let Some(&idx) = self.grow_helpers.get(&mem_idx) {
+            return Ok(idx);
+        }
+        let mem =
+            *self.layout.memories.get(mem_idx as usize).ok_or_else(|| {
+                LowerError::module(format!("memory index {mem_idx} out of bounds"))
+            })?;
+        let f = build_memory_grow_helper(mem, mem_idx);
+        let idx = self.push_helper(f);
+        self.grow_helpers.insert(mem_idx, idx);
+        Ok(idx)
+    }
+
+    fn memory_copy_fn(&mut self, dst_mem: u32, src_mem: u32) -> Result<usize, LowerError> {
+        if let Some(&idx) = self.copy_helpers.get(&(dst_mem, src_mem)) {
+            return Ok(idx);
+        }
+        let dst =
+            *self.layout.memories.get(dst_mem as usize).ok_or_else(|| {
+                LowerError::module(format!("memory index {dst_mem} out of bounds"))
+            })?;
+        let src =
+            *self.layout.memories.get(src_mem as usize).ok_or_else(|| {
+                LowerError::module(format!("memory index {src_mem} out of bounds"))
+            })?;
+        let f = build_memory_copy_helper(dst, src, dst_mem == src_mem, dst_mem, src_mem);
+        let idx = self.push_helper(f);
+        self.copy_helpers.insert((dst_mem, src_mem), idx);
+        Ok(idx)
+    }
+
+    fn memory_fill_fn(&mut self, mem_idx: u32) -> Result<usize, LowerError> {
+        if let Some(&idx) = self.fill_helpers.get(&mem_idx) {
+            return Ok(idx);
+        }
+        let mem =
+            *self.layout.memories.get(mem_idx as usize).ok_or_else(|| {
+                LowerError::module(format!("memory index {mem_idx} out of bounds"))
+            })?;
+        let f = build_memory_fill_helper(mem, mem_idx);
+        let idx = self.push_helper(f);
+        self.fill_helpers.insert(mem_idx, idx);
+        Ok(idx)
+    }
+
+    fn memory_init_fn(&mut self, data_idx: u32, mem_idx: u32) -> Result<usize, LowerError> {
+        if let Some(&idx) = self.mem_init_helpers.get(&(data_idx, mem_idx)) {
+            return Ok(idx);
+        }
+        let mem =
+            *self.layout.memories.get(mem_idx as usize).ok_or_else(|| {
+                LowerError::module(format!("memory index {mem_idx} out of bounds"))
+            })?;
+        let seg =
+            self.module.data.get(data_idx as usize).ok_or_else(|| {
+                LowerError::module(format!("data segment {data_idx} out of bounds"))
+            })?;
+        let dropped_off = self.layout.data_dropped_offsets[data_idx as usize];
+        let datum_idx = self.layout.data_datum_indices[data_idx as usize];
+        let f = build_memory_init_helper(
+            mem,
+            dropped_off,
+            datum_idx,
+            seg.bytes.len() as u64,
+            data_idx,
+            mem_idx,
+        );
+        let idx = self.push_helper(f);
+        self.mem_init_helpers.insert((data_idx, mem_idx), idx);
+        Ok(idx)
+    }
+
+    fn call_indirect_fn(
+        &mut self,
+        table_idx: u32,
+        type_idx: u32,
+        fn_idx: usize,
+    ) -> Result<usize, LowerError> {
+        let canon_id = *self
+            .layout
+            .canon_type_id
+            .get(type_idx as usize)
+            .ok_or_else(|| {
+                LowerError::func(fn_idx, format!("type index {type_idx} out of bounds"))
+            })?;
+        if let Some(&idx) = self.indirect_helpers.get(&(table_idx, canon_id)) {
+            return Ok(idx);
+        }
+        let table = *self.layout.tables.get(table_idx as usize).ok_or_else(|| {
+            LowerError::func(fn_idx, format!("table index {table_idx} out of bounds"))
+        })?;
+        let ft = &self.module.types[type_idx as usize];
+        let param_types: Vec<Type> = ft
+            .params
+            .iter()
+            .map(|&t| lower_val_type(t, fn_idx))
+            .collect::<Result<Vec<_>, _>>()?;
+        let result_types: Vec<Type> = ft
+            .results
+            .iter()
+            .map(|&t| lower_val_type(t, fn_idx))
+            .collect::<Result<Vec<_>, _>>()?;
+        let candidates = &self.layout.funcs_by_canon_type[canon_id as usize];
+        let f = build_call_indirect_helper(
+            table,
+            table_idx,
+            canon_id,
+            &param_types,
+            &result_types,
+            candidates,
+        );
+        let idx = self.push_helper(f);
+        self.indirect_helpers.insert((table_idx, canon_id), idx);
+        Ok(idx)
     }
 }
 
@@ -114,6 +546,7 @@ pub fn lower_module(module: &WasmModule) -> Result<LoweredModule, LowerError> {
         )));
     }
 
+    let layout = ModuleLayout::build(module)?;
     let num_imported_funcs = count_imported_funcs(module);
     let mut export_names: HashMap<usize, String> = HashMap::new();
     let mut exports = Vec::new();
@@ -132,9 +565,10 @@ pub fn lower_module(module: &WasmModule) -> Result<LoweredModule, LowerError> {
         }
     }
 
+    let mut helpers = ModuleHelpers::new(module, &layout);
     let mut functions = Vec::with_capacity(module.functions.len());
     for def_idx in 0..module.functions.len() {
-        let mut func = lower_function(module, def_idx)?;
+        let mut func = lower_function_with(module, def_idx, &layout, &mut helpers)?;
         let name = export_names
             .get(&def_idx)
             .cloned()
@@ -143,37 +577,70 @@ pub fn lower_module(module: &WasmModule) -> Result<LoweredModule, LowerError> {
         functions.push(func);
     }
 
-    let is_void_entry = |def_idx: usize, funcs: &[Function]| -> bool {
-        funcs
+    // Append lazily synthesized runtime helpers.
+    functions.extend(helpers.helpers);
+
+    // Resolve `start` function if present.
+    let mut start_fn = None;
+    if let Some(start_idx) = module.start {
+        let idx = start_idx as usize;
+        if idx < num_imported_funcs {
+            return Err(LowerError::module(
+                "imported start function is not supported in core lowering",
+            ));
+        }
+        let def_idx = idx - num_imported_funcs;
+        let expected_params = usize::from(layout.needs_ctx);
+        let valid = functions
             .get(def_idx)
-            .is_some_and(|f| f.results.is_empty() && f.blocks[0].params.is_empty())
+            .is_some_and(|f| f.results.is_empty() && f.blocks[0].params.len() == expected_params);
+        if !valid {
+            return Err(LowerError::module(format!(
+                "start function {start_idx} must have signature () -> ()"
+            )));
+        }
+        start_fn = Some(def_idx);
+    }
+
+    // Build instance initializer when the module has state.
+    let init_fn = if layout.needs_ctx {
+        let init = build_instance_init(module, &layout, num_imported_funcs, start_fn)?;
+        let idx = functions.len();
+        functions.push(init);
+        Some(idx)
+    } else {
+        None
+    };
+
+    let expected_entry_params = usize::from(layout.needs_ctx);
+    let is_void_entry = |def_idx: usize, funcs: &[Function]| -> bool {
+        funcs.get(def_idx).is_some_and(|f| {
+            f.results.is_empty() && f.blocks[0].params.len() == expected_entry_params
+        })
     };
 
     let mut entry = None;
-    if let Some(start_idx) = module.start {
-        let idx = start_idx as usize;
-        if idx >= num_imported_funcs {
-            let def_idx = idx - num_imported_funcs;
-            if is_void_entry(def_idx, &functions) {
-                entry = Some(def_idx);
-            }
+    for candidate in ["main", "_start"] {
+        if let Some((_, def_idx)) = exports.iter().find(|(n, _)| n == candidate)
+            && is_void_entry(*def_idx, &functions)
+        {
+            entry = Some(*def_idx);
+            break;
         }
     }
-    if entry.is_none() {
-        for candidate in ["main", "_start"] {
-            if let Some((_, def_idx)) = exports.iter().find(|(n, _)| n == candidate)
-                && is_void_entry(*def_idx, &functions)
-            {
-                entry = Some(*def_idx);
-                break;
-            }
-        }
+    if entry.is_none()
+        && let Some(s) = start_fn
+    {
+        entry = Some(s);
     }
 
     Ok(LoweredModule {
         functions,
+        data: layout.data,
         exports,
         entry,
+        init_fn,
+        start_fn,
     })
 }
 
@@ -185,6 +652,17 @@ pub fn lower_to_program(module: &WasmModule) -> Result<Program, LowerError> {
 /// Lowers a single defined function (`defined_idx` in `0..module.functions.len()`)
 /// into a `scalar::Function`.
 pub fn lower_function(module: &WasmModule, defined_idx: usize) -> Result<Function, LowerError> {
+    let layout = ModuleLayout::build(module)?;
+    let mut helpers = ModuleHelpers::new(module, &layout);
+    lower_function_with(module, defined_idx, &layout, &mut helpers)
+}
+
+fn lower_function_with<'a>(
+    module: &'a WasmModule,
+    defined_idx: usize,
+    layout: &'a ModuleLayout,
+    helpers: &mut ModuleHelpers<'a>,
+) -> Result<Function, LowerError> {
     let type_idx = *module
         .functions
         .get(defined_idx)
@@ -199,7 +677,15 @@ pub fn lower_function(module: &WasmModule, defined_idx: usize) -> Result<Functio
         .ok_or_else(|| LowerError::func(defined_idx, "missing function body in code section"))?;
 
     let num_imported_funcs = count_imported_funcs(module);
-    let mut lowerer = FnLowerer::new(module, defined_idx, num_imported_funcs, func_type, body)?;
+    let mut lowerer = FnLowerer::new(
+        module,
+        layout,
+        helpers,
+        defined_idx,
+        num_imported_funcs,
+        func_type,
+        body,
+    )?;
     lowerer.lower_body(body)?;
     Ok(lowerer.finish())
 }
@@ -220,7 +706,7 @@ fn lower_val_type(vt: ValType, fn_idx: usize) -> Result<Type, LowerError> {
         ValType::F64 => Ok(Type::Float(FloatBits::F64)),
         ValType::FuncRef | ValType::ExternRef => Err(LowerError::func(
             fn_idx,
-            format!("reference type {vt:?} is not supported in core numeric lowering"),
+            format!("reference type {vt:?} is not supported in core lowering"),
         )),
     }
 }
@@ -316,8 +802,11 @@ struct ControlFrame {
     stack_height: usize,
 }
 
-struct FnLowerer<'a> {
+struct FnLowerer<'a, 'b> {
     module: &'a WasmModule,
+    layout: &'a ModuleLayout,
+    helpers: &'b mut ModuleHelpers<'a>,
+    ctx: Option<Value>,
     fn_idx: usize,
     num_imported_funcs: usize,
     builder: Builder,
@@ -332,9 +821,11 @@ struct FnLowerer<'a> {
     mutated_by_instr: HashMap<usize, Vec<u32>>,
 }
 
-impl<'a> FnLowerer<'a> {
+impl<'a, 'b> FnLowerer<'a, 'b> {
     fn new(
         module: &'a WasmModule,
+        layout: &'a ModuleLayout,
+        helpers: &'b mut ModuleHelpers<'a>,
         fn_idx: usize,
         num_imported_funcs: usize,
         func_type: &FuncType,
@@ -352,6 +843,11 @@ impl<'a> FnLowerer<'a> {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut builder = Builder::new();
+        let ctx = if layout.needs_ctx {
+            Some(builder.params(&[Type::Address])[0])
+        } else {
+            None
+        };
         let param_vals = builder.params(&param_types);
 
         let mut local_types = param_types;
@@ -379,6 +875,9 @@ impl<'a> FnLowerer<'a> {
 
         Ok(Self {
             module,
+            layout,
+            helpers,
+            ctx,
             fn_idx,
             num_imported_funcs,
             builder,
@@ -704,13 +1203,44 @@ impl<'a> FnLowerer<'a> {
                 let callee_type = self.module.types.get(type_idx).ok_or_else(|| {
                     self.err(format!("callee type index {type_idx} out of bounds"))
                 })?;
-                let args = self.pop_n(callee_type.params.len())?;
+                let popped = self.pop_n(callee_type.params.len())?;
+                let mut args = Vec::with_capacity(popped.len() + usize::from(self.ctx.is_some()));
+                if let Some(ctx) = self.ctx {
+                    args.push(ctx);
+                }
+                args.extend(popped);
                 let result_types: Vec<Type> = callee_type
                     .results
                     .iter()
                     .map(|&t| lower_val_type(t, self.fn_idx))
                     .collect::<Result<Vec<_>, _>>()?;
                 let results = self.builder.call(def_idx, args, &result_types);
+                self.stack.extend(results);
+                Ok(())
+            }
+            Instr::CallIndirect {
+                type_idx,
+                table_idx,
+            } => {
+                let ctx = self.require_ctx("call_indirect")?;
+                let elem_idx = self.pop_typed(Type::Int(Bits::B32))?;
+                let callee_type = self.module.types.get(*type_idx as usize).ok_or_else(|| {
+                    self.err(format!("call_indirect type index {type_idx} out of bounds"))
+                })?;
+                let popped = self.pop_n(callee_type.params.len())?;
+                let result_types: Vec<Type> = callee_type
+                    .results
+                    .iter()
+                    .map(|&t| lower_val_type(t, self.fn_idx))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let helper_fn =
+                    self.helpers
+                        .call_indirect_fn(*table_idx, *type_idx, self.fn_idx)?;
+                let mut args = Vec::with_capacity(popped.len() + 2);
+                args.push(ctx);
+                args.push(elem_idx);
+                args.extend(popped);
+                let results = self.builder.call(helper_fn, args, &result_types);
                 self.stack.extend(results);
                 Ok(())
             }
@@ -1046,8 +1576,170 @@ impl<'a> FnLowerer<'a> {
                 Ok(())
             }
 
+            // ---- Globals ----
+            Instr::GlobalGet(idx) => {
+                let ctx = self.require_ctx("global.get")?;
+                let gidx = *idx as usize;
+                let offset = *self
+                    .layout
+                    .global_offsets
+                    .get(gidx)
+                    .ok_or_else(|| self.err(format!("global index {idx} out of bounds")))?;
+                let ty = self.layout.global_types[gidx];
+                let addr = self.ctx_field_addr(ctx, offset);
+                let val = self.builder.load(ty, addr);
+                self.stack.push(val);
+                Ok(())
+            }
+            Instr::GlobalSet(idx) => {
+                let ctx = self.require_ctx("global.set")?;
+                let gidx = *idx as usize;
+                let global = self
+                    .module
+                    .globals
+                    .get(gidx)
+                    .ok_or_else(|| self.err(format!("global index {idx} out of bounds")))?;
+                if !global.ty.mutable {
+                    return Err(self.err(format!("global {idx} is immutable")));
+                }
+                let ty = self.layout.global_types[gidx];
+                let val = self.pop_typed(ty)?;
+                let addr = self.ctx_field_addr(ctx, self.layout.global_offsets[gidx]);
+                self.builder.store(addr, val);
+                Ok(())
+            }
+
+            // ---- Tables ----
+            Instr::TableSize(table_idx) => {
+                let ctx = self.require_ctx("table.size")?;
+                let table =
+                    *self.layout.tables.get(*table_idx as usize).ok_or_else(|| {
+                        self.err(format!("table index {table_idx} out of bounds"))
+                    })?;
+                let len_addr = self.ctx_field_addr(ctx, table.len_off);
+                let len64 = self.builder.load(Type::Int(Bits::B64), len_addr);
+                let len32 = self.builder.narrow(len64, Bits::B32);
+                self.stack.push(len32);
+                Ok(())
+            }
+
+            // ---- Linear memory loads ----
+            Instr::I32Load(m) => self.lower_mem_load(*m, Type::Int(Bits::B32), None),
+            Instr::I64Load(m) => self.lower_mem_load(*m, Type::Int(Bits::B64), None),
+            Instr::F32Load(m) => self.lower_mem_load(*m, Type::Float(FloatBits::F32), None),
+            Instr::F64Load(m) => self.lower_mem_load(*m, Type::Float(FloatBits::F64), None),
+            Instr::I32Load8S(m) => {
+                self.lower_mem_load(*m, Type::Int(Bits::B8), Some((true, Bits::B32)))
+            }
+            Instr::I32Load8U(m) => {
+                self.lower_mem_load(*m, Type::Int(Bits::B8), Some((false, Bits::B32)))
+            }
+            Instr::I32Load16S(m) => {
+                self.lower_mem_load(*m, Type::Int(Bits::B16), Some((true, Bits::B32)))
+            }
+            Instr::I32Load16U(m) => {
+                self.lower_mem_load(*m, Type::Int(Bits::B16), Some((false, Bits::B32)))
+            }
+            Instr::I64Load8S(m) => {
+                self.lower_mem_load(*m, Type::Int(Bits::B8), Some((true, Bits::B64)))
+            }
+            Instr::I64Load8U(m) => {
+                self.lower_mem_load(*m, Type::Int(Bits::B8), Some((false, Bits::B64)))
+            }
+            Instr::I64Load16S(m) => {
+                self.lower_mem_load(*m, Type::Int(Bits::B16), Some((true, Bits::B64)))
+            }
+            Instr::I64Load16U(m) => {
+                self.lower_mem_load(*m, Type::Int(Bits::B16), Some((false, Bits::B64)))
+            }
+            Instr::I64Load32S(m) => {
+                self.lower_mem_load(*m, Type::Int(Bits::B32), Some((true, Bits::B64)))
+            }
+            Instr::I64Load32U(m) => {
+                self.lower_mem_load(*m, Type::Int(Bits::B32), Some((false, Bits::B64)))
+            }
+
+            // ---- Linear memory stores ----
+            Instr::I32Store(m) => self.lower_mem_store(*m, Type::Int(Bits::B32), None),
+            Instr::I64Store(m) => self.lower_mem_store(*m, Type::Int(Bits::B64), None),
+            Instr::F32Store(m) => self.lower_mem_store(*m, Type::Float(FloatBits::F32), None),
+            Instr::F64Store(m) => self.lower_mem_store(*m, Type::Float(FloatBits::F64), None),
+            Instr::I32Store8(m) => self.lower_mem_store(*m, Type::Int(Bits::B32), Some(Bits::B8)),
+            Instr::I32Store16(m) => self.lower_mem_store(*m, Type::Int(Bits::B32), Some(Bits::B16)),
+            Instr::I64Store8(m) => self.lower_mem_store(*m, Type::Int(Bits::B64), Some(Bits::B8)),
+            Instr::I64Store16(m) => self.lower_mem_store(*m, Type::Int(Bits::B64), Some(Bits::B16)),
+            Instr::I64Store32(m) => self.lower_mem_store(*m, Type::Int(Bits::B64), Some(Bits::B32)),
+
+            // ---- Linear memory management & bulk ops ----
+            Instr::MemorySize(mem_idx) => {
+                let ctx = self.require_ctx("memory.size")?;
+                let mem = *self
+                    .layout
+                    .memories
+                    .get(*mem_idx as usize)
+                    .ok_or_else(|| self.err(format!("memory index {mem_idx} out of bounds")))?;
+                let bytes_addr = self.ctx_field_addr(ctx, mem.bytes_off);
+                let byte_len = self.builder.load(Type::Int(Bits::B64), bytes_addr);
+                let shift = self.builder.int(Bits::B64, 16);
+                let pages64 = self.builder.binary(Binary::ShiftRightU, byte_len, shift);
+                let pages32 = self.builder.narrow(pages64, Bits::B32);
+                self.stack.push(pages32);
+                Ok(())
+            }
+            Instr::MemoryGrow(mem_idx) => {
+                let ctx = self.require_ctx("memory.grow")?;
+                let delta = self.pop_typed(Type::Int(Bits::B32))?;
+                let helper = self.helpers.memory_grow_fn(*mem_idx)?;
+                let res = self
+                    .builder
+                    .call(helper, vec![ctx, delta], &[Type::Int(Bits::B32)])[0];
+                self.stack.push(res);
+                Ok(())
+            }
+            Instr::MemoryCopy { dst_mem, src_mem } => {
+                let ctx = self.require_ctx("memory.copy")?;
+                let len = self.pop_typed(Type::Int(Bits::B32))?;
+                let src = self.pop_typed(Type::Int(Bits::B32))?;
+                let dst = self.pop_typed(Type::Int(Bits::B32))?;
+                let helper = self.helpers.memory_copy_fn(*dst_mem, *src_mem)?;
+                let _ = self.builder.call(helper, vec![ctx, dst, src, len], &[]);
+                Ok(())
+            }
+            Instr::MemoryFill(mem_idx) => {
+                let ctx = self.require_ctx("memory.fill")?;
+                let len = self.pop_typed(Type::Int(Bits::B32))?;
+                let val = self.pop_typed(Type::Int(Bits::B32))?;
+                let dst = self.pop_typed(Type::Int(Bits::B32))?;
+                let helper = self.helpers.memory_fill_fn(*mem_idx)?;
+                let _ = self.builder.call(helper, vec![ctx, dst, val, len], &[]);
+                Ok(())
+            }
+            Instr::MemoryInit { data_idx, mem_idx } => {
+                let ctx = self.require_ctx("memory.init")?;
+                let len = self.pop_typed(Type::Int(Bits::B32))?;
+                let src = self.pop_typed(Type::Int(Bits::B32))?;
+                let dst = self.pop_typed(Type::Int(Bits::B32))?;
+                let helper = self.helpers.memory_init_fn(*data_idx, *mem_idx)?;
+                let _ = self.builder.call(helper, vec![ctx, dst, src, len], &[]);
+                Ok(())
+            }
+            Instr::DataDrop(data_idx) => {
+                let ctx = self.require_ctx("data.drop")?;
+                let dropped_off = *self
+                    .layout
+                    .data_dropped_offsets
+                    .get(*data_idx as usize)
+                    .ok_or_else(|| {
+                        self.err(format!("data segment index {data_idx} out of bounds"))
+                    })?;
+                let addr = self.ctx_field_addr(ctx, dropped_off);
+                let one = self.builder.int(Bits::B8, 1);
+                self.builder.store(addr, one);
+                Ok(())
+            }
+
             other => Err(self.err(format!(
-                "instruction {other:?} is not supported in core numeric lowering"
+                "instruction {other:?} is not supported in core lowering"
             ))),
         }
     }
@@ -1786,6 +2478,755 @@ impl<'a> FnLowerer<'a> {
         self.stack.push(res);
         Ok(())
     }
+
+    // ---- Instance context & linear memory helpers ----
+
+    fn require_ctx(&self, op_name: &str) -> Result<Value, LowerError> {
+        self.ctx.ok_or_else(|| {
+            self.err(format!(
+                "`{op_name}` requires module instance state (memory, global, or table)"
+            ))
+        })
+    }
+
+    fn ctx_field_addr(&mut self, ctx: Value, offset: u64) -> Value {
+        if offset == 0 {
+            ctx
+        } else {
+            let off = self.builder.int(Bits::B64, offset);
+            self.builder.binary(Binary::Add, ctx, off)
+        }
+    }
+
+    /// Computes a bounds-checked host address for a linear memory access of
+    /// `access_size` bytes at `(addr as u64) + (memarg.offset as u64)`.
+    /// Traps if `ea + access_size > current_byte_len` (64-bit arithmetic, so
+    /// 32-bit address wraparound can never bypass bounds checks).
+    fn checked_mem_ptr(
+        &mut self,
+        memarg: MemArg,
+        access_size: u64,
+        addr: Value,
+    ) -> Result<Value, LowerError> {
+        let ctx = self.require_ctx("memory access")?;
+        let mem = *self
+            .layout
+            .memories
+            .first()
+            .ok_or_else(|| self.err("memory access without a declared memory"))?;
+
+        let addr64 = self.builder.widen(false, addr, Bits::B64);
+        let ea = if memarg.offset == 0 {
+            addr64
+        } else {
+            let off = self.builder.int(Bits::B64, u64::from(memarg.offset));
+            self.builder.binary(Binary::Add, addr64, off)
+        };
+        let sz = self.builder.int(Bits::B64, access_size);
+        let end = self.builder.binary(Binary::Add, ea, sz);
+
+        let bytes_addr = self.ctx_field_addr(ctx, mem.bytes_off);
+        let mem_bytes = self.builder.load(Type::Int(Bits::B64), bytes_addr);
+        let oob = self.builder.compare(Compare::LessU, mem_bytes, end);
+        self.trap_if(oob);
+
+        let base_addr = self.ctx_field_addr(ctx, mem.base_off);
+        let mem_base = self.builder.load(Type::Address, base_addr);
+        Ok(self.builder.binary(Binary::Add, mem_base, ea))
+    }
+
+    fn lower_mem_load(
+        &mut self,
+        memarg: MemArg,
+        load_ty: Type,
+        widen: Option<(bool, Bits)>,
+    ) -> Result<(), LowerError> {
+        let addr = self.pop_typed(Type::Int(Bits::B32))?;
+        let host_ptr = self.checked_mem_ptr(memarg, load_ty.bytes(), addr)?;
+        let raw = self.builder.load(load_ty, host_ptr);
+        let val = match widen {
+            Some((signed, to)) => self.builder.widen(signed, raw, to),
+            None => raw,
+        };
+        self.stack.push(val);
+        Ok(())
+    }
+
+    fn lower_mem_store(
+        &mut self,
+        memarg: MemArg,
+        val_ty: Type,
+        narrow_to: Option<Bits>,
+    ) -> Result<(), LowerError> {
+        let val = self.pop_typed(val_ty)?;
+        let addr = self.pop_typed(Type::Int(Bits::B32))?;
+        let store_val = match narrow_to {
+            Some(bits) => self.builder.narrow(val, bits),
+            None => val,
+        };
+        let store_ty = self.builder.type_of(store_val);
+        let host_ptr = self.checked_mem_ptr(memarg, store_ty.bytes(), addr)?;
+        self.builder.store(host_ptr, store_val);
+        Ok(())
+    }
+}
+
+// ---- Standalone runtime helper builders ----
+
+fn helper_field_addr(b: &mut Builder, base: Value, offset: u64) -> Value {
+    if offset == 0 {
+        base
+    } else {
+        let off = b.int(Bits::B64, offset);
+        b.binary(Binary::Add, base, off)
+    }
+}
+
+fn emit_helper_trap(b: &mut Builder, results: &[Type]) {
+    let code = b.int(Bits::B64, 1);
+    b.fail(code);
+    let dummy: Vec<Value> = results.iter().map(|&ty| zero_of(b, ty)).collect();
+    b.ret(dummy);
+}
+
+fn emit_helper_trap_if(b: &mut Builder, cond_trap: Value, results: &[Type]) {
+    let (ok_bb, _) = b.block(&[]);
+    let (trap_bb, _) = b.block(&[]);
+    b.switch(cond_trap, vec![(ok_bb, Vec::new()), (trap_bb, Vec::new())]);
+    b.at(trap_bb);
+    emit_helper_trap(b, results);
+    b.at(ok_bb);
+}
+
+/// Emits a byte-by-byte forward copy loop: `for i in 0..len { dst[i] = src[i]; }`.
+fn emit_copy_forward(b: &mut Builder, dst: Value, src: Value, len: Value) {
+    let zero = b.int(Bits::B64, 0);
+    let (hdr, hdr_params) = b.block(&[Type::Int(Bits::B64)]);
+    let (body, _) = b.block(&[]);
+    let (done, _) = b.block(&[]);
+    b.jump(hdr, vec![zero]);
+
+    b.at(hdr);
+    let i = hdr_params[0];
+    let cont = b.compare(Compare::LessU, i, len);
+    b.switch(cont, vec![(done, Vec::new()), (body, Vec::new())]);
+
+    b.at(body);
+    let src_p = b.binary(Binary::Add, src, i);
+    let byte = b.load(Type::Int(Bits::B8), src_p);
+    let dst_p = b.binary(Binary::Add, dst, i);
+    b.store(dst_p, byte);
+    let one = b.int(Bits::B64, 1);
+    let next = b.binary(Binary::Add, i, one);
+    b.jump(hdr, vec![next]);
+
+    b.at(done);
+}
+
+/// Emits a byte-by-byte backward copy loop for overlapping forward moves:
+/// `for i in (0..len).rev() { dst[i] = src[i]; }`.
+fn emit_copy_backward(b: &mut Builder, dst: Value, src: Value, len: Value) {
+    let (hdr, hdr_params) = b.block(&[Type::Int(Bits::B64)]);
+    let (body, _) = b.block(&[]);
+    let (done, _) = b.block(&[]);
+    b.jump(hdr, vec![len]);
+
+    b.at(hdr);
+    let rem = hdr_params[0];
+    let zero = b.int(Bits::B64, 0);
+    let is_zero = b.compare(Compare::Equal, rem, zero);
+    b.switch(is_zero, vec![(body, Vec::new()), (done, Vec::new())]);
+
+    b.at(body);
+    let one = b.int(Bits::B64, 1);
+    let idx = b.binary(Binary::Sub, rem, one);
+    let src_p = b.binary(Binary::Add, src, idx);
+    let byte = b.load(Type::Int(Bits::B8), src_p);
+    let dst_p = b.binary(Binary::Add, dst, idx);
+    b.store(dst_p, byte);
+    b.jump(hdr, vec![idx]);
+
+    b.at(done);
+}
+
+/// Emits an 8-byte word forward copy loop (`len` must be a multiple of 8).
+fn emit_copy_words(b: &mut Builder, dst: Value, src: Value, len: Value) {
+    let zero = b.int(Bits::B64, 0);
+    let (hdr, hdr_params) = b.block(&[Type::Int(Bits::B64)]);
+    let (body, _) = b.block(&[]);
+    let (done, _) = b.block(&[]);
+    b.jump(hdr, vec![zero]);
+
+    b.at(hdr);
+    let i = hdr_params[0];
+    let cont = b.compare(Compare::LessU, i, len);
+    b.switch(cont, vec![(done, Vec::new()), (body, Vec::new())]);
+
+    b.at(body);
+    let src_p = b.binary(Binary::Add, src, i);
+    let word = b.load(Type::Int(Bits::B64), src_p);
+    let dst_p = b.binary(Binary::Add, dst, i);
+    b.store(dst_p, word);
+    let eight = b.int(Bits::B64, 8);
+    let next = b.binary(Binary::Add, i, eight);
+    b.jump(hdr, vec![next]);
+
+    b.at(done);
+}
+
+fn build_instance_init(
+    module: &WasmModule,
+    layout: &ModuleLayout,
+    num_imported_funcs: usize,
+    start_fn: Option<usize>,
+) -> Result<Function, LowerError> {
+    let mut b = Builder::new();
+    let results = [Type::Address];
+    let ctx_sz = b.int(Bits::B64, layout.ctx_bytes);
+    let ctx = b.allocate(ctx_sz);
+
+    // 1. Initialize linear memories.
+    for (mem_idx, (limits, mem)) in module
+        .memories
+        .iter()
+        .zip(layout.memories.iter())
+        .enumerate()
+    {
+        let max_pages = limits
+            .max
+            .map_or(WASM_MAX_PAGES, |m| u64::from(m).min(WASM_MAX_PAGES));
+        let min_pages = u64::from(limits.min);
+        if min_pages > max_pages {
+            return Err(LowerError::module(format!(
+                "memory {mem_idx} min pages ({min_pages}) exceeds max pages ({max_pages})"
+            )));
+        }
+        let init_bytes = min_pages * WASM_PAGE_BYTES;
+        let base = if init_bytes > 0 {
+            let sz = b.int(Bits::B64, init_bytes);
+            b.allocate(sz)
+        } else {
+            b.null()
+        };
+        let base_addr = helper_field_addr(&mut b, ctx, mem.base_off);
+        b.store(base_addr, base);
+        let bytes_addr = helper_field_addr(&mut b, ctx, mem.bytes_off);
+        let init_bytes_v = b.int(Bits::B64, init_bytes);
+        b.store(bytes_addr, init_bytes_v);
+        let max_addr = helper_field_addr(&mut b, ctx, mem.max_pages_off);
+        let max_v = b.int(Bits::B64, max_pages);
+        b.store(max_addr, max_v);
+    }
+
+    // 2. Initialize globals from constant expressions.
+    for (gidx, &init_val) in layout.global_inits.iter().enumerate() {
+        let v = match init_val {
+            ConstVal::I32(n) => b.int(Bits::B32, u64::from(n)),
+            ConstVal::I64(n) => b.int(Bits::B64, n),
+            ConstVal::F32(bits) => b.float(FloatBits::F32, u64::from(bits)),
+            ConstVal::F64(bits) => b.float(FloatBits::F64, bits),
+            ConstVal::FuncRef(_) => {
+                return Err(LowerError::module(format!(
+                    "funcref global {gidx} is not supported in core lowering"
+                )));
+            }
+        };
+        let addr = helper_field_addr(&mut b, ctx, layout.global_offsets[gidx]);
+        b.store(addr, v);
+    }
+
+    // 3. Initialize tables (Allocate zero-initializes all slots to 0 = null).
+    for (table_ty, tbl) in module.tables.iter().zip(layout.tables.iter()) {
+        let min_elems = u64::from(table_ty.limits.min);
+        let ptr = if min_elems > 0 {
+            let sz = b.int(Bits::B64, min_elems * 8);
+            b.allocate(sz)
+        } else {
+            b.null()
+        };
+        let ptr_addr = helper_field_addr(&mut b, ctx, tbl.ptr_off);
+        b.store(ptr_addr, ptr);
+        let len_addr = helper_field_addr(&mut b, ctx, tbl.len_off);
+        let len_v = b.int(Bits::B64, min_elems);
+        b.store(len_addr, len_v);
+    }
+
+    // 4. Populate active data segments (with bounds checks) and mark active
+    //    segments dropped per bulk-memory spec.
+    for (didx, seg) in module.data.iter().enumerate() {
+        if let DataMode::Active { mem_idx, offset } = &seg.mode {
+            let mem = *layout.memories.get(*mem_idx as usize).ok_or_else(|| {
+                LowerError::module(format!(
+                    "active data segment {didx} references missing memory {mem_idx}"
+                ))
+            })?;
+            let off = eval_i32_offset(offset, &layout.global_inits)?;
+            let seg_len = seg.bytes.len() as u64;
+            let end = off.checked_add(seg_len).ok_or_else(|| {
+                LowerError::module(format!("active data segment {didx} offset overflow"))
+            })?;
+
+            let bytes_addr = helper_field_addr(&mut b, ctx, mem.bytes_off);
+            let mem_bytes = b.load(Type::Int(Bits::B64), bytes_addr);
+            let end_v = b.int(Bits::B64, end);
+            let oob = b.compare(Compare::LessU, mem_bytes, end_v);
+            emit_helper_trap_if(&mut b, oob, &results);
+
+            if let Some(datum_idx) = layout.data_datum_indices[didx] {
+                let base_addr = helper_field_addr(&mut b, ctx, mem.base_off);
+                let mem_base = b.load(Type::Address, base_addr);
+                let off_v = b.int(Bits::B64, off);
+                let dst = b.binary(Binary::Add, mem_base, off_v);
+                let src = b.emit(Op::Constant(Constant::Data(datum_idx)), &[Type::Address])[0];
+                let len_v = b.int(Bits::B64, seg_len);
+                emit_copy_forward(&mut b, dst, src, len_v);
+            }
+
+            let dropped_addr = helper_field_addr(&mut b, ctx, layout.data_dropped_offsets[didx]);
+            let one = b.int(Bits::B8, 1);
+            b.store(dropped_addr, one);
+        }
+    }
+
+    // 5. Populate active element segments (with bounds checks).
+    for (eidx, elem) in module.elements.iter().enumerate() {
+        if let ElemMode::Active { table_idx, offset } = &elem.mode {
+            let tbl = *layout.tables.get(*table_idx as usize).ok_or_else(|| {
+                LowerError::module(format!(
+                    "active element segment {eidx} references missing table {table_idx}"
+                ))
+            })?;
+            let off = eval_i32_offset(offset, &layout.global_inits)?;
+
+            let mut resolved: Vec<Option<(u32, u32)>> = Vec::new();
+            match &elem.items {
+                ElemItems::FuncIndices(indices) => {
+                    for &fidx in indices {
+                        let fidx_u = fidx as usize;
+                        if fidx_u < num_imported_funcs {
+                            return Err(LowerError::module(format!(
+                                "element segment {eidx} references imported function {fidx}"
+                            )));
+                        }
+                        let def_idx = fidx_u - num_imported_funcs;
+                        let &(slot, cid) =
+                            layout.func_dispatch_slot.get(def_idx).ok_or_else(|| {
+                                LowerError::module(format!(
+                                    "element segment {eidx} function index {fidx} out of bounds"
+                                ))
+                            })?;
+                        resolved.push(Some((slot + 1, cid)));
+                    }
+                }
+                ElemItems::Exprs(exprs) => {
+                    for expr in exprs {
+                        match eval_const_expr(expr, &layout.global_inits)? {
+                            ConstVal::FuncRef(Some(fidx)) => {
+                                let fidx_u = fidx as usize;
+                                if fidx_u < num_imported_funcs {
+                                    return Err(LowerError::module(format!(
+                                        "element segment {eidx} references imported function {fidx}"
+                                    )));
+                                }
+                                let def_idx = fidx_u - num_imported_funcs;
+                                let &(slot, cid) =
+                                    layout.func_dispatch_slot.get(def_idx).ok_or_else(|| {
+                                        LowerError::module(format!(
+                                            "element segment {eidx} function index {fidx} out of bounds"
+                                        ))
+                                    })?;
+                                resolved.push(Some((slot + 1, cid)));
+                            }
+                            ConstVal::FuncRef(None) => resolved.push(None),
+                            other => {
+                                return Err(LowerError::module(format!(
+                                    "element segment {eidx} expected funcref, got {other:?}"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let end = off.checked_add(resolved.len() as u64).ok_or_else(|| {
+                LowerError::module(format!("active element segment {eidx} offset overflow"))
+            })?;
+            let len_addr = helper_field_addr(&mut b, ctx, tbl.len_off);
+            let table_len = b.load(Type::Int(Bits::B64), len_addr);
+            let end_v = b.int(Bits::B64, end);
+            let oob = b.compare(Compare::LessU, table_len, end_v);
+            emit_helper_trap_if(&mut b, oob, &results);
+
+            if !resolved.is_empty() {
+                let ptr_addr = helper_field_addr(&mut b, ctx, tbl.ptr_off);
+                let table_ptr = b.load(Type::Address, ptr_addr);
+                for (k, entry) in resolved.into_iter().enumerate() {
+                    let byte_off = (off + k as u64) * 8;
+                    let slot_addr = helper_field_addr(&mut b, table_ptr, byte_off);
+                    let (slot_p1, cid) = entry.unwrap_or((0, 0));
+                    let v0 = b.int(Bits::B32, u64::from(slot_p1));
+                    let v1 = b.int(Bits::B32, u64::from(cid));
+                    b.store(slot_addr, v0);
+                    let cid_addr = helper_field_addr(&mut b, slot_addr, 4);
+                    b.store(cid_addr, v1);
+                }
+            }
+        }
+    }
+
+    // 6. Execute `start` function if present.
+    if let Some(s) = start_fn {
+        let _ = b.call(s, vec![ctx], &[]);
+    }
+
+    b.ret(vec![ctx]);
+    Ok(b.finish(&results).named("<instance_init>"))
+}
+
+fn build_memory_grow_helper(mem: MemLayout, mem_idx: u32) -> Function {
+    let mut b = Builder::new();
+    let params = b.params(&[Type::Address, Type::Int(Bits::B32)]);
+    let ctx = params[0];
+    let delta = params[1];
+
+    let bytes_addr = helper_field_addr(&mut b, ctx, mem.bytes_off);
+    let old_bytes = b.load(Type::Int(Bits::B64), bytes_addr);
+    let shift = b.int(Bits::B64, 16);
+    let old_pages = b.binary(Binary::ShiftRightU, old_bytes, shift);
+    let old_pages_32 = b.narrow(old_pages, Bits::B32);
+
+    // delta == 0: fast path returns current page count without allocating.
+    let delta64 = b.widen(false, delta, Bits::B64);
+    let zero64 = b.int(Bits::B64, 0);
+    let is_zero = b.compare(Compare::Equal, delta64, zero64);
+    let (check_max_bb, _) = b.block(&[]);
+    let (ret_old_bb, _) = b.block(&[]);
+    b.switch(
+        is_zero,
+        vec![(check_max_bb, Vec::new()), (ret_old_bb, Vec::new())],
+    );
+
+    b.at(ret_old_bb);
+    b.ret(vec![old_pages_32]);
+
+    b.at(check_max_bb);
+    let new_pages = b.binary(Binary::Add, old_pages, delta64);
+    let max_addr = helper_field_addr(&mut b, ctx, mem.max_pages_off);
+    let max_pages = b.load(Type::Int(Bits::B64), max_addr);
+    let exceeds = b.compare(Compare::LessU, max_pages, new_pages);
+    let (grow_bb, _) = b.block(&[]);
+    let (fail_bb, _) = b.block(&[]);
+    b.switch(exceeds, vec![(grow_bb, Vec::new()), (fail_bb, Vec::new())]);
+
+    b.at(fail_bb);
+    let neg1 = b.int(Bits::B32, 0xFFFF_FFFF);
+    b.ret(vec![neg1]);
+
+    b.at(grow_bb);
+    let new_bytes = b.binary(Binary::ShiftLeft, new_pages, shift);
+    let new_base = b.allocate(new_bytes);
+
+    let base_addr = helper_field_addr(&mut b, ctx, mem.base_off);
+    let old_base = b.load(Type::Address, base_addr);
+
+    // Copy existing pages and deallocate old buffer if old_bytes > 0.
+    let has_old = b.compare(Compare::LessU, zero64, old_bytes);
+    let (copy_bb, _) = b.block(&[]);
+    let (commit_bb, _) = b.block(&[]);
+    b.switch(
+        has_old,
+        vec![(commit_bb, Vec::new()), (copy_bb, Vec::new())],
+    );
+
+    b.at(copy_bb);
+    emit_copy_words(&mut b, new_base, old_base, old_bytes);
+    b.deallocate(old_base, old_bytes);
+    b.jump(commit_bb, Vec::new());
+
+    b.at(commit_bb);
+    b.store(base_addr, new_base);
+    b.store(bytes_addr, new_bytes);
+    b.ret(vec![old_pages_32]);
+
+    b.finish(&[Type::Int(Bits::B32)])
+        .named(format!("<memory_grow_{mem_idx}>"))
+}
+
+fn build_memory_copy_helper(
+    dst_mem: MemLayout,
+    src_mem: MemLayout,
+    same_mem: bool,
+    dst_idx: u32,
+    src_idx: u32,
+) -> Function {
+    let mut b = Builder::new();
+    let params = b.params(&[
+        Type::Address,
+        Type::Int(Bits::B32),
+        Type::Int(Bits::B32),
+        Type::Int(Bits::B32),
+    ]);
+    let ctx = params[0];
+    let dst = params[1];
+    let src = params[2];
+    let len = params[3];
+
+    let dst64 = b.widen(false, dst, Bits::B64);
+    let src64 = b.widen(false, src, Bits::B64);
+    let len64 = b.widen(false, len, Bits::B64);
+    let dst_end = b.binary(Binary::Add, dst64, len64);
+    let src_end = b.binary(Binary::Add, src64, len64);
+
+    let dst_bytes_addr = helper_field_addr(&mut b, ctx, dst_mem.bytes_off);
+    let dst_bytes = b.load(Type::Int(Bits::B64), dst_bytes_addr);
+    let src_bytes = if same_mem {
+        dst_bytes
+    } else {
+        let src_bytes_addr = helper_field_addr(&mut b, ctx, src_mem.bytes_off);
+        b.load(Type::Int(Bits::B64), src_bytes_addr)
+    };
+
+    let dst_oob = b.compare(Compare::LessU, dst_bytes, dst_end);
+    let src_oob = b.compare(Compare::LessU, src_bytes, src_end);
+    let oob = b.binary(Binary::Or, dst_oob, src_oob);
+    emit_helper_trap_if(&mut b, oob, &[]);
+
+    let zero64 = b.int(Bits::B64, 0);
+    let is_zero = b.compare(Compare::Equal, len64, zero64);
+    let (work_bb, _) = b.block(&[]);
+    let (ret_bb, _) = b.block(&[]);
+    b.switch(is_zero, vec![(work_bb, Vec::new()), (ret_bb, Vec::new())]);
+
+    b.at(work_bb);
+    let dst_base_addr = helper_field_addr(&mut b, ctx, dst_mem.base_off);
+    let dst_base = b.load(Type::Address, dst_base_addr);
+    let src_base = if same_mem {
+        dst_base
+    } else {
+        let src_base_addr = helper_field_addr(&mut b, ctx, src_mem.base_off);
+        b.load(Type::Address, src_base_addr)
+    };
+    let dst_ptr = b.binary(Binary::Add, dst_base, dst64);
+    let src_ptr = b.binary(Binary::Add, src_base, src64);
+
+    if same_mem {
+        // Overlapping check: if src < dst, copy backwards (memmove semantics).
+        let copy_back = b.compare(Compare::LessU, src64, dst64);
+        let (fwd_bb, _) = b.block(&[]);
+        let (bwd_bb, _) = b.block(&[]);
+        b.switch(copy_back, vec![(fwd_bb, Vec::new()), (bwd_bb, Vec::new())]);
+
+        b.at(fwd_bb);
+        emit_copy_forward(&mut b, dst_ptr, src_ptr, len64);
+        b.jump(ret_bb, Vec::new());
+
+        b.at(bwd_bb);
+        emit_copy_backward(&mut b, dst_ptr, src_ptr, len64);
+        b.jump(ret_bb, Vec::new());
+    } else {
+        emit_copy_forward(&mut b, dst_ptr, src_ptr, len64);
+        b.jump(ret_bb, Vec::new());
+    }
+
+    b.at(ret_bb);
+    b.ret(Vec::new());
+    b.finish(&[])
+        .named(format!("<memory_copy_{dst_idx}_{src_idx}>"))
+}
+
+fn build_memory_fill_helper(mem: MemLayout, mem_idx: u32) -> Function {
+    let mut b = Builder::new();
+    let params = b.params(&[
+        Type::Address,
+        Type::Int(Bits::B32),
+        Type::Int(Bits::B32),
+        Type::Int(Bits::B32),
+    ]);
+    let ctx = params[0];
+    let dst = params[1];
+    let val = params[2];
+    let len = params[3];
+
+    let dst64 = b.widen(false, dst, Bits::B64);
+    let len64 = b.widen(false, len, Bits::B64);
+    let dst_end = b.binary(Binary::Add, dst64, len64);
+
+    let bytes_addr = helper_field_addr(&mut b, ctx, mem.bytes_off);
+    let mem_bytes = b.load(Type::Int(Bits::B64), bytes_addr);
+    let oob = b.compare(Compare::LessU, mem_bytes, dst_end);
+    emit_helper_trap_if(&mut b, oob, &[]);
+
+    let base_addr = helper_field_addr(&mut b, ctx, mem.base_off);
+    let mem_base = b.load(Type::Address, base_addr);
+    let dst_ptr = b.binary(Binary::Add, mem_base, dst64);
+    let byte = b.narrow(val, Bits::B8);
+
+    let zero = b.int(Bits::B64, 0);
+    let (hdr, hdr_params) = b.block(&[Type::Int(Bits::B64)]);
+    let (body, _) = b.block(&[]);
+    let (done, _) = b.block(&[]);
+    b.jump(hdr, vec![zero]);
+
+    b.at(hdr);
+    let i = hdr_params[0];
+    let cont = b.compare(Compare::LessU, i, len64);
+    b.switch(cont, vec![(done, Vec::new()), (body, Vec::new())]);
+
+    b.at(body);
+    let p = b.binary(Binary::Add, dst_ptr, i);
+    b.store(p, byte);
+    let one = b.int(Bits::B64, 1);
+    let next = b.binary(Binary::Add, i, one);
+    b.jump(hdr, vec![next]);
+
+    b.at(done);
+    b.ret(Vec::new());
+    b.finish(&[]).named(format!("<memory_fill_{mem_idx}>"))
+}
+
+fn build_memory_init_helper(
+    mem: MemLayout,
+    dropped_off: u64,
+    datum_idx: Option<usize>,
+    seg_len: u64,
+    data_idx: u32,
+    mem_idx: u32,
+) -> Function {
+    let mut b = Builder::new();
+    let params = b.params(&[
+        Type::Address,
+        Type::Int(Bits::B32),
+        Type::Int(Bits::B32),
+        Type::Int(Bits::B32),
+    ]);
+    let ctx = params[0];
+    let dst = params[1];
+    let src = params[2];
+    let len = params[3];
+
+    let dst64 = b.widen(false, dst, Bits::B64);
+    let src64 = b.widen(false, src, Bits::B64);
+    let len64 = b.widen(false, len, Bits::B64);
+    let dst_end = b.binary(Binary::Add, dst64, len64);
+    let src_end = b.binary(Binary::Add, src64, len64);
+
+    let dropped_addr = helper_field_addr(&mut b, ctx, dropped_off);
+    let dropped = b.load(Type::Int(Bits::B8), dropped_addr);
+    let zero64 = b.int(Bits::B64, 0);
+    let full_len = b.int(Bits::B64, seg_len);
+    let eff_len = b.choose(dropped, zero64, full_len);
+
+    let bytes_addr = helper_field_addr(&mut b, ctx, mem.bytes_off);
+    let mem_bytes = b.load(Type::Int(Bits::B64), bytes_addr);
+
+    let dst_oob = b.compare(Compare::LessU, mem_bytes, dst_end);
+    let src_oob = b.compare(Compare::LessU, eff_len, src_end);
+    let oob = b.binary(Binary::Or, dst_oob, src_oob);
+    emit_helper_trap_if(&mut b, oob, &[]);
+
+    if let Some(didx) = datum_idx {
+        let is_zero = b.compare(Compare::Equal, len64, zero64);
+        let (copy_bb, _) = b.block(&[]);
+        let (ret_bb, _) = b.block(&[]);
+        b.switch(is_zero, vec![(copy_bb, Vec::new()), (ret_bb, Vec::new())]);
+
+        b.at(copy_bb);
+        let base_addr = helper_field_addr(&mut b, ctx, mem.base_off);
+        let mem_base = b.load(Type::Address, base_addr);
+        let dst_ptr = b.binary(Binary::Add, mem_base, dst64);
+        let seg_base = b.emit(Op::Constant(Constant::Data(didx)), &[Type::Address])[0];
+        let src_ptr = b.binary(Binary::Add, seg_base, src64);
+        emit_copy_forward(&mut b, dst_ptr, src_ptr, len64);
+        b.jump(ret_bb, Vec::new());
+
+        b.at(ret_bb);
+    }
+
+    b.ret(Vec::new());
+    b.finish(&[])
+        .named(format!("<memory_init_{data_idx}_{mem_idx}>"))
+}
+
+fn build_call_indirect_helper(
+    table: TableLayout,
+    table_idx: u32,
+    canon_id: u32,
+    param_types: &[Type],
+    result_types: &[Type],
+    candidates: &[usize],
+) -> Function {
+    let mut b = Builder::new();
+    let mut all_params = Vec::with_capacity(param_types.len() + 2);
+    all_params.push(Type::Address);
+    all_params.push(Type::Int(Bits::B32));
+    all_params.extend_from_slice(param_types);
+    let param_vals = b.params(&all_params);
+    let ctx = param_vals[0];
+    let elem_idx = param_vals[1];
+    let user_args = &param_vals[2..];
+
+    // 1. Bounds check table index.
+    let idx64 = b.widen(false, elem_idx, Bits::B64);
+    let len_addr = helper_field_addr(&mut b, ctx, table.len_off);
+    let table_len = b.load(Type::Int(Bits::B64), len_addr);
+    let in_bounds = b.compare(Compare::LessU, idx64, table_len);
+    let one8 = b.int(Bits::B8, 1);
+    let oob = b.binary(Binary::Xor, in_bounds, one8);
+    emit_helper_trap_if(&mut b, oob, result_types);
+
+    // 2. Load (slot_plus_1, canon_type_id) from table[elem_idx].
+    let ptr_addr = helper_field_addr(&mut b, ctx, table.ptr_off);
+    let table_ptr = b.load(Type::Address, ptr_addr);
+    let three = b.int(Bits::B64, 3);
+    let byte_off = b.binary(Binary::ShiftLeft, idx64, three);
+    let entry_addr = b.binary(Binary::Add, table_ptr, byte_off);
+    let slot_plus_1 = b.load(Type::Int(Bits::B32), entry_addr);
+    let cid_addr = helper_field_addr(&mut b, entry_addr, 4);
+    let actual_cid = b.load(Type::Int(Bits::B32), cid_addr);
+
+    // 3. Trap on uninitialized (null) slot.
+    let zero32 = b.int(Bits::B32, 0);
+    let is_null = b.compare(Compare::Equal, slot_plus_1, zero32);
+    emit_helper_trap_if(&mut b, is_null, result_types);
+
+    // 4. Trap on signature/type mismatch (structural equivalence via canon_id).
+    let expected_cid = b.int(Bits::B32, u64::from(canon_id));
+    let type_ok = b.compare(Compare::Equal, actual_cid, expected_cid);
+    let mismatch = b.binary(Binary::Xor, type_ok, one8);
+    emit_helper_trap_if(&mut b, mismatch, result_types);
+
+    // 5. Dispatch to target function.
+    if candidates.is_empty() {
+        emit_helper_trap(&mut b, result_types);
+    } else if candidates.len() == 1 {
+        let mut call_args = Vec::with_capacity(user_args.len() + 1);
+        call_args.push(ctx);
+        call_args.extend_from_slice(user_args);
+        let res = b.call(candidates[0], call_args, result_types);
+        b.ret(res);
+    } else {
+        let one32 = b.int(Bits::B32, 1);
+        let slot = b.binary(Binary::Sub, slot_plus_1, one32);
+        let mut arm_bbs = Vec::with_capacity(candidates.len());
+        let mut jumps = Vec::with_capacity(candidates.len());
+        for _ in candidates {
+            let (bb, _) = b.block(&[]);
+            arm_bbs.push(bb);
+            jumps.push((bb, Vec::new()));
+        }
+        b.switch(slot, jumps);
+        for (&cand_fn, bb) in candidates.iter().zip(arm_bbs) {
+            b.at(bb);
+            let mut call_args = Vec::with_capacity(user_args.len() + 1);
+            call_args.push(ctx);
+            call_args.extend_from_slice(user_args);
+            let res = b.call(cand_fn, call_args, result_types);
+            b.ret(res);
+        }
+    }
+
+    b.finish(result_types)
+        .named(format!("<call_indirect_t{table_idx}_s{canon_id}>"))
 }
 
 #[derive(Clone, Copy)]
