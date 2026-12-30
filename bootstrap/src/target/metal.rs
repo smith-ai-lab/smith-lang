@@ -107,6 +107,10 @@ struct SmithBlitDims {
   uint width;
   uint height;
 };
+static inline float smith_clamp01(float c) {
+  if ((as_type<uint>(c) & 0x7FFFFFFFu) > 0x7F800000u) return 0.0f;
+  return (c > 0.0f) ? ((c < 1.0f) ? c : 1.0f) : 0.0f;
+}
 kernel void smith_blit_rgb_f32_to_rgba8(
   device const float *src [[buffer(0)]],
   constant SmithBlitDims &dims [[buffer(1)]],
@@ -117,12 +121,9 @@ kernel void smith_blit_rgb_f32_to_rgba8(
     return;
   }
   uint base = (gid.y * dims.width + gid.x) * 3u;
-  float r = src[base + 0u];
-  float g = src[base + 1u];
-  float b = src[base + 2u];
-  r = (r > 0.0f) ? ((r < 1.0f) ? r : 1.0f) : 0.0f;
-  g = (g > 0.0f) ? ((g < 1.0f) ? g : 1.0f) : 0.0f;
-  b = (b > 0.0f) ? ((b < 1.0f) ? b : 1.0f) : 0.0f;
+  float r = smith_clamp01(src[base + 0u]);
+  float g = smith_clamp01(src[base + 1u]);
+  float b = smith_clamp01(src[base + 2u]);
   float qr = floor(r * 255.0f + 0.5f) / 255.0f;
   float qg = floor(g * 255.0f + 0.5f) / 255.0f;
   float qb = floor(b * 255.0f + 0.5f) / 255.0f;
@@ -1752,10 +1753,10 @@ mod imp {
                 .checked_mul(tex.height as usize)
                 .and_then(|n| n.checked_mul(12))
                 .ok_or_else(|| "blit buffer byte length overflow".to_string())?;
-            if buf.size() != expected {
+            if buf.byte_len() != expected {
                 return Err(format!(
                     "blit buffer byte length {} does not match {}x{}x3xf32 ({} bytes)",
-                    buf.size(),
+                    buf.byte_len(),
                     tex.width,
                     tex.height,
                     expected
