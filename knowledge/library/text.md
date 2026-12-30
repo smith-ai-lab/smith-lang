@@ -1,7 +1,7 @@
 ---
 type: specification
 title: Text functions
-description: The std.text module: building a Text, trimming, splitting and walking words, UTF-8 conversion and character encoding/decoding, number bases, ASCII predicates, and reading values from text with FromText, ReadText, and parse.
+description: The std.text module: building a Text, trimming, splitting and walking words, UTF-8 conversion and character encoding/decoding, number bases, ASCII predicates and case helpers, and reading values from text with FromText, ReadText, and parse.
 status: built
 ---
 
@@ -9,7 +9,7 @@ status: built
 
 The `size` of a [`str`](../language/text.md) is below 2 to the 48, as that of a [`List`](list.md) is, so a `loop` over one has fewer than 2 to the 48 passes, and a sum of its bytes is below 2 to the 56.
 
-The module `std.text` holds the functions and types for working with text: building a `Text`, trimming and cutting a text into pieces or words, UTF-8 conversion and character encoding/decoding, formatting whole numbers in base 16 or base 2, ASCII byte predicates, and reading values from text. A search or a comparison of text is a [list function](list-functions.md), since a [`str`](../language/text.md) is used as its bytes.
+The module `std.text` holds the functions and types for working with text: building a `Text`, trimming and cutting a text into pieces or words, UTF-8 conversion and character encoding/decoding, formatting whole numbers in base 16 or base 2, ASCII byte predicates and case helpers, and reading values from text. A search or a comparison of text is a [list function](list-functions.md), since a [`str`](../language/text.md) is used as its bytes.
 
 ```
 fn contains(haystack: str, needle: str) -> bool
@@ -253,6 +253,27 @@ fn is_space(b: Byte) -> bool
 | `is_letter` | `'a'` to `'z'` and `'A'` to `'Z'` |
 | `is_space` | a space, a tab, a line feed, and a carriage return |
 
+## ASCII case
+
+`to_ascii_lower` and `to_ascii_upper` return a copy of `s` with ASCII letters (`'A'` to `'Z'` or `'a'` to `'z'`) folded to lower or upper case, leaving all other bytes — including multi-byte UTF-8 characters — unchanged. `eq_ignore_ascii_case` and `contains_ignore_ascii_case` compare and search byte by byte with ASCII case folding and no `Alloc`.
+
+```
+fn to_ascii_lower(s: str) -> str <Alloc>
+fn to_ascii_upper(s: str) -> str <Alloc>
+fn eq_ignore_ascii_case(a: str, b: str) -> bool
+fn contains_ignore_ascii_case(haystack: str, needle: str) -> bool
+```
+
+```
+use std.text (contains_ignore_ascii_case, eq_ignore_ascii_case, to_ascii_lower, to_ascii_upper)
+
+fn is_json_type(header: str) -> bool {
+  eq_ignore_ascii_case(header, "application/json")
+}
+```
+
+`to_ascii_lower("Café")` is `"café"`, and `to_ascii_upper("Café")` is `"CAFé"`. `eq_ignore_ascii_case("Content-Type", "content-type")` is `true`. `contains_ignore_ascii_case` matches an empty `needle` against every text (including `""`) and gives `false` when `needle` is longer than `haystack`.
+
 ## Reading a value from a text
 
 A part of a path, a part of a query, and a blank of a prompt each arrive as one text, and are read as the type of the parameter that takes them. `FromText` is the trait of a type that has a reading from one text.
@@ -310,5 +331,9 @@ fn id_of(part: str) -> Option[u64] {
 | `hex(n; width, letters)` | The digits of `n` in base 16, padded with leading zeros to `width`, with `Alloc` |
 | `binary(n; width)` | The digits of `n` in base 2, padded with leading zeros to `width`, with `Alloc` |
 | `is_digit(b)`, `is_hex_digit(b)`, `is_letter(b)`, `is_space(b)` | Whether `b` is that kind of ASCII byte |
+| `to_ascii_lower(s)` | A copy of `s` with ASCII `'A'`..=`'Z'` folded to `'a'`..=`'z'` and all other bytes unchanged, with `Alloc` |
+| `to_ascii_upper(s)` | A copy of `s` with ASCII `'a'`..=`'z'` folded to `'A'`..=`'Z'` and all other bytes unchanged, with `Alloc` |
+| `eq_ignore_ascii_case(a, b)` | Whether `a` and `b` are equal modulo ASCII case, with no `Alloc` |
+| `contains_ignore_ascii_case(haystack, needle)` | Whether `haystack` holds `needle` modulo ASCII case, with no `Alloc` |
 | `parse[T](s)` | `.some` of the value of type `T` read from `s` via `FromText[T]`, or `.none` |
 | `from_text(name, s)` | `.ok` of the value read from `s`, or `.err` of a `ReadError` at `name` |
