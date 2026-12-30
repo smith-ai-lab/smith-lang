@@ -9,7 +9,7 @@ built:
   - "`try` of a step whose failure converts to the failure of the function: the `impl` of `Try` for two `Result`s whose failures differ, with `requires Convert[E, F]`, in the prelude, so that a function gathers the failures of its steps into one enum, and a step whose failure has no `Convert` is refused with the words above"
   - "`Try` with the one function `split`, which gives a `Flow`, and `Flow` with its two type parameters"
   - "a `Result` that a statement gives and nothing uses is refused, with the fix that writes `try`, matches on it, or writes `_ =` before it"
-  - "`x |> try f(a, b)` as `try f(x, a, b)` in pipelines (including zero-arg, module-qualified, and trailing-lambda calls)"
+  - "`x |> try f(a, b)` as `try f(x, a, b)` in pipelines (including zero-arg, module-qualified, and trailing-lambda calls), and `try x |> f() |> g()` wrapping the entire pipeline as `try (x |> f() |> g())`"
   - "`a ?? b`: right-associative fallback over any `Try` type (`Option`, `Result`, `Flow`, and custom `Try` types) at lowest binary precedence (below `|>`), desugaring to `match Try.split(a) { .go(v) { v } .stop(_) { b } }` with lazy right-hand evaluation and diverging `return` or `break` right sides"
 ---
 
@@ -71,7 +71,7 @@ fn pair(a: Option[str], b: Option[str]) -> Result[(str, str), str] {
 
 The two `try`s run from left to right, as the arguments of a call do, so `pair(.none, .none)` is `.err("a")`.
 
-In a [pipeline](operators.md#the-pipe-operator), `try` may stand immediately before a piped call: `x |> try f(a, b)` means `try f(x, a, b)`, so fallible steps chain left to right without intermediate bindings:
+In a [pipeline](operators.md#the-pipe-operator), a leading `try` directly before a pipeline wraps the entire pipeline (`try x |> f() |> g()` means `try (x |> f() |> g())`, while `(try x) |> f()` unwraps `x` before piping), and `try` may also stand immediately before a piped call: `x |> try f(a, b)` means `try f(x, a, b)`, so fallible steps chain left to right without intermediate bindings:
 
 ```
 fn process(raw: str) -> Result[Output, Error] {
@@ -330,6 +330,7 @@ This is refused: "there is no implementation of `Try` for `u64`". A non-divergin
 | `try e` | The same, for a step with no value to keep |
 | `.ok((try a, try b))` | `try` inside an expression, left to right |
 | `x \|> try f(a)` | `try f(x, a)`, unwrapping a piped call |
+| `try x \|> f() \|> g()` | `try (x \|> f() \|> g())`, unwrapping the result of a pipeline |
 | `x = try e` | `match Try.split(e)`, going on with `.go(v)` and doing `return r` for `.stop(r)` |
 | `a ?? b` | `match Try.split(a) { .go(v) { v } .stop(_) { b } }`, right-associative below `|>`, lazy in `b` |
 | `impl Try[C, R, T]` | How a type joins, with its own `split` |

@@ -131,7 +131,7 @@ impl Parser<'_> {
     pub(super) fn match_expr(&mut self) -> Result<Match, Error> {
         let pos = self.pos();
         self.bump();
-        let trailing_lambda = std::mem::replace(&mut self.trailing_lambda, TrailingLambda::Deny);
+        let trailing_lambda = std::mem::replace(&mut self.trailing_lambda, TrailingLambda::Header);
         let of = self.expr();
         self.trailing_lambda = trailing_lambda;
         let of = of?;

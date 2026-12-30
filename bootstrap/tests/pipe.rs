@@ -43,6 +43,14 @@ pub const ONCE: &[Test] = &[
         "pipe_try_chains_and_trailing_lambdas",
         pipe_try_chains_and_trailing_lambdas,
     ),
+    (
+        "try_wraps_whole_pipeline_while_preserving_operand_precedence",
+        try_wraps_whole_pipeline_while_preserving_operand_precedence,
+    ),
+    (
+        "match_and_if_headers_accept_piped_trailing_lambdas",
+        match_and_if_headers_accept_piped_trailing_lambdas,
+    ),
 ];
 
 #[derive(Debug)]
@@ -740,7 +748,7 @@ fn main() {
 
 /// `x |> try f(a, b)` desugars to `try f(x, a, b)`, supporting zero-arg calls,
 /// module-qualified calls, trailing lambdas (with or without parens), line
-/// breaks, and multi-step chains (`try load() |> try parse() |> try validate() |> finish()`).
+/// breaks, and multi-step chains (`(try load()) |> try parse() |> try validate() |> finish()`).
 fn pipe_try_chains_and_trailing_lambdas() {
     let piped_prog = "\
 use std.console (Console, print)
@@ -772,7 +780,7 @@ fn finish(n: i64) -> Result[i64, str] {
 }
 
 fn run_chain(raw: str, min: i64) -> Result[i64, str] {
-  try load(raw)
+  (try load(raw))
     |> try parse()
     |> try validate(min)
     |> try apply_checked { x -> .ok(wrapping_add(x, 2)) }
@@ -873,4 +881,234 @@ fn main() <Console, Alloc> {
         "piped `|> try` must compile to identical bytes as nested `try` calls"
     );
 }
+
+/// A leading `try` directly before a `|>` pipeline wraps the entire pipeline
+/// (`try a |> f() |> g()` compiles identically to `try (a |> f() |> g())`),
+/// including `std.sql` query pipelines, while `(try a) |> b()`, `a |> f(try b)`,
+/// `try a + try b`, and `if try f(x) != 0` keep their operand precedence.
+fn try_wraps_whole_pipeline_while_preserving_operand_precedence() {
+    let unparen = "\
+use std.console (Console, print)
+use std.int (wrapping_add, wrapping_mul)
+
+fn double(x: i64) -> i64 {
+  wrapping_mul(x, 2)
+}
+
+fn check_pos(x: i64) -> Result[i64, str] {
+  if x > 0 { .ok(x) } else { .err(\"neg\") }
+}
+
+fn add_pair(x: i64, y: i64) -> i64 {
+  wrapping_add(x, y)
+}
+
+fn pipe_then_try(x: i64) -> Result[i64, str] {
+  v = try x |> double() |> check_pos()
+  .ok(wrapping_add(v, 1))
+}
+
+fn paren_try_then_pipe(x: i64) -> Result[i64, str] {
+  v = (try check_pos(x)) |> double()
+  .ok(v)
+}
+
+fn try_in_call_arg(x: i64, y: i64) -> Result[i64, str] {
+  v = x |> add_pair(try check_pos(y))
+  .ok(v)
+}
+
+fn try_with_arith_and_cmp(a: i64, b: i64) -> Result[i64, str] {
+  if try check_pos(a) != 5 { return .err(\"not5\") }
+  .ok(wrapping_add(try check_pos(a), try check_pos(b)))
+}
+
+fn show(r: Result[i64, str]) -> str <Alloc> {
+  match r {
+    .ok(v) { \"ok:{v}\" }
+    .err(e) { \"err:{e}\" }
+  }
+}
+
+fn main() <Console, Alloc> {
+  a = show(pipe_then_try(3))
+  b = show(pipe_then_try(-1))
+  c = show(paren_try_then_pipe(4))
+  d = show(try_in_call_arg(10, 7))
+  e = show(try_with_arith_and_cmp(5, 6))
+  f = show(try_with_arith_and_cmp(2, 6))
+  print(\"{a} {b} {c} {d} {e} {f}\")
+}
+";
+    let paren = unparen.replace(
+        "v = try x |> double() |> check_pos()",
+        "v = try (x |> double() |> check_pos())",
+    );
+
+    let program = lower(unparen.as_bytes()).unwrap_or_else(|e| panic!("unparen failed: {e:?}"));
+    assert_eq!(
+        scalar::run(&program),
+        Outcome {
+            stdout: b"ok:7 err:neg ok:8 ok:17 ok:11 err:not5\n".to_vec(),
+            status: 0,
+        }
+    );
+
+    let target = any();
+    let unparen_bytes = compile(unparen.as_bytes(), target).expect("unparen compiles");
+    let paren_bytes = compile(paren.as_bytes(), target).expect("paren compiles");
+    assert_eq!(
+        unparen_bytes, paren_bytes,
+        "`try x |> f() |> g()` must compile identically to `try (x |> f() |> g())`"
+    );
+
+    // `std.sql` pipeline with `try sql.from(t) |> sql.where { ... } |> sql.all()` and `sql.delete()`.
+    let sql_prog = r#"
+use std.console (Console, print)
+use std.sql
+use std.sql (Sql)
+
+struct Goal {
+  id: Int
+  name: str
+}
+
+fn run_sql(goals: sql.Table[Goal], drop_id: Int) -> Result[Int, sql.Error] <Sql, Alloc> {
+  try sql.insert(goals, Goal(id: 1, name: "a"))
+  try sql.insert(goals, Goal(id: 2, name: "b"))
+  _ = try sql.from(goals) |> sql.where { g -> g.id == drop_id } |> sql.delete()
+  remaining = try sql.from(goals) |> sql.where { g -> g.id > 0 } |> sql.all()
+  .ok(remaining.size)
+}
+
+fn main() <Console, Alloc> {
+  goals: sql.Table[Goal] = sql.table("goals")
+  sql.memory {
+    match run_sql(goals, 1) {
+      .ok(n) { print("ok:{n}") }
+      .err(_) { print("err") }
+    }
+  }
+}
+"#;
+    let sql_program =
+        lower(sql_prog.as_bytes()).unwrap_or_else(|e| panic!("sql try pipe failed: {e:?}"));
+    assert_eq!(
+        scalar::run(&sql_program),
+        Outcome {
+            stdout: b"ok:1\n".to_vec(),
+            status: 0,
+        }
+    );
+}
+
+/// `match` scrutinees and `if` conditions disambiguate parameterized trailing
+/// lambdas (`{ param -> ... }` and `fn(...) { ... }`) from the construct's own
+/// `{` body, including `std.sql` pipelines, while preserving normal `match f(x) { ... }`,
+/// `if f(x) { ... }`, `match` piped into `|>`, and `match` inside `if`.
+fn match_and_if_headers_accept_piped_trailing_lambdas() {
+    let unparen = "\
+use std.console (Console, print)
+use std.int (wrapping_add)
+use std.iter
+
+fn map_val(x: i64, f: fn(i64) -> i64) -> i64 {
+  f(x)
+}
+
+fn wrap_pos(x: i64) -> Result[i64, str] {
+  if x > 0 { .ok(x) } else { .err(\"nonpos\") }
+}
+
+fn bump(x: i64) -> i64 {
+  wrapping_add(x, 1)
+}
+
+fn is_big(x: i64) -> bool {
+  x > 10
+}
+
+fn main() <Console, Alloc> {
+  a = match 4 |> map_val { y -> wrapping_add(y, 2) } |> wrap_pos() {
+    .ok(v) { v }
+    .err(_) { 0 }
+  }
+  b = match wrap_pos(a) {
+    .ok(v) { v }
+    .err(_) { 0 }
+  } |> bump()
+  xs: List[i64] = [-1, 3, 5]
+  c = if xs[..] |> iter.any { x -> x > 4 } { 1 } else { 0 }
+  d = if is_big(20) { 1 } else { 0 }
+  e = if match wrap_pos(b) {
+    .ok(_) { true }
+    .err(_) { false }
+  } { 1 } else { 0 }
+  print(\"{a} {b} {c} {d} {e}\")
+}
+";
+    let paren = unparen
+        .replace(
+            "match 4 |> map_val { y -> wrapping_add(y, 2) } |> wrap_pos() {",
+            "match (4 |> map_val { y -> wrapping_add(y, 2) } |> wrap_pos()) {",
+        )
+        .replace(
+            "if xs[..] |> iter.any { x -> x > 4 } {",
+            "if (xs[..] |> iter.any { x -> x > 4 }) {",
+        );
+
+    let program = lower(unparen.as_bytes()).unwrap_or_else(|e| panic!("unparen failed: {e:?}"));
+    assert_eq!(
+        scalar::run(&program),
+        Outcome {
+            stdout: b"6 7 1 1 1\n".to_vec(),
+            status: 0,
+        }
+    );
+
+    let target = any();
+    let unparen_bytes = compile(unparen.as_bytes(), target).expect("unparen compiles");
+    let paren_bytes = compile(paren.as_bytes(), target).expect("paren compiles");
+    assert_eq!(
+        unparen_bytes, paren_bytes,
+        "piped trailing lambda in `match`/`if` head must compile identically to parenthesized form"
+    );
+
+    // `std.sql` pipeline with trailing lambda directly in a `match` scrutinee.
+    let sql_match = r#"
+use std.console (Console, print)
+use std.sql
+
+struct Goal {
+  id: Int
+  title: str
+}
+
+fn main() <Console, Alloc> {
+  goals: sql.Table[Goal] = sql.table("goals")
+  sql.memory {
+    _ = sql.insert(goals, Goal(id: 1, title: "ship"))
+    id = 1
+    match sql.from(goals) |> sql.where { g -> g.id == id } |> sql.one() {
+      .ok(row) { print("found:{row.title}") }
+      .err(_) { print("missing") }
+    }
+    match sql.from(goals) |> sql.where { g -> g.id == 99 } |> sql.one() {
+      .ok(row) { print("found:{row.title}") }
+      .err(_) { print("missing") }
+    }
+  }
+}
+"#;
+    let sql_program =
+        lower(sql_match.as_bytes()).unwrap_or_else(|e| panic!("sql match failed: {e:?}"));
+    assert_eq!(
+        scalar::run(&sql_program),
+        Outcome {
+            stdout: b"found:ship\nmissing\n".to_vec(),
+            status: 0,
+        }
+    );
+}
+
 

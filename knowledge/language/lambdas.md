@@ -166,7 +166,7 @@ Braces are the body of a construct or a lambda, and nothing else. Four rules fol
 
 - **A lambda begins on the line where the call's arguments end.** On the next line it is not part of the call, and a block there is refused, as a block that stands alone is not an expression.
 - **The last lambda goes after the call.** Written inside the parentheses, as in `twice(x, fn(v) { v * 0.5 })`, it means the same, and the formatter moves it after the call, so a program has one form.
-- **In the head of an `if`, a `match`, or a `loop`, `{` opens that construct's body.** So `if any { true } { ... }` is refused, since the first `{` is taken as the body of the `if`. A call that takes a lambda there is put in parentheses.
+- **In the head of an `if`, a `match`, or a `loop`, a bare `{` opens that construct's body.** So `if any { true } { ... }` is refused, since the first `{` is taken as the body of the `if`; a zero-parameter lambda there is put in parentheses. A trailing lambda with parameters (`{ x -> ... }` or `fn(x) { ... }`) is unambiguous and may be written directly in the head of an `if`, a `match`, or a `loop`.
 
   ```
   fn any(f: fn() -> bool) -> bool { f() }
