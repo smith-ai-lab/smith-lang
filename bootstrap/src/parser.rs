@@ -1400,9 +1400,10 @@ struct Parser<'a> {
     unbuilt: Vec<Error>,
     /// Whether a `{` after a call opens the body of a construct, as it does
     /// after the value of a `match`, rather than a lambda. Inside
-    /// parentheses and braces it opens a lambda again; in a `loop` header, a
-    /// `{ ... }` is a trailing lambda only when followed by another `{`, `|>`,
-    /// or `invariant`.
+    /// parentheses and braces it opens a lambda again; in an `if` or `match`
+    /// head, `fn` and `{ params -> ... }` open a trailing lambda; in a `loop`
+    /// header, a `{ ... }` is a trailing lambda only when followed by another
+    /// `{`, `|>`, or `invariant`.
     trailing_lambda: TrailingLambda,
     /// Whether the expression read next is the first part of an index, where
     /// `..` begins a piece and is not a range written as a value.
@@ -1423,8 +1424,12 @@ struct Parser<'a> {
 pub(super) enum TrailingLambda {
     /// A `{` or `fn` after a call opens a trailing lambda.
     Allow,
-    /// A `{` opens the body of an enclosing construct (`if`, `match`, contract).
+    /// A `{` opens the body of an enclosing construct (contracts, `decreases`, `invariant`).
     Deny,
+    /// Inside `if <cond> { body }` or `match <scrutinee> { arms }`: `fn` and
+    /// `{ params -> ... }` open a trailing lambda, while a bare `{ ... }`
+    /// without `->` opens the construct's body.
+    Header,
     /// Inside `loop x in <head> { body }`: `fn` always opens a trailing lambda,
     /// and `{ ... }` opens a trailing lambda only when followed by another `{`
     /// on the same line, or by `|>` or `invariant` (possibly across newlines).
@@ -2375,8 +2380,23 @@ impl Parser<'_> {
 
     /// Parses operands joined by `|>`, which groups to the left and pipes the
     /// left side as the first positional argument of the call on the right.
+    /// A leading `try` directly before a pipeline wraps the entire pipeline
+    /// (`try a |> f() |> g()` means `try (a |> f() |> g())`), while a leading
+    /// `try` not followed by `|>` binds to its operand as usual (`try a + b`
+    /// means `(try a) + b`).
     pub(super) fn pipe(&mut self) -> Result<Expr, Error> {
-        let left = self.either()?;
+        let left = if self.tok() == &Tok::Keyword("try") {
+            let pos = self.pos();
+            self.bump();
+            let first = self.operand()?;
+            if self.pipe_follows() {
+                let piped = self.pipe_rest(first)?;
+                return Ok(split(pos, piped));
+            }
+            self.either_from(split(pos, first))?
+        } else {
+            self.either()?
+        };
         self.pipe_rest(left)
     }
 
@@ -2435,6 +2455,11 @@ impl Parser<'_> {
         match self.trailing_lambda {
             TrailingLambda::Allow => matches!(self.tok(), Tok::Punct("{") | Tok::Keyword("fn")),
             TrailingLambda::Deny => false,
+            TrailingLambda::Header => match self.tok() {
+                Tok::Keyword("fn") => true,
+                Tok::Punct("{") => self.brace_lambda_has_params_at(self.at + 1),
+                _ => false,
+            },
             TrailingLambda::LoopHeader => match self.tok() {
                 Tok::Keyword("fn") => true,
                 Tok::Punct("{") => self.loop_header_brace_is_lambda(),
@@ -2529,7 +2554,12 @@ impl Parser<'_> {
 
     /// Parses operands joined by `or`.
     fn either(&mut self) -> Result<Expr, Error> {
-        let mut left = self.both()?;
+        let left = self.both()?;
+        self.either_rest(left)
+    }
+
+    /// Parses trailing `or` operands continuing from `left`.
+    fn either_rest(&mut self, mut left: Expr) -> Result<Expr, Error> {
         while self.tok() == &Tok::Keyword("or") {
             self.bump();
             self.skip_newlines();
@@ -2539,9 +2569,24 @@ impl Parser<'_> {
         Ok(left)
     }
 
+    /// Continues parsing an `either` expression from an already-parsed operand.
+    fn either_from(&mut self, operand: Expr) -> Result<Expr, Error> {
+        let left = self.product_rest(operand)?;
+        let left = self.sum_rest(left)?;
+        let left = self.range_rest(left)?;
+        let left = self.comparison_rest(left)?;
+        let left = self.both_rest(left)?;
+        self.either_rest(left)
+    }
+
     /// Parses operands joined by `and`.
     fn both(&mut self) -> Result<Expr, Error> {
-        let mut left = self.negation()?;
+        let left = self.negation()?;
+        self.both_rest(left)
+    }
+
+    /// Parses trailing `and` operands continuing from `left`.
+    fn both_rest(&mut self, mut left: Expr) -> Result<Expr, Error> {
         while self.tok() == &Tok::Keyword("and") {
             self.bump();
             self.skip_newlines();
@@ -2567,7 +2612,7 @@ impl Parser<'_> {
     fn if_expr(&mut self) -> Result<Match, Error> {
         let pos = self.pos();
         self.bump();
-        let trailing_lambda = std::mem::replace(&mut self.trailing_lambda, TrailingLambda::Deny);
+        let trailing_lambda = std::mem::replace(&mut self.trailing_lambda, TrailingLambda::Header);
         let of = self.expr();
         self.trailing_lambda = trailing_lambda;
         let of = of?;

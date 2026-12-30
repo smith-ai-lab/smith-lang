@@ -159,7 +159,20 @@ impl Parser<'_> {
     /// Parses what a `loop` runs over: `a..b`, or a value alone (including an
     /// unparenthesized `|>` pipeline), whose elements it runs over.
     fn range_head(&mut self) -> Result<(Expr, Option<Expr>), Error> {
-        let from = self.sum()?;
+        let from = if self.tok() == &Tok::Keyword("try") {
+            let pos = self.pos();
+            self.bump();
+            let first = self.operand()?;
+            if self.pipe_follows() {
+                let piped = self.pipe_rest(first)?;
+                let value = self.fallback_rest(split(pos, piped))?;
+                return Ok((value, None));
+            }
+            let prod = self.product_rest(split(pos, first))?;
+            self.sum_rest(prod)?
+        } else {
+            self.sum()?
+        };
         if self.tok() != &Tok::Punct("..") {
             let value = self.pipe_rest(from)?;
             let value = self.fallback_rest(value)?;

@@ -877,7 +877,12 @@ impl Parser<'_> {
     /// header (`param { "," param } "->"`), as opposed to a zero-argument
     /// block `{ body }`.
     fn brace_lambda_has_params(&self) -> bool {
-        let mut i = self.at;
+        self.brace_lambda_has_params_at(self.at)
+    }
+
+    /// Whether the tokens starting at `i` (directly after `{`) form a
+    /// brace-lambda parameter header (`param { "," param } "->"`).
+    pub(super) fn brace_lambda_has_params_at(&self, mut i: usize) -> bool {
         self.skip_newlines_at(&mut i);
         loop {
             match self.tok_at(i) {

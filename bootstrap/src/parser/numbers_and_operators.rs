@@ -130,7 +130,12 @@ impl Parser<'_> {
 
     /// Parses operands joined by `+` and `-`, which group to the left.
     pub(super) fn sum(&mut self) -> Result<Expr, Error> {
-        let mut left = self.product()?;
+        let left = self.product()?;
+        self.sum_rest(left)
+    }
+
+    /// Parses trailing `+` and `-` operands continuing from `left`.
+    pub(super) fn sum_rest(&mut self, mut left: Expr) -> Result<Expr, Error> {
         while let Tok::Punct(op @ ("+" | "-")) = self.tok() {
             let op = if *op == "+" {
                 ArithOp::Add
@@ -144,7 +149,12 @@ impl Parser<'_> {
 
     /// Parses operands joined by `*`, `/`, and `%`, which group to the left.
     pub(super) fn product(&mut self) -> Result<Expr, Error> {
-        let mut left = self.operand()?;
+        let left = self.operand()?;
+        self.product_rest(left)
+    }
+
+    /// Parses trailing `*`, `/`, and `%` operands continuing from `left`.
+    pub(super) fn product_rest(&mut self, mut left: Expr) -> Result<Expr, Error> {
         while let Tok::Punct(op @ ("*" | "/" | "%")) = self.tok() {
             let op = match *op {
                 "*" => ArithOp::Mul,
@@ -181,6 +191,11 @@ impl Parser<'_> {
     /// `..` belongs to an index, as `x[a..b]`, it is left for the index.
     fn range(&mut self) -> Result<Expr, Error> {
         let start = self.sum()?;
+        self.range_rest(start)
+    }
+
+    /// Parses a trailing `.. end` range continuing from `start`.
+    pub(super) fn range_rest(&mut self, start: Expr) -> Result<Expr, Error> {
         if self.tok() != &Tok::Punct("..") || self.in_index {
             return Ok(start);
         }
@@ -218,6 +233,11 @@ impl Parser<'_> {
     /// comparison as an operand unless it is in parentheses.
     pub(super) fn comparison(&mut self) -> Result<Expr, Error> {
         let left = self.range()?;
+        self.comparison_rest(left)
+    }
+
+    /// Parses a trailing comparison or `is` pattern test continuing from `left`.
+    pub(super) fn comparison_rest(&mut self, left: Expr) -> Result<Expr, Error> {
         if self.tok() == &Tok::Keyword("is") {
             let op_pos = self.pos();
             self.bump();
