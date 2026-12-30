@@ -3,7 +3,7 @@ use std.float (abs, cos, sin, sqrt)
 use std.gpu (Frame, Pipeline, Vec2, Vec4, clear as gpu_clear, draw as gpu_draw, mesh as gpu_mesh, offscreen as gpu_offscreen, pipeline as gpu_pipeline, vec2, vec4)
 use std.list (push, with_capacity)
 use std.text (append, encode, finish, from_utf8, new as new_text)
-use std.ui (SwapMode as UiSwapMode, Ui)
+use std.ui (Rect as UiRect, SwapMode as UiSwapMode, Ui)
 use std.window (Win, Window, next_event as win_next_event, open as win_open, render as win_render, request_redraw as win_request_redraw)
 
 // --- DOM types ---
@@ -4120,7 +4120,25 @@ fn from_ui_swap_mode(mode: UiSwapMode) -> SwapMode {
   }
 }
 
-// Handles `std.ui.Ui` (`render`, `swap`, `set_attr`) directly against a live `std.view.Node`
+fn find_layout_rect_by_id(box: LayoutBox, target_id: str, depth: Nat) -> Option[Rect] <Alloc>
+  decreases depth
+{
+  if box.id == target_id {
+    return .some(box.rect)
+  }
+  if depth == 0 {
+    return .none
+  }
+  loop i in 0..box.children.size {
+    match find_layout_rect_by_id(box.children[i], target_id, depth - 1) {
+      .some(r) { return .some(r) }
+      .none { }
+    }
+  }
+  .none
+}
+
+// Handles `std.ui.Ui` (`render`, `swap`, `set_attr`, `measure`) directly against a live `std.view.Node`
 // tree, returning `(updated_root, result)` with zero web browser and zero JavaScript.
 pub fn with_ui[R](root: Node, body: fn() -> R <Ui, Alloc>) -> (Node, R) <Alloc> {
   mut cur = clone_node(root)
@@ -4139,6 +4157,17 @@ pub fn with_ui[R](root: Node, body: fn() -> R <Ui, Alloc>) -> (Node, R) <Alloc> 
     },
     set_attr: fn(target, name, value) {
       cur = set_node_attr(cur, target, name, value)
+    },
+    measure: fn(target) {
+      target_id = normalize_selector_id(target)
+      if target_id.size == 0 {
+        return UiRect(x: 0.0, y: 0.0, width: 0.0, height: 0.0)
+      }
+      laid = layout(cur, 1280.0, 720.0)
+      match find_layout_rect_by_id(laid, target_id, 256) {
+        .some(r) { UiRect(x: r.x, y: r.y, width: r.width, height: r.height) }
+        .none { UiRect(x: 0.0, y: 0.0, width: 0.0, height: 0.0) }
+      }
     },
     body: body,
   )
