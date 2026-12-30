@@ -203,6 +203,55 @@ pub fn ends_with(text: str, suffix: str) -> bool {
   true
 }
 
+fn ascii_lower_byte(b: Byte) -> Byte {
+  if b >= 'A' and b <= 'Z' { b + 32 } else { b }
+}
+
+fn ascii_upper_byte(b: Byte) -> Byte {
+  if b >= 'a' and b <= 'z' { b - 32 } else { b }
+}
+
+pub fn to_ascii_lower(s: str) -> str <Alloc> {
+  mut bytes: List[Byte] = []
+  loop i in 0..s.size {
+    push(mut bytes, ascii_lower_byte(s[i]))
+  }
+  __finish(take bytes)
+}
+
+pub fn to_ascii_upper(s: str) -> str <Alloc> {
+  mut bytes: List[Byte] = []
+  loop i in 0..s.size {
+    push(mut bytes, ascii_upper_byte(s[i]))
+  }
+  __finish(take bytes)
+}
+
+pub fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+  if a.size != b.size { return false }
+  loop i in 0..a.size {
+    if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) { return false }
+  }
+  true
+}
+
+pub fn contains_ignore_ascii_case(haystack: str, needle: str) -> bool {
+  if needle.size == 0 { return true }
+  if needle.size > haystack.size { return false }
+  limit = haystack.size - needle.size + 1
+  loop start in 0..limit {
+    mut matched = true
+    loop j in 0..needle.size {
+      if ascii_lower_byte(haystack[start + j]) != ascii_lower_byte(needle[j]) {
+        matched = false
+        break
+      }
+    }
+    if matched { return true }
+  }
+  false
+}
+
 pub fn strip_prefix(s: str, prefix: str) -> r: Option[str]
   ensures match r {
     .some(rest) { rest.size + prefix.size == s.size }
