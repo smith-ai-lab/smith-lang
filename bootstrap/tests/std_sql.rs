@@ -117,6 +117,22 @@ pub const ONCE: &[Test] = &[
         "sql_update_upsert_wal_persistence_crash_recovery_and_checkpoint",
         sql_update_upsert_wal_persistence_crash_recovery_and_checkpoint,
     ),
+    (
+        "sql_untouched_table_delete_update_and_select_match_sqlite",
+        sql_untouched_table_delete_update_and_select_match_sqlite,
+    ),
+    (
+        "sql_offset_distinct_and_chained_multi_column_order_by",
+        sql_offset_distinct_and_chained_multi_column_order_by,
+    ),
+    (
+        "sql_where_in_list_like_coalesce_and_compile_time_refusals",
+        sql_where_in_list_like_coalesce_and_compile_time_refusals,
+    ),
+    (
+        "sql_typed_select_projection_and_dialect_rendering",
+        sql_typed_select_projection_and_dialect_rendering,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -4043,6 +4059,621 @@ fn main() <Console, Alloc> {
         )
     );
 }
+
+fn sql_untouched_table_delete_update_and_select_match_sqlite() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs
+use std.sql
+use std.sql (Sql)
+
+struct Goal {
+  id: Int
+  title: str
+}
+
+fn check_untouched(tag: str, goals: sql.Table[Goal]) -> Result[(), sql.Error] <Sql, Console, Alloc> {
+  d_all = try (sql.from(goals) |> sql.delete())
+  d_flt = try (sql.from(goals) |> sql.where { g -> g.id == 42 } |> sql.delete())
+  u_cnt = try (sql.from(goals)
+    |> sql.where { g -> g.id == 42 }
+    |> sql.update { g -> Goal(..g, title: "updated") })
+  u_ret = try (sql.from(goals)
+    |> sql.where { g -> g.id == 42 }
+    |> sql.update_returning { g -> Goal(..g, title: "updated") })
+  rows = try (sql.from(goals) |> sql.all())
+  one_tag = match sql.from(goals) |> sql.one() {
+    .err(.not_found(_)) { "not_found" }
+    .err(e) { "other:{e}" }
+    .ok(_) { "unexpected_ok" }
+  }
+  tx_del: Result[Nat, sql.Error] = sql.transaction {
+    sql.from(goals) |> sql.where { g -> g.id == 1 } |> sql.delete()
+  }
+  tx_cnt = try tx_del
+  print("{tag}:{d_all}:{d_flt}:{u_cnt}:{u_ret.size}:{rows.size}:{one_tag}:{tx_cnt}")
+  .ok(())
+}
+
+fn main() <Console, Alloc> {
+  goals: sql.Table[Goal] = sql.table("goals")
+  sql.memory {
+    match check_untouched("mem", goals) {
+      .ok(_) {}
+      .err(e) { print("mem_err:{e}") }
+    }
+  }
+  fs.memory([]) {
+    _ = sql.open("/untouched.smdb") {
+      match check_untouched("open", goals) {
+        .ok(_) {}
+        .err(e) { print("open_err:{e}") }
+      }
+    }
+  }
+}
+"#;
+    let out = run_eval(source);
+    assert_eq!(
+        out,
+        concat!(
+            "mem:0:0:0:0:0:not_found:0\n",
+            "open:0:0:0:0:0:not_found:0\n",
+        )
+    );
+}
+
+fn sql_offset_distinct_and_chained_multi_column_order_by() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs
+use std.sql
+use std.sql (Sql)
+
+struct Event {
+  id: Int
+  occurred_at: Int
+  group: str
+  note: Option[str]
+}
+
+struct GroupOnly {
+  group: str
+}
+
+struct NoteOnly {
+  note: Option[str]
+}
+
+fn seed(events: sql.Table[Event]) -> Result[(), sql.Error] <Sql, Alloc> {
+  try sql.insert(events, Event(id: 3, occurred_at: 100, group: "b", note: .some("x")))
+  try sql.insert(events, Event(id: 1, occurred_at: 200, group: "a", note: .none))
+  try sql.insert(events, Event(id: 4, occurred_at: 200, group: "a", note: .some("y")))
+  try sql.insert(events, Event(id: 2, occurred_at: 100, group: "b", note: .none))
+  try sql.insert(events, Event(id: 5, occurred_at: 300, group: "c", note: .some("x")))
+  .ok(())
+}
+
+fn run_checks(tag: str, events: sql.Table[Event]) -> Result[(), sql.Error] <Sql, Console, Alloc> {
+  // Chained multi-column order_by with mixed directions: occurred_at DESC, id ASC
+  mixed = try (sql.from(events)
+    |> sql.order_by(.desc) { e -> e.occurred_at }
+    |> sql.order_by(.asc) { e -> e.id }
+    |> sql.all())
+  if mixed.size >= 5 {
+    print("{tag}_mixed:{mixed[0].id},{mixed[1].id},{mixed[2].id},{mixed[3].id},{mixed[4].id}")
+  }
+
+  // Offset + Limit pagination over chained order_by
+  page = try (sql.from(events)
+    |> sql.order_by(.desc) { e -> e.occurred_at }
+    |> sql.order_by(.asc) { e -> e.id }
+    |> sql.offset(1)
+    |> sql.limit(2)
+    |> sql.all())
+  if page.size >= 2 {
+    print("{tag}_page:{page.size}:{page[0].id},{page[1].id}")
+  }
+
+  // Offset without limit
+  tail = try (sql.from(events)
+    |> sql.order_by(.asc) { e -> e.id }
+    |> sql.offset(3)
+    |> sql.all())
+  if tail.size >= 2 {
+    print("{tag}_tail:{tail.size}:{tail[0].id},{tail[1].id}")
+  }
+
+  // Offset past end
+  past = try (sql.from(events)
+    |> sql.order_by(.asc) { e -> e.id }
+    |> sql.offset(99)
+    |> sql.all())
+  print("{tag}_past:{past.size}")
+
+  // Distinct over projected column + order_by + offset + limit
+  groups = try (sql.from(events)
+    |> sql.order_by(.asc) { e -> e.group }
+    |> sql.select { e -> GroupOnly(group: e.group) }
+    |> sql.distinct()
+    |> sql.offset(1)
+    |> sql.limit(2)
+    |> sql.all())
+  if groups.size >= 2 {
+    print("{tag}_groups:{groups.size}:{groups[0].group},{groups[1].group}")
+  }
+
+  // Distinct treats multiple NULL (.none) values as equal
+  notes = try (sql.from(events)
+    |> sql.order_by(.asc) { e -> e.id }
+    |> sql.select { e -> NoteOnly(note: e.note) }
+    |> sql.distinct()
+    |> sql.all())
+  print("{tag}_notes:{notes.size}")
+
+  // Same-direction composite order_by + offset + limit
+  same_dir = try (sql.from(events)
+    |> sql.order_by(.asc) { e -> e.group }
+    |> sql.order_by(.asc) { e -> e.id }
+    |> sql.offset(1)
+    |> sql.limit(2)
+    |> sql.all())
+  if same_dir.size >= 2 {
+    print("{tag}_same:{same_dir[0].id},{same_dir[1].id}")
+  }
+  .ok(())
+}
+
+fn main() <Console, Alloc> {
+  events: sql.Table[Event] = sql.table("events")
+
+  // 1. Full scan in memory
+  sql.memory {
+    _ = seed(events)
+    _ = run_checks("mem_scan", events)
+  }
+
+  // 2. Indexed scan in memory (composite index on (group, id) + index on id)
+  sql.memory {
+    _ = sql.create_primary_index(events, "pk_events") { e -> e.id }
+    _ = sql.create_index(events, "idx_group_id") { e -> (e.group, e.id) }
+    _ = seed(events)
+    _ = run_checks("mem_idx", events)
+  }
+
+  // 3. Persistent sql.open across reopen
+  fs.memory([]) {
+    _ = sql.open("/events.smdb") {
+      _ = sql.create_index(events, "idx_group_id") { e -> (e.group, e.id) }
+      _ = seed(events)
+    }
+    _ = sql.open("/events.smdb") {
+      _ = run_checks("open_idx", events)
+    }
+  }
+}
+"#;
+    let out = run_eval(source);
+    let expected_block = |tag: &str| {
+        format!(
+            "{tag}_mixed:5,1,4,2,3\n\
+             {tag}_page:2:1,4\n\
+             {tag}_tail:2:4,5\n\
+             {tag}_past:0\n\
+             {tag}_groups:2:b,c\n\
+             {tag}_notes:3\n\
+             {tag}_same:4,2\n"
+        )
+    };
+    let expected = format!(
+        "{}{}{}",
+        expected_block("mem_scan"),
+        expected_block("mem_idx"),
+        expected_block("open_idx"),
+    );
+    assert_eq!(out, expected);
+}
+
+fn sql_where_in_list_like_coalesce_and_compile_time_refusals() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs
+use std.sql
+use std.sql (Sql)
+
+struct User {
+  id: Int
+  name: str
+  status: str
+  nickname: Option[str]
+}
+
+fn seed(users: sql.Table[User]) -> Result[(), sql.Error] <Sql, Alloc> {
+  try sql.insert(users, User(id: 1, name: "Alice", status: "active", nickname: .some("ally")))
+  try sql.insert(users, User(id: 2, name: "ALBERTO", status: "pending", nickname: .none))
+  try sql.insert(users, User(id: 3, name: "Bob", status: "archived", nickname: .some("bobby")))
+  try sql.insert(users, User(id: 4, name: "café", status: "active", nickname: .none))
+  .ok(())
+}
+
+fn main() <Console, Alloc> {
+  users: sql.Table[User] = sql.table("users")
+  wanted: List[str] = ["active", "pending"]
+  empty_statuses: List[str] = []
+  pat = "al%"
+  fallback = "anon"
+
+  sql.memory {
+    _ = seed(users)
+
+    // in_list non-empty variable
+    in_nonempty = sql.from(users)
+      |> sql.where { u -> sql.in_list(u.status, wanted) }
+      |> sql.order_by(.asc) { u -> u.id }
+      |> sql.all() ?? []
+    if in_nonempty.size >= 3 {
+      print("in_nonempty:{in_nonempty.size}:{in_nonempty[0].id},{in_nonempty[1].id},{in_nonempty[2].id}")
+    }
+
+    // in_list empty variable -> false (0 rows)
+    in_empty_var = sql.from(users)
+      |> sql.where { u -> sql.in_list(u.status, empty_statuses) }
+      |> sql.all() ?? []
+    print("in_empty_var:{in_empty_var.size}")
+
+    // in_list empty literal -> false (0 rows)
+    in_empty_lit = sql.from(users)
+      |> sql.where { u -> sql.in_list(u.id, []) }
+      |> sql.all() ?? []
+    print("in_empty_lit:{in_empty_lit.size}")
+
+    // like with % and ASCII case-insensitivity
+    like_pct = sql.from(users)
+      |> sql.where { u -> sql.like(u.name, pat) }
+      |> sql.order_by(.asc) { u -> u.id }
+      |> sql.all() ?? []
+    if like_pct.size >= 2 {
+      print("like_pct:{like_pct.size}:{like_pct[0].id},{like_pct[1].id}")
+    }
+
+    // like with _ single Unicode char wildcard (matches "café" with 4 chars)
+    like_under = sql.from(users)
+      |> sql.where { u -> sql.like(u.name, "caf_") }
+      |> sql.all() ?? []
+    if like_under.size >= 1 {
+      print("like_under:{like_under.size}:{like_under[0].id}")
+    }
+
+    // like with exact length mismatch
+    like_miss = sql.from(users)
+      |> sql.where { u -> sql.like(u.name, "caf__") }
+      |> sql.all() ?? []
+    print("like_miss:{like_miss.size}")
+
+    // coalesce: .none -> fallback, .some(v) -> v
+    coal_none = sql.from(users)
+      |> sql.where { u -> sql.coalesce(u.nickname, fallback) == "anon" }
+      |> sql.order_by(.asc) { u -> u.id }
+      |> sql.all() ?? []
+    if coal_none.size >= 2 {
+      print("coal_none:{coal_none.size}:{coal_none[0].id},{coal_none[1].id}")
+    }
+
+    coal_some = sql.from(users)
+      |> sql.where { u -> sql.like(sql.coalesce(u.nickname, "anon"), "al%") }
+      |> sql.all() ?? []
+    if coal_some.size >= 1 {
+      print("coal_some:{coal_some.size}:{coal_some[0].id}")
+    }
+  }
+
+  // WAL persistence of DELETE/UPDATE using in_list, like, and coalesce
+  fs.memory([]) {
+    _ = sql.open("/where_ops.smdb") {
+      _ = seed(users)
+      _ = sql.from(users)
+        |> sql.where { u -> sql.in_list(u.status, ["archived"]) }
+        |> sql.delete()
+      _ = sql.from(users)
+        |> sql.where { u -> sql.like(u.name, "al%") and sql.coalesce(u.nickname, "anon") == "anon" }
+        |> sql.update { u -> User(..u, status: "verified") }
+    }
+    _ = sql.open("/where_ops.smdb") {
+      rem = sql.from(users) |> sql.order_by(.asc) { u -> u.id } |> sql.all() ?? []
+      if rem.size >= 3 {
+        print("wal:{rem.size}:{rem[0].id}:{rem[1].id}:{rem[1].status}:{rem[2].id}")
+      }
+    }
+  }
+}
+"#;
+    let out = run_eval(source);
+    assert_eq!(
+        out,
+        concat!(
+            "in_nonempty:3:1,2,4\n",
+            "in_empty_var:0\n",
+            "in_empty_lit:0\n",
+            "like_pct:2:1,2\n",
+            "like_under:1:4\n",
+            "like_miss:0\n",
+            "coal_none:2:2,4\n",
+            "coal_some:1:1\n",
+            "wal:3:1:2:verified:4\n",
+        )
+    );
+
+    // Compile-time refusals
+    let bad_in_type = r#"
+use std.sql
+use std.sql (Sql)
+
+struct User {
+  id: Int
+  name: str
+}
+
+fn f(users: sql.Table[User]) -> Result[List[User], sql.Error] <Sql, Alloc> {
+  sql.from(users) |> sql.where { u -> sql.in_list(u.id, ["a", "b"]) } |> sql.all()
+}
+
+fn main() <Alloc> {
+  t: sql.Table[User] = sql.table("users")
+  sql.memory { _ = f(t) }
+}
+"#;
+    check_refused(bad_in_type, &[]);
+
+    let bad_like_type = r#"
+use std.sql
+use std.sql (Sql)
+
+struct User {
+  id: Int
+  name: str
+}
+
+fn f(users: sql.Table[User]) -> Result[List[User], sql.Error] <Sql, Alloc> {
+  sql.from(users) |> sql.where { u -> sql.like(u.id, "1%") } |> sql.all()
+}
+
+fn main() <Alloc> {
+  t: sql.Table[User] = sql.table("users")
+  sql.memory { _ = f(t) }
+}
+"#;
+    check_refused(bad_like_type, &[]);
+
+    let bad_coalesce_type = r#"
+use std.sql
+use std.sql (Sql)
+
+struct User {
+  id: Int
+  name: str
+}
+
+fn f(users: sql.Table[User]) -> Result[List[User], sql.Error] <Sql, Alloc> {
+  sql.from(users) |> sql.where { u -> sql.coalesce(u.id, 0) == 0 } |> sql.all()
+}
+
+fn main() <Alloc> {
+  t: sql.Table[User] = sql.table("users")
+  sql.memory { _ = f(t) }
+}
+"#;
+    check_refused(bad_coalesce_type, &[]);
+
+    let bad_in_param_ref = r#"
+use std.sql
+use std.sql (Sql)
+
+struct User {
+  id: Int
+  name: str
+}
+
+fn f(users: sql.Table[User]) -> Result[List[User], sql.Error] <Sql, Alloc> {
+  sql.from(users) |> sql.where { u -> sql.in_list(u.id, [u.id]) } |> sql.all()
+}
+
+fn main() <Alloc> {
+  t: sql.Table[User] = sql.table("users")
+  sql.memory { _ = f(t) }
+}
+"#;
+    check_refused(bad_in_param_ref, &["in_list"]);
+}
+
+fn sql_typed_select_projection_and_dialect_rendering() {
+    let source = r#"
+use std.console (Console, print)
+use std.sql
+
+struct Article {
+  id: Int
+  name: str
+  dept: str
+  created_at: Int
+  body: str
+  nickname: Option[str]
+}
+
+struct Summary {
+  id: Int
+  title: str
+}
+
+struct DeptOnly {
+  dept: str
+}
+
+fn main() <Console, Alloc> {
+  articles: sql.Table[Article] = sql.table("articles")
+
+  // 1. Typed projection in sql.memory: order_by before and after select + one()
+  sql.memory {
+    _ = sql.insert(articles, Article(id: 1, name: "Beta", dept: "eng", created_at: 20, body: "huge1", nickname: .none))
+    _ = sql.insert(articles, Article(id: 2, name: "Alpha", dept: "eng", created_at: 30, body: "huge2", nickname: .some("a")))
+    _ = sql.insert(articles, Article(id: 3, name: "Gamma", dept: "ops", created_at: 10, body: "huge3", nickname: .none))
+
+    // Order by non-projected column `created_at` before select
+    by_created = sql.from(articles)
+      |> sql.order_by(.desc) { a -> a.created_at }
+      |> sql.select { a -> Summary(id: a.id, title: a.name) }
+      |> sql.all() ?? []
+    if by_created.size >= 2 {
+      print("by_created:{by_created.size}:{by_created[0].id}:{by_created[0].title}:{by_created[1].id}:{by_created[1].title}")
+    }
+
+    // Order by aliased projected field `title` after select
+    by_title = sql.from(articles)
+      |> sql.select { a -> Summary(id: a.id, title: a.name) }
+      |> sql.order_by(.asc) { s -> s.title }
+      |> sql.all() ?? []
+    if by_title.size >= 3 {
+      print("by_title:{by_title[0].title},{by_title[1].title},{by_title[2].title}")
+    }
+
+    // sql.one() decoding directly into Summary
+    one_res = sql.from(articles)
+      |> sql.where { a -> a.id == 3 }
+      |> sql.select { a -> Summary(id: a.id, title: a.name) }
+      |> sql.one()
+    match one_res {
+      .ok(s) { print("one:{s.id}:{s.title}") }
+      .err(e) { print("one_err:{e}") }
+    }
+
+    // select + distinct collapses rows that share projected columns
+    depts = sql.from(articles)
+      |> sql.select { a -> DeptOnly(dept: a.dept) }
+      |> sql.distinct()
+      |> sql.all() ?? []
+    if depts.size >= 2 {
+      print("depts:{depts.size}:{depts[0].dept},{depts[1].dept}")
+    }
+  }
+
+  // 2. Dialect rendering parity: SQLite (?) vs PostgreSQL ($1, $2, ...)
+  depts_filter: List[str] = ["eng", "ops"]
+  target_nick = "anon"
+  q_full = sql.from(articles)
+    |> sql.where { a -> sql.in_list(a.dept, depts_filter) and sql.like(a.name, "a%") and sql.coalesce(a.nickname, "anon") == target_nick }
+    |> sql.select { a -> Summary(id: a.id, title: a.name) }
+    |> sql.distinct()
+    |> sql.order_by(.desc) { a -> a.id }
+    |> sql.order_by(.asc) { a -> a.title }
+    |> sql.limit(10)
+    |> sql.offset(5)
+
+  sq_full = sql.render_query_sqlite(q_full)
+  pg_full = sql.render_query_postgres(q_full)
+  print("sq_full:{sq_full.params.size}:{sq_full.sql}")
+  print("pg_full:{pg_full.params.size}:{pg_full.sql}")
+
+  // OFFSET without LIMIT: SQLite emits LIMIT -1 OFFSET n, Postgres emits OFFSET n
+  q_off = sql.from(articles) |> sql.offset(3)
+  sq_off = sql.render_query_sqlite(q_off)
+  pg_off = sql.render_query_postgres(q_off)
+  print("sq_off:{sq_off.sql}")
+  print("pg_off:{pg_off.sql}")
+
+  // Empty IN list renders as 1 = 0 with 0 params
+  q_empty_in = sql.from(articles) |> sql.where { a -> sql.in_list(a.id, []) }
+  sq_empty = sql.render_query_sqlite(q_empty_in)
+  pg_empty = sql.render_query_postgres(q_empty_in)
+  print("sq_empty:{sq_empty.params.size}:{sq_empty.sql}")
+  print("pg_empty:{pg_empty.params.size}:{pg_empty.sql}")
+}
+"#;
+    let out = run_eval(source);
+    assert_eq!(
+        out,
+        concat!(
+            "by_created:3:2:Alpha:1:Beta\n",
+            "by_title:Alpha,Beta,Gamma\n",
+            "one:3:Gamma\n",
+            "depts:2:eng,ops\n",
+            "sq_full:5:SELECT DISTINCT \"id\", \"name\" AS \"title\" FROM \"articles\" WHERE ((\"dept\" IN (?, ?) AND \"name\" LIKE ?) AND COALESCE(\"nickname\", ?) = ?) ORDER BY \"id\" DESC, \"title\" ASC LIMIT 10 OFFSET 5\n",
+            "pg_full:5:SELECT DISTINCT \"id\", \"name\" AS \"title\" FROM \"articles\" WHERE ((\"dept\" IN ($1, $2) AND \"name\" LIKE $3) AND COALESCE(\"nickname\", $4) = $5) ORDER BY \"id\" DESC, \"title\" ASC LIMIT 10 OFFSET 5\n",
+            "sq_off:SELECT * FROM \"articles\" LIMIT -1 OFFSET 3\n",
+            "pg_off:SELECT * FROM \"articles\" OFFSET 3\n",
+            "sq_empty:0:SELECT * FROM \"articles\" WHERE 1 = 0\n",
+            "pg_empty:0:SELECT * FROM \"articles\" WHERE 1 = 0\n",
+        )
+    );
+
+    // Compile-time refusals for sql.select
+    let bad_select_not_struct = r#"
+use std.sql
+use std.sql (Sql)
+
+struct Article {
+  id: Int
+  name: str
+}
+
+fn f(articles: sql.Table[Article]) -> sql.Query[Int] <Alloc> {
+  sql.from(articles) |> sql.select { a -> a.id }
+}
+
+fn main() <Alloc> {
+  t: sql.Table[Article] = sql.table("articles")
+  _ = f(t)
+}
+"#;
+    check_refused(bad_select_not_struct, &["sql.select"]);
+
+    let bad_select_const_field = r#"
+use std.sql
+
+struct Article {
+  id: Int
+  name: str
+}
+
+struct Summary {
+  id: Int
+  title: str
+}
+
+fn f(articles: sql.Table[Article]) -> sql.Query[Summary] <Alloc> {
+  sql.from(articles) |> sql.select { a -> Summary(id: a.id, title: "const") }
+}
+
+fn main() <Alloc> {
+  t: sql.Table[Article] = sql.table("articles")
+  _ = f(t)
+}
+"#;
+    check_refused(bad_select_const_field, &["sql.select"]);
+
+    let bad_select_unknown_col = r#"
+use std.sql
+
+struct Article {
+  id: Int
+  name: str
+}
+
+struct Summary {
+  id: Int
+  title: str
+}
+
+fn f(articles: sql.Table[Article]) -> sql.Query[Summary] <Alloc> {
+  sql.from(articles) |> sql.select { a -> Summary(id: a.id, title: a.missing) }
+}
+
+fn main() <Alloc> {
+  t: sql.Table[Article] = sql.table("articles")
+  _ = f(t)
+}
+"#;
+    check_refused(bad_select_unknown_col, &["missing"]);
+}
+
 
 
 
