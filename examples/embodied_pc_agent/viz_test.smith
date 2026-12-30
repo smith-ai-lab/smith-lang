@@ -1,6 +1,14 @@
 use cortex (AgentFastState, init_agent_fast_state, init_cortex, pixel_mse, pixel_mse_gpu, upsample_from_48x64, upsample_from_48x64_gpu)
 use flow (flow_train_step, init_flow_head, optical_flow_at, sample_flow_dream)
-use policy (AgentPolicyTrace, init_agent_policy_trace, init_policy, multi_agent_step_48)
+use policy (
+  AgentPolicyTrace,
+  fair_agent_budget_ms,
+  init_agent_policy_trace,
+  init_policy,
+  multi_agent_step_48,
+  multi_agent_step_framed_48,
+  round_robin_agent_idx,
+)
 use std.console (capture)
 use std.float (abs, is_finite, is_nan)
 use std.gpu as gpu (Vec4, vec3)
@@ -1137,6 +1145,87 @@ fn test_long_200_step_multi_agent_rollout_stays_finite_and_never_freezes() -> Re
   try expect { late_move_a0 > 0.1 }
   expect { late_move_a1 > 0.1 }
 }
+
+fn test_fair_multi_agent_budget_slicing_and_round_robin_order() -> Result[(), Failed] {
+  // 1. fair_agent_budget_ms splits the 10 ms AI budget fairly across 1..4 agents
+  //    and guarantees a non-zero floor even when total budget is tiny or 0.
+  try expect { fair_agent_budget_ms(10, 1, 2) == 10 }
+  try expect { fair_agent_budget_ms(10, 2, 2) == 5 }
+  try expect { fair_agent_budget_ms(10, 3, 2) == 3 }
+  try expect { fair_agent_budget_ms(10, 4, 2) == 2 }
+  try expect { fair_agent_budget_ms(0, 2, 2) == 2 }
+  try expect { fair_agent_budget_ms(1, 4, 2) == 2 }
+
+  // 2. round_robin_agent_idx rotates stepping order cleanly across ticks.
+  try expect { round_robin_agent_idx(0, 0, 2) == 0 }
+  try expect { round_robin_agent_idx(0, 1, 2) == 1 }
+  try expect { round_robin_agent_idx(1, 0, 2) == 1 }
+  try expect { round_robin_agent_idx(1, 1, 2) == 0 }
+  try expect { round_robin_agent_idx(2, 0, 4) == 2 }
+  try expect { round_robin_agent_idx(2, 1, 4) == 3 }
+  try expect { round_robin_agent_idx(2, 2, 4) == 0 }
+  try expect { round_robin_agent_idx(2, 3, 4) == 1 }
+
+  // 3. Even when a stale ai_start already exceeds the 10 ms frame budget
+  //    (simulating slow camera render or an earlier agent overshooting),
+  //    multi_agent_step_framed_48 gives BOTH A0 and A1 their own fair time
+  //    slice (PC > 0 and PLN > 1) and rotates first_agent across ticks.
+  mut mw = init_multi_world(2, 42)
+  mut cx = init_cortex(143)
+  mut pol = init_policy(244)
+  mut fast: [4]AgentFastState = for _ { init_agent_fast_state(cx) }
+  mut traces: [4]AgentPolicyTrace = [
+    init_agent_policy_trace(244),
+    init_agent_policy_trace(255),
+    init_agent_policy_trace(266),
+    init_agent_policy_trace(277),
+  ]
+
+  mut first_agents: [4]Nat = [0, 0, 0, 0]
+  mut both_active = true
+  with gpu.cpu()
+  loop t in 0..4 {
+    focal_obs48 = observe_agent[48, 64](mw, 0)
+    tick = Time(
+      now: { instant(12) },
+      sleep: fn(_d) {},
+      body: {
+        multi_agent_step_framed_48(
+          mw,
+          focal_obs48,
+          cx,
+          pol,
+          fast,
+          traces,
+          0,
+          instant(0),
+          10,
+          5,
+          3,
+        )
+      },
+    )
+    first_agents[t] = tick.first_agent
+    if tick.agent_settle_steps[0] == 0 or tick.agent_settle_steps[1] == 0 {
+      both_active = false
+    }
+    if tick.agent_plan_depths[0] <= 1 or tick.agent_plan_depths[1] <= 1 {
+      both_active = false
+    }
+    mw = tick.world
+    cx = tick.cortex
+    pol = tick.policy
+    fast = tick.fast_states
+    traces = tick.policy_traces
+  }
+
+  try expect { first_agents[0] == 0 }
+  try expect { first_agents[1] == 1 }
+  try expect { first_agents[2] == 0 }
+  try expect { first_agents[3] == 1 }
+  expect { both_active }
+}
+
 
 
 
