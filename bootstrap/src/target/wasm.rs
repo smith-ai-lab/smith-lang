@@ -2421,6 +2421,13 @@ impl Lowering<'_> {
                 self.code.i64_const(1);
                 self.set(results[0]);
             }
+            System::Raw(crate::scalar::Raw::ProcessRss) => {
+                self.code.memory_size();
+                self.code.op(I64_EXTEND_I32_U);
+                self.code.i64_const(16);
+                self.code.op(I64_SHL);
+                self.set(results[0]);
+            }
             System::Raw(crate::scalar::Raw::PoolState) => {
                 self.code.i64_const(0);
                 self.set(results[0]);

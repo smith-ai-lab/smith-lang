@@ -186,6 +186,104 @@ impl System for Linux {
             Raw::ProcessRead => 0,
             Raw::ProcessWrite => 1,
             Raw::ProcessClose => 3,
+            Raw::ProcessRss => {
+                // Read current RSS from `/proc/self/statm` (field 2 * 4096) via raw syscalls.
+                // Stack layout (160 bytes):
+                //   [rsp+0..17]   "/proc/self/statm\0"
+                //   [rsp+16..24]  NUL + saved read count
+                //   [rsp+24..32]  saved fd
+                //   [rsp+32..160] 128-byte read buffer
+                let fail = asm.label();
+                let skip_first = asm.label();
+                let parse_second = asm.label();
+                let parsed = asm.label();
+                let done = asm.label();
+
+                asm.reserve_stack(160);
+                let w0 = u64::from_le_bytes(*b"/proc/se");
+                let w1 = u64::from_le_bytes(*b"lf/statm");
+                asm.mov64(RAX, w0);
+                asm.store(Place::Frame(0), RAX, 8);
+                asm.mov64(RAX, w1);
+                asm.store(Place::Frame(8), RAX, 8);
+                asm.mov32(RAX, 0);
+                asm.store(Place::Frame(16), RAX, 8);
+
+                // openat(AT_FDCWD = -100, "/proc/self/statm", O_RDONLY|O_CLOEXEC = 0x80000, 0)
+                asm.mov64(RDI, -100i64 as u64);
+                asm.stack_address(RSI, 0);
+                asm.mov32(RDX, 0x80000);
+                asm.mov32(R10, 0);
+                asm.mov32(RAX, 257);
+                asm.syscall();
+                asm.test(RAX);
+                asm.jcc(x86_64::S, fail);
+                asm.store(Place::Frame(24), RAX, 8);
+
+                // read(fd, buf = rsp+32, 128)
+                asm.mov(RDI, RAX);
+                asm.stack_address(RSI, 32);
+                asm.mov32(RDX, 128);
+                asm.mov32(RAX, 0);
+                asm.syscall();
+                asm.store(Place::Frame(16), RAX, 8);
+
+                // close(fd)
+                asm.load(RDI, 8, false, Place::Frame(24));
+                asm.mov32(RAX, 3);
+                asm.syscall();
+
+                // Check read length > 0
+                asm.load(RDI, 8, false, Place::Frame(16));
+                asm.cmp_imm8(RDI, 1);
+                asm.jcc(x86_64::L, fail);
+
+                // RSI = ptr (rsp+32), RDX = end (ptr + got), R8 = 1 (step)
+                asm.stack_address(RSI, 32);
+                asm.mov(RDX, RSI);
+                asm.add(RDX, RDI);
+                asm.mov32(R8, 1);
+
+                // Skip first whitespace-separated field (total program size)
+                asm.bind(skip_first);
+                asm.cmp(RSI, RDX);
+                asm.jcc(x86_64::AE, fail);
+                asm.load(x86_64::RCX, 1, false, Place::At(RSI));
+                asm.add(RSI, R8);
+                asm.cmp_imm8(x86_64::RCX, b' ' as i8);
+                asm.jcc(x86_64::NE, skip_first);
+
+                // Parse second field (resident pages) as unsigned decimal
+                // R8 = acc, R9 = 10, R10 = 48 ('0'), R11 = 1
+                asm.mov32(R8, 0);
+                asm.mov32(R9, 10);
+                asm.mov32(R10, b'0' as u32);
+                asm.mov32(x86_64::R11, 1);
+                asm.bind(parse_second);
+                asm.cmp(RSI, RDX);
+                asm.jcc(x86_64::AE, parsed);
+                asm.load(x86_64::RCX, 1, false, Place::At(RSI));
+                asm.sub(x86_64::RCX, R10);
+                asm.cmp_imm8(x86_64::RCX, 10);
+                asm.jcc(x86_64::AE, parsed);
+                asm.imul(R8, R9);
+                asm.add(R8, x86_64::RCX);
+                asm.add(RSI, x86_64::R11);
+                asm.jmp(parse_second);
+
+                asm.bind(parsed);
+                asm.mov32(R9, 4096);
+                asm.imul(R8, R9);
+                asm.mov(RAX, R8);
+                asm.jmp(done);
+
+                asm.bind(fail);
+                asm.mov32(RAX, 0);
+
+                asm.bind(done);
+                asm.release_stack(160);
+                return;
+            }
             Raw::GpuRead => 0,
             Raw::GpuWrite => 1,
             Raw::GpuOpen => 257,

@@ -1804,6 +1804,13 @@ impl Machine<'_> {
                         ..
                     } => vec![Word::Int(1)],
                     Op::System {
+                        call: System::Raw(super::Raw::ProcessRss),
+                        ..
+                    } => {
+                        let bytes = (self.memory.len() as u64).saturating_add(65536);
+                        vec![Word::Int(bytes)]
+                    }
+                    Op::System {
                         call: System::Raw(super::Raw::PoolState),
                         ..
                     } => vec![Word::Int(0)],

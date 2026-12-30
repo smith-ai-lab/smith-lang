@@ -615,6 +615,7 @@ fn encode_raw(w: &mut Encoder, raw: Raw) {
         Raw::TelemetryEmit => 69,
         Raw::TelemetrySpanEnter => 70,
         Raw::TelemetrySpanExit => 71,
+        Raw::ProcessRss => 72,
     });
 }
 
@@ -692,6 +693,7 @@ fn decode_raw(r: &mut Decoder<'_>) -> Option<Raw> {
         69 => Some(Raw::TelemetryEmit),
         70 => Some(Raw::TelemetrySpanEnter),
         71 => Some(Raw::TelemetrySpanExit),
+        72 => Some(Raw::ProcessRss),
         _ => None,
     }
 }

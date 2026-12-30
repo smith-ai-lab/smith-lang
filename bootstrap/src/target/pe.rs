@@ -69,7 +69,7 @@ const ALL_IMPORTS: [&str; 11] = [
 /// The symbols of `KERNEL32.dll` of a program that runs external processes,
 /// extending `ALL_IMPORTS` with `CreateProcessW`, `WaitForSingleObject`,
 /// `GetExitCodeProcess`, and `GetEnvironmentVariableW`.
-const PROCESS_IMPORTS: [&str; 15] = [
+const PROCESS_IMPORTS: [&str; 17] = [
     "GetStdHandle",
     "WriteFile",
     "ExitProcess",
@@ -85,11 +85,13 @@ const PROCESS_IMPORTS: [&str; 15] = [
     "WaitForSingleObject",
     "GetExitCodeProcess",
     "GetEnvironmentVariableW",
+    "GetCurrentProcess",
+    "K32GetProcessMemoryInfo",
 ];
 /// The symbols of `KERNEL32.dll` of a program that uses the native GPU runtime,
 /// extending `PROCESS_IMPORTS` with `LoadLibraryA`, `GetProcAddress`, and
 /// `GetEnvironmentVariableA`.
-const GPU_IMPORTS: [&str; 18] = [
+const GPU_IMPORTS: [&str; 20] = [
     "GetStdHandle",
     "WriteFile",
     "ExitProcess",
@@ -105,6 +107,8 @@ const GPU_IMPORTS: [&str; 18] = [
     "WaitForSingleObject",
     "GetExitCodeProcess",
     "GetEnvironmentVariableW",
+    "GetCurrentProcess",
+    "K32GetProcessMemoryInfo",
     "LoadLibraryA",
     "GetProcAddress",
     "GetEnvironmentVariableA",
@@ -117,9 +121,11 @@ pub const CREATE_PROCESS: usize = 11;
 pub const WAIT_FOR_SINGLE_OBJECT: usize = 12;
 pub const GET_EXIT_CODE_PROCESS: usize = 13;
 pub const GET_ENVIRONMENT_VARIABLE: usize = 14;
-pub const LOAD_LIBRARY_A: usize = 15;
-pub const GET_PROC_ADDRESS: usize = 16;
-pub const GET_ENVIRONMENT_VARIABLE_A: usize = 17;
+pub const GET_CURRENT_PROCESS: usize = 15;
+pub const K32_GET_PROCESS_MEMORY_INFO: usize = 16;
+pub const LOAD_LIBRARY_A: usize = 17;
+pub const GET_PROC_ADDRESS: usize = 18;
+pub const GET_ENVIRONMENT_VARIABLE_A: usize = 19;
 /// How many symbols of `KERNEL32.dll` a program imports when it takes every one
 /// of them, which one that carries `net`, asks for files, runs processes, or uses GPU does.
 pub const fn kernel_len(files: bool, process: bool, gpu: bool) -> usize {

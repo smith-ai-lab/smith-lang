@@ -652,6 +652,13 @@ pub enum Raw {
     /// On macOS: `getenv(name_cstr)` copied into `(out_buf, out_cap)`, returning bytes copied.
     /// On Windows: `GetEnvironmentVariableW(name_utf16, out_buf, out_cap_wchars)`, returning WCHARs written.
     ProcessEnv,
+    /// Queries the current process resident set size (RSS) in bytes.
+    /// On Linux: reads `/proc/self/statm` field 2 * 4096 via raw syscalls.
+    /// On macOS: calls `task_info(task_self_trap(), MACH_TASK_BASIC_INFO, ...)` (`resident_size`).
+    /// On Windows: calls `K32GetProcessMemoryInfo(GetCurrentProcess(), ...)` (`WorkingSetSize`).
+    /// On WebAssembly: returns `memory.size * 65536`.
+    /// In the evaluator: returns tracked memory bytes.
+    ProcessRss,
     /// `read(fd, buf, count)` on the GPU compute runtime channel (returns `-38`
     /// where no GPU channel is available, triggering clean CPU fallback).
     GpuRead,
@@ -1736,6 +1743,20 @@ impl Program {
                             | Raw::ProcessClose
                             | Raw::ProcessEnv
                     ),
+                    ..
+                }
+            )
+        })
+    }
+
+    /// Whether the program queries live process resident memory (`std.process.rss_bytes`).
+    pub fn asks_process_rss(&self) -> bool {
+        let instructions = self.functions.iter().flat_map(|f| &f.blocks);
+        instructions.flat_map(|b| &b.instructions).any(|i| {
+            matches!(
+                i.op,
+                Op::System {
+                    call: System::Raw(Raw::ProcessRss),
                     ..
                 }
             )

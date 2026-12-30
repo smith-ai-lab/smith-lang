@@ -26,7 +26,7 @@ const SIGNATURE_PAGE: usize = 0x1000;
 /// The symbols a program may import from `libSystem`, in the order of their
 /// slots in `__got`. A program that never asks for memory imports only the
 /// first three.
-const IMPORTS: [&str; 38] = [
+const IMPORTS: [&str; 40] = [
     "_write",
     "___error",
     "__exit",
@@ -58,6 +58,8 @@ const IMPORTS: [&str; 38] = [
     "_waitpid",
     "__NSGetEnviron",
     "_getenv",
+    "_task_self_trap",
+    "_task_info",
     "_dlopen",
     "_dlsym",
     "_sysctlbyname",
@@ -88,26 +90,30 @@ pub const WAITPID: usize = 28;
 pub const NS_GET_ENVIRON: usize = 29;
 /// `getenv`, which reads an environment variable by C string name.
 pub const GETENV: usize = 30;
+/// `task_self_trap`, which returns the Mach task port of the current process.
+pub const TASK_SELF_TRAP: usize = 31;
+/// `task_info`, which queries Mach task info (including `MACH_TASK_BASIC_INFO` resident size).
+pub const TASK_INFO: usize = 32;
 /// `dlopen`, which loads a dynamic library at runtime.
-pub const DLOPEN: usize = 31;
+pub const DLOPEN: usize = 33;
 /// `dlsym`, which resolves a symbol from a dynamically loaded library.
-pub const DLSYM: usize = 32;
+pub const DLSYM: usize = 34;
 /// `sysctlbyname`, which queries kernel/CPU capability flags and CPU count.
-pub const SYSCTLBYNAME: usize = 33;
+pub const SYSCTLBYNAME: usize = 35;
 /// `pthread_create`, which spawns a worker thread via `libSystem`.
-pub const PTHREAD_CREATE: usize = 34;
+pub const PTHREAD_CREATE: usize = 36;
 /// `pthread_detach`, which detaches a persistent worker thread via `libSystem`.
-pub const PTHREAD_DETACH: usize = 35;
+pub const PTHREAD_DETACH: usize = 37;
 /// `__ulock_wait`, which parks a thread on a 32-bit word via `libSystem`.
-pub const ULOCK_WAIT: usize = 36;
+pub const ULOCK_WAIT: usize = 38;
 /// `__ulock_wake`, which wakes parked threads on a 32-bit word via `libSystem`.
-pub const ULOCK_WAKE: usize = 37;
-/// Slot index of the 16-byte writable `gpu_state` cell (slots 38 and 39).
-pub const GPU_STATE_SLOT: usize = 38;
-/// Slot index of the 8-byte writable `sme_caps` cache cell (slot 40).
-pub const SME_CAPS_SLOT: usize = 40;
-/// Slot index of the 8-byte writable persistent thread-pool pointer (slot 41).
-pub const POOL_STATE_SLOT: usize = 41;
+pub const ULOCK_WAKE: usize = 39;
+/// Slot index of the 16-byte writable `gpu_state` cell (slots 40 and 41).
+pub const GPU_STATE_SLOT: usize = 40;
+/// Slot index of the 8-byte writable `sme_caps` cache cell (slot 42).
+pub const SME_CAPS_SLOT: usize = 42;
+/// Slot index of the 8-byte writable persistent thread-pool pointer (slot 43).
+pub const POOL_STATE_SLOT: usize = 43;
 /// The slot of the wrapper of the call `Raw` names, which a program that uses
 /// the network or the clock imports with all the others.
 pub fn slot(call: Raw) -> usize {
@@ -157,6 +163,7 @@ pub fn slot(call: Raw) -> usize {
         | Raw::ProcessWrite
         | Raw::ProcessClose
         | Raw::ProcessEnv
+        | Raw::ProcessRss
         | Raw::GpuOpen
         | Raw::GpuClose
         | Raw::GpuGetenv
@@ -228,7 +235,7 @@ pub fn imports(
     if gpu_native || uses_gemm {
         &IMPORTS
     } else if gpu || process {
-        &IMPORTS[..31]
+        &IMPORTS[..33]
     } else if descriptors {
         &IMPORTS[..27]
     } else if files {
