@@ -264,7 +264,6 @@ impl Parser<'_> {
         {
             return Err(e);
         }
-        self.assignment_not_built()?;
         Ok(Stmt::Expr(expr))
     }
 

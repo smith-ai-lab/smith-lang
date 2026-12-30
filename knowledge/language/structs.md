@@ -11,6 +11,7 @@ built:
   - "a list or a slice at the top level whose elements hold a text or a list, as `keywords: List[str]`, on every target, read with no call and no memory asked for, and copied by a `push` to a list read from it"
   - "base-first struct update syntax `S(..base, field: e)` (and `S(..take base, field: e)` for non-`Copy` structs), evaluating `base` once, copying or moving every unmentioned field from `base`, dropping overridden non-`Copy` fields when `base` is consumed, and refusing unknown or duplicate fields, a mismatched base type, misplaced `..`, `..` on a non-struct call, and private fields from another module"
   - "dependent struct fields where a field's array dimensions reference earlier `Nat` or `Pos` fields of the same struct, checking shapes on construction and struct update (refusing mismatched shapes, forward references, and non-`Nat` fields), projecting `img.pixels` on an immutable binding with type `[img.h, img.w, ...]T` (refusing `mut` bindings, temporary values, and assigning to a field named by another field's type), and passing projected fields into generic functions with compile-time shape and bounds proofs"
+  - "compound assignment (`+=`, `-=`, `*=`, `/=`) to a field of a `mut`"
 ---
 
 # Structs

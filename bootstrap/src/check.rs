@@ -12717,6 +12717,67 @@ impl<'a> Checker<'a> {
                 self.errors.truncate(before);
                 t
             }
+            Some(Stmt::Define {
+                ty: Some(t),
+                value: Expr::Match(m),
+                ..
+            }) if matches!(m.form, Form::Try)
+                && matches!(
+                    &m.of,
+                    Expr::Call(split_call)
+                        if matches!(
+                            split_call.args.first().map(|a| &a.value),
+                            Some(Expr::Name { name, .. }) if name == kept
+                        )
+                ) =>
+            {
+                let before = self.errors.len();
+                let t = self.ty_in_body(body, t);
+                self.errors.truncate(before);
+                match match_and_patterns::try_return_ty(body) {
+                    Ty::Enum(e, _) if e == self.defs.result => {
+                        Ty::Enum(self.defs.result, vec![t, Ty::Unknown])
+                    }
+                    Ty::Enum(e, _) if e == self.defs.option => Ty::Enum(self.defs.option, vec![t]),
+                    Ty::Enum(e, _) if e == self.defs.flow => {
+                        Ty::Enum(self.defs.flow, vec![t, Ty::Unknown])
+                    }
+                    _ => return Want::Any,
+                }
+            }
+            Some(Stmt::Define {
+                name: target,
+                ty: None,
+                var: false,
+                value: Expr::Match(m),
+                ..
+            }) if matches!(m.form, Form::Try)
+                && body.vars.iter().any(|v| v == target)
+                && matches!(
+                    &m.of,
+                    Expr::Call(split_call)
+                        if matches!(
+                            split_call.args.first().map(|a| &a.value),
+                            Some(Expr::Name { name, .. }) if name == kept
+                        )
+                ) =>
+            {
+                let Some((_, t)) = body.names.iter().rfind(|(n, _)| n == target) else {
+                    return Want::Any;
+                };
+                match match_and_patterns::try_return_ty(body) {
+                    Ty::Enum(e, _) if e == self.defs.result => {
+                        Ty::Enum(self.defs.result, vec![t.clone(), Ty::Unknown])
+                    }
+                    Ty::Enum(e, _) if e == self.defs.option => {
+                        Ty::Enum(self.defs.option, vec![t.clone()])
+                    }
+                    Ty::Enum(e, _) if e == self.defs.flow => {
+                        Ty::Enum(self.defs.flow, vec![t.clone(), Ty::Unknown])
+                    }
+                    _ => return Want::Any,
+                }
+            }
             _ if body.vars.iter().any(|v| v == kept) => {
                 match body.names.iter().rfind(|(n, _)| n == kept) {
                     Some((_, t)) => t.clone(),

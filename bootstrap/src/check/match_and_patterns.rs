@@ -3,6 +3,26 @@
 
 use super::*;
 
+/// The return type that `try` in `body` produces on `.stop`: for a function
+/// whose `mut` parameters lowered its signature to `(Mut..., OwnResult)`, this
+/// is `OwnResult` (or `()` if it gives nothing besides its `mut` parameters);
+/// otherwise it is `body.returns`.
+pub(super) fn try_return_ty(body: &Body<'_>) -> Ty {
+    if body.lambdas == 0
+        && let Some(f) = body.f
+        && f.params.iter().any(|p| p.mutable)
+    {
+        if crate::parser::own_result(f).is_some()
+            && let Ty::Tuple(items) = &body.returns
+            && let Some(own) = items.last()
+        {
+            return own.clone();
+        }
+        return Ty::Nothing;
+    }
+    body.returns.clone()
+}
+
 /// If `lhs` of `??` is a direct prelude `Try` case literal (`.some`, `.none`,
 /// `.ok`, `.err`, `.go`, `.stop`, unqualified or qualified with `Option`,
 /// `Result`, or `Flow`), returns its case name and whether its `Go` type `T`
@@ -404,14 +424,16 @@ impl<'a> Checker<'a> {
         }
         // What `try` splits is what the function it is written in gives
         // when it leaves.
+        let try_ret = try_return_ty(body);
         let split = match m.form {
             Form::Try => {
                 let go_want = match want {
                     Want::Ty(t) if !t.unknown() => t.clone(),
                     _ => Ty::Unknown,
                 };
-                Want::Ty(Ty::Enum(defs.flow, vec![go_want, body.returns.clone()]))
+                Want::Ty(Ty::Enum(defs.flow, vec![go_want, try_ret.clone()]))
             }
+            Form::Match => self.match_scrutinee_want(body, m, want),
             _ => Want::Any,
         };
         let mut fallback_hint = None;
@@ -422,7 +444,7 @@ impl<'a> Checker<'a> {
             && let Some(arg) = split_call.args.first()
             && matches!(&arg.value, Expr::Call(_))
         {
-            fallback_hint = match &body.returns {
+            fallback_hint = match &try_ret {
                 Ty::Enum(e, _) if *e == defs.result => {
                     Some(Ty::Enum(defs.result, vec![t.clone(), Ty::Unknown]))
                 }
@@ -734,6 +756,252 @@ impl<'a> Checker<'a> {
         );
         probe.settle(&mut probe_body, later, &mut first);
         first.unwrap_or(Ty::Unknown)
+    }
+
+    /// Infers an expected `Result[T, _]`, `Option[T]`, or `Flow[T, _]` type for
+    /// a generic call in a `match` scrutinee (such as `match json.from_json(raw)`),
+    /// using the match's expected type, sibling arms, or direct typed uses of the
+    /// payload binding inside its arm.
+    fn match_scrutinee_want(&mut self, body: &Body<'a>, m: &Match, want: &Want) -> Want {
+        if self.probing {
+            return Want::Any;
+        }
+        let Expr::Call(call) = &m.of else {
+            return Want::Any;
+        };
+        if !call.type_args.is_empty() {
+            return Want::Any;
+        }
+        let defs = self.defs;
+        let mut family: Option<usize> = None;
+        let mut payload_arm: Option<(usize, &str)> = None;
+        for (i, arm) in m.arms.iter().enumerate() {
+            let Pattern::Case {
+                qualifier: None,
+                name,
+                inner,
+                ..
+            } = &arm.pattern
+            else {
+                continue;
+            };
+            let (kind, is_payload) = match name.as_str() {
+                "ok" => (defs.result, true),
+                "err" => (defs.result, false),
+                "some" => (defs.option, true),
+                "none" => (defs.option, false),
+                "go" => (defs.flow, true),
+                "stop" => (defs.flow, false),
+                _ => return Want::Any,
+            };
+            if let Some(prev) = family {
+                if prev != kind {
+                    return Want::Any;
+                }
+            } else {
+                family = Some(kind);
+            }
+            if is_payload
+                && payload_arm.is_none()
+                && let Some(Pattern::Bind { name: var, .. }) = inner.as_deref()
+                && var != "_"
+            {
+                payload_arm = Some((i, var.as_str()));
+            }
+        }
+        let (Some(enum_id), Some((arm_idx, var))) = (family, payload_arm) else {
+            return Want::Any;
+        };
+        let arm = &m.arms[arm_idx];
+        let hint = self
+            .infer_var_from_arm_result(body, m, arm_idx, var, want)
+            .or_else(|| self.infer_var_from_arm_body(body, &arm.body, var));
+        let Some(ty) = hint.filter(|t| !t.unknown() && !matches!(t, Ty::Flex(_))) else {
+            return Want::Any;
+        };
+        if enum_id == defs.option {
+            Want::Ty(Ty::Enum(defs.option, vec![ty]))
+        } else {
+            Want::Ty(Ty::Enum(enum_id, vec![ty, Ty::Unknown]))
+        }
+    }
+
+    /// Infers the type of payload binding `var` from how arm `arm_idx` produces
+    /// the `match` result (or returns from the enclosing function).
+    fn infer_var_from_arm_result(
+        &self,
+        body: &Body<'a>,
+        m: &Match,
+        arm_idx: usize,
+        var: &str,
+        want: &Want,
+    ) -> Option<Ty> {
+        let Some(Stmt::Expr(last)) = m.arms[arm_idx].body.last() else {
+            return None;
+        };
+        let extract = |expr: &Expr, expected: &Ty| -> Option<Ty> {
+            if expected.unknown() {
+                return None;
+            }
+            match expr {
+                Expr::Name { name, .. } if name == var => Some(expected.clone()),
+                Expr::Case {
+                    name,
+                    payload: Some(inner),
+                    ..
+                } if matches!(inner.as_ref(), Expr::Name { name: n, .. } if n == var) => {
+                    let Ty::Enum(e, args) = expected else {
+                        return None;
+                    };
+                    match name.as_str() {
+                        "some" if *e == self.defs.option => args.first().cloned(),
+                        "ok" if *e == self.defs.result => args.first().cloned(),
+                        "err" if *e == self.defs.result => args.get(1).cloned(),
+                        "go" if *e == self.defs.flow => args.first().cloned(),
+                        "stop" if *e == self.defs.flow => args.get(1).cloned(),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Expr::Return {
+            value: Some(ret), ..
+        } = last
+        {
+            return extract(ret, &body.returns);
+        }
+        if let Want::Ty(expected) = want
+            && let Some(ty) = extract(last, expected)
+        {
+            return Some(ty);
+        }
+        // When the match has no outer expected type (e.g. `x = match ...`),
+        // if this arm returns `var` directly, probe a sibling arm that does not
+        // depend on `var` (such as `.err(_) { default() }` or `.none { default() }`).
+        if matches!(last, Expr::Name { name, .. } if name == var) {
+            for (i, other) in m.arms.iter().enumerate() {
+                if i == arm_idx {
+                    continue;
+                }
+                if matches!(&other.pattern, Pattern::Case { inner: None, .. })
+                    || matches!(
+                        &other.pattern,
+                        Pattern::Case {
+                            inner: Some(inner),
+                            ..
+                        } if matches!(inner.as_ref(), Pattern::Bind { name, .. } if name == "_")
+                    )
+                {
+                    let probed = self.probe_fallback_rhs_ty(body, other, want);
+                    if !probed.unknown() && !matches!(probed, Ty::Flex(_)) {
+                        return Some(probed);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Infers the type of payload binding `var` from a direct typed use inside
+    /// `stmts`: a typed binding, an assignment to an existing `mut`, or an
+    /// argument to a concrete function or struct constructor.
+    fn infer_var_from_arm_body(
+        &mut self,
+        body: &Body<'a>,
+        stmts: &[Stmt],
+        var: &str,
+    ) -> Option<Ty> {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Define {
+                    ty: Some(t),
+                    value: Expr::Name { name, .. },
+                    ..
+                } if name == var => {
+                    let before = self.errors.len();
+                    let ty = self.ty_in_body(body, t);
+                    self.errors.truncate(before);
+                    if !ty.unknown() {
+                        return Some(ty);
+                    }
+                }
+                Stmt::Define {
+                    name: target,
+                    ty: None,
+                    var: false,
+                    value: Expr::Name { name, .. },
+                    ..
+                } if name == var && body.vars.iter().any(|v| v == target) => {
+                    if let Some((_, ty)) = body.names.iter().rfind(|(n, _)| n == target)
+                        && !ty.unknown()
+                    {
+                        return Some(ty.clone());
+                    }
+                }
+                Stmt::Define { value, .. }
+                | Stmt::Destructure { value, .. }
+                | Stmt::Assign { value, .. }
+                | Stmt::Expr(value) => {
+                    if let Some(ty) = self.infer_var_from_expr(body, value, var) {
+                        return Some(ty);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn infer_var_from_expr(&mut self, body: &Body<'a>, expr: &Expr, var: &str) -> Option<Ty> {
+        let mut all = Vec::new();
+        walk(expr, &mut all);
+        for e in all {
+            let Expr::Call(call) = e else {
+                continue;
+            };
+            if call.qualifier.is_some() {
+                continue;
+            }
+            for (idx, arg) in call.args.iter().enumerate() {
+                let Expr::Name { name, .. } = &arg.value else {
+                    continue;
+                };
+                if name != var {
+                    continue;
+                }
+                if let Some(f) = self.defs.function(call.name_pos, &call.callee)
+                    && self.defs.file.functions[f].generics.is_empty()
+                {
+                    let func = &self.defs.file.functions[f];
+                    let param_idx = match &arg.name {
+                        Some((pname, _)) => func.params.iter().position(|p| p.name == *pname),
+                        None => Some(idx),
+                    };
+                    if let Some(pi) = param_idx
+                        && let Some((_, ty)) = self.defs.signatures[f].params.get(pi)
+                        && !ty.unknown()
+                    {
+                        return Some(ty.clone());
+                    }
+                }
+                if let Some(s) = self.defs.struct_at(call.name_pos, &call.callee)
+                    && self.defs.file.structs[s].generics.is_empty()
+                    && let Some((fname, _)) = &arg.name
+                {
+                    let st = &self.defs.file.structs[s];
+                    if let Some(fi) = st.fields.iter().position(|f| f.name == *fname) {
+                        let ty = self
+                            .defs
+                            .quietly(&st.fields[fi].ty, &self.defs.struct_scopes[s]);
+                        if !ty.unknown() {
+                            return Some(ty);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = body;
+        None
     }
 
     /// Checks a pattern against the type of what it matches, and gives it
