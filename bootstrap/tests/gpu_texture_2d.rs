@@ -12,12 +12,13 @@
 use std::io::Cursor;
 
 use smith::target::metal::{
-    MetalContext, MslFrameOp, MslTextureDraw, TEXTURED_QUAD_MSL_SOURCE,
-    textured_quad_vertex_bytes,
+    BLIT_RGB_F32_TO_RGBA8_MSL_SOURCE, MetalContext, MslFrameOp, MslTextureDraw,
+    TEXTURED_QUAD_MSL_SOURCE, textured_quad_vertex_bytes,
 };
 use smith::target::spirv::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
 use smith::target::vulkan::{
-    VulkanContext, VulkanFrameOp, VulkanTextureDraw, textured_quad_spirv,
+    VulkanContext, VulkanFrameOp, VulkanTextureDraw, blit_rgb_f32_to_rgba8_spirv,
+    textured_quad_spirv,
 };
 use smith::target::window::{WindowConfig, WindowEvent};
 use smith::target::window_runtime::{
@@ -43,6 +44,10 @@ pub const ONCE: &[Test] = &[
         "gpu_texture_2d_shader_and_wire_protocol",
         gpu_texture_2d_shader_and_wire_protocol,
     ),
+    (
+        "blit_buffer_to_texture_api_and_cpu_offscreen_parity",
+        blit_buffer_to_texture_api_and_cpu_offscreen_parity,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -53,6 +58,10 @@ pub const MACHINE: &[Test] = &[
     (
         "gpu_texture_2d_standalone_build_and_window_ipc",
         gpu_texture_2d_standalone_build_and_window_ipc,
+    ),
+    (
+        "blit_buffer_to_texture_native_gpu_zero_copy",
+        blit_buffer_to_texture_native_gpu_zero_copy,
     ),
 ];
 
@@ -806,3 +815,351 @@ fn main() <Window, Gpu, Diverge> {
         assert_eq!(&backend.drawn[1].5[0..4], &[0, 0, 255, 255]);
     }
 }
+
+fn blit_buffer_to_texture_api_and_cpu_offscreen_parity() {
+    // 1. Valid `blit_buffer_to_texture` with lent `Buffer` (reused across calls),
+    //    `gpu.run` update, clamping (< 0.0, > 1.0), and NaN -> 0.0 parity.
+    let src = r#"use std.console (Console, print)
+use std.gpu (Buffer, Frame, Texture, Vec2, Vec4)
+use std.gpu
+
+fn main() <Console, Alloc> {
+  frames = gpu.cpu {
+    init: [2, 2, 3]f32 = [
+      [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+      [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+    ]
+    mut tex: Texture[2, 2] = gpu.texture_rgb(init)
+    nan_val: f32 = 0.0 / 0.0
+    raw: [2, 2, 3]f32 = [
+      [[-0.5, 0.5, 1.5], [nan_val, 0.25, 0.75]],
+      [[0.0, 1.0, -10.0], [0.5 / 255.0, 100.0, nan_val]],
+    ]
+    mut buf: Buffer[[2, 2, 3]f32] = gpu.upload(raw)
+    // First blit (lends `buf` without consuming it).
+    gpu.blit_buffer_to_texture(mut tex, buf)
+    f1 = gpu.offscreen[2, 2] { frame: mut Frame ->
+      gpu.clear(mut frame, Vec4(x: 0.0, y: 0.0, z: 0.0, w: 1.0))
+      gpu.draw_texture(mut frame, tex, Vec2(x: -1.0, y: -1.0), Vec2(x: 1.0, y: 1.0))
+    }
+    // Mutate `buf` via `gpu.run` and blit again.
+    _ = gpu.run(mut buf) { cur ->
+      next = for r, c, ch { cur[r, c, ch] * 0.5 }
+      (next, 0.0)
+    }
+    gpu.blit_buffer_to_texture(mut tex, buf)
+    f2 = gpu.offscreen[2, 2] { frame: mut Frame ->
+      gpu.clear(mut frame, Vec4(x: 0.0, y: 0.0, z: 0.0, w: 1.0))
+      gpu.draw_texture(mut frame, tex, Vec2(x: -1.0, y: -1.0), Vec2(x: 1.0, y: 1.0))
+    }
+    (f1, f2)
+  }
+  (f1, f2) = frames
+  loop r in 0..2 {
+    loop c in 0..2 {
+      p = f1[r, c]
+      print("{p.x},{p.y},{p.z},{p.w}")
+    }
+  }
+  loop r in 0..2 {
+    loop c in 0..2 {
+      p = f2[r, c]
+      print("{p.x},{p.y},{p.z},{p.w}")
+    }
+  }
+}
+"#;
+    check(src.as_bytes()).unwrap_or_else(|e| panic!("blit_buffer_to_texture check failed: {e:?}"));
+    let prog =
+        lower(src.as_bytes()).unwrap_or_else(|e| panic!("blit_buffer_to_texture lower failed: {e:?}"));
+    let outcome = scalar::run(&prog);
+    assert_eq!(outcome.status, 0);
+    let stdout = String::from_utf8(outcome.stdout).expect("utf8 stdout");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 8, "expected 8 pixel lines, got {lines:?}");
+
+    let raw_f32: [f32; 12] = [
+        -0.5,
+        0.5,
+        1.5,
+        f32::NAN,
+        0.25,
+        0.75,
+        0.0,
+        1.0,
+        -10.0,
+        0.5 / 255.0,
+        100.0,
+        f32::NAN,
+    ];
+    let mut raw_bytes = Vec::with_capacity(48);
+    for v in raw_f32 {
+        raw_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let expected_f1_rgba = rgb_f32_bytes_to_rgba8(&raw_bytes);
+
+    let mut scaled_bytes = Vec::with_capacity(48);
+    for v in raw_f32 {
+        scaled_bytes.extend_from_slice(&(v * 0.5).to_le_bytes());
+    }
+    let expected_f2_rgba = rgb_f32_bytes_to_rgba8(&scaled_bytes);
+
+    let parse_rgba8 = |line: &str| -> [u8; 4] {
+        let vals: Vec<f32> = line
+            .split(',')
+            .map(|s| s.parse::<f32>().expect("f32 pixel component"))
+            .collect();
+        assert_eq!(vals.len(), 4);
+        [
+            (vals[0] * 255.0 + 0.5) as u8,
+            (vals[1] * 255.0 + 0.5) as u8,
+            (vals[2] * 255.0 + 0.5) as u8,
+            (vals[3] * 255.0 + 0.5) as u8,
+        ]
+    };
+
+    for px in 0..4 {
+        let got1 = parse_rgba8(lines[px]);
+        let exp1 = &expected_f1_rgba[px * 4..(px + 1) * 4];
+        assert_eq!(got1.as_slice(), exp1, "f1 pixel {px} mismatch");
+
+        let got2 = parse_rgba8(lines[4 + px]);
+        let exp2 = &expected_f2_rgba[px * 4..(px + 1) * 4];
+        assert_eq!(got2.as_slice(), exp2, "f2 pixel {px} mismatch");
+    }
+
+    // 2. Compile-time dimension mismatch between Texture and Buffer is refused.
+    let mismatch = r#"use std.gpu (Buffer, Texture)
+use std.gpu
+
+fn main() <Gpu> {
+  p1: [2, 2, 3]f32 = for _r, _c, _k { 0.5 }
+  p2: [2, 3, 3]f32 = for _r, _c, _k { 0.25 }
+  mut tex: Texture[2, 2] = gpu.texture_rgb(p1)
+  buf: Buffer[[2, 3, 3]f32] = gpu.upload(p2)
+  gpu.blit_buffer_to_texture(mut tex, buf)
+}
+"#;
+    assert!(
+        check(mismatch.as_bytes()).is_err(),
+        "mismatched blit_buffer_to_texture dimensions must fail at compile time"
+    );
+
+    // 3. Validate built-in MSL and SPIR-V blit compute shaders.
+    assert!(BLIT_RGB_F32_TO_RGBA8_MSL_SOURCE.contains("smith_blit_rgb_f32_to_rgba8"));
+    assert!(BLIT_RGB_F32_TO_RGBA8_MSL_SOURCE.contains("texture2d<float, access::write>"));
+    assert!(BLIT_RGB_F32_TO_RGBA8_MSL_SOURCE.contains("dst.write("));
+
+    let cs = blit_rgb_f32_to_rgba8_spirv();
+    assert_eq!(cs[0], SPIRV_MAGIC);
+    assert_eq!(cs[1], SPIRV_VERSION_1_3);
+    let mut i = 5usize;
+    let mut has_type_image = false;
+    let mut has_query_size = false;
+    let mut has_image_write = false;
+    while i < cs.len() {
+        let op = (cs[i] & 0xFFFF) as u16;
+        let count = (cs[i] >> 16) as usize;
+        assert!(count >= 1 && i + count <= cs.len());
+        match op {
+            25 => has_type_image = true,
+            104 => has_query_size = true,
+            99 => has_image_write = true,
+            _ => {}
+        }
+        i += count;
+    }
+    assert!(has_type_image, "blit SPIR-V must contain OpTypeImage");
+    assert!(has_query_size, "blit SPIR-V must contain OpImageQuerySize");
+    assert!(has_image_write, "blit SPIR-V must contain OpImageWrite");
+
+    // 4. `knowledge/library/gpu.md` documents `blit_buffer_to_texture` in frontmatter & table.
+    let doc = std::fs::read_to_string("../knowledge/library/gpu.md")
+        .expect("read knowledge/library/gpu.md");
+    let frontmatter = doc.split("---").nth(1).expect("gpu.md YAML frontmatter");
+    assert!(
+        frontmatter.contains("blit_buffer_to_texture"),
+        "knowledge/library/gpu.md frontmatter must list `blit_buffer_to_texture`"
+    );
+    assert!(
+        doc.contains("| `blit_buffer_to_texture` |"),
+        "knowledge/library/gpu.md What it holds table must list `blit_buffer_to_texture`"
+    );
+}
+
+fn blit_buffer_to_texture_native_gpu_zero_copy() {
+    let initial_rgba: [u8; 16] = [
+        255, 0, 0, 255, 255, 0, 0, 255, // row 0: red
+        255, 0, 0, 255, 255, 0, 0, 255, // row 1: red
+    ];
+    let src_f32: [f32; 12] = [
+        -0.5,
+        0.5,
+        1.5, // (0,0) -> [0, 128, 255, 255]
+        f32::NAN,
+        0.25,
+        0.75, // (0,1) -> [0, 64, 191, 255]
+        0.0,
+        1.0,
+        -10.0, // (1,0) -> [0, 255, 0, 255]
+        0.5 / 255.0,
+        100.0,
+        f32::NAN, // (1,1) -> [1, 255, 0, 255]
+    ];
+    let mut src_bytes = Vec::with_capacity(48);
+    for v in src_f32 {
+        src_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let expected_rgba = rgb_f32_bytes_to_rgba8(&src_bytes);
+    let clear = [0.0f32, 0.0, 0.0, 1.0];
+
+    let check_2x2_rendered_4x4 = |frame: &[u8], backend_name: &str| {
+        // 4x4 frame with 2x2 nearest-sampled texture mapped to [-1, 1] x [-1, 1]:
+        // centers of the 4 quadrants are (row 0, col 0) -> texel (0,0),
+        // (row 0, col 3) -> texel (0,1), (row 3, col 0) -> texel (1,0),
+        // (row 3, col 3) -> texel (1,1).
+        let samples = [(0u32, 0u32, 0usize), (0, 3, 1), (3, 0, 2), (3, 3, 3)];
+        for (r, c, tex_idx) in samples {
+            let off = ((r * 4 + c) * 4) as usize;
+            let got = &frame[off..off + 4];
+            let exp = &expected_rgba[tex_idx * 4..(tex_idx + 1) * 4];
+            assert_eq!(
+                got, exp,
+                "{backend_name} blit_buffer_to_texture pixel ({r},{c}) / texel {tex_idx} mismatch"
+            );
+        }
+    };
+
+    if let Some(mut vk) = VulkanContext::new() {
+        let mut tex = vk
+            .create_texture_rgba8(2, 2, &initial_rgba)
+            .expect("Vulkan create_texture_rgba8");
+        let buf = vk.upload(&src_bytes).expect("Vulkan upload rgb f32 buffer");
+        let before = vk.stats();
+        vk.blit_buffer_to_texture(&mut tex, &buf)
+            .expect("Vulkan blit_buffer_to_texture");
+        let after = vk.stats();
+        assert_eq!(
+            after.downloads - before.downloads,
+            0,
+            "Vulkan blit must do zero host downloads"
+        );
+        assert_eq!(
+            after.uploads - before.uploads,
+            0,
+            "Vulkan blit must do zero host uploads"
+        );
+        assert_eq!(
+            after.dispatches - before.dispatches,
+            1,
+            "Vulkan blit must dispatch 1 compute pass"
+        );
+
+        let frame = vk
+            .render_offscreen_ops(
+                4,
+                4,
+                clear,
+                &[VulkanFrameOp::Texture(VulkanTextureDraw {
+                    texture: &tex,
+                    min: [-1.0, -1.0],
+                    max: [1.0, 1.0],
+                })],
+            )
+            .expect("Vulkan render_offscreen_ops after blit");
+        check_2x2_rendered_4x4(&frame, "Vulkan");
+
+        // Size mismatch must return an error.
+        let bad_buf = vk.upload(&[0u8; 12]).expect("Vulkan upload small buffer");
+        assert!(vk.blit_buffer_to_texture(&mut tex, &bad_buf).is_err());
+        vk.destroy_buffer(bad_buf);
+        vk.destroy_buffer(buf);
+        vk.destroy_texture(tex);
+    } else {
+        eprintln!("vulkan zero-copy blit_buffer_to_texture test skipped: no Vulkan device");
+    }
+
+    if let Some(mut mtl) = MetalContext::new() {
+        let mut tex = mtl
+            .create_texture_rgba8(2, 2, &initial_rgba)
+            .expect("Metal create_texture_rgba8");
+        let buf = mtl.upload(&src_bytes).expect("Metal upload rgb f32 buffer");
+        mtl.reset_stats();
+        mtl.blit_buffer_to_texture(&mut tex, &buf)
+            .expect("Metal blit_buffer_to_texture");
+        let stats = mtl.stats();
+        assert_eq!(stats.downloads, 0, "Metal blit must do zero host downloads");
+        assert_eq!(stats.uploads, 0, "Metal blit must do zero host uploads");
+        assert_eq!(stats.dispatches, 1, "Metal blit must dispatch 1 compute pass");
+
+        let frame = mtl
+            .render_offscreen_ops(
+                4,
+                4,
+                clear,
+                &[MslFrameOp::Texture(MslTextureDraw {
+                    texture: &tex,
+                    min: [-1.0, -1.0],
+                    max: [1.0, 1.0],
+                })],
+            )
+            .expect("Metal render_offscreen_ops after blit");
+        check_2x2_rendered_4x4(&frame, "Metal");
+
+        // Size mismatch must return an error.
+        let bad_buf = mtl.upload(&[0u8; 12]).expect("Metal upload small buffer");
+        assert!(mtl.blit_buffer_to_texture(&mut tex, &bad_buf).is_err());
+        mtl.destroy_buffer(bad_buf);
+        mtl.destroy_buffer(buf);
+    } else {
+        eprintln!("metal zero-copy blit_buffer_to_texture test skipped: no Metal device");
+    }
+
+    // Standalone executable end-to-end check on host target.
+    if let Some(host) = Target::host() {
+        let standalone_src = r#"use std.console (Console, print)
+use std.gpu (Buffer, Frame, Texture, Vec2, Vec4)
+use std.gpu
+
+fn main() <Console, Alloc> {
+  px = gpu.cpu {
+    init: [1, 1, 3]f32 = [[[0.0, 0.0, 0.0]]]
+    mut tex: Texture[1, 1] = gpu.texture_rgb(init)
+    nan_val: f32 = 0.0 / 0.0
+    p1: [1, 1, 3]f32 = [[[-0.25, 0.5, 2.0]]]
+    buf: Buffer[[1, 1, 3]f32] = gpu.upload(p1)
+    gpu.blit_buffer_to_texture(mut tex, buf)
+    f1 = gpu.offscreen[1, 1] { frame: mut Frame ->
+      gpu.draw_texture(mut frame, tex, Vec2(x: -1.0, y: -1.0), Vec2(x: 1.0, y: 1.0))
+    }
+    p2: [1, 1, 3]f32 = [[[nan_val, 0.25, 1.0]]]
+    buf2: Buffer[[1, 1, 3]f32] = gpu.upload(p2)
+    gpu.blit_buffer_to_texture(mut tex, buf2)
+    f2 = gpu.offscreen[1, 1] { frame: mut Frame ->
+      gpu.draw_texture(mut frame, tex, Vec2(x: -1.0, y: -1.0), Vec2(x: 1.0, y: 1.0))
+    }
+    (f1[0, 0], f2[0, 0])
+  }
+  (a, b) = px
+  print("{a.x},{a.y},{a.z},{a.w}")
+  print("{b.x},{b.y},{b.z},{b.w}")
+}
+"#;
+        let eval_prog = lower(standalone_src.as_bytes()).expect("lower standalone blit");
+        let eval_out = scalar::run(&eval_prog);
+        assert_eq!(eval_out.status, 0);
+        let exe_bytes = compile(standalone_src.as_bytes(), host).expect("compile standalone blit");
+        let exe_path = crate::scratch::path(&host.executable_name("gpu_blit_standalone"));
+        crate::executable::write(&exe_path, &exe_bytes);
+        let mut cmd = std::process::Command::new(&exe_path);
+        cmd.env_remove("SMITH_WINDOW_FD");
+        let out = crate::clock::output_within(&mut cmd, true).expect("run standalone blit exe");
+        assert!(out.status.success(), "standalone blit exe failed: {:?}", out.status);
+        assert_eq!(out.stdout, eval_out.stdout);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "0.0,0.5,1.0,1.0\n0.0,0.25,1.0,1.0\n"
+        );
+    }
+}
+

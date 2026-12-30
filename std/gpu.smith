@@ -431,11 +431,30 @@ pub fn update_texture_rgb[h: Pos, w: Pos](tex: mut Texture[h, w], pixels: [h, w,
   window_update_texture(tex.id, pixels)
 }
 
+// Updates a 2D GPU texture directly from a GPU-resident RGB float buffer
+// without a host readback on GPU backends.
+pub fn blit_buffer_to_texture[h: Pos, w: Pos](
+  tex: mut Texture[h, w],
+  buf: Buffer[[h, w, 3]f32],
+) <Gpu> {
+  touch_gpu()
+  pixels = read(buf)
+  tex.pixels = pixels
+  window_update_texture(tex.id, pixels)
+}
+
 fn clamp01(x: f32) -> f32 {
-  if x > 0.0 {
-    if x < 1.0 { x } else { 1.0 }
-  } else {
+  bits: u32 = __f32_to_bits(x)
+  abs_bits: u32 = bit_and(bits, 0x7FFFFFFF)
+  if abs_bits > 0x7F800000 {
+    return 0.0
+  }
+  if x <= 0.0 {
     0.0
+  } else if x >= 1.0 {
+    1.0
+  } else {
+    x
   }
 }
 
