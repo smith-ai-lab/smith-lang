@@ -11,7 +11,7 @@ use policy (
 )
 use std.console (capture)
 use std.float (abs, is_finite, is_nan)
-use std.gpu as gpu (Vec4, vec3)
+use std.gpu as gpu (Vec4, vec2, vec3, vec4)
 use std.int (wrapping_add)
 use std.test (Failed, expect)
 use std.time (Time, instant, milliseconds)
@@ -53,10 +53,12 @@ use viz (
   record_profiler_sample,
   remaining_budget_ms,
   render_viewports_offscreen,
+  render_viewports_offscreen_with_mode,
   run_agent_tick,
   run_window,
   run_window_agents,
   toggle_profiler,
+  update_viewport_texture,
 )
 use world (WorldState, init_multi_world, init_world, make_obs, multi_set_phase, observe_agent, res_160x120, set_phase, uniform_obs)
 
@@ -1448,8 +1450,108 @@ fn test_profiler_hud_overlay_vertices_and_framebuffer_48x64_and_640x480() -> Res
   expect { stage_bar_px480 >= 10 }
 }
 
+fn offscreen_max_diff[h: Pos, w: Pos](a: [h, w]Vec4, b: [h, w]Vec4) -> f32 {
+  mut max_d: f32 = 0.0
+  loop r in 0..h {
+    loop c in 0..w {
+      pa = a[r, c]
+      pb = b[r, c]
+      d = abs(pa.x - pb.x) + abs(pa.y - pb.y) + abs(pa.z - pb.z) + abs(pa.w - pb.w)
+      if d > max_d {
+        max_d = d
+      }
+    }
+  }
+  max_d
+}
 
+fn render_direct_blit_pair(clamp_rgb: [48, 64, 3]f32) -> ([8, 8]Vec4, [8, 8]Vec4) <Gpu> {
+  z: [48, 64, 3]f32 = zeros()
+  mut tex_cpu = gpu.texture_rgb[48, 64](z)
+  mut tex_gpu = gpu.texture_rgb[48, 64](z)
+  update_viewport_texture[48, 64](mut tex_cpu, clamp_rgb, false)
+  update_viewport_texture[48, 64](mut tex_gpu, clamp_rgb, true)
+  f_cpu = gpu.offscreen[8, 8] { frame: mut gpu.Frame ->
+    gpu.clear(mut frame, vec4(0.0, 0.0, 0.0, 1.0))
+    gpu.draw_texture[48, 64](mut frame, tex_cpu, vec2(-1.0, -1.0), vec2(1.0, 1.0))
+  }
+  f_gpu = gpu.offscreen[8, 8] { frame: mut gpu.Frame ->
+    gpu.clear(mut frame, vec4(0.0, 0.0, 0.0, 1.0))
+    gpu.draw_texture[48, 64](mut frame, tex_gpu, vec2(-1.0, -1.0), vec2(1.0, 1.0))
+  }
+  (f_cpu, f_gpu)
+}
 
+fn test_gpu_blit_buffer_to_texture_viewport_parity_and_overlays() -> Result[(), Failed] <Alloc> {
+  body: [8]f32 = for _ { 0.5 }
+  obs48 = make_obs(make_gradient_rgb_48(false), body)
+  pred48 = make_obs(make_gradient_rgb_48(true), body)
+  prev48 = uniform_obs[48, 64](0.25)
 
+  t_rgb = default_telem()
+  mut p_deq: [48]Nat = for _ { 1 }
+  mut p_ode: [48]Nat = for _ { 1 }
+  p_deq[19] = 8
+  p_ode[19] = 12
+  t_heat = VizTelemetry(..t_rgb, show_compute_heatmap: true, patch_deq_iters: p_deq, patch_ode_steps: p_ode)
+  t_surp = VizTelemetry(..t_rgb, show_surprise: true)
 
+  // 1. Normal RGB viewports: GPU blit path matches CPU update_texture_rgb pixel-for-pixel.
+  px_cpu_rgb: [16, 32]Vec4 = gpu.cpu {
+    render_viewports_offscreen_with_mode[16, 32, 48, 64](obs48, pred48, prev48, true, t_rgb, false)
+  }
+  px_gpu_rgb: [16, 32]Vec4 = gpu.cpu {
+    render_viewports_offscreen_with_mode[16, 32, 48, 64](obs48, pred48, prev48, true, t_rgb, true)
+  }
+  try expect { offscreen_max_diff[16, 32](px_cpu_rgb, px_gpu_rgb) < 0.0001 }
 
+  // 2. Compute heatmap overlay on left + GPU-blitted Dream on right matches CPU path.
+  px_cpu_heat: [16, 32]Vec4 = gpu.cpu {
+    render_viewports_offscreen_with_mode[16, 32, 48, 64](obs48, pred48, prev48, true, t_heat, false)
+  }
+  px_gpu_heat: [16, 32]Vec4 = gpu.cpu {
+    render_viewports_offscreen_with_mode[16, 32, 48, 64](obs48, pred48, prev48, true, t_heat, true)
+  }
+  try expect { offscreen_max_diff[16, 32](px_cpu_heat, px_gpu_heat) < 0.0001 }
+
+  // 3. GPU-blitted True on left + Surprise heatmap overlay on right matches CPU path.
+  px_cpu_surp: [16, 32]Vec4 = gpu.cpu {
+    render_viewports_offscreen_with_mode[16, 32, 48, 64](obs48, pred48, prev48, true, t_surp, false)
+  }
+  px_gpu_surp: [16, 32]Vec4 = gpu.cpu {
+    render_viewports_offscreen_with_mode[16, 32, 48, 64](obs48, pred48, prev48, true, t_surp, true)
+  }
+  try expect { offscreen_max_diff[16, 32](px_cpu_surp, px_gpu_surp) < 0.0001 }
+
+  // 4. Direct update_viewport_texture parity (including out-of-range clamping) under gpu.cpu().
+  clamp_rgb: [48, 64, 3]f32 = for r, c, ch {
+    if ch == 0 {
+      -0.25 + float(r % 4) * 0.5
+    } else if ch == 1 {
+      0.5
+    } else {
+      1.25 - float(c % 3) * 0.25
+    }
+  }
+  (direct_cpu, direct_gpu) = gpu.cpu { render_direct_blit_pair(clamp_rgb) }
+  try expect { offscreen_max_diff[8, 8](direct_cpu, direct_gpu) < 0.0001 }
+
+  // 5. Headless profile_frame_stages_res at 160x120 exercises the GPU blit path cleanly.
+  mut clock_ms: 0..4611686018427387904 = 0
+  rep_gpu = gpu.cpu {
+    Time(
+      now: {
+        cur = clock_ms
+        if cur < 4611686018427387900 {
+          clock_ms = cur + 1
+        }
+        instant(cur)
+      },
+      sleep: fn(_d) {},
+      body: { profile_frame_stages_res(res_160x120(), 1, 42, true) },
+    )
+  }
+  try expect { rep_gpu.frames == 1 }
+  try expect { rep_gpu.hud_upload_ms > 0 }
+  expect { is_finite(rep_gpu.avg_frame_ms) and rep_gpu.avg_frame_ms > 0.0 }
+}

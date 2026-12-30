@@ -21,7 +21,7 @@ use std.alloc (arena)
 use std.bits (bit_and, shift_right)
 use std.console (Console, print)
 use std.float (abs, clamp, cos, floor, is_finite, is_nan, sin, sqrt)
-use std.gpu as gpu (Mesh, Texture, Vec2, Vec3, Vec4, vec2, vec3, vec4)
+use std.gpu as gpu (Buffer, Mesh, Texture, Vec2, Vec3, Vec4, vec2, vec3, vec4)
 use std.int (wrapping_add, wrapping_mul)
 use std.list (push, with_capacity)
 use std.time (Instant, Time, elapsed_ms, ms, now, sleep)
@@ -1697,6 +1697,95 @@ pub fn draw_viewports[h: Pos, w: Pos](
   gpu.draw_texture[h, w](mut frame, right_tex, vec2(0.028, -0.638), vec2(0.962, 0.836))
 }
 
+// Updates a viewport `gpu.Texture[h, w]` directly from a GPU-resident RGB float
+// buffer via `gpu.blit_buffer_to_texture` when `use_gpu` is true (zero host
+// readback and zero CPU RGBA8 packing), or falls back to `gpu.update_texture_rgb`.
+pub fn update_viewport_texture[h: Pos, w: Pos](
+  tex: mut Texture[h, w],
+  rgb: [h, w, 3]f32,
+  use_gpu: bool,
+) <Gpu> {
+  if use_gpu {
+    buf: Buffer[[h, w, 3]f32] = gpu.upload(rgb)
+    gpu.blit_buffer_to_texture[h, w](mut tex, buf)
+  } else {
+    gpu.update_texture_rgb[h, w](mut tex, rgb)
+  }
+}
+
+// Updates the left (`TRUE` / compute heatmap) and right (`DREAM` / `SURPRISE`)
+// viewport textures. On the GPU path (`use_gpu == true`), raw RGB observation
+// and dream frames are blitted via zero-copy `gpu.blit_buffer_to_texture`,
+// while CPU-only overlays and the CPU fallback (`use_gpu == false`) keep
+// `gpu.update_texture_rgb`.
+pub fn update_viewport_textures[h: Pos, w: Pos](
+  left_tex: mut Texture[h, w],
+  right_tex: mut Texture[h, w],
+  obs_rgb: [h, w, 3]f32,
+  dream_rgb: [h, w, 3]f32,
+  prev_pred_rgb: [h, w, 3]f32,
+  has_prev: bool,
+  telem: VizTelemetry,
+  use_gpu: bool,
+) <Gpu> {
+  if telem.show_compute_heatmap {
+    left_rgb = if use_gpu {
+      device(gpu) {
+        compose_compute_heatmap_rgb[h, w](obs_rgb, telem.patch_deq_iters, telem.patch_ode_steps, telem.use_flow_dream)
+      }
+    } else {
+      compose_compute_heatmap_rgb[h, w](obs_rgb, telem.patch_deq_iters, telem.patch_ode_steps, telem.use_flow_dream)
+    }
+    gpu.update_texture_rgb[h, w](mut left_tex, left_rgb)
+  } else {
+    update_viewport_texture[h, w](mut left_tex, obs_rgb, use_gpu)
+  }
+
+  if telem.show_surprise {
+    right_rgb = if use_gpu {
+      device(gpu) {
+        compose_surprise_rgb[h, w](obs_rgb, prev_pred_rgb, has_prev)
+      }
+    } else {
+      compose_surprise_rgb[h, w](obs_rgb, prev_pred_rgb, has_prev)
+    }
+    gpu.update_texture_rgb[h, w](mut right_tex, right_rgb)
+  } else {
+    update_viewport_texture[h, w](mut right_tex, dream_rgb, use_gpu)
+  }
+}
+
+// Renders the left and right `gpu.Texture[h, w]` viewports into a deterministic
+// `gpu.offscreen` target of size `[out_h, out_w]`, selecting `gpu.blit_buffer_to_texture`
+// on the RGB path when `use_gpu` is true or `gpu.update_texture_rgb` otherwise.
+pub fn render_viewports_offscreen_with_mode[out_h: Pos, out_w: Pos, h: Pos, w: Pos](
+  obs: Obs[h, w],
+  pred_obs: Obs[h, w],
+  prev_pred_obs: Obs[h, w],
+  has_prev: bool,
+  telem: VizTelemetry,
+  use_gpu: bool,
+) -> [out_h, out_w]Vec4 <Gpu> {
+  zero_rgb: [h, w, 3]f32 = zeros()
+  mut left_tex: Texture[h, w] = gpu.texture_rgb[h, w](zero_rgb)
+  mut right_tex: Texture[h, w] = gpu.texture_rgb[h, w](zero_rgb)
+  update_viewport_textures[h, w](
+    mut left_tex,
+    mut right_tex,
+    obs.rgb,
+    pred_obs.rgb,
+    prev_pred_obs.rgb,
+    has_prev,
+    telem,
+    use_gpu,
+  )
+  gpu.offscreen[out_h, out_w] { frame: mut gpu.Frame ->
+    gpu.clear(mut frame, vec4(0.04, 0.05, 0.08, 1.0))
+    gpu.draw_texture[h, w](mut frame, left_tex, vec2(-0.962, -0.638), vec2(-0.028, 0.836))
+    gpu.draw_texture[h, w](mut frame, right_tex, vec2(0.028, -0.638), vec2(0.962, 0.836))
+  }
+}
+
 // Renders the left and right `gpu.Texture[h, w]` viewports into a deterministic
 // `gpu.offscreen` target of size `[out_h, out_w]` via `gpu.texture_rgb`,
 // `gpu.update_texture_rgb`, and `gpu.draw_texture`.
@@ -1707,26 +1796,7 @@ pub fn render_viewports_offscreen[out_h: Pos, out_w: Pos, h: Pos, w: Pos](
   has_prev: bool,
   telem: VizTelemetry,
 ) -> [out_h, out_w]Vec4 <Gpu> {
-  zero_rgb: [h, w, 3]f32 = zeros()
-  mut left_tex: Texture[h, w] = gpu.texture_rgb[h, w](zero_rgb)
-  mut right_tex: Texture[h, w] = gpu.texture_rgb[h, w](zero_rgb)
-  left_rgb = if telem.show_compute_heatmap {
-    compose_compute_heatmap_rgb[h, w](obs.rgb, telem.patch_deq_iters, telem.patch_ode_steps, telem.use_flow_dream)
-  } else {
-    obs.rgb
-  }
-  right_rgb = if telem.show_surprise {
-    compose_surprise_rgb[h, w](obs.rgb, prev_pred_obs.rgb, has_prev)
-  } else {
-    pred_obs.rgb
-  }
-  gpu.update_texture_rgb[h, w](mut left_tex, left_rgb)
-  gpu.update_texture_rgb[h, w](mut right_tex, right_rgb)
-  gpu.offscreen[out_h, out_w] { frame: mut gpu.Frame ->
-    gpu.clear(mut frame, vec4(0.04, 0.05, 0.08, 1.0))
-    gpu.draw_texture[h, w](mut frame, left_tex, vec2(-0.962, -0.638), vec2(-0.028, 0.836))
-    gpu.draw_texture[h, w](mut frame, right_tex, vec2(0.028, -0.638), vec2(0.962, 0.836))
-  }
+  render_viewports_offscreen_with_mode[out_h, out_w, h, w](obs, pred_obs, prev_pred_obs, has_prev, telem, false)
 }
 
 // Paces a frame conservatively for 60 FPS (16.67 ms VSync period): only sleeps
@@ -1952,8 +2022,8 @@ pub fn profile_frame_stages_res[h: Pos, w: Pos](
     )
 
     t2 = now()
-    gpu.update_texture_rgb[h, w](mut left_tex, tick.obs.rgb)
-    gpu.update_texture_rgb[h, w](mut right_tex, flow_pred.rgb)
+    update_viewport_texture[h, w](mut left_tex, tick.obs.rgb, use_gpu_device)
+    update_viewport_texture[h, w](mut right_tex, flow_pred.rgb, use_gpu_device)
     (m_pct, d_err) = dream_metrics[h, w](tick.obs, prev_flow_pred, has_prev_flow)
     _chrome = build_chrome_and_hud_vertices_core(w, h, tick.world, m_pct, d_err, telem)
     _minimap = build_minimap_vertices(tick.world)
@@ -2411,30 +2481,16 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
             mem_mb: live_mem_mb,
           )
           t_upload = now()
-          left_rgb = if telem.show_compute_heatmap {
-            if use_gpu {
-              device(gpu) {
-                compose_compute_heatmap_rgb[h, w](cur_obs.rgb, telem.patch_deq_iters, telem.patch_ode_steps, telem.use_flow_dream)
-              }
-            } else {
-              compose_compute_heatmap_rgb[h, w](cur_obs.rgb, telem.patch_deq_iters, telem.patch_ode_steps, telem.use_flow_dream)
-            }
-          } else {
-            cur_obs.rgb
-          }
-          right_rgb = if telem.show_surprise {
-            if use_gpu {
-              device(gpu) {
-                compose_surprise_rgb[h, w](cur_obs.rgb, active_prev_pred.rgb, active_has_prev)
-              }
-            } else {
-              compose_surprise_rgb[h, w](cur_obs.rgb, active_prev_pred.rgb, active_has_prev)
-            }
-          } else {
-            display_pred.rgb
-          }
-          gpu.update_texture_rgb[h, w](mut left_tex, left_rgb)
-          gpu.update_texture_rgb[h, w](mut right_tex, right_rgb)
+          update_viewport_textures[h, w](
+            mut left_tex,
+            mut right_tex,
+            cur_obs.rgb,
+            display_pred.rgb,
+            active_prev_pred.rgb,
+            active_has_prev,
+            telem,
+            use_gpu,
+          )
           (match_pct, cur_dream_err) = dream_metrics[h, w](cur_obs, active_prev_pred, active_has_prev)
           focal_w = multi_agent_world(sim.mw, focal_agent)
           chrome_mesh = build_chrome_mesh(w, h, focal_w, match_pct, cur_dream_err, telem)
