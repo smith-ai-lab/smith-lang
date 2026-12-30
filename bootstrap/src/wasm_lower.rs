@@ -130,6 +130,19 @@ impl LoweredModule {
             let idx = self.functions.len();
             self.functions.push(f);
             idx
+        } else if let Some(start_idx) = self.start_fn
+            && self.entry != Some(start_idx)
+        {
+            let mut b = Builder::new();
+            let _ = b.call(start_idx, Vec::new(), &[]);
+            if let Some(entry_idx) = self.entry {
+                let _ = b.call(entry_idx, Vec::new(), &[]);
+            }
+            b.ret(Vec::new());
+            let f = b.finish(&[]).named("<entry>");
+            let idx = self.functions.len();
+            self.functions.push(f);
+            idx
         } else {
             match self.entry {
                 Some(idx) => idx,
