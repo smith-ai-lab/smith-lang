@@ -58,6 +58,10 @@ pub const ONCE: &[Test] = &[
         "cli_emit_wit_and_check_wit_verify_external_host_contract",
         cli_emit_wit_and_check_wit_verify_external_host_contract,
     ),
+    (
+        "component_std_ui_measure_and_on_event_dispatch_runs_in_node",
+        component_std_ui_measure_and_on_event_dispatch_runs_in_node,
+    ),
 ];
 
 fn component_target() -> Target {
@@ -1205,4 +1209,115 @@ world plugin {
     );
 }
 
+fn component_std_ui_measure_and_on_event_dispatch_runs_in_node() {
+    let source = br##"use std.ui (Ui, dispatch_event, measure, set_attr, swap)
 
+struct DragArg {
+  target: str
+  dx: Int
+}
+
+pub fn on_event(id: str, payload: str) <Ui, Alloc> {
+  match id {
+    "drag" {
+      _ = dispatch_event(payload) { arg: DragArg ->
+        r = measure(arg.target)
+        set_attr(arg.target, "data-rect", "{r.x},{r.y},{r.width},{r.height}:{arg.dx}")
+        swap(arg.target, .inner, "<span>moved</span>")
+      }
+    }
+    _ { }
+  }
+}
+"##;
+    let compiled = compile_component(source).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(compiled.bytes.starts_with(&COMPONENT_HEADER));
+    assert!(
+        compiled.wit.contains("interface ui {"),
+        "WIT missing interface ui:\n{}",
+        compiled.wit
+    );
+    assert!(
+        compiled.wit.contains("record rect {"),
+        "WIT missing record rect:\n{}",
+        compiled.wit
+    );
+    assert!(
+        compiled
+            .wit
+            .contains("measure: func(target: string) -> rect;"),
+        "WIT missing measure:\n{}",
+        compiled.wit
+    );
+    assert!(
+        compiled
+            .wit
+            .contains("export on-event: func(id: string, payload: string);"),
+        "WIT missing export on-event:\n{}",
+        compiled.wit
+    );
+
+    let validated = validate_component(&compiled.bytes).expect("valid component binary");
+    assert_eq!(validated.imports, vec!["ui"]);
+    assert_eq!(validated.exports, vec!["on-event"]);
+
+    if node() {
+        let dir = folder("component_std_ui_phase2");
+        for (i, core) in validated.core_modules.iter().enumerate() {
+            std::fs::write(dir.join(format!("core_{i}.bin")), core).unwrap();
+        }
+        let out = run_node_script(
+            &dir,
+            r##"
+const fs = require("fs");
+for (let i = 0; i < 3; i++) {
+  new WebAssembly.Module(fs.readFileSync(`core_${i}.bin`));
+}
+const mainMod = new WebAssembly.Module(fs.readFileSync("core_0.bin"));
+let memory;
+const calls = [];
+const dec = new TextDecoder("utf-8");
+const enc = new TextEncoder();
+const inst = new WebAssembly.Instance(mainMod, {
+  ui: {
+    measure(tPtr, tLen, retPtr) {
+      const target = dec.decode(new Uint8Array(memory.buffer, tPtr, tLen));
+      calls.push(["measure", target]);
+      const dv = new DataView(memory.buffer);
+      dv.setFloat32(retPtr + 0, 10.5, true);
+      dv.setFloat32(retPtr + 4, 20.0, true);
+      dv.setFloat32(retPtr + 8, 320.0, true);
+      dv.setFloat32(retPtr + 12, 180.0, true);
+    },
+    "set-attr"(tPtr, tLen, nPtr, nLen, vPtr, vLen) {
+      const target = dec.decode(new Uint8Array(memory.buffer, tPtr, tLen));
+      const name = dec.decode(new Uint8Array(memory.buffer, nPtr, nLen));
+      const value = dec.decode(new Uint8Array(memory.buffer, vPtr, vLen));
+      calls.push(["set-attr", target, name, value]);
+    },
+    swap(tPtr, tLen, mode, hPtr, hLen) {
+      const target = dec.decode(new Uint8Array(memory.buffer, tPtr, tLen));
+      const html = dec.decode(new Uint8Array(memory.buffer, hPtr, hLen));
+      calls.push(["swap", target, mode, html]);
+    },
+  },
+});
+memory = inst.exports.memory;
+function writeStr(s) {
+  const bytes = enc.encode(s);
+  const ptr = inst.exports.cabi_realloc(0, 0, 1, bytes.length);
+  new Uint8Array(memory.buffer, ptr, bytes.length).set(bytes);
+  return [ptr, bytes.length];
+}
+const [idPtr, idLen] = writeStr("drag");
+const [pPtr, pLen] = writeStr('{"target":"#card","dx":5}');
+inst.exports["on-event"](idPtr, idLen, pPtr, pLen);
+console.log(JSON.stringify(calls));
+"##,
+        );
+        assert_eq!(
+            out.trim(),
+            r##"[["measure","#card"],["set-attr","#card","data-rect","10.5,20.0,320.0,180.0:5"],["swap","#card",0,"<span>moved</span>"]]"##
+        );
+    }
+}

@@ -1,5 +1,8 @@
+use std.deserialize (Deserialize, ReadError)
 use std.html (Markup, attr, put_attr)
+use std.json (encode, from_json)
 use std.list (push)
+use std.serialize (Serialize)
 
 // How a fragment replaces or inserts into its target element.
 pub enum SwapMode {
@@ -8,6 +11,14 @@ pub enum SwapMode {
   before_end
   after_begin
   delete
+}
+
+// Bounding rectangle returned by `Ui.measure`.
+pub struct Rect {
+  pub x: f32
+  pub y: f32
+  pub width: f32
+  pub height: f32
 }
 
 // Arguments recorded for a `Ui.swap` operation.
@@ -29,19 +40,22 @@ pub enum UiOp {
   render: str
   swap: SwapOp
   set_attr: SetAttrOp
+  measure: str
 }
 
-// Client UI effect for full renders, targeted fragment swaps, and
-// high-frequency attribute updates.
+// Client UI effect for full renders, targeted fragment swaps,
+// high-frequency attribute updates, and layout measurement.
 pub effect Ui {
   pub fn render(html: str)
   pub fn swap(target: str, mode: SwapMode, html: str)
   pub fn set_attr(target: str, name: str, value: str)
+  pub fn measure(target: str) -> Rect
 }
 
 // Runs `body` with `Ui` handled in memory, returning every `Ui` operation
-// performed in order.
-pub fn capture(body: fn() <Ui>) -> List[UiOp] <Alloc> {
+// performed in order. Optional `rects` maps target selectors to `Rect` values
+// returned by `measure` (defaulting to a zero `Rect` when absent).
+pub fn capture(body: fn() <Ui>; rects: List[(str, Rect)] = []) -> List[UiOp] <Alloc> {
   mut ops: List[UiOp] = []
   Ui(
     render: fn(html) {
@@ -53,14 +67,94 @@ pub fn capture(body: fn() <Ui>) -> List[UiOp] <Alloc> {
     set_attr: fn(target, name, value) {
       push(mut ops, .set_attr(SetAttrOp(target: target, name: name, value: value)))
     },
+    measure: fn(target) {
+      push(mut ops, .measure(target))
+      mut found = Rect(x: 0.0, y: 0.0, width: 0.0, height: 0.0)
+      mut matched = false
+      loop entry in rects {
+        if not matched {
+          (name, rect) = entry
+          if name == target {
+            found = rect
+            matched = true
+          }
+        }
+      }
+      found
+    },
     body: body,
   )
   ops
 }
 
+// Emits a `data-smith-mount` attribute for client lifecycle dispatch.
+pub fn on_mount(action: str) <Markup> {
+  put_attr(attr("data-smith-mount", action))
+}
+
+// Emits `data-smith-mount` and JSON-encoded `data-smith-arg` attributes.
+pub fn on_mount_with[T](action: str, payload: T) <Markup, Alloc>
+  requires Serialize[T]
+  requires Deserialize[T]
+  requires Discard[T]
+{
+  put_attr(attr("data-smith-mount", action))
+  put_attr(attr("data-smith-arg", encode(payload)))
+}
+
 // Emits a `data-smith-click` attribute for client event dispatch.
 pub fn on_click(action: str) <Markup> {
   put_attr(attr("data-smith-click", action))
+}
+
+// Emits `data-smith-click` and JSON-encoded `data-smith-arg` attributes.
+pub fn on_click_with[T](action: str, payload: T) <Markup, Alloc>
+  requires Serialize[T]
+  requires Deserialize[T]
+  requires Discard[T]
+{
+  put_attr(attr("data-smith-click", action))
+  put_attr(attr("data-smith-arg", encode(payload)))
+}
+
+// Emits a `data-smith-unmount` attribute for client lifecycle dispatch.
+pub fn on_unmount(action: str) <Markup> {
+  put_attr(attr("data-smith-unmount", action))
+}
+
+// Emits `data-smith-unmount` and JSON-encoded `data-smith-arg` attributes.
+pub fn on_unmount_with[T](action: str, payload: T) <Markup, Alloc>
+  requires Serialize[T]
+  requires Deserialize[T]
+  requires Discard[T]
+{
+  put_attr(attr("data-smith-unmount", action))
+  put_attr(attr("data-smith-arg", encode(payload)))
+}
+
+// Emits a `data-smith-pointer-move` attribute for client pointer dispatch.
+pub fn on_pointer_move(action: str) <Markup> {
+  put_attr(attr("data-smith-pointer-move", action))
+}
+
+// Emits `data-smith-pointer-move` and JSON-encoded `data-smith-arg` attributes.
+pub fn on_pointer_move_with[T](action: str, payload: T) <Markup, Alloc>
+  requires Serialize[T]
+  requires Deserialize[T]
+  requires Discard[T]
+{
+  put_attr(attr("data-smith-pointer-move", action))
+  put_attr(attr("data-smith-arg", encode(payload)))
+}
+
+// Decodes a JSON `data-smith-arg` payload into `T` and invokes `handler`.
+pub fn dispatch_event[T](payload: str, handler: fn(T) <Ui, Alloc>) -> Result[(), ReadError] <Alloc>
+  requires Deserialize[T]
+  requires Discard[T]
+{
+  arg: T = try from_json(payload)
+  handler(arg)
+  .ok(())
 }
 
 // Emits declarative hypermedia attributes for a POST action triggered on click
