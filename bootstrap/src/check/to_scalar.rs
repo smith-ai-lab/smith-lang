@@ -218,12 +218,31 @@ fn ty_to_wit(
     ty: &Ty,
     pos: Pos,
 ) -> Result<crate::target::wasm_component::WitType, Error> {
+    let mut visiting = Vec::new();
+    ty_to_wit_inner(defs, ty, pos, &mut visiting)
+}
+
+fn ty_to_wit_inner(
+    defs: &Defs<'_>,
+    ty: &Ty,
+    pos: Pos,
+    visiting: &mut Vec<Def>,
+) -> Result<crate::target::wasm_component::WitType, Error> {
     use crate::target::wasm_component::{WitType, to_kebab_case};
     match ty {
         Ty::Int(int_ty) => {
+            if int_ty.wide() {
+                return Err(Error::new(
+                    pos,
+                    format!(
+                        "integer type `{}` exceeds 64 bits and is not supported at a WebAssembly Component WIT boundary",
+                        int_ty.name()
+                    ),
+                ));
+            }
             let bits = bits_of(*int_ty);
             let is_signed = int_ty.signed();
-            Ok(match (bits, is_signed) {
+            let base = match (bits, is_signed) {
                 (form::Bits::B8, false) => WitType::U8,
                 (form::Bits::B8, true) => WitType::S8,
                 (form::Bits::B16, false) => WitType::U16,
@@ -232,7 +251,17 @@ fn ty_to_wit(
                 (form::Bits::B32, true) => WitType::S32,
                 (form::Bits::B64, false) => WitType::U64,
                 (form::Bits::B64, true) => WitType::S64,
-            })
+            };
+            if int_ty.is_size() {
+                Ok(base)
+            } else {
+                let (min, max) = int_ty.bounds();
+                Ok(WitType::Range {
+                    base: Box::new(base),
+                    min,
+                    max,
+                })
+            }
         }
         Ty::Float(f) => Ok(match float_bits(*f) {
             form::FloatBits::F32 => WitType::F32,
@@ -240,15 +269,65 @@ fn ty_to_wit(
         }),
         Ty::Text => Ok(WitType::String),
         Ty::List(items) => {
-            let elem = ty_to_wit(defs, &items[0], pos)?;
+            let elem = ty_to_wit_inner(defs, &items[0], pos, visiting)?;
             Ok(WitType::List(Box::new(elem)))
         }
         Ty::Struct(s, args) => {
+            let def = Def::Struct(*s);
             let sdef = &defs.file.structs[*s];
+            if visiting.contains(&def) {
+                return Err(Error::new(
+                    pos,
+                    format!(
+                        "recursive struct `{}` is not supported at a WebAssembly Component WIT boundary",
+                        written_name(&sdef.name)
+                    ),
+                ));
+            }
+            visiting.push(def);
+            // Linear / opaque single-field handle structs (e.g. `std.sql.Tx { id: Nat }`
+            // with `without Copy` / `without Discard`) map cleanly to their underlying
+            // scalar integer handle (`u64`, etc.) across the Canonical ABI boundary.
+            let is_linear = defs.withouts.iter().any(|&(_, d)| d == def);
+            if is_linear && defs.fields[*s].len() == 1 {
+                let sub = defs.fields[*s][0].subst(args);
+                let inner = ty_to_wit_inner(defs, &sub, pos, visiting);
+                visiting.pop();
+                let inner = inner?;
+                if matches!(
+                    inner,
+                    WitType::U8
+                        | WitType::S8
+                        | WitType::U16
+                        | WitType::S16
+                        | WitType::U32
+                        | WitType::S32
+                        | WitType::U64
+                        | WitType::S64
+                        | WitType::Range { .. }
+                ) {
+                    return Ok(inner);
+                }
+                let fname = sdef
+                    .fields
+                    .first()
+                    .map(|f| f.name.clone())
+                    .unwrap_or_else(|| "field_0".to_string());
+                return Ok(WitType::Record {
+                    name: to_kebab_case(written_name(&sdef.name)),
+                    fields: vec![(fname, inner)],
+                });
+            }
             let mut fields = Vec::with_capacity(defs.fields[*s].len());
             for (i, fty) in defs.fields[*s].iter().enumerate() {
                 let sub = fty.subst(args);
-                let wty = ty_to_wit(defs, &sub, pos)?;
+                let wty = match ty_to_wit_inner(defs, &sub, pos, visiting) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        visiting.pop();
+                        return Err(e);
+                    }
+                };
                 let fname = sdef
                     .fields
                     .get(i)
@@ -256,6 +335,7 @@ fn ty_to_wit(
                     .unwrap_or_else(|| format!("field_{i}"));
                 fields.push((fname, wty));
             }
+            visiting.pop();
             Ok(WitType::Record {
                 name: to_kebab_case(written_name(&sdef.name)),
                 fields,
@@ -268,22 +348,35 @@ fn ty_to_wit(
                     return Ok(WitType::Bool);
                 }
                 if edef.name == "Option" && args.len() == 1 {
-                    return Ok(WitType::Option(Box::new(ty_to_wit(defs, &args[0], pos)?)));
+                    return Ok(WitType::Option(Box::new(ty_to_wit_inner(
+                        defs, &args[0], pos, visiting,
+                    )?)));
                 }
                 if edef.name == "Result" && args.len() == 2 {
                     let ok = if args[0] == Ty::Nothing {
                         None
                     } else {
-                        Some(Box::new(ty_to_wit(defs, &args[0], pos)?))
+                        Some(Box::new(ty_to_wit_inner(defs, &args[0], pos, visiting)?))
                     };
                     let err = if args[1] == Ty::Nothing {
                         None
                     } else {
-                        Some(Box::new(ty_to_wit(defs, &args[1], pos)?))
+                        Some(Box::new(ty_to_wit_inner(defs, &args[1], pos, visiting)?))
                     };
                     return Ok(WitType::Result { ok, err });
                 }
             }
+            let def = Def::Enum(*e);
+            if visiting.contains(&def) {
+                return Err(Error::new(
+                    pos,
+                    format!(
+                        "recursive enum `{}` is not supported at a WebAssembly Component WIT boundary",
+                        written_name(&edef.name)
+                    ),
+                ));
+            }
+            visiting.push(def);
             let mut cases = Vec::with_capacity(defs.cases[*e].len());
             for (i, cty) in defs.cases[*e].iter().enumerate() {
                 let wty = match cty {
@@ -292,7 +385,13 @@ fn ty_to_wit(
                         if sub == Ty::Nothing {
                             None
                         } else {
-                            Some(ty_to_wit(defs, &sub, pos)?)
+                            match ty_to_wit_inner(defs, &sub, pos, visiting) {
+                                Ok(w) => Some(w),
+                                Err(e) => {
+                                    visiting.pop();
+                                    return Err(e);
+                                }
+                            }
                         }
                     }
                     None => None,
@@ -304,6 +403,7 @@ fn ty_to_wit(
                     .unwrap_or_else(|| format!("case_{i}"));
                 cases.push((cname, wty));
             }
+            visiting.pop();
             Ok(WitType::Variant {
                 name: to_kebab_case(written_name(&edef.name)),
                 cases,

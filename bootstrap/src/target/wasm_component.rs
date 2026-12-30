@@ -72,6 +72,13 @@ pub enum WitType {
         ok: Option<Box<WitType>>,
         err: Option<Box<WitType>>,
     },
+    /// A Smith bounded integer range (e.g. `0..24` -> `min: 0, max: 23`, widened
+    /// to `base` such as `WitType::U8` on export and range-validated on import).
+    Range {
+        base: Box<WitType>,
+        min: i128,
+        max: i128,
+    },
 }
 
 /// A single function on a WIT interface or world export.
@@ -258,6 +265,7 @@ impl WitType {
                 let b = err.as_deref().map_or(1, WitType::cabi_align);
                 1u32.max(a).max(b)
             }
+            WitType::Range { base, .. } => base.cabi_align(),
         }
     }
 
@@ -302,6 +310,7 @@ impl WitType {
                 let payload_off = align_to(1, payload_align);
                 align_to(payload_off + payload_size, align)
             }
+            WitType::Range { base, .. } => base.cabi_size(),
         }
     }
 
@@ -393,6 +402,7 @@ impl WitType {
                 out.extend(payload);
                 out
             }
+            WitType::Range { base, .. } => base.cabi_flat_types(),
         }
     }
 
@@ -470,6 +480,7 @@ impl WitType {
                 out.extend(layout.places);
                 out
             }
+            WitType::Range { base, .. } => base.smith_scalars(),
         }
     }
 
@@ -503,6 +514,7 @@ impl WitType {
                 (None, Some(e)) => format!("result<_, {}>", e.wit_syntax()),
                 (None, None) => "result".to_string(),
             },
+            WitType::Range { base, .. } => base.wit_syntax(),
         }
     }
 }
@@ -1102,6 +1114,142 @@ impl AbiEmitter {
                     cases.iter().map(|(_, t)| t.as_ref()).collect();
                 self.cabi_flat_variant_to_smith(&case_types, cabi)
             }
+            WitType::Range { base, min, max } => {
+                let out = self.cabi_flat_to_smith(base, cabi);
+                self.emit_range_check(base, out[0], *min, *max);
+                out
+            }
+        }
+    }
+
+    /// Validates that a host-provided integer in `local` lies within `[min, max]`
+    /// (inclusive) for a Smith range type, trapping with `unreachable` otherwise.
+    fn emit_range_check(&mut self, base: &WitType, local: u32, min: i128, max: i128) {
+        match base {
+            WitType::U8 => {
+                if min > 0 {
+                    self.code.local_get(local);
+                    self.code.i32_const(min as i32);
+                    self.code.op(I32_LT_U);
+                    self.code.open(IF);
+                    self.code.op(UNREACHABLE);
+                    self.code.op(END);
+                }
+                if max < u8::MAX as i128 {
+                    self.code.local_get(local);
+                    self.code.i32_const(max as i32);
+                    self.code.op(I32_GT_U);
+                    self.code.open(IF);
+                    self.code.op(UNREACHABLE);
+                    self.code.op(END);
+                }
+            }
+            WitType::U16 => {
+                if min > 0 {
+                    self.code.local_get(local);
+                    self.code.i32_const(min as i32);
+                    self.code.op(I32_LT_U);
+                    self.code.open(IF);
+                    self.code.op(UNREACHABLE);
+                    self.code.op(END);
+                }
+                if max < u16::MAX as i128 {
+                    self.code.local_get(local);
+                    self.code.i32_const(max as i32);
+                    self.code.op(I32_GT_U);
+                    self.code.open(IF);
+                    self.code.op(UNREACHABLE);
+                    self.code.op(END);
+                }
+            }
+            WitType::U32 => {
+                if min > 0 {
+                    self.code.local_get(local);
+                    self.code.i32_const(min as u32 as i32);
+                    self.code.op(I32_LT_U);
+                    self.code.open(IF);
+                    self.code.op(UNREACHABLE);
+                    self.code.op(END);
+                }
+                if max < u32::MAX as i128 {
+                    self.code.local_get(local);
+                    self.code.i32_const(max as u32 as i32);
+                    self.code.op(I32_GT_U);
+                    self.code.open(IF);
+                    self.code.op(UNREACHABLE);
+                    self.code.op(END);
+                }
+            }
+            WitType::U64 => {
+                if min > 0 {
+                    self.code.local_get(local);
+                    self.code.i64_const(min as u64 as i64);
+                    self.code.op(I64_LT_U);
+                    self.code.open(IF);
+                    self.code.op(UNREACHABLE);
+                    self.code.op(END);
+                }
+                if max < u64::MAX as i128 {
+                    self.code.local_get(local);
+                    self.code.i64_const(max as u64 as i64);
+                    self.code.op(I64_GT_U);
+                    self.code.open(IF);
+                    self.code.op(UNREACHABLE);
+                    self.code.op(END);
+                }
+            }
+            WitType::S8 | WitType::S16 | WitType::S32 => {
+                let signed_val = match base {
+                    WitType::S8 => {
+                        let s = self.alloc_local(Kind::I32);
+                        self.code.local_get(local);
+                        self.code.i32_const(24);
+                        self.code.op(I32_SHL);
+                        self.code.i32_const(24);
+                        self.code.op(I32_SHR_S);
+                        self.code.local_set(s);
+                        s
+                    }
+                    WitType::S16 => {
+                        let s = self.alloc_local(Kind::I32);
+                        self.code.local_get(local);
+                        self.code.i32_const(16);
+                        self.code.op(I32_SHL);
+                        self.code.i32_const(16);
+                        self.code.op(I32_SHR_S);
+                        self.code.local_set(s);
+                        s
+                    }
+                    _ => local,
+                };
+                self.code.local_get(signed_val);
+                self.code.i32_const(min as i32);
+                self.code.op(I32_LT_S);
+                self.code.open(IF);
+                self.code.op(UNREACHABLE);
+                self.code.op(END);
+                self.code.local_get(signed_val);
+                self.code.i32_const(max as i32);
+                self.code.op(I32_GT_S);
+                self.code.open(IF);
+                self.code.op(UNREACHABLE);
+                self.code.op(END);
+            }
+            WitType::S64 => {
+                self.code.local_get(local);
+                self.code.i64_const(min as i64);
+                self.code.op(I64_LT_S);
+                self.code.open(IF);
+                self.code.op(UNREACHABLE);
+                self.code.op(END);
+                self.code.local_get(local);
+                self.code.i64_const(max as i64);
+                self.code.op(I64_GT_S);
+                self.code.open(IF);
+                self.code.op(UNREACHABLE);
+                self.code.op(END);
+            }
+            _ => {}
         }
     }
 
@@ -1297,6 +1445,7 @@ impl AbiEmitter {
                     cases.iter().map(|(_, t)| t.as_ref()).collect();
                 self.smith_variant_to_cabi_flat(&case_types, smith)
             }
+            WitType::Range { base, .. } => self.smith_to_cabi_flat(base, smith),
         }
     }
 
@@ -1487,6 +1636,11 @@ impl AbiEmitter {
                     cases.iter().map(|(_, t)| t.as_ref()).collect();
                 self.cabi_mem_variant_to_smith(&case_types, base_ptr, offset)
             }
+            WitType::Range { base, min, max } => {
+                let out = self.cabi_mem_to_smith(base, base_ptr, offset);
+                self.emit_range_check(base, out[0], *min, *max);
+                out
+            }
         }
     }
 
@@ -1629,6 +1783,9 @@ impl AbiEmitter {
                 let case_types: Vec<Option<&WitType>> =
                     cases.iter().map(|(_, t)| t.as_ref()).collect();
                 self.smith_variant_to_cabi_mem(&case_types, base_ptr, offset, smith);
+            }
+            WitType::Range { base, .. } => {
+                self.smith_to_cabi_mem(base, base_ptr, offset, smith);
             }
         }
     }
@@ -2126,6 +2283,7 @@ impl ComponentWriter {
             WitType::F64 => vec![0x75],
             WitType::Char => vec![0x74],
             WitType::String => vec![0x73],
+            WitType::Range { base, .. } => self.encode_valtype(base),
             WitType::List(elem) => {
                 let inner = self.encode_valtype(elem);
                 let mut def = vec![0x70];
@@ -2270,6 +2428,9 @@ impl ComponentWriter {
                 WitType::F64 => return vec![0x75],
                 WitType::Char => return vec![0x74],
                 WitType::String => return vec![0x73],
+                WitType::Range { base, .. } => {
+                    return encode_local_vt(base, decls, cache, count);
+                }
                 WitType::List(elem) => {
                     let inner = encode_local_vt(elem, decls, cache, count);
                     let mut d = vec![0x70];
@@ -3492,5 +3653,666 @@ fn validate_component_type(s: &mut BinReader<'_>, type_count: u32) -> Result<(),
             Ok(())
         }
         other => Err(format!("unsupported component type tag {other:#x}")),
+    }
+}
+
+// ============================================================================
+// WIT Contract Parser & Verifier (`--check-wit`)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedWitDoc {
+    interfaces: BTreeMap<String, ParsedWitInterface>,
+    world: Option<ParsedWitWorld>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ParsedWitInterface {
+    types: BTreeMap<String, ParsedWitTypeDef>,
+    funcs: BTreeMap<String, ParsedWitFunc>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ParsedWitWorld {
+    types: BTreeMap<String, ParsedWitTypeDef>,
+    import_interfaces: BTreeMap<String, Option<ParsedWitInterface>>,
+    import_funcs: BTreeMap<String, ParsedWitFunc>,
+    export_funcs: BTreeMap<String, ParsedWitFunc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ParsedWitTypeDef {
+    Alias(String),
+    Record(Vec<(String, String)>),
+    Variant(Vec<(String, Option<String>)>),
+    Enum(Vec<String>),
+    Flags(Vec<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedWitFunc {
+    params: Vec<(String, String)>,
+    result: Option<String>,
+}
+
+impl ParsedWitFunc {
+    fn display(&self) -> String {
+        let mut s = String::from("func(");
+        for (i, (name, ty)) in self.params.iter().enumerate() {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            s.push_str(name);
+            s.push_str(": ");
+            s.push_str(ty);
+        }
+        s.push(')');
+        if let Some(res) = &self.result {
+            s.push_str(" -> ");
+            s.push_str(res);
+        }
+        s
+    }
+}
+
+struct WitParser<'a> {
+    src: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WitParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.src.len() {
+            let b = self.src[self.pos];
+            if b.is_ascii_whitespace() {
+                self.pos += 1;
+            } else if b == b'/' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'/' {
+                self.pos += 2;
+                while self.pos < self.src.len() && self.src[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
+            } else if b == b'/' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'*' {
+                self.pos += 2;
+                while self.pos + 1 < self.src.len()
+                    && !(self.src[self.pos] == b'*' && self.src[self.pos + 1] == b'/')
+                {
+                    self.pos += 1;
+                }
+                if self.pos + 1 < self.src.len() {
+                    self.pos += 2;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.src.get(self.pos).copied()
+    }
+
+    fn eat(&mut self, ch: u8) -> bool {
+        if self.peek() == Some(ch) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, ch: u8) -> Result<(), String> {
+        if self.eat(ch) {
+            Ok(())
+        } else {
+            Err(format!("expected `{}` at byte {}", ch as char, self.pos))
+        }
+    }
+
+    fn read_ident(&mut self) -> Result<String, String> {
+        self.skip_ws();
+        if self.pos < self.src.len() && self.src[self.pos] == b'%' {
+            self.pos += 1;
+        }
+        let start = self.pos;
+        while self.pos < self.src.len() {
+            let b = self.src[self.pos];
+            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err(format!("expected identifier at byte {}", self.pos));
+        }
+        Ok(String::from_utf8_lossy(&self.src[start..self.pos]).into_owned())
+    }
+
+    fn read_until(&mut self, stops: &[u8]) -> String {
+        self.skip_ws();
+        let start = self.pos;
+        while self.pos < self.src.len() && !stops.contains(&self.src[self.pos]) {
+            self.pos += 1;
+        }
+        String::from_utf8_lossy(&self.src[start..self.pos])
+            .trim()
+            .to_string()
+    }
+
+    fn skip_balanced_braces(&mut self) -> Result<(), String> {
+        self.expect(b'{')?;
+        let mut depth = 1usize;
+        while depth > 0 {
+            self.skip_ws();
+            if self.pos >= self.src.len() {
+                return Err("unclosed `{` in WIT".to_string());
+            }
+            match self.src[self.pos] {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+            self.pos += 1;
+        }
+        Ok(())
+    }
+
+    fn read_type_expr(&mut self) -> Result<String, String> {
+        self.skip_ws();
+        let mut out = String::new();
+        let mut angle_depth = 0usize;
+        while self.pos < self.src.len() {
+            let b = self.src[self.pos];
+            if angle_depth == 0 && matches!(b, b',' | b')' | b';' | b'}') {
+                break;
+            }
+            if b == b'<' {
+                angle_depth += 1;
+                out.push('<');
+                self.pos += 1;
+            } else if b == b'>' {
+                if angle_depth == 0 {
+                    break;
+                }
+                angle_depth -= 1;
+                out.push('>');
+                self.pos += 1;
+            } else if b == b'/'
+                && self.pos + 1 < self.src.len()
+                && (self.src[self.pos + 1] == b'/' || self.src[self.pos + 1] == b'*')
+            {
+                self.skip_ws();
+            } else if b.is_ascii_whitespace() {
+                self.pos += 1;
+            } else if b == b',' {
+                out.push_str(", ");
+                self.pos += 1;
+            } else {
+                out.push(b as char);
+                self.pos += 1;
+            }
+        }
+        if out.is_empty() {
+            return Err(format!("expected WIT type at byte {}", self.pos));
+        }
+        Ok(out)
+    }
+
+    fn parse_func_sig(&mut self) -> Result<ParsedWitFunc, String> {
+        let kw = self.read_ident()?;
+        if kw != "func" {
+            return Err(format!("expected `func`, found `{kw}`"));
+        }
+        self.expect(b'(')?;
+        let mut params = Vec::new();
+        while self.peek() != Some(b')') {
+            let pname = self.read_ident()?;
+            self.expect(b':')?;
+            let pty = self.read_type_expr()?;
+            params.push((pname, pty));
+            if !self.eat(b',') {
+                break;
+            }
+        }
+        self.expect(b')')?;
+        let result = if self.peek() == Some(b'-') && self.src.get(self.pos + 1) == Some(&b'>') {
+            self.pos += 2;
+            Some(self.read_type_expr()?)
+        } else {
+            None
+        };
+        self.expect(b';')?;
+        Ok(ParsedWitFunc { params, result })
+    }
+
+    fn parse_record(&mut self) -> Result<(String, ParsedWitTypeDef), String> {
+        let name = self.read_ident()?;
+        self.expect(b'{')?;
+        let mut fields = Vec::new();
+        while self.peek() != Some(b'}') {
+            let fname = self.read_ident()?;
+            self.expect(b':')?;
+            let fty = self.read_type_expr()?;
+            fields.push((fname, fty));
+            let _ = self.eat(b',');
+        }
+        self.expect(b'}')?;
+        Ok((name, ParsedWitTypeDef::Record(fields)))
+    }
+
+    fn parse_variant(&mut self) -> Result<(String, ParsedWitTypeDef), String> {
+        let name = self.read_ident()?;
+        self.expect(b'{')?;
+        let mut cases = Vec::new();
+        while self.peek() != Some(b'}') {
+            let cname = self.read_ident()?;
+            let payload = if self.eat(b'(') {
+                let ty = self.read_type_expr()?;
+                self.expect(b')')?;
+                Some(ty)
+            } else {
+                None
+            };
+            cases.push((cname, payload));
+            let _ = self.eat(b',');
+        }
+        self.expect(b'}')?;
+        Ok((name, ParsedWitTypeDef::Variant(cases)))
+    }
+
+    fn parse_enum_or_flags(
+        &mut self,
+        is_flags: bool,
+    ) -> Result<(String, ParsedWitTypeDef), String> {
+        let name = self.read_ident()?;
+        self.expect(b'{')?;
+        let mut items = Vec::new();
+        while self.peek() != Some(b'}') {
+            items.push(self.read_ident()?);
+            let _ = self.eat(b',');
+        }
+        self.expect(b'}')?;
+        Ok((
+            name,
+            if is_flags {
+                ParsedWitTypeDef::Flags(items)
+            } else {
+                ParsedWitTypeDef::Enum(items)
+            },
+        ))
+    }
+
+    fn parse_interface_body(&mut self) -> Result<ParsedWitInterface, String> {
+        self.expect(b'{')?;
+        let mut iface = ParsedWitInterface::default();
+        while self.peek() != Some(b'}') {
+            let head = self.read_ident()?;
+            match head.as_str() {
+                "record" => {
+                    let (name, def) = self.parse_record()?;
+                    iface.types.insert(name, def);
+                }
+                "variant" => {
+                    let (name, def) = self.parse_variant()?;
+                    iface.types.insert(name, def);
+                }
+                "enum" => {
+                    let (name, def) = self.parse_enum_or_flags(false)?;
+                    iface.types.insert(name, def);
+                }
+                "flags" => {
+                    let (name, def) = self.parse_enum_or_flags(true)?;
+                    iface.types.insert(name, def);
+                }
+                "type" => {
+                    let name = self.read_ident()?;
+                    self.expect(b'=')?;
+                    let target = self.read_type_expr()?;
+                    self.expect(b';')?;
+                    iface.types.insert(name, ParsedWitTypeDef::Alias(target));
+                }
+                "use" => {
+                    let _ = self.read_until(&[b';']);
+                    self.expect(b';')?;
+                }
+                "resource" => {
+                    let _ = self.read_ident()?;
+                    if self.peek() == Some(b'{') {
+                        self.skip_balanced_braces()?;
+                    } else {
+                        self.expect(b';')?;
+                    }
+                }
+                func_name => {
+                    self.expect(b':')?;
+                    let sig = self.parse_func_sig()?;
+                    iface.funcs.insert(func_name.to_string(), sig);
+                }
+            }
+        }
+        self.expect(b'}')?;
+        Ok(iface)
+    }
+
+    fn parse_world_body(&mut self) -> Result<ParsedWitWorld, String> {
+        self.expect(b'{')?;
+        let mut world = ParsedWitWorld::default();
+        while self.peek() != Some(b'}') {
+            let head = self.read_ident()?;
+            match head.as_str() {
+                "record" => {
+                    let (name, def) = self.parse_record()?;
+                    world.types.insert(name, def);
+                }
+                "variant" => {
+                    let (name, def) = self.parse_variant()?;
+                    world.types.insert(name, def);
+                }
+                "enum" => {
+                    let (name, def) = self.parse_enum_or_flags(false)?;
+                    world.types.insert(name, def);
+                }
+                "flags" => {
+                    let (name, def) = self.parse_enum_or_flags(true)?;
+                    world.types.insert(name, def);
+                }
+                "type" => {
+                    let name = self.read_ident()?;
+                    self.expect(b'=')?;
+                    let target = self.read_type_expr()?;
+                    self.expect(b';')?;
+                    world.types.insert(name, ParsedWitTypeDef::Alias(target));
+                }
+                "use" | "include" => {
+                    let _ = self.read_until(&[b';']);
+                    self.expect(b';')?;
+                }
+                "import" => {
+                    let saved = self.pos;
+                    let first = self.read_ident()?;
+                    if self.eat(b':') {
+                        let next_saved = self.pos;
+                        let kw = self.read_ident()?;
+                        if kw == "interface" {
+                            let inline = self.parse_interface_body()?;
+                            world.import_interfaces.insert(first, Some(inline));
+                        } else if kw == "func" {
+                            self.pos = next_saved;
+                            let sig = self.parse_func_sig()?;
+                            world.import_funcs.insert(first, sig);
+                        } else {
+                            // Package-qualified path `ns:pkg/iface@ver;`
+                            self.pos = saved;
+                            let raw = self.read_until(&[b';']);
+                            self.expect(b';')?;
+                            let iface_name = extract_wit_interface_name(&raw);
+                            world.import_interfaces.insert(iface_name, None);
+                        }
+                    } else {
+                        self.expect(b';')?;
+                        world.import_interfaces.insert(first, None);
+                    }
+                }
+                "export" => {
+                    let saved = self.pos;
+                    let first = self.read_ident()?;
+                    if self.eat(b':') {
+                        let next_saved = self.pos;
+                        let kw = self.read_ident()?;
+                        if kw == "func" {
+                            self.pos = next_saved;
+                            let sig = self.parse_func_sig()?;
+                            world.export_funcs.insert(first, sig);
+                        } else if kw == "interface" {
+                            let _ = self.parse_interface_body()?;
+                        } else {
+                            self.pos = saved;
+                            let _ = self.read_until(&[b';']);
+                            self.expect(b';')?;
+                        }
+                    } else {
+                        self.expect(b';')?;
+                    }
+                }
+                other => {
+                    return Err(format!("unexpected item `{other}` in WIT world"));
+                }
+            }
+        }
+        self.expect(b'}')?;
+        Ok(world)
+    }
+
+    fn parse_doc(&mut self) -> Result<ParsedWitDoc, String> {
+        let mut interfaces = BTreeMap::new();
+        let mut world = None;
+        while self.peek().is_some() {
+            let head = self.read_ident()?;
+            match head.as_str() {
+                "package" => {
+                    let _ = self.read_until(&[b';']);
+                    self.expect(b';')?;
+                }
+                "interface" => {
+                    let name = self.read_ident()?;
+                    let body = self.parse_interface_body()?;
+                    interfaces.insert(name, body);
+                }
+                "world" => {
+                    let _name = self.read_ident()?;
+                    world = Some(self.parse_world_body()?);
+                }
+                other => {
+                    return Err(format!("unexpected top-level WIT keyword `{other}`"));
+                }
+            }
+        }
+        Ok(ParsedWitDoc { interfaces, world })
+    }
+}
+
+fn extract_wit_interface_name(path: &str) -> String {
+    let after_slash = path.rsplit('/').next().unwrap_or(path);
+    let before_at = after_slash.split('@').next().unwrap_or(after_slash);
+    before_at.trim().to_string()
+}
+
+fn resolve_wit_type(ty: &str, types: &BTreeMap<String, ParsedWitTypeDef>, depth: usize) -> String {
+    if depth > 16 {
+        return ty.to_string();
+    }
+    let ty = ty.trim();
+    if let Some(inner) = ty.strip_prefix("list<").and_then(|s| s.strip_suffix('>')) {
+        return format!("list<{}>", resolve_wit_type(inner, types, depth + 1));
+    }
+    if let Some(inner) = ty.strip_prefix("option<").and_then(|s| s.strip_suffix('>')) {
+        return format!("option<{}>", resolve_wit_type(inner, types, depth + 1));
+    }
+    if let Some(inner) = ty.strip_prefix("result<").and_then(|s| s.strip_suffix('>')) {
+        let parts = split_wit_type_args(inner);
+        let resolved: Vec<String> = parts
+            .into_iter()
+            .map(|p| {
+                if p.trim() == "_" {
+                    "_".to_string()
+                } else {
+                    resolve_wit_type(p, types, depth + 1)
+                }
+            })
+            .collect();
+        return format!("result<{}>", resolved.join(", "));
+    }
+    if let Some(def) = types.get(ty) {
+        match def {
+            ParsedWitTypeDef::Alias(target) => return resolve_wit_type(target, types, depth + 1),
+            ParsedWitTypeDef::Record(fields) => {
+                let fs: Vec<String> = fields
+                    .iter()
+                    .map(|(n, t)| format!("{n}: {}", resolve_wit_type(t, types, depth + 1)))
+                    .collect();
+                return format!("record {{{}}}", fs.join(", "));
+            }
+            ParsedWitTypeDef::Variant(cases) => {
+                let cs: Vec<String> = cases
+                    .iter()
+                    .map(|(n, t)| match t {
+                        Some(pt) => format!("{n}({})", resolve_wit_type(pt, types, depth + 1)),
+                        None => n.clone(),
+                    })
+                    .collect();
+                return format!("variant {{{}}}", cs.join(", "));
+            }
+            ParsedWitTypeDef::Enum(cases) => return format!("enum {{{}}}", cases.join(", ")),
+            ParsedWitTypeDef::Flags(flags) => return format!("flags {{{}}}", flags.join(", ")),
+        }
+    }
+    ty.to_string()
+}
+
+fn split_wit_type_args(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < s.len() {
+        out.push(s[start..].trim());
+    }
+    out
+}
+
+fn wit_funcs_match(
+    a: &ParsedWitFunc,
+    a_types: &BTreeMap<String, ParsedWitTypeDef>,
+    b: &ParsedWitFunc,
+    b_types: &BTreeMap<String, ParsedWitTypeDef>,
+) -> bool {
+    if a.params.len() != b.params.len() {
+        return false;
+    }
+    for ((_, aty), (_, bty)) in a.params.iter().zip(&b.params) {
+        if resolve_wit_type(aty, a_types, 0) != resolve_wit_type(bty, b_types, 0) {
+            return false;
+        }
+    }
+    match (&a.result, &b.result) {
+        (None, None) => true,
+        (Some(ar), Some(br)) => {
+            resolve_wit_type(ar, a_types, 0) == resolve_wit_type(br, b_types, 0)
+        }
+        _ => false,
+    }
+}
+
+/// Checks that a compiled component's generated WIT (`generated_wit`) satisfies
+/// an external host WIT contract (`contract_wit`):
+///
+/// - Every world `export` function declared in the contract must be exported by
+///   the component with a matching signature.
+/// - Every `import` interface (and its called functions) required by the
+///   component must be provided by the contract with matching signatures.
+pub fn check_wit(generated_wit: &str, contract_wit: &str) -> Result<(), Vec<String>> {
+    let generated = WitParser::new(generated_wit)
+        .parse_doc()
+        .map_err(|e| vec![format!("internal error parsing generated WIT: {e}")])?;
+    let contract = WitParser::new(contract_wit)
+        .parse_doc()
+        .map_err(|e| vec![format!("invalid WIT contract: {e}")])?;
+
+    let gen_world = generated
+        .world
+        .as_ref()
+        .ok_or_else(|| vec!["generated WIT is missing a world".to_string()])?;
+    let contract_world = contract
+        .world
+        .as_ref()
+        .ok_or_else(|| vec!["WIT contract is missing a `world` declaration".to_string()])?;
+
+    let mut mismatches = Vec::new();
+
+    // 1. Every contract export must be exported by the component with a matching signature.
+    for (exp_name, expected_sig) in &contract_world.export_funcs {
+        match gen_world.export_funcs.get(exp_name) {
+            None => {
+                mismatches.push(format!(
+                    "WIT contract mismatch: missing export `{exp_name}` (expected `{}`)",
+                    expected_sig.display()
+                ));
+            }
+            Some(actual_sig) => {
+                if !wit_funcs_match(
+                    actual_sig,
+                    &gen_world.types,
+                    expected_sig,
+                    &contract_world.types,
+                ) {
+                    mismatches.push(format!(
+                        "WIT contract mismatch: export `{exp_name}` has signature `{}`, expected `{}`",
+                        actual_sig.display(),
+                        expected_sig.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. Every component import interface (and each imported function in it) must be
+    //    provided by the contract with a matching signature.
+    for (iface_name, gen_inline) in &gen_world.import_interfaces {
+        let Some(contract_inline) = contract_world.import_interfaces.get(iface_name) else {
+            mismatches.push(format!(
+                "WIT contract mismatch: component imports `{iface_name}` which is not provided by the WIT contract"
+            ));
+            continue;
+        };
+        let gen_iface = gen_inline
+            .as_ref()
+            .or_else(|| generated.interfaces.get(iface_name));
+        let contract_iface = contract_inline
+            .as_ref()
+            .or_else(|| contract.interfaces.get(iface_name));
+        if let (Some(gi), Some(ci)) = (gen_iface, contract_iface) {
+            for (fn_name, actual_sig) in &gi.funcs {
+                match ci.funcs.get(fn_name) {
+                    None => {
+                        mismatches.push(format!(
+                            "WIT contract mismatch: component imports `{iface_name}.{fn_name}` which is not declared in contract interface `{iface_name}`"
+                        ));
+                    }
+                    Some(expected_sig) => {
+                        if !wit_funcs_match(actual_sig, &gi.types, expected_sig, &ci.types) {
+                            mismatches.push(format!(
+                                "WIT contract mismatch: import `{iface_name}.{fn_name}` has signature `{}`, expected `{}`",
+                                actual_sig.display(),
+                                expected_sig.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if mismatches.is_empty() {
+        Ok(())
+    } else {
+        Err(mismatches)
     }
 }

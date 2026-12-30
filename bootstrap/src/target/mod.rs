@@ -26,7 +26,7 @@ pub use wasm::check_modules_with;
 mod wasm_code;
 pub mod wasm_component;
 pub use wasm_component::{
-    COMPONENT_HEADER, CompiledComponent, ValidatedComponent, validate_component,
+    COMPONENT_HEADER, CompiledComponent, ValidatedComponent, check_wit, validate_component,
 };
 mod wasm_host;
 mod wasm_module;
