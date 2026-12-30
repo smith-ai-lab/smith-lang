@@ -24,12 +24,12 @@ surface_800 = css_color("--surface-800", hex("#f4f4f5"), dark: .some(hex("#27272
 space_md = css_length("--space-md", px(16.0))
 
 card = Style(
-  display: .flex,
-  flex_dir: .column,
-  gap: px(12.0),
-  padding: all(space_md),
-  bg: surface_900,
-  hover: VariantStyle(bg: surface_800),
+  display: .some(.flex),
+  flex_dir: .some(.column),
+  gap: .some(px(12.0)),
+  padding: .some(all(space_md)),
+  bg: .some(surface_900),
+  hover: .some(VariantStyle(bg: .some(surface_800))),
 )
 
 fn main() <Console, Alloc> {
@@ -52,7 +52,7 @@ CSS custom property tokens carry both their property name and their concrete val
 - **`css_length(name, value)`** returns a `Length` holding the custom property name (such as `"--space-md"`) and its concrete `LengthVal`.
 - **`resolve_color(c; dark)`** and **`resolve_length_px(l; root_px)`** read the concrete value directly without parsing CSS.
 
-Because `Color`, `Length`, `Edges`, `VariantStyle`, and `Style` carry no effects and are `Copy`, theme tokens and reusable styles can be defined at the top level of a file and extended with normal struct update (`Style(..card, bg: surface_800)`).
+Because `Color`, `Length`, `Edges`, `VariantStyle`, and `Style` carry no effects and are `Copy`, theme tokens and reusable styles can be defined at the top level of a file and extended with normal struct update (`Style(..card, bg: .some(surface_800))`).
 
 ## Stylesheet emission and deduplication
 
@@ -81,7 +81,7 @@ HTML rendered with `class_of` uses only `class="..."` attributes, emitting zero 
 | `css_length("--space-md", px(16.0))` | Typed `Length` custom property token |
 | `all(l)` / `xy(x, y)` / `trbl(t, r, b, l)` | Four-sided `Edges` for `padding` and `margin` |
 | `blur(px)` / `saturate(pct)` / `glass(blur_px, sat_pct)` | `Filter` values for `backdrop_filter` |
-| `Style(..base, bg: color)` | Composed style using normal struct update |
+| `Style(..base, bg: .some(color))` | Composed style using normal struct update |
 | `new_sheet(; layer, prefix)` | Empty deduplicated `Sheet` |
 | `class_of(mut sheet, style)` | Registers atomic rules and tokens, returns space-separated `class` string |
 | `mode_color(mut sheet, sel, tok, val)` / `mode_length(...)` | Registers a custom selector override for a token |
