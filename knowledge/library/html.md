@@ -91,7 +91,7 @@ button(
 
 This writes `<button type="submit" class="btn" data-hx-post="/items" aria-label="Save item" disabled>Save</button>`.
 
-Every value is HTML-escaped. Attribute names are validated so that they start with an ASCII letter and hold only ASCII letters, digits, `-`, `_`, `:`, and `.`, and refuse inline event handlers (`on*`), `srcdoc`, `style`, and raw-string link attributes (`href`, `src`, `action`, `formaction`, `xlink:href`, `data`, `poster`):
+Every value is HTML-escaped. Attribute names are validated so that they start with an ASCII letter and hold only ASCII letters, digits, `-`, `_`, `:`, and `.`, and refuse inline event handlers (`on*`), `srcdoc`, `style`, and raw-string link attributes (`href`, `src`, `action`, `formaction`, `xlink:href`, `data`, `poster`). For typed, strict-CSP styling through `class` attributes with zero inline `style="..."`, see [`std.style`](style.md).
 
 - **`attr(name, value)`** and **`bool_attr(name)`** check `valid_attr_name(name)` and `safe_attr_name(name)` via `requires`, refusing invalid or unsafe literal names at compile time.
 - **`link_attr(name, to: Link)`** writes a link-valued attribute (such as `formaction`, `src`, `data`, or `poster`) with `Link` safety preserved.
