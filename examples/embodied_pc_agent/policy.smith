@@ -1796,6 +1796,8 @@ pub struct MultiAgentStep48 {
   pub motors: [4, 2]f32
   pub agent_settle_steps: [4]Nat
   pub agent_plan_depths: [4]Nat
+  pub agent_deq_iters: [4]Nat
+  pub agent_ai_ms: [4]Nat
   pub first_agent: 0..4
   pub focal_pred48: Obs[48, 64]
   pub focal_free_energy: f32
@@ -1852,6 +1854,8 @@ pub fn multi_agent_step_48(
   mut motors: [4, 2]f32 = zeros()
   mut agent_settle_steps: [4]Nat = [0, 0, 0, 0]
   mut agent_plan_depths: [4]Nat = [0, 0, 0, 0]
+  mut agent_deq_iters: [4]Nat = [0, 0, 0, 0]
+  agent_ai_ms: [4]Nat = [0, 0, 0, 0]
   first_agent: 0..4 = round_robin_agent_idx(world.step_count, 0, world.agent_count)
 
   mut focal_pred48: Obs[48, 64] = uniform_obs[48, 64](0.5)
@@ -1894,6 +1898,7 @@ pub fn multi_agent_step_48(
     motors[i, 1] = safe_clamp(choice.motor[1], -1.0, 1.0, 0.0)
     agent_settle_steps[i] = c_step.settle_steps
     agent_plan_depths[i] = choice.plan_depth
+    agent_deq_iters[i] = c_step.deq_iters
 
     fe_sum = fe_sum + c_step.free_energy
     tr_sum = tr_sum + tr_err
@@ -1952,6 +1957,8 @@ pub fn multi_agent_step_48(
     motors: motors,
     agent_settle_steps: agent_settle_steps,
     agent_plan_depths: agent_plan_depths,
+    agent_deq_iters: agent_deq_iters,
+    agent_ai_ms: agent_ai_ms,
     first_agent: first_agent,
     focal_pred48: focal_pred48,
     focal_free_energy: focal_fe,
@@ -2003,6 +2010,8 @@ pub fn multi_agent_step_framed_48(
   mut motors: [4, 2]f32 = zeros()
   mut agent_settle_steps: [4]Nat = [0, 0, 0, 0]
   mut agent_plan_depths: [4]Nat = [0, 0, 0, 0]
+  mut agent_deq_iters: [4]Nat = [0, 0, 0, 0]
+  mut agent_ai_ms: [4]Nat = [0, 0, 0, 0]
   first_agent: 0..4 = round_robin_agent_idx(world.step_count, 0, world.agent_count)
 
   mut focal_pred48: Obs[48, 64] = uniform_obs[48, 64](0.5)
@@ -2073,6 +2082,8 @@ pub fn multi_agent_step_framed_48(
     motors[i, 1] = safe_clamp(choice.motor[1], -1.0, 1.0, 0.0)
     agent_settle_steps[i] = c_step.settle_steps
     agent_plan_depths[i] = choice.plan_depth
+    agent_deq_iters[i] = c_step.deq_iters
+    agent_ai_ms[i] = elapsed_ms(agent_start)
 
     fe_sum = fe_sum + c_step.free_energy
     tr_sum = tr_sum + tr_err
@@ -2131,6 +2142,8 @@ pub fn multi_agent_step_framed_48(
     motors: motors,
     agent_settle_steps: agent_settle_steps,
     agent_plan_depths: agent_plan_depths,
+    agent_deq_iters: agent_deq_iters,
+    agent_ai_ms: agent_ai_ms,
     first_agent: first_agent,
     focal_pred48: focal_pred48,
     focal_free_energy: focal_fe,

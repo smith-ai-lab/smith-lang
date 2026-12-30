@@ -86,6 +86,156 @@ pub struct VizTelemetry {
   pub patch_ode_steps: [48]Nat
   pub active_agent: 0..4 = 0
   pub agent_count: 1..5 = 1
+  pub show_profiler: bool = false
+  pub agent_ai_ms: [4]Nat = [0, 0, 0, 0]
+  pub agent_settle_steps: [4]Nat = [0, 0, 0, 0]
+  pub agent_plan_depths: [4]Nat = [0, 0, 0, 0]
+  pub agent_deq_iters: [4]Nat = [0, 0, 0, 0]
+  pub mem_mb: f32 = 0.0
+}
+
+// Single-frame per-stage timing breakdown (milliseconds) for the live Profiler HUD.
+pub struct ProfilerSample {
+  pub render_obs_ms: f32
+  pub cortex_policy_ms: f32
+  pub flow_ms: f32
+  pub upload_present_ms: f32
+}
+
+// 64-frame rolling ring buffer of per-stage frame times for the Profiler HUD.
+pub struct ProfilerHistory {
+  pub render_obs_ring: [64]f32
+  pub cortex_policy_ring: [64]f32
+  pub flow_ring: [64]f32
+  pub upload_present_ring: [64]f32
+  pub head: 0..64
+  pub len: 0..65
+}
+
+// Returns an empty 64-frame ProfilerHistory ring buffer.
+pub fn init_profiler_history() -> ProfilerHistory {
+  z: [64]f32 = for _ { 0.0 }
+  ProfilerHistory(
+    render_obs_ring: z,
+    cortex_policy_ring: z,
+    flow_ring: z,
+    upload_present_ring: z,
+    head: 0,
+    len: 0,
+  )
+}
+
+fn sanitize_ms(x: f32) -> f32 {
+  if x != x or x < 0.0 or x > 10000.0 {
+    0.0
+  } else {
+    x
+  }
+}
+
+// Appends one frame's per-stage timing breakdown into the 64-slot ring buffer,
+// overwriting the oldest entry on wrap-around.
+pub fn record_profiler_sample(hist: ProfilerHistory, sample: ProfilerSample) -> ProfilerHistory {
+  mut obs_r = hist.render_obs_ring
+  mut ai_r = hist.cortex_policy_ring
+  mut flw_r = hist.flow_ring
+  mut hud_r = hist.upload_present_ring
+  obs_r[hist.head] = sanitize_ms(sample.render_obs_ms)
+  ai_r[hist.head] = sanitize_ms(sample.cortex_policy_ms)
+  flw_r[hist.head] = sanitize_ms(sample.flow_ms)
+  hud_r[hist.head] = sanitize_ms(sample.upload_present_ms)
+  next_head: 0..64 = (hist.head + 1) % 64
+  next_len: 0..65 = if hist.len < 64 { hist.len + 1 } else { 64 }
+  ProfilerHistory(
+    render_obs_ring: obs_r,
+    cortex_policy_ring: ai_r,
+    flow_ring: flw_r,
+    upload_present_ring: hud_r,
+    head: next_head,
+    len: next_len,
+  )
+}
+
+// Total frame duration in milliseconds across all four profiled stages.
+pub fn profiler_sample_total_ms(s: ProfilerSample) -> f32 {
+  sanitize_ms(s.render_obs_ms) + sanitize_ms(s.cortex_policy_ms) + sanitize_ms(s.flow_ms) + sanitize_ms(s.upload_present_ms)
+}
+
+// Reads the `age`-th oldest recorded sample (`0` = oldest, `hist.len - 1` = newest).
+pub fn profiler_sample_at(hist: ProfilerHistory, age: 0..64) -> ProfilerSample {
+  if age >= hist.len {
+    return ProfilerSample(render_obs_ms: 0.0, cortex_policy_ms: 0.0, flow_ms: 0.0, upload_present_ms: 0.0)
+  }
+  idx: 0..64 = if hist.len < 64 { age } else { (hist.head + age) % 64 }
+  ProfilerSample(
+    render_obs_ms: hist.render_obs_ring[idx],
+    cortex_policy_ms: hist.cortex_policy_ring[idx],
+    flow_ms: hist.flow_ring[idx],
+    upload_present_ms: hist.upload_present_ring[idx],
+  )
+}
+
+// Computes the rolling per-stage average (ms) across all samples in `hist`.
+pub fn profiler_avg_stage_ms(hist: ProfilerHistory) -> ProfilerSample {
+  if hist.len == 0 {
+    return ProfilerSample(render_obs_ms: 0.0, cortex_policy_ms: 0.0, flow_ms: 0.0, upload_present_ms: 0.0)
+  }
+  mut obs_sum: f32 = 0.0
+  mut ai_sum: f32 = 0.0
+  mut flw_sum: f32 = 0.0
+  mut hud_sum: f32 = 0.0
+  loop i in 0..hist.len {
+    idx: 0..64 = if hist.len < 64 { i % 64 } else { (hist.head + i) % 64 }
+    obs_sum = obs_sum + sanitize_ms(hist.render_obs_ring[idx])
+    ai_sum = ai_sum + sanitize_ms(hist.cortex_policy_ring[idx])
+    flw_sum = flw_sum + sanitize_ms(hist.flow_ring[idx])
+    hud_sum = hud_sum + sanitize_ms(hist.upload_present_ring[idx])
+  }
+  inv_n: f32 = 1.0 / float(hist.len)
+  ProfilerSample(
+    render_obs_ms: obs_sum * inv_n,
+    cortex_policy_ms: ai_sum * inv_n,
+    flow_ms: flw_sum * inv_n,
+    upload_present_ms: hud_sum * inv_n,
+  )
+}
+
+// Computes the rolling average total frame duration (ms) across `hist`.
+pub fn profiler_avg_total_ms(hist: ProfilerHistory) -> f32 {
+  profiler_sample_total_ms(profiler_avg_stage_ms(hist))
+}
+
+// Returns true when `key` is the `P` / `p` Profiler HUD toggle key.
+pub fn is_profiler_toggle_key(key: window.Key) -> bool {
+  match key {
+    .char('p') { true }
+    .char('P') { true }
+    _ { false }
+  }
+}
+
+// Pure `P`-key toggle transition helper for the Profiler HUD overlay.
+pub fn toggle_profiler(show_profiler: bool, key: window.Key) -> bool {
+  if is_profiler_toggle_key(key) {
+    not show_profiler
+  } else {
+    show_profiler
+  }
+}
+
+// Estimates live model + framebuffer + working-memory footprint in MB for
+// camera resolution `[h, w]` and `agent_count` competing agents.
+pub fn estimate_memory_mb(h: Pos, w: Pos, agent_count: 1..5) -> f32 {
+  pixels: f32 = float(h) * float(w)
+  // 5 live [h, w, 3]f32 obs/prediction buffers (12 B/px each) + 2 RGBA GPU textures (16 B/px each)
+  fb_bytes: f32 = pixels * 92.0
+  // 1280x560 double-buffered display swapchain (4 B/px * 2)
+  swapchain_bytes: f32 = 5734400.0
+  // Shared Cortex + Policy + FlowDreamHead + 48x64 canonical buffers (~1.8 MB)
+  model_bytes: f32 = 1887436.0
+  // Per-agent fast working state + policy trace (~0.35 MB per agent)
+  agent_bytes: f32 = float(agent_count) * 367001.0
+  (fb_bytes + swapchain_bytes + model_bytes + agent_bytes) / 1048576.0
 }
 
 fn safe_clamp(x: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
@@ -1213,6 +1363,329 @@ pub fn build_minimap_vertices_multi(
   verts
 }
 
+fn profiler_stage_color(stage: 0..4) -> Vec3 {
+  if stage == 0 {
+    vec3(0.20, 0.86, 0.96)
+  } else if stage == 1 {
+    vec3(0.26, 0.92, 0.48)
+  } else if stage == 2 {
+    vec3(0.96, 0.44, 0.86)
+  } else {
+    vec3(0.98, 0.82, 0.24)
+  }
+}
+
+fn profiler_agent_label(idx: 0..4) -> str {
+  if idx == 0 {
+    "A0"
+  } else if idx == 1 {
+    "A1"
+  } else if idx == 2 {
+    "A2"
+  } else {
+    "A3"
+  }
+}
+
+// Builds the toggleable `P`-key Profiler HUD overlay vertices (stacked 64-frame
+// per-stage bar chart with 16.6 ms 60 FPS reference line, per-agent AI budget
+// utilization `A0`..`A3`, and live FPS + memory footprint). Returns an empty
+// list immediately when `telem.show_profiler` is false (zero drawing overhead).
+pub fn build_profiler_overlay_vertices(
+  telem: VizTelemetry,
+  hist: ProfilerHistory,
+) -> List[VizVertex] <Alloc> {
+  if not telem.show_profiler {
+    empty: List[VizVertex] = []
+    return empty
+  }
+
+  mut verts: List[VizVertex] = with_capacity(4096)
+  px0: f32 = -0.76
+  py0: f32 = -0.52
+  px1: f32 = 0.76
+  py1: f32 = 0.76
+
+  // Dark slate overlay panel with crisp border.
+  push_box(
+    mut verts,
+    px0,
+    py0,
+    px1,
+    py1,
+    0.006,
+    0.014,
+    vec3(0.32, 0.46, 0.66),
+    vec3(0.04, 0.06, 0.10),
+  )
+  push_rect(mut verts, px0 + 0.010, 0.640, px1 - 0.010, 0.742, vec3(0.07, 0.10, 0.16))
+
+  pw: f32 = 0.0034
+  ph: f32 = 0.0105
+  lbl_c = vec3(0.76, 0.84, 0.94)
+  val_c = vec3(0.96, 0.98, 1.00)
+  avg = profiler_avg_stage_ms(hist)
+  avg_total = profiler_sample_total_ms(avg)
+
+  // Header row: PROFILER HUD | FPS | FRAME MS | MEM: X.X MB
+  hdr_y: f32 = 0.665
+  push_text(mut verts, -0.735, hdr_y, pw, ph, "PROFILER", vec3(0.42, 0.94, 0.98))
+  push_text(mut verts, -0.540, hdr_y, pw, ph, "FPS", lbl_c)
+  push_nat(mut verts, -0.482, hdr_y, pw, ph, f32_to_nat_rounded(telem.fps), vec3(0.44, 0.96, 0.66))
+
+  push_text(mut verts, -0.340, hdr_y, pw, ph, "FRAME", lbl_c)
+  fr_end = push_fixed_f32(mut verts, -0.252, hdr_y, pw, ph, avg_total, 1, val_c)
+  push_text(mut verts, fr_end + 0.006, hdr_y, pw, ph, "MS", lbl_c)
+
+  push_text(mut verts, 0.120, hdr_y, pw, ph, "MEM:", lbl_c)
+  mem_end = push_fixed_f32(mut verts, 0.195, hdr_y, pw, ph, telem.mem_mb, 1, vec3(0.98, 0.84, 0.36))
+  push_text(mut verts, mem_end + 0.008, hdr_y, pw, ph, "MB", lbl_c)
+
+  // Stage legend and rolling average breakdown row: OBS / AI / FLW / HUD.
+  leg_y: f32 = 0.560
+  c_obs = profiler_stage_color(0)
+  c_ai = profiler_stage_color(1)
+  c_flw = profiler_stage_color(2)
+  c_hud = profiler_stage_color(3)
+
+  push_rect(mut verts, -0.735, leg_y + 0.008, -0.715, leg_y + 0.044, c_obs)
+  push_text(mut verts, -0.706, leg_y, pw, ph, "OBS", lbl_c)
+  _e0 = push_fixed_f32(mut verts, -0.648, leg_y, pw, ph, avg.render_obs_ms, 1, c_obs)
+
+  push_rect(mut verts, -0.440, leg_y + 0.008, -0.420, leg_y + 0.044, c_ai)
+  push_text(mut verts, -0.411, leg_y, pw, ph, "AI", lbl_c)
+  _e1 = push_fixed_f32(mut verts, -0.368, leg_y, pw, ph, avg.cortex_policy_ms, 1, c_ai)
+
+  push_rect(mut verts, -0.170, leg_y + 0.008, -0.150, leg_y + 0.044, c_flw)
+  push_text(mut verts, -0.141, leg_y, pw, ph, "FLW", lbl_c)
+  _e2 = push_fixed_f32(mut verts, -0.083, leg_y, pw, ph, avg.flow_ms, 1, c_flw)
+
+  push_rect(mut verts, 0.130, leg_y + 0.008, 0.150, leg_y + 0.044, c_hud)
+  push_text(mut verts, 0.159, leg_y, pw, ph, "HUD", lbl_c)
+  _e3 = push_fixed_f32(mut verts, 0.217, leg_y, pw, ph, avg.upload_present_ms, 1, c_hud)
+
+  push_text(mut verts, 0.480, leg_y, pw, ph, "50MS MAX", vec3(0.56, 0.64, 0.76))
+
+  // 64-frame rolling stacked bar chart (0..50 ms) with 16.6 ms (60 FPS) reference line.
+  gx0: f32 = -0.735
+  gy0: f32 = 0.060
+  gx1: f32 = 0.735
+  gy1: f32 = 0.530
+  push_box(
+    mut verts,
+    gx0,
+    gy0,
+    gx1,
+    gy1,
+    0.004,
+    0.009,
+    vec3(0.24, 0.34, 0.48),
+    vec3(0.02, 0.03, 0.06),
+  )
+
+  ix0 = gx0 + 0.006
+  ix1 = gx1 - 0.006
+  iy0 = gy0 + 0.012
+  iy1 = gy1 - 0.012
+  chart_h = iy1 - iy0
+  slot_w = (ix1 - ix0) / 64.0
+  bar_gap = slot_w * 0.14
+  scale_ms: f32 = 50.0
+  offset: 0..65 = 64 - hist.len
+
+  loop i in 0..hist.len {
+    idx: 0..64 = if hist.len < 64 { i % 64 } else { (hist.head + i) % 64 }
+    obs_v = sanitize_ms(hist.render_obs_ring[idx])
+    ai_v = sanitize_ms(hist.cortex_policy_ring[idx])
+    flw_v = sanitize_ms(hist.flow_ring[idx])
+    hud_v = sanitize_ms(hist.upload_present_ring[idx])
+
+    c0 = clamp(obs_v / scale_ms, 0.0, 1.0)
+    c1 = clamp((obs_v + ai_v) / scale_ms, 0.0, 1.0)
+    c2 = clamp((obs_v + ai_v + flw_v) / scale_ms, 0.0, 1.0)
+    c3 = clamp((obs_v + ai_v + flw_v + hud_v) / scale_ms, 0.0, 1.0)
+
+    slot = offset + i
+    bx0 = ix0 + float(slot) * slot_w
+    bx1 = bx0 + slot_w - bar_gap
+    y_a = iy0 + c0 * chart_h
+    y_b = iy0 + c1 * chart_h
+    y_c = iy0 + c2 * chart_h
+    y_d = iy0 + c3 * chart_h
+
+    if y_a > iy0 + 0.002 {
+      push_rect(mut verts, bx0, iy0, bx1, y_a, c_obs)
+    }
+    if y_b > y_a + 0.002 {
+      push_rect(mut verts, bx0, y_a, bx1, y_b, c_ai)
+    }
+    if y_c > y_b + 0.002 {
+      push_rect(mut verts, bx0, y_b, bx1, y_c, c_flw)
+    }
+    if y_d > y_c + 0.002 {
+      push_rect(mut verts, bx0, y_c, bx1, y_d, c_hud)
+    }
+  }
+
+  // Horizontal 16.6 ms (60 FPS) reference line across the stacked bar chart.
+  ref_y = iy0 + (16.6 / scale_ms) * chart_h
+  ref_c = vec3(1.00, 0.30, 0.26)
+  push_rect(mut verts, ix0, ref_y - 0.004, ix1, ref_y + 0.004, ref_c)
+  push_text(mut verts, ix0 + 0.010, ref_y + 0.014, 0.0028, 0.0085, "16.6MS 60FPS", ref_c)
+
+  // Per-agent AI budget utilization table (A0..A3: ms, PC, PLN, DEQ, ODE + bar).
+  push_text(mut verts, -0.735, -0.020, pw, ph, "AGENTS BUDGET", lbl_c)
+  budget_denom: f32 = if telem.ai_budget_ms > 0 { float(telem.ai_budget_ms) } else { 10.0 }
+  fair_share: f32 = budget_denom / float(telem.agent_count)
+  share_denom: f32 = if fair_share > 1.0 { fair_share } else { 1.0 }
+
+  loop a in 0..telem.agent_count {
+    row_y: f32 = -0.125 - float(a) * 0.100
+    a_col = agent_accent_color(a)
+    a_ms = telem.agent_ai_ms[a]
+    a_pc = telem.agent_settle_steps[a]
+    a_pln = telem.agent_plan_depths[a]
+    a_deq = telem.agent_deq_iters[a]
+    starved = a_pc == 0
+    row_val_c = if starved { vec3(1.00, 0.28, 0.24) } else { val_c }
+
+    push_rect(mut verts, -0.735, row_y - 0.012, -0.668, row_y + 0.062, a_col)
+    push_text(mut verts, -0.718, row_y, pw, ph, profiler_agent_label(a), vec3(0.04, 0.06, 0.10))
+
+    push_text(mut verts, -0.648, row_y, pw, ph, "MS", lbl_c)
+    push_nat(mut verts, -0.602, row_y, pw, ph, a_ms, row_val_c)
+
+    push_text(mut verts, -0.510, row_y, pw, ph, "PC", lbl_c)
+    push_nat(mut verts, -0.464, row_y, pw, ph, a_pc, row_val_c)
+
+    push_text(mut verts, -0.370, row_y, pw, ph, "PLN", lbl_c)
+    push_nat(mut verts, -0.312, row_y, pw, ph, a_pln, row_val_c)
+
+    push_text(mut verts, -0.220, row_y, pw, ph, "DEQ", lbl_c)
+    push_nat(mut verts, -0.162, row_y, pw, ph, a_deq, row_val_c)
+
+    push_text(mut verts, -0.070, row_y, pw, ph, "ODE", lbl_c)
+    push_nat(mut verts, -0.012, row_y, pw, ph, telem.flow_ode_steps, row_val_c)
+
+    util_ratio = clamp(float(a_ms) / share_denom, 0.0, 1.0)
+    bar_c = if starved { vec3(1.00, 0.24, 0.20) } else { a_col }
+    push_hud_bar(mut verts, 0.110, row_y - 0.014, 0.725, row_y + 0.060, util_ratio, bar_c)
+  }
+
+  verts
+}
+
+// Draws the toggleable Profiler HUD overlay directly onto an `[h, w, 3]f32`
+// framebuffer (semi-transparent dark panel, 64-column stacked per-stage bar
+// chart scaled 0..50 ms, and 16.6 ms 60 FPS reference line). Returns `fb`
+// untouched immediately when `telem.show_profiler` is false (zero overhead).
+pub fn draw_profiler_overlay_rgb[h: Pos, w: Pos](
+  fb: [h, w, 3]f32,
+  telem: VizTelemetry,
+  hist: ProfilerHistory,
+) -> [h, w, 3]f32 {
+  if not telem.show_profiler {
+    return fb
+  }
+
+  p_r0: Nat = h / 12
+  p_r1: Nat = if h > p_r0 * 2 + 4 { h - p_r0 } else { h }
+  p_c0: Nat = w / 16
+  p_c1: Nat = if w > p_c0 * 2 + 4 { w - p_c0 } else { w }
+
+  panel_h: Nat = if p_r1 > p_r0 { p_r1 - p_r0 } else { 1 }
+  panel_w: Nat = if p_c1 > p_c0 { p_c1 - p_c0 } else { 1 }
+  g_r0: Nat = p_r0 + panel_h / 5
+  g_r1_raw: Nat = if p_r1 > panel_h / 6 { p_r1 - panel_h / 6 } else { p_r1 }
+  g_r1: Nat = if g_r1_raw > g_r0 + 2 { g_r1_raw } else if p_r1 > g_r0 { p_r1 } else { g_r0 + 1 }
+  g_c0: Nat = if panel_w > 6 { p_c0 + 2 } else { p_c0 }
+  g_c1: Nat = if panel_w > 6 and p_c1 >= 2 { p_c1 - 2 } else { p_c1 }
+  chart_h: Nat = if g_r1 > g_r0 { g_r1 - g_r0 } else { 1 }
+  chart_w: Nat = if g_c1 > g_c0 { g_c1 - g_c0 } else { 1 }
+
+  // 16.6 ms / 50.0 ms = 33.2% from bottom of chart.
+  ref_off_raw: Nat = if chart_h <= 1048576 { (chart_h * 332) / 1000 } else { 0 }
+  ref_off: Nat = if ref_off_raw < chart_h { ref_off_raw } else if chart_h > 0 { chart_h - 1 } else { 0 }
+  ref_r: Nat = if g_r1 > ref_off + 1 { g_r1 - 1 - ref_off } else { g_r0 }
+
+  scale_ms: f32 = 50.0
+  offset: 0..65 = 64 - hist.len
+
+  obs_h: [64]f32 = for slot {
+    if slot < offset {
+      0.0
+    } else {
+      age: 0..64 = slot - offset
+      s = profiler_sample_at(hist, age)
+      clamp(sanitize_ms(s.render_obs_ms) / scale_ms, 0.0, 1.0)
+    }
+  }
+  ai_h: [64]f32 = for slot {
+    if slot < offset {
+      0.0
+    } else {
+      age: 0..64 = slot - offset
+      s = profiler_sample_at(hist, age)
+      v = sanitize_ms(s.render_obs_ms) + sanitize_ms(s.cortex_policy_ms)
+      clamp(v / scale_ms, 0.0, 1.0)
+    }
+  }
+  flw_h: [64]f32 = for slot {
+    if slot < offset {
+      0.0
+    } else {
+      age: 0..64 = slot - offset
+      s = profiler_sample_at(hist, age)
+      v = sanitize_ms(s.render_obs_ms) + sanitize_ms(s.cortex_policy_ms) + sanitize_ms(s.flow_ms)
+      clamp(v / scale_ms, 0.0, 1.0)
+    }
+  }
+  hud_h: [64]f32 = for slot {
+    if slot < offset {
+      0.0
+    } else {
+      age: 0..64 = slot - offset
+      s = profiler_sample_at(hist, age)
+      v = sanitize_ms(s.render_obs_ms) + sanitize_ms(s.cortex_policy_ms) + sanitize_ms(s.flow_ms) + sanitize_ms(s.upload_present_ms)
+      clamp(v / scale_ms, 0.0, 1.0)
+    }
+  }
+
+  for r, c, ch {
+    base = fb[r, c, ch]
+    if r < p_r0 or r >= p_r1 or c < p_c0 or c >= p_c1 {
+      base
+    } else if r == p_r0 or r + 1 == p_r1 or c == p_c0 or c + 1 == p_c1 {
+      if ch == 0 { 0.32 } else if ch == 1 { 0.46 } else { 0.66 }
+    } else if r >= g_r0 and r < g_r1 and c >= g_c0 and c < g_c1 {
+      if r == ref_r {
+        if ch == 0 { 1.00 } else if ch == 1 { 0.30 } else { 0.26 }
+      } else {
+        rel_c: Nat = c - g_c0
+        slot_raw: Nat = if chart_w <= 1048576 and rel_c < chart_w { (rel_c * 64) / chart_w } else { 0 }
+        slot: 0..64 = if slot_raw < 64 { slot_raw } else { 63 }
+        y_from_bot: Nat = if g_r1 > r + 1 { g_r1 - 1 - r } else { 0 }
+        y_norm: f32 = (float(y_from_bot) + 0.5) / float(chart_h)
+        if y_norm <= obs_h[slot] {
+          if ch == 0 { 0.20 } else if ch == 1 { 0.86 } else { 0.96 }
+        } else if y_norm <= ai_h[slot] {
+          if ch == 0 { 0.26 } else if ch == 1 { 0.92 } else { 0.48 }
+        } else if y_norm <= flw_h[slot] {
+          if ch == 0 { 0.96 } else if ch == 1 { 0.44 } else { 0.86 }
+        } else if y_norm <= hud_h[slot] {
+          if ch == 0 { 0.98 } else if ch == 1 { 0.82 } else { 0.24 }
+        } else {
+          bg: f32 = if ch == 0 { 0.02 } else if ch == 1 { 0.03 } else { 0.06 }
+          clamp(0.18 * base + 0.82 * bg, 0.0, 1.0)
+        }
+      }
+    } else {
+      bg: f32 = if ch == 0 { 0.04 } else if ch == 1 { 0.06 } else { 0.10 }
+      clamp(0.24 * base + 0.76 * bg, 0.0, 1.0)
+    }
+  }
+}
+
 // Draws the left (`TRUE`) and right (`DREAM` / `SURPRISE`) GPU textures into
 // their symmetric clip-space viewport rectangles via `gpu.draw_texture`.
 pub fn draw_viewports[h: Pos, w: Pos](
@@ -1353,6 +1826,13 @@ fn build_minimap_mesh_multi(world: MultiWorldState, active_agent: 0..4) -> Mesh[
   verts = build_minimap_vertices_multi(world, active_agent)
   packed: [256]VizVertex = pack_viz_vertices[256](verts)
   gpu.mesh[256](packed)
+}
+
+fn build_profiler_mesh(telem: VizTelemetry, hist: ProfilerHistory) -> Mesh[VizVertex] <Gpu> {
+  with arena()
+  verts = build_profiler_overlay_vertices(telem, hist)
+  packed: [12288]VizVertex = pack_viz_vertices[12288](verts)
+  gpu.mesh[12288](packed)
 }
 
 // Per-stage headless profiling report for `profile_frame_stages` and `--profile`.
@@ -1596,7 +2076,7 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
   seed: u64,
   agent_count: 1..5,
 ) <window.Window, Gpu, Console, Time, Alloc, Diverge> {
-  print("embodied_pc_agent --window --res {w}x{h} --agents {agent_count} | [Tab] Agent  [1/2/3] Phase  [F] Flow/Mean  [H] Heat  [M] Minimap  [S] Surprise  [Space] Pause  [Esc] Quit")
+  print("embodied_pc_agent --window --res {w}x{h} --agents {agent_count} | [Tab] Agent  [1/2/3] Phase  [F] Flow/Mean  [H] Heat  [M] Minimap  [P] Prof  [S] Surprise  [Space] Pause  [Esc] Quit")
   pipe = gpu.pipeline(
     vertex: viz_vertex_shader,
     fragment: viz_fragment_shader,
@@ -1630,6 +2110,10 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
   mut cur_patch_deq_iters: [48]Nat = for _ { 1 }
   mut cur_patch_ode_steps: [48]Nat = for _ { 2 }
   mut cur_ai_ms: Nat = 0
+  mut cur_agent_ai_ms: [4]Nat = [0, 0, 0, 0]
+  mut cur_agent_settle_steps: [4]Nat = [0, 0, 0, 0]
+  mut cur_agent_plan_depths: [4]Nat = [0, 0, 0, 0]
+  mut cur_agent_deq_iters: [4]Nat = [0, 0, 0, 0]
   mut left_tex: Texture[h, w] = gpu.texture_rgb[h, w](cur_obs.rgb)
   mut right_tex: Texture[h, w] = gpu.texture_rgb[h, w](cur_flow_pred.rgb)
   mut cur_fe: f32 = 0.0
@@ -1643,13 +2127,20 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
   mut forage_ring: [64]f32 = for _ { 0.0 }
   mut ring_head: 0..64 = 0
   mut ring_len: 0..65 = 0
+  mut prof_hist: ProfilerHistory = init_profiler_history()
+  mut last_obs_ms: Nat = 0
+  mut last_cortex_ms: Nat = 0
+  mut last_flow_ms: Nat = 0
+  mut last_upload_ms: Nat = 0
   mut goals: Nat = 0
   mut paused = false
   mut show_minimap = true
   mut show_surprise = false
   mut show_compute_heatmap = false
+  mut show_profiler = false
   mut use_flow_dream = true
   mut step_idx: u64 = 0
+  live_mem_mb = estimate_memory_mb(h, w, agent_count)
 
   window.open("Smith Embodied PC Agent — True {w}x{h} | Dream {w}x{h}", 1280, 560) { win: mut window.Win ->
     loop {
@@ -1698,6 +2189,14 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
           show_compute_heatmap = not show_compute_heatmap
           window.request_redraw(mut win)
         }
+        .key_down(.char('p')) {
+          show_profiler = not show_profiler
+          window.request_redraw(mut win)
+        }
+        .key_down(.char('P')) {
+          show_profiler = not show_profiler
+          window.request_redraw(mut win)
+        }
         .key_down(.char('f')) {
           use_flow_dream = not use_flow_dream
           window.request_redraw(mut win)
@@ -1727,6 +2226,7 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
             had_prev_flow = flow_pred_fresh and not focal_switched
             prev_foraged = sim.mw.agents[focal_agent].foraged_count
 
+            t_obs = now()
             focal_obs: Obs[h, w] = if use_gpu {
               observe_agent[h, w](sim.mw, focal_agent)
             } else {
@@ -1734,6 +2234,7 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
               observe_agent[h, w](sim.mw, focal_agent)
             }
             focal_obs48: Obs[48, 64] = Obs(rgb: pool_to_48x64[h, w](focal_obs.rgb), body: focal_obs.body)
+            last_obs_ms = elapsed_ms(t_obs)
 
             // Start the AI frame budget after camera rendering so 640x480
             // observation rendering does not steal the brain's 10 ms budget.
@@ -1748,6 +2249,8 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
               with gpu.cpu()
               upsample_from_48x64_gpu[h, w](tick.focal_pred48.rgb)
             }
+            last_cortex_ms = elapsed_ms(ai_start)
+
             focal_pred_obs: Obs[h, w] = Obs(rgb: focal_pred_rgb, body: tick.focal_pred48.body)
             focal_motor: [2]f32 = [
               safe_clamp(tick.motors[focal_agent, 0], -1.0, 1.0, 0.0),
@@ -1762,7 +2265,12 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
             cur_patch_deq_iters = tick.focal_patch_deq_iters
             cur_pc_steps = tick.focal_settle_steps
             cur_plan_depth = tick.focal_plan_depth
+            cur_agent_ai_ms = tick.agent_ai_ms
+            cur_agent_settle_steps = tick.agent_settle_steps
+            cur_agent_plan_depths = tick.agent_plan_depths
+            cur_agent_deq_iters = tick.agent_deq_iters
 
+            t_flow = now()
             if use_flow_dream {
               rem_3 = remaining_budget_ms(ai_start, ai_budget_ms, ai_budget_ms, 1)
               (f_head, f_rgb, f_ode_steps, f_patch_ode) = step_flow_fused[h, w](
@@ -1791,6 +2299,7 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
               }
               flow_pred_fresh = false
             }
+            last_flow_ms = elapsed_ms(t_flow)
             cur_ai_ms = elapsed_ms(ai_start)
             prev_obs48 = focal_obs48
             prev_mean_pred48 = tick.focal_pred48
@@ -1894,7 +2403,14 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
             patch_ode_steps: cur_patch_ode_steps,
             active_agent: focal_agent,
             agent_count: sim.mw.agent_count,
+            show_profiler: show_profiler,
+            agent_ai_ms: cur_agent_ai_ms,
+            agent_settle_steps: cur_agent_settle_steps,
+            agent_plan_depths: cur_agent_plan_depths,
+            agent_deq_iters: cur_agent_deq_iters,
+            mem_mb: live_mem_mb,
           )
+          t_upload = now()
           left_rgb = if telem.show_compute_heatmap {
             if use_gpu {
               device(gpu) {
@@ -1922,7 +2438,28 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
           (match_pct, cur_dream_err) = dream_metrics[h, w](cur_obs, active_prev_pred, active_has_prev)
           focal_w = multi_agent_world(sim.mw, focal_agent)
           chrome_mesh = build_chrome_mesh(w, h, focal_w, match_pct, cur_dream_err, telem)
-          if telem.show_minimap {
+          if telem.show_profiler {
+            profiler_mesh = build_profiler_mesh(telem, prof_hist)
+            if telem.show_minimap {
+              minimap_mesh = build_minimap_mesh_multi(sim.mw, focal_agent)
+              window.render(mut win) { frame: mut gpu.Frame ->
+                gpu.clear(mut frame, vec4(0.04, 0.05, 0.08, 1.0))
+                gpu.draw(mut frame, pipe, chrome_mesh, VizUniforms(dummy: 0.0))
+                gpu.draw_texture[h, w](mut frame, left_tex, vec2(-0.962, -0.638), vec2(-0.028, 0.836))
+                gpu.draw_texture[h, w](mut frame, right_tex, vec2(0.028, -0.638), vec2(0.962, 0.836))
+                gpu.draw(mut frame, pipe, minimap_mesh, VizUniforms(dummy: 0.0))
+                gpu.draw(mut frame, pipe, profiler_mesh, VizUniforms(dummy: 0.0))
+              }
+            } else {
+              window.render(mut win) { frame: mut gpu.Frame ->
+                gpu.clear(mut frame, vec4(0.04, 0.05, 0.08, 1.0))
+                gpu.draw(mut frame, pipe, chrome_mesh, VizUniforms(dummy: 0.0))
+                gpu.draw_texture[h, w](mut frame, left_tex, vec2(-0.962, -0.638), vec2(-0.028, 0.836))
+                gpu.draw_texture[h, w](mut frame, right_tex, vec2(0.028, -0.638), vec2(0.962, 0.836))
+                gpu.draw(mut frame, pipe, profiler_mesh, VizUniforms(dummy: 0.0))
+              }
+            }
+          } else if telem.show_minimap {
             minimap_mesh = build_minimap_mesh_multi(sim.mw, focal_agent)
             window.render(mut win) { frame: mut gpu.Frame ->
               gpu.clear(mut frame, vec4(0.04, 0.05, 0.08, 1.0))
@@ -1938,6 +2475,18 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
               gpu.draw_texture[h, w](mut frame, left_tex, vec2(-0.962, -0.638), vec2(-0.028, 0.836))
               gpu.draw_texture[h, w](mut frame, right_tex, vec2(0.028, -0.638), vec2(0.962, 0.836))
             }
+          }
+          last_upload_ms = elapsed_ms(t_upload)
+          if not paused {
+            prof_hist = record_profiler_sample(
+              prof_hist,
+              ProfilerSample(
+                render_obs_ms: float(last_obs_ms),
+                cortex_policy_ms: float(last_cortex_ms),
+                flow_ms: float(last_flow_ms),
+                upload_present_ms: float(last_upload_ms),
+              ),
+            )
           }
           pace_frame_60fps(frame_start)
           if not paused {
