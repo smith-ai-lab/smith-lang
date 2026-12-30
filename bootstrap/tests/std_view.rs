@@ -45,6 +45,22 @@ pub const ONCE: &[Test] = &[
         "view_run_window_compiles_and_runs_0fps_idle_event_loop",
         view_run_window_compiles_and_runs_0fps_idle_event_loop,
     ),
+    (
+        "view_patches_dom_nodes_mutates_and_rerenders",
+        view_patches_dom_nodes_mutates_and_rerenders,
+    ),
+    (
+        "view_extracts_declarative_hypermedia_actions",
+        view_extracts_declarative_hypermedia_actions,
+    ),
+    (
+        "view_applies_sse_swaps_to_live_dom",
+        view_applies_sse_swaps_to_live_dom,
+    ),
+    (
+        "view_with_ui_handles_std_ui_effect_natively_and_renders_pixels",
+        view_with_ui_handles_std_ui_effect_natively_and_renders_pixels,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -677,4 +693,274 @@ fn main() <Console, Alloc, Diverge> {
 "##;
     assert_eq!(eval_stdout(scripted_src), "idle:renders=3:reqs=2\n");
 }
+
+fn view_patches_dom_nodes_mutates_and_rerenders() {
+    let source = r##"use std.console (Console, print)
+use std.gpu
+use std.view
+
+fn first_child_text(n: view.Node) -> str {
+  match n {
+    .text(t) { t }
+    .element(el) {
+      if el.children.size > 0 {
+        match el.children[0] {
+          .text(t) { t }
+          .element(c) { c.tag }
+        }
+      } else {
+        ""
+      }
+    }
+  }
+}
+
+fn describe_id(n: view.Node, id: str, depth: Nat) -> str <Alloc>
+  decreases depth
+{
+  if depth == 0 {
+    return "missing"
+  }
+  match n {
+    .text(_) { "missing" }
+    .element(el) {
+      match view.element_attr(el, "id") {
+        .some(v) {
+          if v == id {
+            txt = first_child_text(n)
+            cls = match view.element_attr(el, "class") {
+              .some(c) { c }
+              .none { "" }
+            }
+            st = match view.element_attr(el, "data-state") {
+              .some(s) { s }
+              .none { "" }
+            }
+            return "{el.tag}:{txt}:{cls}:{st}:{el.children.size}"
+          }
+        }
+        .none { }
+      }
+      loop i in 0..el.children.size {
+        sub = describe_id(el.children[i], id, depth - 1)
+        if sub != "missing" {
+          return sub
+        }
+      }
+      "missing"
+    }
+  }
+}
+
+fn unwrap_node(res: take Result[view.Node, view.ParseError]) -> view.Node {
+  match res {
+    .ok(n) { n }
+    .err(_) { .text("") }
+  }
+}
+
+fn main() <Console, Alloc> {
+  // 1. parse_swap_mode
+  print("modes:{view.parse_swap_mode("innerHTML")}:{view.parse_swap_mode("outerHTML")}:{view.parse_swap_mode("beforeend")}:{view.parse_swap_mode("afterbegin")}:{view.parse_swap_mode("delete")}:{view.parse_swap_mode("outer")}")
+
+  html = "<div id=\"root\" style=\"display: flex; width: 48px; height: 24px\"><div id=\"box\" class=\"card\" style=\"width: 24px; height: 24px; background: #ff0000\"><span id=\"lbl\">Old</span></div><ul id=\"list\"><li id=\"m\">Mid</li></ul><div id=\"gone\">Bye</div></div>"
+  match view.parse(html) {
+    .ok(root) {
+      // 2. inner_html, before_end, after_begin, delete, outer_html
+      d1 = unwrap_node(view.patch_node(root, "#lbl", .inner_html, "New"))
+      d2 = unwrap_node(view.patch_node(d1, "list", .before_end, "<li>End</li>"))
+      d3 = unwrap_node(view.patch_node(d2, "#list", .after_begin, "<li>Start</li>"))
+      d4 = unwrap_node(view.patch_node(d3, "#gone", .delete, ""))
+      d5 = unwrap_node(
+        view.patch_node(d4, "#box", .outer_html, "<section id=\"box\" class=\"card\" style=\"width: 24px; height: 24px; background: #00ff00\"><span id=\"lbl\">Swapped</span></section>"),
+      )
+
+      // 3. Pure DOM mutation helpers
+      d6 = view.set_node_text(d5, "#lbl", "Mutated")
+      d7 = view.set_node_attr(d6, "#box", "data-state", "ready")
+      d8 = view.add_node_class(d7, "#box", "active")
+      d9 = view.add_node_class(d8, "#box", "active")
+      d10 = view.remove_node_class(d9, "#box", "card")
+
+      print("box:{describe_id(d10, "box", 32)}")
+      print("lbl:{describe_id(d10, "lbl", 32)}")
+      print("list:{describe_id(d10, "list", 32)}")
+      print("gone:{describe_id(d10, "gone", 32)}")
+
+      // 4. Malformed fragment returns ParseError
+      bad = match view.patch_node(d10, "#lbl", .inner_html, "<div><span></div>") {
+        .ok(_) { "ok" }
+        .err(_) { "err" }
+      }
+      print("bad:{bad}")
+
+      // 5. Re-layout and re-render patched DOM -> #box is now green (#00ff00)
+      fb = gpu.cpu() {
+        b = view.layout(d10, 48.0, 24.0)
+        view.render_offscreen[24, 48](b)
+      }
+      px = fb[10, 10]
+      green_ok = px.x < 0.01 and px.y > 0.99 and px.z < 0.01
+      print("render:{green_ok}")
+    }
+    .err(_) { }
+  }
+}
+"##;
+    let expected = concat!(
+        "modes:.inner_html:.outer_html:.before_end:.after_begin:.delete:.outer_html\n",
+        "box:section:span:active:ready:1\n",
+        "lbl:span:Mutated:::1\n",
+        "list:ul:li:::3\n",
+        "gone:missing\n",
+        "bad:err\n",
+        "render:true\n",
+    );
+    assert_eq!(eval_stdout(source), expected);
+}
+
+fn view_extracts_declarative_hypermedia_actions() {
+    let source = r##"use std.console (Console, print)
+use std.html (button, div, render, text)
+use std.ui
+use std.view
+
+fn fmt_action(box: view.LayoutBox, x: f32, y: f32) -> str <Alloc> {
+  match view.hit_test(box, x, y) {
+    .none { "miss" }
+    .some(h) {
+      match view.extract_action(h) {
+        .none { "none" }
+        .some(spec) {
+          kind = match spec.action {
+            .get(u) { "get:{u}" }
+            .post(u) { "post:{u}" }
+            .client_event(pair) {
+              (ev, arg) = pair
+              "ev:{ev}:{arg}"
+            }
+            .navigate(u) { "nav:{u}" }
+          }
+          "{kind}@{spec.target}:{spec.swap}"
+        }
+      }
+    }
+  }
+}
+
+fn main() <Console, Alloc> {
+  html = "<div style=\"display: flex; width: 360px; height: 40px\"><button id=\"b1\" data-smith-click=\"toggle\" data-smith-arg=\"42\" data-target=\"#out\" data-swap=\"outerHTML\" style=\"width: 60px; height: 40px\">1</button><button id=\"b2\" data-on-click=\"post:/save\" data-target=\"#card\" data-swap=\"beforeend\" style=\"width: 60px; height: 40px\">2</button><button id=\"b3\" hx-post=\"/hx/p\" hx-swap=\"afterbegin\" style=\"width: 60px; height: 40px\">3</button><button id=\"b4\" data-hx-get=\"/hx/g\" data-hx-target=\"#feed\" style=\"width: 60px; height: 40px\">4</button><a id=\"b5\" href=\"/docs\" style=\"width: 60px; height: 40px\">5</a><div id=\"b6\" style=\"width: 60px; height: 40px\">6</div></div>"
+  match view.parse(html) {
+    .ok(root) {
+      b = view.layout(root, 360.0, 40.0)
+      print("1:{fmt_action(b, 30.0, 20.0)}")
+      print("2:{fmt_action(b, 90.0, 20.0)}")
+      print("3:{fmt_action(b, 150.0, 20.0)}")
+      print("4:{fmt_action(b, 210.0, 20.0)}")
+      print("5:{fmt_action(b, 270.0, 20.0)}")
+      print("6:{fmt_action(b, 330.0, 20.0)}")
+    }
+    .err(_) { }
+  }
+
+  // Round-trip with std.ui declarative helpers
+  ui_doc = render() {
+    div(id: "bar") {
+      button(id: "ui-btn") {
+        ui.post("/items/add", swap: "outer", target: "#items")
+        text("Add")
+      }
+    }
+  }
+  match view.parse("{ui_doc}") {
+    .ok(root) {
+      b = view.layout(root, 200.0, 80.0)
+      if b.children.size > 0 {
+        r = b.children[0].rect
+        print("ui:{fmt_action(b, r.x + 2.0, r.y + 2.0)}")
+      }
+    }
+    .err(_) { }
+  }
+}
+"##;
+    let expected = concat!(
+        "1:ev:toggle:42@#out:.outer_html\n",
+        "2:post:/save@#card:.before_end\n",
+        "3:post:/hx/p@b3:.after_begin\n",
+        "4:get:/hx/g@#feed:.inner_html\n",
+        "5:nav:/docs@b5:.inner_html\n",
+        "6:none\n",
+        "ui:post:/items/add@#items:.outer_html\n",
+    );
+    assert_eq!(eval_stdout(source), expected);
+}
+
+fn view_applies_sse_swaps_to_live_dom() {
+    let source = r##"use std.console (Console, print)
+use std.view
+
+fn unwrap_node(res: take Result[view.Node, view.ParseError]) -> view.Node {
+  match res {
+    .ok(n) { n }
+    .err(_) { .text("") }
+  }
+}
+
+fn main() <Console, Alloc> {
+  html = "<div id=\"app\" style=\"width: 200px\"><ul id=\"feed\" data-sse-swap=\"tick\" hx-swap=\"beforeend\"><li>One</li></ul><div id=\"card\" data-sse=\"/events\" data-sse-event=\"card\" data-swap=\"outer\">Old</div><div id=\"status\">Idle</div></div>"
+  match view.parse(html) {
+    .ok(root) {
+      s1 = unwrap_node(view.apply_sse_swap(root, "tick", "<li>Two</li>"))
+      s2 = unwrap_node(view.apply_sse_swap(s1, "card", "<section id=\"card\">Updated</section>"))
+      s3 = unwrap_node(view.apply_sse_swap(s2, "status", "<span>Live</span>"))
+      b = view.layout(s3, 200.0, 200.0)
+      if b.children.size >= 3 {
+        feed_n = b.children[0].children.size
+        card_tag = b.children[1].tag
+        status_child_tag = if b.children[2].children.size > 0 { b.children[2].children[0].tag } else { "" }
+        print("sse:feed={feed_n}:card={card_tag}:status={status_child_tag}")
+      }
+    }
+    .err(_) { }
+  }
+}
+"##;
+    assert_eq!(eval_stdout(source), "sse:feed=2:card=section:status=span\n");
+}
+
+fn view_with_ui_handles_std_ui_effect_natively_and_renders_pixels() {
+    let source = r##"use std.console (Console, print)
+use std.gpu
+use std.ui (Ui)
+use std.ui
+use std.view
+
+fn client_update() -> str <Ui> {
+  ui.render("<div id=\"hud\" style=\"display: flex; width: 48px; height: 24px; background: #000000\"><div id=\"tile\" style=\"width: 24px; height: 24px; background: #ff0000\"></div><div id=\"slot\" style=\"width: 24px; height: 24px\"></div></div>")
+  ui.set_attr("#tile", "style", "width: 24px; height: 24px; background: #00ff00")
+  ui.swap("#slot", .inner, "<div style=\"width: 24px; height: 24px; background: #0000ff\"></div>")
+  "updated"
+}
+
+fn main() <Console, Alloc> {
+  seed = match view.parse("<div></div>") {
+    .ok(n) { n }
+    .err(_) { .text("") }
+  }
+  (doc, tag) = view.with_ui(seed) { client_update() }
+  fb = gpu.cpu() {
+    b = view.layout(doc, 48.0, 24.0)
+    view.render_offscreen[24, 48](b)
+  }
+  left = fb[12, 12]
+  right = fb[12, 36]
+  left_green = left.x < 0.01 and left.y > 0.99 and left.z < 0.01
+  right_blue = right.x < 0.01 and right.y < 0.01 and right.z > 0.99
+  print("ui:{tag}:{left_green}:{right_blue}")
+}
+"##;
+    assert_eq!(eval_stdout(source), "ui:updated:true:true\n");
+}
+
 
