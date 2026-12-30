@@ -1,6 +1,9 @@
-//! Tests for `std.view` (HTML/SVG parsing, Flexbox/Block CSS parsing, layout solver, hit-testing, and `std.html` interop).
+//! Tests for `std.view` (HTML/SVG parsing, Flexbox/Block CSS parsing, layout solver, hit-testing,
+//! 2D/text/SVG paint vertex builder, `std.gpu` offscreen & waveguide AR rendering, and event-driven `std.window`).
 
-use smith::{lower, scalar};
+use smith::{
+    check, emit_gpu_graphics_pipelines, emit_gpu_msl_graphics_pipelines, lower, scalar,
+};
 
 use crate::Test;
 use crate::targets::{runnable, runs_as};
@@ -25,6 +28,22 @@ pub const ONCE: &[Test] = &[
     (
         "view_round_trips_std_html_render_layout_and_hit_test",
         view_round_trips_std_html_render_layout_and_hit_test,
+    ),
+    (
+        "view_builds_paint_vertices_for_boxes_borders_text_and_svg",
+        view_builds_paint_vertices_for_boxes_borders_text_and_svg,
+    ),
+    (
+        "view_renders_offscreen_html_flexbox_and_svg_pixels",
+        view_renders_offscreen_html_flexbox_and_svg_pixels,
+    ),
+    (
+        "view_renders_640x200_monochrome_waveguide_ar_framebuffer",
+        view_renders_640x200_monochrome_waveguide_ar_framebuffer,
+    ),
+    (
+        "view_run_window_compiles_and_runs_0fps_idle_event_loop",
+        view_run_window_compiles_and_runs_0fps_idle_event_loop,
     ),
 ];
 
@@ -384,3 +403,278 @@ fn main() <Console, Alloc> {
         runs_as(source.as_bytes(), target, &outcome);
     }
 }
+
+fn view_builds_paint_vertices_for_boxes_borders_text_and_svg() {
+    let source = r##"use std.console (Console, print)
+use std.view
+
+fn check_verts(vs: List[view.PaintVertex]) -> (Nat, bool) {
+  mut in_bounds = true
+  loop v in vs {
+    if v.pos.x < -1.01 or v.pos.x > 1.01 or v.pos.y < -1.01 or v.pos.y > 1.01 {
+      in_bounds = false
+    }
+  }
+  (vs.size, in_bounds and vs.size % 3 == 0)
+}
+
+fn main() <Console, Alloc> {
+  // 1. Background + 4-edge border (1 quad + 4 border quads = 5 quads = 30 verts)
+  match view.parse("<div style=\"width: 80px; height: 40px; background: #ff0000; border-width: 2px; border-color: #ffffff\"></div>") {
+    .ok(root) {
+      b = view.layout(root, 160.0, 80.0)
+      (n, ok) = check_verts(view.build_paint_vertices(b, 160.0, 80.0))
+      print("box:{n}:{ok}")
+    }
+    .err(_) { }
+  }
+
+  // 2. Transparent/opacity=0 skipped
+  match view.parse("<div style=\"width: 80px; height: 40px; background: #ff0000; opacity: 0\"></div>") {
+    .ok(root) {
+      b = view.layout(root, 160.0, 80.0)
+      (n, ok) = check_verts(view.build_paint_vertices(b, 160.0, 80.0))
+      print("op0:{n}:{ok}")
+    }
+    .err(_) { }
+  }
+
+  // 3. Text glyphs (5x7 bitmap font)
+  match view.parse("<p style=\"color: #00ff00; font-size: 16px; width: 120px\">HI 42</p>") {
+    .ok(root) {
+      b = view.layout(root, 160.0, 80.0)
+      (n, ok) = check_verts(view.build_paint_vertices(b, 160.0, 80.0))
+      print("txt:{n > 0}:{ok}")
+    }
+    .err(_) { }
+  }
+
+  // 4. Inline <svg> with rect, circle, line, path (M/L/H/V/Z), viewBox, and translate/scale
+  match view.parse("<svg width=\"80\" height=\"80\" viewBox=\"0 0 40 40\"><g transform=\"translate(4, 4) scale(0.5)\"><rect x=\"0\" y=\"0\" width=\"20\" height=\"20\" fill=\"#00ff00\"/><circle cx=\"15\" cy=\"15\" r=\"6\" fill=\"#ffffff\"/><line x1=\"0\" y1=\"0\" x2=\"20\" y2=\"20\" stroke=\"#ff0000\" stroke-width=\"2\"/><path d=\"M2 2 L18 2 V18 H2 Z\" fill=\"#0000ff\" stroke=\"#ffffff\" stroke-width=\"1\"/></g></svg>") {
+    .ok(root) {
+      b = view.layout(root, 160.0, 80.0)
+      (n, ok) = check_verts(view.build_paint_vertices(b, 160.0, 80.0))
+      print("svg:{n > 60}:{ok}")
+    }
+    .err(_) { }
+  }
+
+  // 5. Monochrome waveguide mode: True Black #000000 emits 0 quads, bright color maps to green
+  match view.parse("<div style=\"width: 100px; height: 40px; background: #000000\"><div style=\"width: 20px; height: 20px; background: #ffffff\"></div></div>") {
+    .ok(root) {
+      b = view.layout(root, 100.0, 40.0)
+      vs = view.build_paint_vertices(b, 100.0, 40.0, monochrome: true)
+      is_green = if vs.size == 6 {
+        c = vs[0].color
+        c.x == 0.0 and c.y > 0.99 and c.z == 0.0 and c.w > 0.99
+      } else {
+        false
+      }
+      print("mono:{vs.size}:{is_green}")
+    }
+    .err(_) { }
+  }
+}
+"##;
+    let expected = concat!(
+        "box:30:true\n",
+        "op0:0:true\n",
+        "txt:true:true\n",
+        "svg:true:true\n",
+        "mono:6:true\n",
+    );
+    assert_eq!(eval_stdout(source), expected);
+}
+
+fn view_renders_offscreen_html_flexbox_and_svg_pixels() {
+    let source = r##"use std.console (Console, print)
+use std.gpu
+use std.view
+
+fn main() <Console, Alloc> {
+  html = "<div style=\"display: flex; width: 64px; height: 32px; padding: 4px; gap: 4px; background: #204080\"><div style=\"width: 24px; height: 24px; background: #ff0000\"></div><svg width=\"24\" height=\"24\" viewBox=\"0 0 24 24\"><rect x=\"2\" y=\"2\" width=\"20\" height=\"20\" fill=\"#00ff00\"/></svg></div>"
+  res = gpu.cpu() {
+    view.render_html_offscreen[48, 96](html)
+  }
+  match res {
+    .ok(fb) {
+      // Inside card padding (row 2, col 2): card background #204080 (r~0.125, g~0.25, b~0.5)
+      p_card = fb[2, 2]
+      card_ok = p_card.x > 0.1 and p_card.y > 0.2 and p_card.z > 0.45
+      // Inside red flex item (row 12, col 12): #ff0000
+      p_red = fb[12, 12]
+      red_ok = p_red.x > 0.99 and p_red.y < 0.01 and p_red.z < 0.01
+      // Inside inline <svg> green rect (row 14, col 42): #00ff00
+      p_svg = fb[14, 42]
+      svg_ok = p_svg.x < 0.01 and p_svg.y > 0.99 and p_svg.z < 0.01
+      // Outside the card (row 40, col 80): True Black #000000 clear
+      p_out = fb[40, 80]
+      out_black = p_out.x == 0.0 and p_out.y == 0.0 and p_out.z == 0.0 and p_out.w == 1.0
+      print("px:{card_ok}:{red_ok}:{svg_ok}:{out_black}")
+    }
+    .err(e) { print("err:{e}") }
+  }
+}
+"##;
+    assert_eq!(eval_stdout(source), "px:true:true:true:true\n");
+}
+
+fn view_renders_640x200_monochrome_waveguide_ar_framebuffer() {
+    let source = r##"use std.console (Console, print)
+use std.gpu
+use std.view
+
+fn main() <Console, Alloc> {
+  html = "<div style=\"display: flex; width: 640px; height: 200px; background: #000000; padding: 10px; gap: 12px\"><div style=\"width: 60px; height: 24px; background: #ffffff\"></div><svg width=\"24\" height=\"24\" viewBox=\"0 0 24 24\"><path d=\"M2 2 L22 2 L22 22 L2 22 Z\" fill=\"#ffffff\"/></svg></div>"
+  res = gpu.cpu() {
+    view.render_waveguide[200, 640](html)
+  }
+  match res {
+    .ok(fb) {
+      // Background region (row 150, col 500): True Black #000000 (transparent on optical waveguide)
+      bg = fb[150, 500]
+      bg_true_black = bg.x == 0.0 and bg.y == 0.0 and bg.z == 0.0 and bg.w == 1.0
+      // Inside HUD white badge (row 20, col 30): monochrome green (r==0, g>0.99, b==0)
+      fg = fb[20, 30]
+      fg_mono = fg.x == 0.0 and fg.y > 0.99 and fg.z == 0.0 and fg.w == 1.0
+      // Inside inline <svg> path (row 20, col 90): monochrome green (r==0, g>0.99, b==0)
+      sg = fb[20, 90]
+      svg_mono = sg.x == 0.0 and sg.y > 0.99 and sg.z == 0.0 and sg.w == 1.0
+      print("wg640x200:{bg_true_black}:{fg_mono}:{svg_mono}")
+    }
+    .err(e) { print("err:{e}") }
+  }
+}
+"##;
+    assert_eq!(eval_stdout(source), "wg640x200:true:true:true\n");
+}
+
+fn view_run_window_compiles_and_runs_0fps_idle_event_loop() {
+    // 1. Native `run_window` program typechecks, lowers, and emits both SPIR-V and MSL shaders.
+    let native_src = r##"use std.window (Window)
+use std.view
+
+fn handle_hit(h: view.Hit) -> Option[str] <Alloc> {
+  if h.id == "btn" {
+    .some("<div style=\"width: 120px; height: 40px; background: #00ff00\">Done</div>")
+  } else {
+    .none
+  }
+}
+
+fn main() <Window, Gpu, Alloc, Diverge> {
+  _ = view.run_window(
+    "Smith View",
+    640,
+    200,
+    "<div style=\"width: 640px; height: 200px; background: #000000\"><button id=\"btn\" style=\"width: 100px; height: 40px; background: #ffffff\">Go</button></div>",
+    handle_hit,
+    monochrome: true,
+  )
+}
+"##;
+    check(native_src.as_bytes()).unwrap_or_else(|e| {
+        panic!(
+            "run_window check failed:\n{}",
+            smith::diag::render("win.smith", native_src.as_bytes(), &e)
+        )
+    });
+    let prog = lower(native_src.as_bytes()).unwrap_or_else(|e| {
+        panic!(
+            "run_window lower failed:\n{}",
+            smith::diag::render("win.smith", native_src.as_bytes(), &e)
+        )
+    });
+    // Default stubs return `.close`, so the evaluator exits cleanly with status 0.
+    let out = scalar::run(&scalar::passes(&prog));
+    assert_eq!(out.status, 0);
+
+    let spirv = emit_gpu_graphics_pipelines(native_src.as_bytes())
+        .unwrap_or_else(|e| panic!("SPIR-V emission failed: {e:?}"));
+    assert!(
+        !spirv.is_empty(),
+        "run_window must emit a SPIR-V graphics pipeline"
+    );
+    let msl = emit_gpu_msl_graphics_pipelines(native_src.as_bytes())
+        .unwrap_or_else(|e| panic!("MSL emission failed: {e:?}"));
+    assert!(
+        !msl.is_empty(),
+        "run_window must emit an MSL graphics pipeline"
+    );
+
+    // 2. Scripted `Window` handler verifies 0-FPS idle behavior:
+    //    - `.redraw` renders without requesting another redraw.
+    //    - click hitting `#btn` triggers `on_hit` -> 1 `request_redraw`.
+    //    - click missing `#btn` -> 0 `request_redraw`.
+    //    - `.resize` -> 1 `request_redraw`.
+    //    - `.key_down(.escape)` -> exits cleanly.
+    let scripted_src = r##"use std.console (Console, print)
+use std.gpu
+use std.window (Button, Event, Key, Point, PointerButton, Size, Win, Window)
+use std.window
+use std.view
+
+fn on_click(h: view.Hit) -> Option[str] <Alloc> {
+  if h.id == "btn" {
+    .some("<div style=\"width: 100px; height: 40px; background: #00ff00\">OK</div>")
+  } else {
+    .none
+  }
+}
+
+fn main() <Console, Alloc, Diverge> {
+  mut step: Nat = 0
+  mut renders: Nat = 0
+  mut redraw_reqs: Nat = 0
+  gpu.cpu() {
+    Window(
+      create: fn(_t, _w, _h) { window.handle(1) },
+      close: fn(_w) {},
+      next_event: fn(_w: mut Win) -> Event {
+        cur = step
+        if cur < 100 { step = cur + 1 }
+        if cur == 0 {
+          Event.redraw
+        } else if cur == 1 {
+          Event.pointer_move(Point(x: 20.0, y: 20.0))
+        } else if cur == 2 {
+          Event.pointer_button(PointerButton(button: Button.left, pressed: true))
+        } else if cur == 3 {
+          Event.redraw
+        } else if cur == 4 {
+          Event.pointer_move(Point(x: 200.0, y: 150.0))
+        } else if cur == 5 {
+          Event.pointer_button(PointerButton(button: Button.left, pressed: true))
+        } else if cur == 6 {
+          Event.resize(Size(width: 320, height: 120))
+        } else if cur == 7 {
+          Event.redraw
+        } else {
+          Event.key_down(Key.escape)
+        }
+      },
+      request_redraw: fn(_w: mut Win) {
+        r = redraw_reqs
+        if r < 100 { redraw_reqs = r + 1 }
+      },
+      render: fn(_w: mut Win, _b) {
+        n = renders
+        if n < 100 { renders = n + 1 }
+      },
+      body: {
+        _ = view.run_window(
+          "IdleTest",
+          300,
+          200,
+          "<div style=\"width: 300px; height: 200px\"><button id=\"btn\" style=\"width: 80px; height: 40px\">Go</button></div>",
+          on_click,
+        )
+      },
+    )
+  }
+  print("idle:renders={renders}:reqs={redraw_reqs}")
+}
+"##;
+    assert_eq!(eval_stdout(scripted_src), "idle:renders=3:reqs=2\n");
+}
+
