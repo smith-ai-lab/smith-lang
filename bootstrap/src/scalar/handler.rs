@@ -1021,9 +1021,35 @@ fn with_state(
                         });
                         now.temporaries = Some(made);
                     }
+                    // If the callee also touches regions directly or transitively,
+                    // checking out `frame`'s `REGION_STACK` pair across the call
+                    // leaves a stale cursor in memory: any regioned allocation
+                    // inside the callee targeting the same `frame` would read the
+                    // stale cursor and overwrite live allocations made on the
+                    // callee's results stack. Give the callee a fresh temporary
+                    // region stack instead, then move its pieces into `frame` once
+                    // it returns.
+                    let reentrant = callee.results && callee.regioned;
+                    let tmp_frame = if reentrant {
+                        let bytes = fresh_int(&mut f, &mut kept, REGION_BYTES);
+                        f.types.push(NEXT);
+                        let tmp = Value(f.types.len() - 1);
+                        kept.push(Instruction {
+                            results: vec![tmp],
+                            op: Op::Call {
+                                function: take + 7,
+                                args: with_pool(vec![bytes], pool),
+                            },
+                            at: Place::of("<stack_claim>"),
+                        });
+                        Some(tmp)
+                    } else {
+                        None
+                    };
                     let mut passed = Vec::new();
                     if callee.results {
-                        passed.extend(load_pair(&mut f, &mut kept, frame, REGION_STACK));
+                        let source = tmp_frame.unwrap_or(frame);
+                        passed.extend(load_pair(&mut f, &mut kept, source, REGION_STACK));
                     }
                     if callee.temporaries {
                         passed.extend(now.temporaries.expect("the function takes what it gives"));
@@ -1037,7 +1063,19 @@ fn with_state(
                         i.results.splice(0..0, next);
                     }
                     kept.push(i);
-                    if let Some(next) = next {
+                    if let Some(tmp) = tmp_frame {
+                        let [at, left] = load_pair(&mut f, &mut kept, frame, REGION_STACK);
+                        let made = fresh(&mut f);
+                        kept.push(Instruction {
+                            results: made.to_vec(),
+                            op: Op::Call {
+                                function: take + 9,
+                                args: with_pool(vec![at, left, tmp], pool),
+                            },
+                            at: Place::of("<stack_move>"),
+                        });
+                        store_pair(&mut f, &mut kept, frame, REGION_STACK, made);
+                    } else if let Some(next) = next {
                         store_pair(&mut f, &mut kept, frame, REGION_STACK, next);
                     }
                     continue;
