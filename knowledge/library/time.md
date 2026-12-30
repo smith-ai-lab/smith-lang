@@ -6,7 +6,7 @@ status: partial
 built:
   - "`std.time`: `Instant` and `Duration`, each with a private field of `0..4611686018427387904` milliseconds; `ms`, `seconds`, `instant`, `milliseconds`, and `since_1970`; `after`, `between`, `until`, and `elapsed_ms`; and the comparison of two of one type"
   - "`std.time` declares `Time`, with `now` and `sleep` as the page shows them"
-  - "`std.time`: `CivilDate`, `CivilTime`, `Weekday`, `DateError`, `UnknownTimeZone`, `TimeZone`, `ZonedDateTime`, and `Resolve`; `is_leap_year`, `days_in_month`, `civil_date`, `civil_time`, `weekday_of`, `add_days`, `start_of_week`, `start_of_month`, `parse_date`, `format_date`, `utc`, `zone`, `in_zone`, and `to_instant` — all pure (zero OS or effect dependencies) with embedded IANA rules"
+  - "`std.time`: `CivilDate`, `CivilTime`, `Weekday`, `DateError`, `UnknownTimeZone`, `TimeZone`, `ZonedDateTime`, and `Resolve`; `is_leap_year`, `days_in_month`, `civil_date`, `civil_time`, `weekday_of`, `add_days`, `add_months`, `start_of_week`, `start_of_month`, `parse_date`, `format_date`, `format_rfc3339_utc`, `parse_rfc3339_utc`, `utc`, `zone`, `in_zone`, and `to_instant` — all pure (zero OS or effect dependencies) with embedded IANA rules"
   - "`now`, `sleep`, `x509.Certificate.not_before` and `not_after`, `wait_for_time`, `wait_to_read_by`, `wait_to_write_by`, `test_ready_by`, and `time_left` use `Instant` and `Duration`"
   - "on Linux and macOS, on x86-64 and arm64, the system answers both: `now` gives the `Instant` of the system's clock, and `sleep` blocks for at least the `Duration` it is given where no group of tasks is in force; a handler answers both on every target"
   - "`sleep` in a task of a group, which no scheduler is in force of, suspends the task for the duration and runs the others meanwhile, so two tasks that sleep 300 and 100 milliseconds wake in that order and the program takes about 300, and a thousand tasks that each sleep wake once each; the group waits in `epoll` or `kqueue` with the timeout of the nearest time, and under `test_scheduler` the time of the test goes forward to the nearest time when no task can run, so a thousand sleeps of a test take no time"
@@ -130,10 +130,13 @@ pub enum Resolve {
 | `civil_time(hour, minute, second)` | `Result[CivilTime, DateError]`, enforcing `0..24`, `0..60`, `0..60` |
 | `weekday_of(d)` | The `Weekday` of `d` |
 | `add_days(d, n)` | `Result[CivilDate, DateError]` shifted by `n` days (`.err(.out_of_range)` outside `1970..10000`) |
+| `add_months(d, months)` | `Result[CivilDate, DateError]` shifted by `months` (positive, zero, or negative), clamping `day` to `days_in_month` of the target month (`.err(.out_of_range)` outside `1970..10000`) |
 | `start_of_week(d, first)` | `Result[CivilDate, DateError]` for the start of `d`'s week beginning on `first` |
 | `start_of_month(d)` | The first day of `d`'s month |
 | `parse_date(s)` | `Result[CivilDate, DateError]` parsed from `YYYY-MM-DD` |
 | `format_date(d)` | `str <Alloc>` formatted as zero-padded `YYYY-MM-DD` |
+| `format_rfc3339_utc(at)` | `str <Alloc>` formatted as UTC RFC 3339 `YYYY-MM-DDTHH:MM:SSZ` |
+| `parse_rfc3339_utc(s)` | `Result[Instant, DateError]` parsed from UTC RFC 3339 (`YYYY-MM-DDTHH:MM:SS` with case-insensitive `T`/`t`, optional `.digits` fractional seconds truncated to milliseconds, and `Z`/`z`, `+00:00`, or `-00:00` suffix; rejects non-UTC offsets, trailing characters, and invalid calendar dates or times) |
 | `utc()` | The UTC `TimeZone` (fixed offset `0`) |
 | `zone(name)` | `Result[TimeZone, UnknownTimeZone]` from the embedded IANA table (including common aliases such as `US/Pacific` and `Etc/UTC`) |
 | `in_zone(at, tz)` | The `ZonedDateTime` for `at` in `tz`, applying DST rules when active |
