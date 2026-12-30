@@ -964,9 +964,13 @@ pub fn serve_stream_with_backend<S: Read + Write, B: WindowBackend>(
                     && stored.height == height
                     && expected == Some(rgb_bytes.len())
                 {
-                    backend
+                    let blitted = backend
                         .blit_buffer_to_texture(tex_id, width, height, &rgb_bytes)
-                        .is_ok()
+                        .is_ok();
+                    if blitted {
+                        stored.rgba8 = rgb_f32_bytes_to_rgba8(&rgb_bytes);
+                    }
+                    blitted
                 } else {
                     false
                 };

@@ -920,16 +920,27 @@ pub(super) fn blit_buffer_to_texture(
     let (check_en_blk, _) = b.block(&[]);
     let (check_buf_blk, _) = b.block(&[]);
     let (dl_blk, _) = b.block(&[]);
-    let (send_hdr_blk, send_params) = b.block(&[ADDR]);
-    let [src_ptr] = send_params[..] else {
+    let (send_hdr_blk, send_params) = b.block(&[ADDR, ADDR, U8]);
+    let [src_ptr, alloc_ptr, has_alloc] = send_params[..] else {
         unreachable!()
     };
     let (send_data_blk, _) = b.block(&[]);
     let (read_blk, _) = b.block(&[]);
+    let (cleanup_blk, cleanup_params) = b.block(&[U8]);
+    let [cleanup_res] = cleanup_params[..] else {
+        unreachable!()
+    };
+    let (free_blk, _) = b.block(&[]);
+    let (ret_blk, ret_params) = b.block(&[U8]);
+    let [final_res] = ret_params[..] else {
+        unreachable!()
+    };
     let (done_false_blk, _) = b.block(&[]);
 
     let zero64 = b.int(Bits::B64, 0);
     let zero8 = b.int(Bits::B8, 0);
+    let one8 = b.int(Bits::B8, 1);
+    let null_ptr = b.null();
 
     let no_tex = b.compare(Compare::Equal, tex_id, zero64);
     branch(&mut b, no_tex, done_false_blk, vec![], check_en_blk, vec![]);
@@ -944,26 +955,20 @@ pub(super) fn blit_buffer_to_texture(
         &mut b,
         no_handle,
         send_hdr_blk,
-        vec![host_ptr],
+        vec![host_ptr, null_ptr, zero8],
         dl_blk,
         vec![],
     );
 
     b.at(dl_blk);
-    let tmp_ptr = b.emit(
-        Op::System {
-            call: System::Allocate,
-            args: vec![byte_len],
-        },
-        &[ADDR],
-    )[0];
+    let (tmp_ptr, _tmp_cap) = b.owned_alloc(byte_len);
     let ok_dl = b.call(
         gpu_download_fn,
         vec![buf_handle, tmp_ptr, byte_len, zero8],
         &[U8],
     )[0];
     let chosen_ptr = b.choose(ok_dl, tmp_ptr, host_ptr);
-    b.jump(send_hdr_blk, vec![chosen_ptr]);
+    b.jump(send_hdr_blk, vec![chosen_ptr, tmp_ptr, one8]);
 
     b.at(send_hdr_blk);
     let hdr = frame(&mut b, 24);
@@ -980,11 +985,11 @@ pub(super) fn blit_buffer_to_texture(
     b.store(h20, blen32);
     let twenty_four = b.int(Bits::B64, 24);
     let ok1 = b.call(write_fn, vec![hdr, twenty_four], &[U8])[0];
-    branch(&mut b, ok1, send_data_blk, vec![], done_false_blk, vec![]);
+    branch(&mut b, ok1, send_data_blk, vec![], cleanup_blk, vec![zero8]);
 
     b.at(send_data_blk);
     let ok2 = b.call(write_fn, vec![src_ptr, byte_len], &[U8])[0];
-    branch(&mut b, ok2, read_blk, vec![], done_false_blk, vec![]);
+    branch(&mut b, ok2, read_blk, vec![], cleanup_blk, vec![zero8]);
 
     b.at(read_blk);
     let four = b.int(Bits::B64, 4);
@@ -993,7 +998,24 @@ pub(super) fn blit_buffer_to_texture(
     let zero32 = b.int(Bits::B32, 0);
     let resp_ok = b.compare(Compare::LessU, zero32, resp);
     let ok_final = b.choose(ok3, resp_ok, zero8);
-    b.ret(vec![ok_final]);
+    b.jump(cleanup_blk, vec![ok_final]);
+
+    b.at(cleanup_blk);
+    branch(
+        &mut b,
+        has_alloc,
+        free_blk,
+        vec![],
+        ret_blk,
+        vec![cleanup_res],
+    );
+
+    b.at(free_blk);
+    b.owned_free(alloc_ptr);
+    b.jump(ret_blk, vec![cleanup_res]);
+
+    b.at(ret_blk);
+    b.ret(vec![final_res]);
 
     b.at(done_false_blk);
     b.ret(vec![zero8]);
