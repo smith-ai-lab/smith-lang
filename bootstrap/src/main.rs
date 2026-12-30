@@ -12,6 +12,7 @@ use smith::project;
 use smith::target::Target;
 use smith::timings::Timings;
 
+mod fmt_cmd;
 mod new;
 #[cfg(unix)]
 mod watch;
@@ -23,6 +24,7 @@ const USAGE: &str =
        smith [--timings] check [<file>.smith | <dir>]
        smith [--timings] hole [<file>.smith]
        smith [--timings] test [<file>_test.smith | <dir>...] [--name <text>] [--seed <n>]
+       smith fmt [--check] [<path>...]
        smith new [--web | --mcp | --native | --cli | --ml | --os] <dir>
        smith [--timings] --watch <command>
        smith --version";
@@ -166,10 +168,9 @@ fn command(args: &[OsString]) -> Result<ExitCode, String> {
         "check" => check(rest, timings),
         "hole" => hole(rest, timings),
         "test" => test(rest, timings),
+        "fmt" => fmt_cmd::run(rest),
         "new" => new::run(rest),
-        "fmt" | "vendor" | "find" | "deps" | "cost" => {
-            Err(format!("smith {name} is not supported yet"))
-        }
+        "vendor" | "find" | "deps" | "cost" => Err(format!("smith {name} is not supported yet")),
         task => run_task(task, rest, timings),
     }
 }

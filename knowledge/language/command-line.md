@@ -12,6 +12,7 @@ built:
   - "`smith --timings` before `build`, `run`, `check`, `test`, and a task, a flag of `smith` written after the command refused with the place it goes, and `--target` before the command refused with the commands it belongs to"
   - "`smith --watch` before `build`, `run`, `check`, and a task, on Linux and macOS, which builds again each time a file the build read changes, prints the errors of a build that fails and goes on with the run before, lets a run end before the next starts, and ends the run when it is interrupted; a flag of `smith` given twice is refused"
   - "not `--watch` on Windows"
+  - "`smith fmt [--check] [<path>...]` to format `.smith` files in place or check canonical formatting for CI"
 ---
 
 # The command line
@@ -179,6 +180,12 @@ fn 0x401094 210 48 std.console.print
 
 `smith run` and `smith check` take no `--map`, as neither keeps an executable.
 
+## Format
+
+`smith fmt` formats `.smith` files in place using Smith's canonical formatting rules: 2-space indentation, canonical spacing around operators and delimiters, `\n` line endings, no trailing whitespace, and a single trailing newline, while preserving all comments and literals. Given a directory or no path, it formats every `.smith` file recursively and skips hidden directories, `target`, and `node_modules`. A file with a lex or parse error is reported and left untouched.
+
+`smith fmt --check` checks the same files without modifying them, exiting 0 when every file is already formatted and non-zero while listing any unformatted paths otherwise.
+
 ## The other commands
 
 The other commands each have a page of their own, or a section of one.
@@ -209,6 +216,7 @@ smith deploy --env staging   a task from project.smith
 | `smith build [file]` | Compiles `main.smith`, or the file, and writes the executable |
 | `smith run [file] [word...]` | Builds, then runs, with the words passed to the program |
 | `smith check [file]` | Reports errors, or else warnings, and writes no code |
+| `smith fmt [--check] [path...]` | Formats `.smith` files in place, or with `--check` exits non-zero listing unformatted files |
 | `--target <name>` | On `build` and `run` only: builds for that target, and `smith run` rejects one the machine cannot run |
 | `smith --timings <command>` | Prints how long each stage of the build took |
 | `smith --watch <command>` | Runs the command again each time a file it read changes |
