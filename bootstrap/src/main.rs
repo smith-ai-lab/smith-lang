@@ -128,6 +128,9 @@ fn command(args: &[OsString]) -> Result<ExitCode, String> {
     }
     match name {
         "build" => {
+            if let Some(code) = try_build_workspace(rest, timings)? {
+                return Ok(code);
+            }
             let request = request(rest, false, timings)?;
             match build_with_beside(&request, &mut Vec::new()) {
                 Ok((output, beside)) => {
@@ -346,12 +349,18 @@ fn check_reading(
         }
         None => match find_root() {
             Some(root) => {
+                if let Some(members) = resolve_workspace(&root)? {
+                    return check_workspace(&members, timings, read);
+                }
                 let entry =
                     if !Path::new("main.smith").is_file() && root.join("main.smith").is_file() {
                         root.join("main.smith")
                     } else {
                         PathBuf::from("main.smith")
                     };
+                if !entry.is_file() {
+                    return check_directory(&root, timings, read);
+                }
                 (entry, Some(root))
             }
             None => (PathBuf::from("main.smith"), None),
@@ -362,7 +371,7 @@ fn check_reading(
         read.push(absolute(&entry));
         let (_, source) = read_entry(&entry)?;
         let files = match project_root {
-            Some(root) => Files::in_folder(root, &entry),
+            Some(root) => Files::in_folder(root, &entry)?,
             None => Files::in_current_folder(&entry)?,
         };
         Ok::<_, String>((source, files))
@@ -400,11 +409,94 @@ fn check_reading(
     })
 }
 
+/// Checks every member of a workspace in topological dependency order.
+fn check_workspace(
+    members: &[WorkspaceMember],
+    timings: bool,
+    read: &mut Vec<PathBuf>,
+) -> Result<ExitCode, String> {
+    let mut stages = Timings::new();
+    let mut report = String::new();
+    let mut failed = false;
+    for member in members {
+        let (member_report, member_failed) = check_package_dir(&member.dir, &mut stages, read)?;
+        report.push_str(&member_report);
+        failed |= member_failed;
+    }
+    if timings {
+        report.push_str(&stages.report());
+        report.push('\n');
+    }
+    eprint!("{report}");
+    Ok(if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+/// Checks a single package directory (its `main.smith` if present, plus all
+/// unreached `.smith` modules inside the package directory).
+fn check_package_dir(
+    dir: &Path,
+    stages: &mut Timings,
+    read: &mut Vec<PathBuf>,
+) -> Result<(String, bool), String> {
+    let mut report = String::new();
+    let mut failed = false;
+    let direct_main = dir.join("main.smith");
+    if direct_main.is_file() {
+        let (source, files) = stages.stage("read", || {
+            read.push(absolute(&direct_main));
+            let (_, source) = read_entry(&direct_main)?;
+            let files = Files::in_folder(dir.to_path_buf(), &direct_main)?;
+            Ok::<_, String>((source, files))
+        })?;
+        let project = files.project();
+        let found = match smith::check_project_timed(&source, &project, stages) {
+            Ok(warnings) => warnings,
+            Err(errors) => errors,
+        };
+        report.push_str(&files.render(&direct_main.to_string_lossy(), &source, &found));
+        failed |= !found.is_empty();
+        let unreached = stages.stage("read", || files.unreached_in(dir));
+        for name in unreached {
+            if files.read.borrow().contains(&name) {
+                continue;
+            }
+            let found = stages.stage("check", || smith::check_module(&name, &project));
+            failed |= !found.is_empty();
+            report.push_str(&files.render(&direct_main.to_string_lossy(), &source, &found));
+        }
+        read.extend(files.paths());
+    } else {
+        let (base, all_modules) = stages.stage("read", || {
+            let base = Files::at(dir)?;
+            let all_modules = base.unreached_in(dir);
+            Ok::<_, String>((base, all_modules))
+        })?;
+        let project = base.project();
+        for name in all_modules {
+            if base.read.borrow().contains(&name) {
+                continue;
+            }
+            let found = stages.stage("check", || smith::check_module(&name, &project));
+            failed |= !found.is_empty();
+            report.push_str(&base.render(&format!("{name}.smith"), b"", &found));
+        }
+        read.extend(base.paths());
+    }
+    Ok((report, failed))
+}
+
 /// Checks a directory: `main.smith` directly in `dir`, or every nested
 /// `main.smith` and remaining `.smith` module under `dir`, resolving modules
 /// from the nearest ancestor `project.smith` (or `dir` itself when none exists).
 fn check_directory(dir: &Path, timings: bool, read: &mut Vec<PathBuf>) -> Result<ExitCode, String> {
     let dir_abs = normalize(&absolute(dir));
+    if let Some(members) = resolve_workspace(&dir_abs)? {
+        return check_workspace(&members, timings, read);
+    }
     let root = find_root_from(&dir_abs).unwrap_or_else(|| dir_abs.clone());
     let mut stages = Timings::new();
     let mut report = String::new();
@@ -414,7 +506,7 @@ fn check_directory(dir: &Path, timings: bool, read: &mut Vec<PathBuf>) -> Result
         let (source, files) = stages.stage("read", || {
             read.push(absolute(&direct_main));
             let (_, source) = read_entry(&direct_main)?;
-            let files = Files::in_folder(root, &direct_main);
+            let files = Files::in_folder(root, &direct_main)?;
             Ok::<_, String>((source, files))
         })?;
         let project = files.project();
@@ -439,10 +531,10 @@ fn check_directory(dir: &Path, timings: bool, read: &mut Vec<PathBuf>) -> Result
             let mut mains = Vec::new();
             main_files(&dir_abs, &mut mains);
             mains.sort();
-            let base = Files::at(&root);
+            let base = Files::at(&root)?;
             let all_modules = base.unreached_in(&dir_abs);
-            (mains, all_modules)
-        });
+            Ok::<_, String>((mains, all_modules))
+        })?;
         if mains.is_empty() && all_modules.is_empty() {
             return Err(format!("{}: no `.smith` files found", dir.display()));
         }
@@ -456,7 +548,7 @@ fn check_directory(dir: &Path, timings: bool, read: &mut Vec<PathBuf>) -> Result
             let (source, files) = stages.stage("read", || {
                 read.push(main_path.clone());
                 let (_, source) = read_entry(&main_path)?;
-                let files = Files::in_folder(root.clone(), &main_path);
+                let files = Files::in_folder(root.clone(), &main_path)?;
                 Ok::<_, String>((source, files))
             })?;
             let project = files.project();
@@ -472,7 +564,7 @@ fn check_directory(dir: &Path, timings: bool, read: &mut Vec<PathBuf>) -> Result
             checked.extend(files.read.borrow().iter().cloned());
             read.extend(files.paths());
         }
-        let base = Files::at(&root);
+        let base = Files::at(&root)?;
         let project = base.project();
         for name in all_modules {
             if checked.contains(&name) || base.read.borrow().contains(&name) {
@@ -553,7 +645,7 @@ fn hole(args: &[OsString], timings: bool) -> Result<ExitCode, String> {
     let (source, files) = stages.stage("read", || {
         let (_, source) = read_entry(&entry)?;
         let files = match project_root {
-            Some(root) => Files::in_folder(root, &entry),
+            Some(root) => Files::in_folder(root, &entry)?,
             None => Files::in_current_folder(&entry)?,
         };
         Ok::<_, String>((source, files))
@@ -590,18 +682,47 @@ fn test(args: &[OsString], timings: bool) -> Result<ExitCode, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("cannot find this folder: {e}"))?;
     let Chosen { target, name, seed } = tests_chosen(args, &cwd)?;
     let seed = seed.unwrap_or_else(fresh_seed);
-    let runs: Vec<(PathBuf, Vec<String>)> = match target {
+    let runs: Vec<(PathBuf, Option<String>, Vec<String>)> = match target {
         TestTarget::Here => {
             let root = find_root_from(&cwd).unwrap_or(cwd);
-            let mut found = Vec::new();
-            test_files(&root, &mut Vec::new(), &mut found);
-            found.sort();
-            vec![(root, found)]
+            if let Some(members) = resolve_workspace(&root)? {
+                let mut runs = Vec::new();
+                for member in members {
+                    let mut found = Vec::new();
+                    test_files(&member.dir, &mut Vec::new(), &mut found);
+                    found.sort();
+                    if !found.is_empty() {
+                        runs.push((member.dir, Some(member.rel), found));
+                    }
+                }
+                runs
+            } else {
+                let mut found = Vec::new();
+                test_files(&root, &mut Vec::new(), &mut found);
+                found.sort();
+                vec![(root, None, found)]
+            }
         }
-        TestTarget::File(root, file) => vec![(root, vec![file])],
+        TestTarget::File(root, file) => vec![(root, None, vec![file])],
         TestTarget::Dirs(dirs) => {
             let mut runs = Vec::with_capacity(dirs.len());
             for (shown, dir) in dirs {
+                if let Some(members) = resolve_workspace(&dir)? {
+                    let mut any = false;
+                    for member in members {
+                        let mut found = Vec::new();
+                        test_files(&member.dir, &mut Vec::new(), &mut found);
+                        found.sort();
+                        if !found.is_empty() {
+                            any = true;
+                            runs.push((member.dir, Some(member.rel), found));
+                        }
+                    }
+                    if !any {
+                        return Err(format!("{shown}: no files of tests (`*_test.smith`) found"));
+                    }
+                    continue;
+                }
                 let root = find_root_from(&dir).unwrap_or_else(|| dir.clone());
                 let mut above = relative_parts(&dir, &root);
                 let mut found = Vec::new();
@@ -610,7 +731,7 @@ fn test(args: &[OsString], timings: bool) -> Result<ExitCode, String> {
                 if found.is_empty() {
                     return Err(format!("{shown}: no files of tests (`*_test.smith`) found"));
                 }
-                runs.push((root, found));
+                runs.push((root, None, found));
             }
             runs
         }
@@ -622,13 +743,21 @@ fn test(args: &[OsString], timings: bool) -> Result<ExitCode, String> {
         times: Vec::new(),
     };
     let result = (|| -> Result<(), String> {
-        for (i, (dir, found)) in runs.iter().enumerate() {
+        for (i, (dir, prefix, found)) in runs.iter().enumerate() {
             let sub = if runs.len() == 1 {
                 folder.clone()
             } else {
                 folder.join(i.to_string())
             };
-            let ran = test_in(found, name.as_deref(), seed, dir, &sub, timings)?;
+            let ran = test_in(
+                found,
+                prefix.as_deref(),
+                name.as_deref(),
+                seed,
+                dir,
+                &sub,
+                timings,
+            )?;
             total.passed += ran.passed;
             total.failed += ran.failed;
             total.times.extend(ran.times);
@@ -808,6 +937,7 @@ struct TestFile {
 /// refuses, is said and left out, and the rest are built again without it.
 fn test_in(
     found: &[String],
+    prefix: Option<&str>,
     name: Option<&str>,
     seed: u64,
     root: &Path,
@@ -829,7 +959,7 @@ fn test_in(
             let tests = match smith::testing::read(&source) {
                 Ok(tests) => tests,
                 Err(errors) => {
-                    eprint!("{}", Files::at(root).render(path, &bytes, &errors));
+                    eprint!("{}", Files::at(root)?.render(path, &bytes, &errors));
                     ran.failed += 1;
                     continue;
                 }
@@ -882,10 +1012,10 @@ fn test_in(
                 })
                 .collect();
             let program = smith::testing::program(&shown, width, seed);
-            let mut each = Files::at(root);
+            let mut each = Files::at(root)?;
             each.written = written;
-            (program, each)
-        });
+            Ok::<_, String>((program, each))
+        })?;
         let built =
             smith::compile_tests_timed(program.as_bytes(), &each.project(), target, &mut stages);
         let errors = match built {
@@ -941,13 +1071,17 @@ fn test_in(
     }
     let named: BTreeMap<usize, (String, bool)> = (files.iter())
         .flat_map(|f| {
-            f.chosen.iter().map(|(k, n)| {
+            let shown_path = match prefix {
+                Some(p) => format!("{p}/{}", f.path),
+                None => f.path.clone(),
+            };
+            f.chosen.iter().map(move |(k, n)| {
                 let property = f
                     .tests
                     .tests
                     .iter()
                     .any(|t| &t.name == n && t.is_property());
-                (*k, (format!("{} {n}", f.path), property))
+                (*k, (format!("{shown_path} {n}"), property))
             })
         })
         .collect();
@@ -1093,10 +1227,341 @@ fn test_files(folder: &Path, above: &mut Vec<String>, found: &mut Vec<String>) {
     }
 }
 
+/// A resolved member of a workspace in `project.smith`.
+struct WorkspaceMember {
+    /// Relative path as written in `Workspace(members: [...])`.
+    rel: String,
+    /// Normalized absolute directory of the member.
+    dir: PathBuf,
+    /// Parsed manifest of the member's `project.smith`.
+    manifest: project::Manifest,
+}
+
+/// Reads and parses `<root>/project.smith` when present.
+fn read_manifest(root: &Path) -> Result<Option<project::Manifest>, String> {
+    let file = root.join("project.smith");
+    if !file.is_file() {
+        return Ok(None);
+    }
+    let source = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    project::manifest(&source)
+        .map(Some)
+        .map_err(|e| format!("{}: {e}", file.display()))
+}
+
+fn is_valid_module_prefix(prefix: &str) -> bool {
+    !prefix.is_empty()
+        && prefix != "std"
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Resolves all direct and transitive `Local` dependencies of the package at
+/// `root`, returning `(package_name, prefix -> normalized_dir)`.
+fn resolve_locals(root: &Path) -> Result<(Option<String>, BTreeMap<String, PathBuf>), String> {
+    let abs_root = normalize(&absolute(root));
+    let Some(root_manifest) = read_manifest(&abs_root)? else {
+        return Ok((None, BTreeMap::new()));
+    };
+    let root_name = root_manifest.package.clone().unwrap_or_else(|| {
+        abs_root
+            .file_name()
+            .map_or_else(|| "root".to_string(), |n| n.to_string_lossy().into_owned())
+    });
+    let mut locals: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut stack: Vec<(PathBuf, String)> = vec![(abs_root.clone(), root_name)];
+    resolve_locals_dfs(
+        &abs_root,
+        &root_manifest.local,
+        &mut stack,
+        &mut visited,
+        &mut locals,
+    )?;
+    Ok((root_manifest.package, locals))
+}
+
+fn resolve_locals_dfs(
+    pkg_dir: &Path,
+    deps: &[project::LocalDep],
+    stack: &mut Vec<(PathBuf, String)>,
+    visited: &mut BTreeSet<PathBuf>,
+    locals: &mut BTreeMap<String, PathBuf>,
+) -> Result<(), String> {
+    let declaring_manifest = pkg_dir.join("project.smith");
+    for dep in deps {
+        let dep_dir = normalize(&pkg_dir.join(&dep.path));
+        if !dep_dir.is_dir() {
+            return Err(format!(
+                "{}: local dependency `{}` not found at {}",
+                declaring_manifest.display(),
+                dep.path,
+                dep_dir.display()
+            ));
+        }
+        let dep_manifest_path = dep_dir.join("project.smith");
+        if !dep_manifest_path.is_file() {
+            return Err(format!(
+                "{}: local dependency `{}` has no project.smith at {}",
+                declaring_manifest.display(),
+                dep.path,
+                dep_dir.display()
+            ));
+        }
+        let dep_manifest = read_manifest(&dep_dir)?.ok_or_else(|| {
+            format!(
+                "{}: local dependency `{}` has no project.smith",
+                declaring_manifest.display(),
+                dep.path
+            )
+        })?;
+        let Some(dep_pkg_name) = dep_manifest.package.as_deref().filter(|n| !n.is_empty()) else {
+            return Err(format!(
+                "{}: local dependency `{}` does not declare `package = Package(name: \"...\")`",
+                dep_manifest_path.display(),
+                dep.path
+            ));
+        };
+        if let Some(pos) = stack.iter().position(|(p, _)| p == &dep_dir) {
+            let mut cycle: Vec<&str> = stack[pos..].iter().map(|(_, n)| n.as_str()).collect();
+            cycle.push(dep_pkg_name);
+            return Err(format!("local dependency cycle: {}", cycle.join(" -> ")));
+        }
+        let prefix = dep.alias.as_deref().unwrap_or(dep_pkg_name).to_string();
+        if !is_valid_module_prefix(&prefix) {
+            return Err(format!(
+                "{}: invalid local dependency module prefix `{prefix}` for `{}`",
+                declaring_manifest.display(),
+                dep.path
+            ));
+        }
+        if let Some(existing) = locals.get(&prefix) {
+            if existing != &dep_dir {
+                return Err(format!(
+                    "duplicate local dependency prefix `{prefix}`: both {} and {} use `{prefix}`; set `alias:` on one of them",
+                    existing.display(),
+                    dep_dir.display()
+                ));
+            }
+        } else {
+            locals.insert(prefix, dep_dir.clone());
+        }
+        if visited.contains(&dep_dir) {
+            continue;
+        }
+        stack.push((dep_dir.clone(), dep_pkg_name.to_string()));
+        resolve_locals_dfs(&dep_dir, &dep_manifest.local, stack, visited, locals)?;
+        stack.pop();
+        visited.insert(dep_dir);
+    }
+    Ok(())
+}
+
+/// Resolves a workspace at `ws_root` into its members in topological
+/// dependency order (dependencies before dependents), or `Ok(None)` if
+/// `ws_root/project.smith` does not declare `workspace = Workspace(...)`.
+fn resolve_workspace(ws_root: &Path) -> Result<Option<Vec<WorkspaceMember>>, String> {
+    let abs_root = normalize(&absolute(ws_root));
+    let Some(manifest) = read_manifest(&abs_root)? else {
+        return Ok(None);
+    };
+    let Some(raw_members) = manifest.workspace_members else {
+        return Ok(None);
+    };
+    let ws_file = abs_root.join("project.smith");
+    if raw_members.is_empty() {
+        return Err(format!("{}: workspace has no members", ws_file.display()));
+    }
+    let mut members: Vec<WorkspaceMember> = Vec::with_capacity(raw_members.len());
+    let mut member_locals: Vec<Vec<PathBuf>> = Vec::with_capacity(raw_members.len());
+    let mut dir_to_idx: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    for rel in raw_members {
+        let member_dir = normalize(&abs_root.join(&rel));
+        if !member_dir.is_dir() {
+            return Err(format!(
+                "{}: workspace member `{rel}` not found at {}",
+                ws_file.display(),
+                member_dir.display()
+            ));
+        }
+        if !member_dir.join("project.smith").is_file() {
+            return Err(format!(
+                "{}: workspace member `{rel}` has no project.smith",
+                ws_file.display()
+            ));
+        }
+        if dir_to_idx.contains_key(&member_dir) {
+            return Err(format!(
+                "{}: duplicate workspace member `{rel}`",
+                ws_file.display()
+            ));
+        }
+        let member_manifest = read_manifest(&member_dir)?.unwrap_or_default();
+        let (_, locals) = resolve_locals(&member_dir)?;
+        let dep_dirs: Vec<PathBuf> = locals.into_values().collect();
+        dir_to_idx.insert(member_dir.clone(), members.len());
+        members.push(WorkspaceMember {
+            rel,
+            dir: member_dir,
+            manifest: member_manifest,
+        });
+        member_locals.push(dep_dirs);
+    }
+
+    // Post-order DFS topological sort (dependencies before dependents),
+    // preserving declared order for independent members.
+    let mut state = vec![0u8; members.len()];
+    let mut order = Vec::with_capacity(members.len());
+    fn visit(
+        i: usize,
+        members: &[WorkspaceMember],
+        member_locals: &[Vec<PathBuf>],
+        dir_to_idx: &BTreeMap<PathBuf, usize>,
+        state: &mut [u8],
+        order: &mut Vec<usize>,
+    ) -> Result<(), String> {
+        if state[i] == 2 {
+            return Ok(());
+        }
+        if state[i] == 1 {
+            return Err(format!(
+                "workspace dependency cycle involving `{}`",
+                members[i].rel
+            ));
+        }
+        state[i] = 1;
+        for dep_dir in &member_locals[i] {
+            if let Some(&j) = dir_to_idx.get(dep_dir) {
+                visit(j, members, member_locals, dir_to_idx, state, order)?;
+            }
+        }
+        state[i] = 2;
+        order.push(i);
+        Ok(())
+    }
+    for i in 0..members.len() {
+        visit(
+            i,
+            &members,
+            &member_locals,
+            &dir_to_idx,
+            &mut state,
+            &mut order,
+        )?;
+    }
+    let mut slots: Vec<Option<WorkspaceMember>> = members.into_iter().map(Some).collect();
+    let ordered = order
+        .into_iter()
+        .map(|i| slots[i].take().expect("each member visited once"))
+        .collect();
+    Ok(Some(ordered))
+}
+
+/// If `smith build` is run at a workspace root with no explicit file, task, or
+/// `--report`, builds every workspace member in topological dependency order.
+fn try_build_workspace(args: &[OsString], timings: bool) -> Result<Option<ExitCode>, String> {
+    let mut target_arg: Option<String> = None;
+    let mut map = false;
+    let mut emit_wit = false;
+    let mut check_wit: Option<PathBuf> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let arg = text(arg)?;
+        if arg == "--target" {
+            let Some(name) = iter.next() else {
+                return Ok(None);
+            };
+            target_arg = Some(text(name)?.to_string());
+        } else if arg == "--report" {
+            return Ok(None);
+        } else if arg == "--emit-wit" {
+            emit_wit = true;
+        } else if arg == "--check-wit" {
+            let Some(path) = iter.next() else {
+                return Ok(None);
+            };
+            check_wit = Some(PathBuf::from(text(path)?));
+        } else if arg == "--map" {
+            map = true;
+        } else if arg == "--timings" || arg == "--watch" || arg.starts_with("--") {
+            return Ok(None);
+        } else {
+            // An explicit file or task was given; let normal `smith build` handle it.
+            return Ok(None);
+        }
+    }
+    let Some(root) = find_root() else {
+        return Ok(None);
+    };
+    let Some(members) = resolve_workspace(&root)? else {
+        return Ok(None);
+    };
+    let explicit_target = match target_arg.as_deref() {
+        Some(name) => Some(parse_target(name)?),
+        None => None,
+    };
+    let host_target = || {
+        Target::host().ok_or_else(|| {
+            format!(
+                "this machine, {}, is not a target; choose one with --target",
+                Target::host_description()
+            )
+        })
+    };
+    let mut stages = Timings::new();
+    for member in &members {
+        let main_path = member.dir.join("main.smith");
+        if main_path.is_file() {
+            let target = match explicit_target {
+                Some(t) => t,
+                None => match member.manifest.target {
+                    Some(t) => t,
+                    None => host_target()?,
+                },
+            };
+            if emit_wit && !target.is_component() {
+                return Err(
+                    "`--emit-wit` is only supported with `--target wasm_component`".to_string(),
+                );
+            }
+            if check_wit.is_some() && !target.is_component() {
+                return Err(
+                    "`--check-wit` is only supported with `--target wasm_component`".to_string(),
+                );
+            }
+            let req = Request {
+                target,
+                entry: main_path,
+                root: Some(member.dir.clone()),
+                task: None,
+                timings,
+                map,
+                emit_wit,
+                check_wit: check_wit.clone(),
+                watched: false,
+                report: None,
+                words: Vec::new(),
+            };
+            build_with_beside(&req, &mut Vec::new())?;
+        } else {
+            let (report, failed) = check_package_dir(&member.dir, &mut stages, &mut Vec::new())?;
+            if failed {
+                return Err(report.strip_suffix('\n').unwrap_or(&report).to_string());
+            }
+        }
+    }
+    Ok(Some(ExitCode::SUCCESS))
+}
+
 /// The files of the project a command runs in, which is the folder it runs in:
 /// the module `db.transaction` is the file `db/transaction.smith` below it.
 struct Files {
     root: PathBuf,
+    /// The package's own declared `Package(name: ...)` when present.
+    package_name: Option<String>,
+    /// Resolved `Local` dependencies: module prefix -> normalized package root.
+    locals: BTreeMap<String, PathBuf>,
     /// The module the entry is, when its path below the root gives it one.
     entry: Option<String>,
     /// The modules a `use` has read, in the order they were asked for.
@@ -1111,11 +1576,12 @@ struct Files {
 impl Files {
     fn in_current_folder(entry: &Path) -> Result<Files, String> {
         let root = std::env::current_dir().map_err(|e| format!("cannot find this folder: {e}"))?;
-        Ok(Self::in_folder(root, entry))
+        Self::in_folder(root, entry)
     }
 
-    fn in_folder(root: PathBuf, entry: &Path) -> Files {
+    fn in_folder(root: PathBuf, entry: &Path) -> Result<Files, String> {
         let abs_root = normalize(&absolute(&root));
+        let (package_name, locals) = resolve_locals(&abs_root)?;
         let abs_entry = normalize(&absolute(entry));
         let relative = abs_entry.strip_prefix(&abs_root).unwrap_or(entry);
         let mut parts: Vec<String> = Vec::new();
@@ -1130,32 +1596,56 @@ impl Files {
             }
         }
         let entry = (!parts.is_empty()).then(|| parts.join("."));
-        Files {
+        Ok(Files {
             root: abs_root,
+            package_name,
+            locals,
             entry,
             read: RefCell::new(BTreeSet::new()),
             written: BTreeMap::new(),
-        }
+        })
     }
 
     /// The files of the project in the folder, built from no file of it.
-    fn at(root: &Path) -> Files {
-        Files {
-            root: normalize(&absolute(root)),
+    fn at(root: &Path) -> Result<Files, String> {
+        let abs_root = normalize(&absolute(root));
+        let (package_name, locals) = resolve_locals(&abs_root)?;
+        Ok(Files {
+            root: abs_root,
+            package_name,
+            locals,
             entry: None,
             read: RefCell::new(BTreeSet::new()),
             written: BTreeMap::new(),
+        })
+    }
+
+    /// Resolves a dotted module name (e.g., `a2ui.card` or `db.transaction`)
+    /// to its file path, checking mounted `Local` dependencies first.
+    fn resolve_module_path(&self, module: &str) -> PathBuf {
+        if let Some((prefix, rest)) = module.split_once('.') {
+            if let Some(dep_root) = self.locals.get(prefix) {
+                return dep_root.join(format!("{}.smith", rest.replace('.', "/")));
+            }
+            if self.package_name.as_deref() == Some(prefix) {
+                let direct = self
+                    .root
+                    .join(format!("{}.smith", module.replace('.', "/")));
+                if direct.is_file() {
+                    return direct;
+                }
+                return self.root.join(format!("{}.smith", rest.replace('.', "/")));
+            }
         }
+        self.root
+            .join(format!("{}.smith", module.replace('.', "/")))
     }
 
     /// The files of the modules that have been read.
     fn paths(&self) -> Vec<PathBuf> {
         let read = self.read.borrow();
         read.iter()
-            .map(|module| {
-                self.root
-                    .join(format!("{}.smith", module.replace('.', "/")))
-            })
+            .map(|module| self.resolve_module_path(module))
             .collect()
     }
 
@@ -1175,9 +1665,7 @@ impl smith::Source for Files {
             self.read.borrow_mut().insert(module.to_string());
             return Some(text.clone());
         }
-        let path = self
-            .root
-            .join(format!("{}.smith", module.replace('.', "/")));
+        let path = self.resolve_module_path(module);
         let bytes = std::fs::read(path).ok()?;
         self.read.borrow_mut().insert(module.to_string());
         Some(String::from_utf8_lossy(&bytes).into_owned())
@@ -1188,10 +1676,16 @@ impl Files {
     /// Writes errors, showing the line of a module from its file.
     fn render(&self, file: &str, source: &[u8], errors: &[diag::Error]) -> String {
         diag::render_with(file, source, errors, &|module| match module {
-            path if path.ends_with(".smith") => std::fs::read(self.root.join(path)).map_or_else(
-                |_| String::new(),
-                |bytes| String::from_utf8_lossy(&bytes).into_owned(),
-            ),
+            path if path.ends_with(".smith") => {
+                let mod_name = path.trim_end_matches(".smith").replace('/', ".");
+                let resolved = self.resolve_module_path(&mod_name);
+                std::fs::read(&resolved)
+                    .or_else(|_| std::fs::read(self.root.join(path)))
+                    .map_or_else(
+                        |_| String::new(),
+                        |bytes| String::from_utf8_lossy(&bytes).into_owned(),
+                    )
+            }
             std => smith::library_text(std).to_string(),
         })
     }
@@ -1306,7 +1800,7 @@ fn build_timed(
         read.push(absolute(entry));
         let (stem, source) = read_entry(entry)?;
         let files = match &request.root {
-            Some(root) => Files::in_folder(root.clone(), entry),
+            Some(root) => Files::in_folder(root.clone(), entry)?,
             None => Files::in_current_folder(entry)?,
         };
         Ok::<_, String>((stem, source, files))
@@ -1609,12 +2103,10 @@ fn build_task(
         let (root, read) = project_with_task(task)?;
         let found = read.task(task).expect("project_with_task found it");
         let program = found.program();
-        let files = Files {
-            root: root.clone(),
-            entry: None,
-            read: RefCell::new(BTreeSet::new()),
-            written: BTreeMap::from([("project".to_string(), read.module.clone())]),
-        };
+        let mut files = Files::at(&root)?;
+        files
+            .written
+            .insert("project".to_string(), read.module.clone());
         Ok::<_, String>((root, read, program, files))
     })?;
     let found = read.task(task).expect("project_with_task found it");

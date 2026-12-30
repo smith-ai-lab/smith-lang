@@ -48,6 +48,22 @@ pub struct Task {
     gives_result: bool,
 }
 
+/// A local package dependency declared in `Package(local: [...])`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalDep {
+    pub path: String,
+    pub alias: Option<String>,
+}
+
+/// Metadata extracted from `project.smith` (`package` and/or `workspace`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Manifest {
+    pub package: Option<String>,
+    pub target: Option<Target>,
+    pub local: Vec<LocalDep>,
+    pub workspace_members: Option<Vec<String>>,
+}
+
 /// What `project.smith` says.
 pub struct Read {
     /// The name of the package, when `package` is written.
@@ -63,6 +79,28 @@ fn target_cases_list() -> String {
     let mut names = vec!["host"];
     names.extend(Target::ALL.iter().map(|t| t.case_name()));
     names.join(", ")
+}
+
+fn is_ctor(callee: &str, expected: &str) -> bool {
+    callee == expected
+        || callee
+            .strip_prefix(expected)
+            .is_some_and(|rest| rest == "@std.project")
+        || callee
+            .strip_suffix(expected)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn top_level_value<'a>(file: &'a parser::File, name: &str) -> Option<&'a Expr> {
+    let func = file
+        .functions
+        .iter()
+        .find(|f| parser::value_name(&f.name) == Some(name))?;
+    match func.body.as_slice() {
+        [Stmt::Expr(expr)] => Some(expr),
+        [Stmt::Define { value, .. }, Stmt::Expr(_)] => Some(value),
+        _ => None,
+    }
 }
 
 /// Decodes a `Target` enum expression (`.aarch64_none`, `Target.aarch64_none`,
@@ -107,28 +145,107 @@ fn decode_target_expr(expr: &Expr) -> Result<Option<Target>, String> {
     })
 }
 
-/// Extracts `(package_name, target_expr)` from a parsed `project.smith` file.
-fn package_fields(file: &parser::File) -> (Option<String>, Option<&Expr>) {
-    let Some(func) = file
-        .functions
-        .iter()
-        .find(|f| parser::value_name(&f.name) == Some("package"))
-    else {
-        return (None, None);
+fn decode_local_expr(expr: &Expr) -> Result<LocalDep, String> {
+    let Expr::Call(call) = expr else {
+        return Err(
+            "invalid entry in `local` of project.smith; expected `Local(path: \"...\")`"
+                .to_string(),
+        );
     };
-    let value_expr = match func.body.as_slice() {
-        [Stmt::Expr(expr)] => Some(expr),
-        [Stmt::Define { value, .. }, Stmt::Expr(_)] => Some(value),
-        _ => None,
+    if !is_ctor(&call.callee, "Local") {
+        return Err(format!(
+            "invalid entry `{}` in `local` of project.smith; expected `Local(path: \"...\")`",
+            call.callee
+        ));
+    }
+    let mut path: Option<String> = None;
+    let mut alias: Option<String> = None;
+    for (i, arg) in call.args.iter().enumerate() {
+        let arg_name = arg.name.as_ref().map(|(n, _)| n.as_str());
+        if arg_name == Some("path") || (arg_name.is_none() && i == 0) {
+            let Expr::Text { text, .. } = &arg.value else {
+                return Err(
+                    "`path` of `Local(...)` in project.smith must be a string literal".to_string(),
+                );
+            };
+            path = Some(String::from_utf8_lossy(text).into_owned());
+        } else if arg_name == Some("alias") || (arg_name.is_none() && i == 1) {
+            let Expr::Text { text, .. } = &arg.value else {
+                return Err(
+                    "`alias` of `Local(...)` in project.smith must be a string literal".to_string(),
+                );
+            };
+            let value = String::from_utf8_lossy(text).into_owned();
+            if !value.is_empty() {
+                alias = Some(value);
+            }
+        }
+    }
+    let Some(path) = path.filter(|p| !p.is_empty()) else {
+        return Err("`Local(...)` in project.smith requires a non-empty `path:`".to_string());
     };
-    let Some(Expr::Call(call)) = value_expr else {
-        return (None, None);
+    Ok(LocalDep { path, alias })
+}
+
+fn decode_local_list(expr: &Expr) -> Result<Vec<LocalDep>, String> {
+    let Expr::List { items, .. } = expr else {
+        return Err("`local` in project.smith must be a list of `Local(...)` entries".to_string());
     };
-    if call.callee != "Package" && call.callee != "Package@std.project" {
-        return (None, None);
+    items.iter().map(decode_local_expr).collect()
+}
+
+fn decode_workspace(file: &parser::File) -> Result<Option<Vec<String>>, String> {
+    let Some(value_expr) = top_level_value(file, "workspace") else {
+        return Ok(None);
+    };
+    let Expr::Call(call) = value_expr else {
+        return Err("`workspace` in project.smith must be `Workspace(members: [...])`".to_string());
+    };
+    if !is_ctor(&call.callee, "Workspace") {
+        return Err(format!(
+            "`workspace` in project.smith must be `Workspace(members: [...])`, found `{}`",
+            call.callee
+        ));
+    }
+    let mut members = Vec::new();
+    for (i, arg) in call.args.iter().enumerate() {
+        let arg_name = arg.name.as_ref().map(|(n, _)| n.as_str());
+        if arg_name == Some("members") || (arg_name.is_none() && i == 0) {
+            let Expr::List { items, .. } = &arg.value else {
+                return Err(
+                    "`members` of `Workspace(...)` in project.smith must be a list of paths"
+                        .to_string(),
+                );
+            };
+            for item in items {
+                let Expr::Text { text, .. } = item else {
+                    return Err(
+                        "each entry in `Workspace(members: [...])` must be a string literal"
+                            .to_string(),
+                    );
+                };
+                let path = String::from_utf8_lossy(text).into_owned();
+                if path.is_empty() {
+                    return Err("`Workspace(members: [...])` entries cannot be empty".to_string());
+                }
+                members.push(path);
+            }
+        }
+    }
+    Ok(Some(members))
+}
+
+/// Extracts `(package_name, target_expr, local_expr)` from a parsed `project.smith` file.
+fn package_fields(file: &parser::File) -> (Option<String>, Option<&Expr>, Option<&Expr>) {
+    let Some(Expr::Call(call)) = top_level_value(file, "package") else {
+        return (None, None, None);
+    };
+    if !is_ctor(&call.callee, "Package") {
+        return (None, None, None);
     }
     let mut name = None;
     let mut target = None;
+    let mut local = None;
     for (i, arg) in call.args.iter().enumerate() {
         let arg_name = arg.name.as_ref().map(|(n, _)| n.as_str());
         if arg_name == Some("name") || (arg_name.is_none() && i == 0) {
@@ -137,24 +254,42 @@ fn package_fields(file: &parser::File) -> (Option<String>, Option<&Expr>) {
             }
         } else if arg_name == Some("target") || (arg_name.is_none() && i == 1) {
             target = Some(&arg.value);
+        } else if arg_name == Some("local") || (arg_name.is_none() && i == 2) {
+            local = Some(&arg.value);
         }
     }
-    (name, target)
+    (name, target, local)
+}
+
+/// Extracts package and workspace metadata from `project.smith`.
+pub fn manifest(source: &str) -> Result<Manifest, String> {
+    let Ok(tokens) = lexer::lex(source.as_bytes()) else {
+        return Ok(Manifest::default());
+    };
+    let Ok(file) = parser::parse_library(&tokens) else {
+        return Ok(Manifest::default());
+    };
+    let (package, target_expr, local_expr) = package_fields(&file);
+    let target = match target_expr {
+        Some(expr) => decode_target_expr(expr)?,
+        None => None,
+    };
+    let local = match local_expr {
+        Some(expr) => decode_local_list(expr)?,
+        None => Vec::new(),
+    };
+    let workspace_members = decode_workspace(&file)?;
+    Ok(Manifest {
+        package,
+        target,
+        local,
+        workspace_members,
+    })
 }
 
 /// The `target` field of `package` in `project.smith`, when set to a non-`.host` `Target` case.
 pub fn package_target(source: &str) -> Result<Option<Target>, String> {
-    let Ok(tokens) = lexer::lex(source.as_bytes()) else {
-        return Ok(None);
-    };
-    let Ok(file) = parser::parse_library(&tokens) else {
-        return Ok(None);
-    };
-    let (_, target_expr) = package_fields(&file);
-    match target_expr {
-        Some(expr) => decode_target_expr(expr),
-        None => Ok(None),
-    }
+    Ok(manifest(source)?.target)
 }
 
 /// Reads `project.smith`, or gives the errors in it.
@@ -165,7 +300,7 @@ pub fn read(source: &str) -> Result<Read, Vec<Error>> {
     };
     let tokens = lexer::lex(module.as_bytes()).map_err(in_file)?;
     let file = parser::parse_library(&tokens).map_err(in_file)?;
-    let (package, target_expr) = package_fields(&file);
+    let (package, target_expr, _) = package_fields(&file);
     let target = target_expr.and_then(|e| decode_target_expr(e).ok().flatten());
     let mut errors = Vec::new();
     let mut tasks = Vec::new();
