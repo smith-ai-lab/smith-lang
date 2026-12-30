@@ -173,6 +173,46 @@ pub const ONCE: &[Test] = &[
         "sql_ro_compile_time_refusal_of_writes_and_transactions",
         sql_ro_compile_time_refusal_of_writes_and_transactions,
     ),
+    (
+        "sql_wal_v2_frames_and_v1_backward_compatibility",
+        sql_wal_v2_frames_and_v1_backward_compatibility,
+    ),
+    (
+        "sql_continuous_wal_replication_checkpoint_and_cold_boot_restore",
+        sql_continuous_wal_replication_checkpoint_and_cold_boot_restore,
+    ),
+    (
+        "sql_point_in_time_recovery_by_sequence_and_timestamp",
+        sql_point_in_time_recovery_by_sequence_and_timestamp,
+    ),
+    (
+        "sql_backup_generation_id_conditional_put_and_s3_sink",
+        sql_backup_generation_id_conditional_put_and_s3_sink,
+    ),
+    (
+        "sql_replication_non_blocking_retry_queue_telemetry_and_retention_pruning",
+        sql_replication_non_blocking_retry_queue_telemetry_and_retention_pruning,
+    ),
+    (
+        "sql_restore_rejects_corrupted_snapshot_and_wal_checksums",
+        sql_restore_rejects_corrupted_snapshot_and_wal_checksums,
+    ),
+    (
+        "sql_pruning_preserves_pitr_anchor_wal_segments",
+        sql_pruning_preserves_pitr_anchor_wal_segments,
+    ),
+    (
+        "sql_retry_queue_fifo_ordering_and_stalled_status",
+        sql_retry_queue_fifo_ordering_and_stalled_status,
+    ),
+    (
+        "sql_restore_rejects_sequence_gaps_and_handles_timestamp_pitr_multi_gen",
+        sql_restore_rejects_sequence_gaps_and_handles_timestamp_pitr_multi_gen,
+    ),
+    (
+        "sql_s3_list_pagination_percent_encoding_and_sync_replicator",
+        sql_s3_list_pagination_percent_encoding_and_sync_replicator,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -6284,3 +6324,1141 @@ fn main() <Alloc> {{
     }
 }
 
+
+fn sql_wal_v2_frames_and_v1_backward_compatibility() {
+    let source = r#"
+use std.bits (bit_and, bit_xor, shift_right)
+use std.console (Console, print)
+use std.fs (memory as fs_memory, read_all, write_all)
+use std.int (wrapping_mul)
+use std.list (push)
+use std.sql
+use std.telemetry (capture as capture_telemetry)
+use std.time (Time, instant)
+
+struct Item {
+  id: Int
+  name: str
+}
+
+fn fnv1a_32(bytes: List[Byte], start: Nat, end: Nat) -> u32 {
+  mut h: u32 = 2166136261
+  if start <= end and end <= bytes.size {
+    loop i in start..end {
+      if i < bytes.size {
+        b: u32 = bytes[i]
+        h = wrapping_mul(bit_xor(h, b), 16777619)
+      }
+    }
+  }
+  h
+}
+
+fn push_u32(buf: mut List[Byte], n: u32) <Alloc> {
+  push(mut buf, bit_and(n, 255))
+  push(mut buf, bit_and(shift_right(n, 8), 255))
+  push(mut buf, bit_and(shift_right(n, 16), 255))
+  push(mut buf, bit_and(shift_right(n, 24), 255))
+}
+
+fn main() <Console, Alloc> {
+  items: sql.Table[Item] = sql.table("items")
+  with fs_memory([])
+  with sql.memory_backup_sink([])
+
+  // 1. Write v2 WAL frames with monotonic seq and timestamps via open_replicated
+  mut clock_ms: 0..4611686018427387904 = 1000
+  cap = capture_telemetry {
+    Time(
+      now: {
+        t = clock_ms
+        if t < 1000000000 {
+          clock_ms = t + 500
+        }
+        instant(t)
+      },
+      sleep: fn(_) {},
+      body: {
+        cfg = sql.backup_config("gen-v2", checkpoint_frames: 16)
+        _ = sql.open_replicated("v2.smdb", cfg) {
+          _ = sql.insert(items, Item(id: 1, name: "alpha"))
+          _ = sql.insert(items, Item(id: 2, name: "beta"))
+        }
+      },
+    )
+  }
+  _ = cap
+
+  match read_all("v2.smdb.wal") {
+    .ok(wal_bytes) {
+      if wal_bytes.size > 4 {
+        print("v2_version:{wal_bytes[4]}")
+      }
+      match sql.inspect_wal(wal_bytes) {
+        .ok(metas) {
+          print("v2_frames:{metas.size}")
+          if metas.size >= 2 {
+            print("v2_f0:{metas[0].seq}:{metas[0].timestamp_ms}:{metas[0].op_count}")
+            print("v2_f1:{metas[1].seq}:{metas[1].timestamp_ms}:{metas[1].op_count}")
+          }
+        }
+        .err(e) { print("v2_inspect_err:{e}") }
+      }
+
+      // Corrupt a byte in the v2 WAL and verify inspect_wal rejects checksum
+      mut bad: List[Byte] = []
+      loop i in 0..wal_bytes.size {
+        if i == 12 {
+          push(mut bad, bit_xor(wal_bytes[i], 1))
+        } else {
+          push(mut bad, wal_bytes[i])
+        }
+      }
+      match sql.inspect_wal(bad) {
+        .ok(_) { print("v2_corrupt:unexpected_ok") }
+        .err(_) { print("v2_corrupt:rejected") }
+      }
+
+      // 2. Convert frame 0 payload from v2 into a legacy SMWL v1 WAL file
+      //    and verify both inspect_wal and sql.open replay it cleanly!
+      v2_frame_size = metas_size_helper(wal_bytes)
+      mut v1_wal: List[Byte] = [83, 77, 87, 76, 1, 0, 0, 0]
+      mut v1_frame: List[Byte] = [83, 77, 87, 70]
+      loop i in 28..32 {
+        if i < wal_bytes.size {
+          push(mut v1_frame, wal_bytes[i])
+        }
+      }
+      payload_end: Nat = if v2_frame_size >= 8 and v2_frame_size <= 1000000 { 8 + v2_frame_size - 8 } else { 32 }
+      if payload_end > 32 {
+        loop i in 32..payload_end {
+          if i < wal_bytes.size {
+            push(mut v1_frame, wal_bytes[i])
+          }
+        }
+      }
+      crc = fnv1a_32(v1_frame, 0, v1_frame.size)
+      push_u32(mut v1_frame, crc)
+      push(mut v1_frame, 69)
+      push(mut v1_frame, 78)
+      push(mut v1_frame, 68)
+      push(mut v1_frame, 70)
+      loop i in 0..v1_frame.size {
+        push(mut v1_wal, v1_frame[i])
+      }
+
+      match sql.inspect_wal(v1_wal) {
+        .ok(v1_metas) {
+          if v1_metas.size > 0 {
+            print("v1_frames:{v1_metas.size}:{v1_metas[0].seq}:{v1_metas[0].timestamp_ms}")
+          }
+        }
+        .err(e) { print("v1_inspect_err:{e}") }
+      }
+
+      // Write v1 WAL beside an empty base and verify sql.open recovers row 1
+      match read_all("v2.smdb") {
+        .ok(base_bytes) {
+          _ = write_all("v1.smdb", base_bytes)
+          _ = write_all("v1.smdb.wal", v1_wal)
+          _ = sql.open("v1.smdb") {
+            match sql.from(items) |> sql.all() {
+              .ok(rows) {
+                if rows.size > 0 {
+                  print("v1_replay:{rows.size}:{rows[0].id}:{rows[0].name}")
+                }
+              }
+              .err(e) { print("v1_replay_err:{e}") }
+            }
+          }
+        }
+        .err(e) { print("base_err:{e}") }
+      }
+    }
+    .err(e) { print("read_wal_err:{e}") }
+  }
+}
+
+fn metas_size_helper(wal_bytes: List[Byte]) -> Nat <Alloc> {
+  match sql.inspect_wal(wal_bytes) {
+    .ok(ms) { if ms.size > 0 { ms[0].byte_size } else { 0 } }
+    .err(_) { 0 }
+  }
+}
+"#;
+    let out = run_eval(source);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "v2_version:2");
+    assert_eq!(lines[1], "v2_frames:2");
+    assert_eq!(lines[2], "v2_f0:1:1000:1");
+    assert_eq!(lines[3], "v2_f1:2:1500:1");
+    assert_eq!(lines[4], "v2_corrupt:rejected");
+    assert_eq!(lines[5], "v1_frames:1:1:0");
+    assert_eq!(lines[6], "v1_replay:1:1:alpha");
+}
+
+fn sql_continuous_wal_replication_checkpoint_and_cold_boot_restore() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs (memory as fs_memory)
+use std.sql
+use std.telemetry (capture as capture_telemetry)
+use std.time (Time, instant)
+
+struct Note {
+  id: Int
+  body: str
+}
+
+fn main() <Console, Alloc> {
+  notes: sql.Table[Note] = sql.table("notes")
+  with sql.memory_backup_sink([])
+
+  mut clock_ms: 0..4611686018427387904 = 1000
+  cap = capture_telemetry {
+    Time(
+      now: {
+        t = clock_ms
+        if t < 1000000000 {
+          clock_ms = t + 1000
+        }
+        instant(t)
+      },
+      sleep: fn(_) {},
+      body: {
+        with fs_memory([])
+        cfg = sql.backup_config("gen-prod-1", checkpoint_frames: 3)
+        rep_res = sql.open_replicated("app.smdb", cfg) {
+          _ = sql.create_primary_index(notes, "pk_notes") { n -> n.id }
+          _ = sql.insert(notes, Note(id: 1, body: "first"))
+          // 2 frames written so far (index + insert 1) -> no snapshot yet
+          objs_before = match sql.list("generations/gen-prod-1/snapshots/") {
+            .ok(xs) { xs.size }
+            .err(_) { 99 }
+          }
+          // 3rd frame triggers auto-checkpoint and atomic snapshot upload!
+          _ = sql.insert(notes, Note(id: 2, body: "second"))
+          objs_after = match sql.list("generations/gen-prod-1/snapshots/") {
+            .ok(xs) { xs.size }
+            .err(_) { 99 }
+          }
+          // 4th frame is post-checkpoint incremental WAL segment (epoch 1)
+          _ = sql.insert(notes, Note(id: 3, body: "third"))
+          (objs_before, objs_after)
+        }
+        match rep_res {
+          .ok(((snaps_before, snaps_after), status)) {
+            print("snaps:{snaps_before}:{snaps_after}")
+            print("status:{status.gen_id}:{status.last_replicated_epoch}:{status.last_replicated_seq}:{status.pending_items}:{status.lag_bytes}")
+          }
+          .err(e) { print("rep_err:{e}") }
+        }
+      },
+    )
+  }
+  _ = cap
+
+  // Cold-boot restore into a completely empty local filesystem!
+  with fs_memory([])
+  match sql.restore("recovered.smdb", .latest) {
+    .ok(report) {
+      print("restore:{report.gen_id}:{report.restored_epoch}:{report.restored_seq}:{report.frames_replayed}")
+    }
+    .err(e) { print("restore_err:{e}") }
+  }
+
+  _ = sql.open_ro("recovered.smdb") {
+    match sql.from(notes) |> sql.order_by(.asc) { n -> n.id } |> sql.all() {
+      .ok(rows) {
+        print("rows:{rows.size}")
+        loop i in 0..rows.size {
+          print("row:{rows[i].id}:{rows[i].body}")
+        }
+      }
+      .err(e) { print("read_err:{e}") }
+    }
+  }
+}
+"#;
+    let out = run_eval(source);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "snaps:0:1");
+    assert_eq!(lines[1], "status:gen-prod-1:1:4:0:0");
+    assert_eq!(lines[2], "restore:gen-prod-1:1:4:1");
+    assert_eq!(lines[3], "rows:3");
+    assert_eq!(lines[4], "row:1:first");
+    assert_eq!(lines[5], "row:2:second");
+    assert_eq!(lines[6], "row:3:third");
+}
+
+fn sql_point_in_time_recovery_by_sequence_and_timestamp() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs (Fs, memory as fs_memory)
+use std.sql
+use std.telemetry (capture as capture_telemetry)
+use std.time (Time, instant)
+
+struct Record {
+  id: Int
+  val: str
+}
+
+fn dump_db(path: str, tag: str, records: sql.Table[Record]) <Fs, Console, Alloc> {
+  _ = sql.open_ro(path) {
+    match sql.from(records) |> sql.order_by(.asc) { r -> r.id } |> sql.all() {
+      .ok(rows) {
+        mut s = "{tag}:{rows.size}"
+        loop i in 0..rows.size {
+          s = "{s},{rows[i].id}={rows[i].val}"
+        }
+        print(s)
+      }
+      .err(e) { print("{tag}:err:{e}") }
+    }
+  }
+}
+
+fn main() <Console, Alloc> {
+  records: sql.Table[Record] = sql.table("records")
+  with sql.memory_backup_sink([])
+
+  mut clock_ms: 0..4611686018427387904 = 1000
+  cap = capture_telemetry {
+    Time(
+      now: {
+        t = clock_ms
+        if t < 1000000000 {
+          clock_ms = t + 1000
+        }
+        instant(t)
+      },
+      sleep: fn(_) {},
+      body: {
+        with fs_memory([])
+        cfg = sql.backup_config("gen-pitr", checkpoint_frames: 3)
+        _ = sql.open_replicated("pitr.smdb", cfg) {
+          // seq 1, ts 1000
+          _ = sql.insert(records, Record(id: 1, val: "v1"))
+          // seq 2, ts 2000
+          _ = sql.insert(records, Record(id: 2, val: "v2"))
+          // seq 3, ts 3000 -> triggers checkpoint snapshot (epoch 1, seq 3, ts 3000)
+          _ = sql.from(records) |> sql.where { r -> r.id == 1 } |> sql.update { r -> Record(..r, val: "v1_edit") }
+          // seq 4, ts 4000 (epoch 1 WAL)
+          _ = sql.insert(records, Record(id: 3, val: "v3"))
+          // seq 5, ts 5000 (epoch 1 WAL)
+          _ = sql.from(records) |> sql.where { r -> r.id == 2 } |> sql.delete()
+        }
+      },
+    )
+  }
+  _ = cap
+
+  // PITR to seq 2 (before update and checkpoint)
+  with fs_memory([])
+  match sql.restore("r_seq2.smdb", .at_seq(2)) {
+    .ok(rep) { print("seq2_meta:{rep.restored_seq}:{rep.frames_replayed}") }
+    .err(e) { print("seq2_err:{e}") }
+  }
+  dump_db("r_seq2.smdb", "seq2", records)
+
+  // PITR to timestamp 3500ms (after seq 3 checkpoint at 3000ms, before seq 4 at 4000ms)
+  match sql.restore("r_ts3500.smdb", .at_timestamp_ms(3500)) {
+    .ok(rep) { print("ts3500_meta:{rep.restored_seq}:{rep.frames_replayed}") }
+    .err(e) { print("ts3500_err:{e}") }
+  }
+  dump_db("r_ts3500.smdb", "ts3500", records)
+
+  // PITR to seq 4 (after insert 3, before delete 2)
+  match sql.restore("r_seq4.smdb", .at_seq(4)) {
+    .ok(rep) { print("seq4_meta:{rep.restored_seq}:{rep.frames_replayed}") }
+    .err(e) { print("seq4_err:{e}") }
+  }
+  dump_db("r_seq4.smdb", "seq4", records)
+
+  // Restore latest (seq 5: row 2 deleted)
+  match sql.restore("r_latest.smdb", .latest) {
+    .ok(rep) { print("latest_meta:{rep.restored_seq}:{rep.frames_replayed}") }
+    .err(e) { print("latest_err:{e}") }
+  }
+  dump_db("r_latest.smdb", "latest", records)
+}
+"#;
+    let out = run_eval(source);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "seq2_meta:2:2");
+    assert_eq!(lines[1], "seq2:2,1=v1,2=v2");
+    assert_eq!(lines[2], "ts3500_meta:3:0");
+    assert_eq!(lines[3], "ts3500:2,1=v1_edit,2=v2");
+    assert_eq!(lines[4], "seq4_meta:4:1");
+    assert_eq!(lines[5], "seq4:3,1=v1_edit,2=v2,3=v3");
+    assert_eq!(lines[6], "latest_meta:5:2");
+    assert_eq!(lines[7], "latest:2,1=v1_edit,3=v3");
+}
+
+fn sql_backup_generation_id_conditional_put_and_s3_sink() {
+    let source = r#"
+use std.console (Console, print)
+use std.fetch (Fetch, Reply)
+use std.fs (memory as fs_memory)
+use std.list (push)
+use std.sql
+use std.telemetry (capture as capture_telemetry)
+use std.time (Time, instant)
+
+struct Row {
+  id: Int
+  v: str
+}
+
+fn main() <Console, Alloc> {
+  rows: sql.Table[Row] = sql.table("rows")
+
+  // 1. Split-brain protection: pre-seed key for gen-shared epoch 0 seq 1 ts 1000
+  pre_key = "generations/gen-shared/wal/00000000_0000000000000001_0000000000000001_0000000000001000.smwl"
+  sentinel: List[Byte] = [1, 2, 3, 4]
+  with sql.memory_backup_sink([sql.MemoryBackupObject(key: pre_key, data: sentinel)])
+
+  cap = capture_telemetry {
+    Time(
+      now: { instant(1000) },
+      sleep: fn(_) {},
+      body: {
+        with fs_memory([])
+        cfg = sql.backup_config("gen-shared", checkpoint_frames: 16)
+        sb_res = sql.open_replicated("sb.smdb", cfg) {
+          _ = sql.insert(rows, Row(id: 1, v: "conflict"))
+          ()
+        }
+        match sb_res {
+          .ok((_, status)) {
+            print("conflicts:{status.conflict_count}")
+          }
+          .err(e) { print("sb_err:{e}") }
+        }
+      },
+    )
+  }
+  mut saw_conflict_log = false
+  loop i in 0..cap.events.size {
+    if cap.events[i].message == "sql.wal.replication_conflict" {
+      saw_conflict_log = true
+    }
+  }
+  print("conflict_log:{saw_conflict_log}")
+  // Verify the existing object was NOT overwritten!
+  match sql.get(pre_key) {
+    .ok(bs) {
+      if bs.size >= 4 {
+        print("preserved:{bs.size}:{bs[0]}:{bs[3]}")
+      }
+    }
+    .err(e) { print("get_err:{e}") }
+  }
+
+  // 2. S3/R2 BackupSink handler over mock Fetch
+  mut seen_if_none_match = false
+  mut seen_auth = false
+  mut seen_delete = false
+  mut put_calls: Nat = 0
+  Fetch(
+    send: fn(req) {
+      match req {
+        .put(u) {
+          pc = put_calls
+          if pc < 1000 {
+            put_calls = pc + 1
+          }
+          loop i in 0..u.headers.size {
+            (hn, hv) = u.headers[i]
+            if "{hn}" == "if-none-match" and "{hv}" == "*" {
+              seen_if_none_match = true
+            }
+            if "{hn}" == "authorization" and "{hv}" == "Bearer tok123" {
+              seen_auth = true
+            }
+          }
+          if put_calls == 1 {
+            .ok(Reply(status: 200, headers: [], body: []))
+          } else if put_calls == 2 {
+            .ok(Reply(status: 412, headers: [], body: []))
+          } else {
+            .ok(Reply(status: 503, headers: [], body: []))
+          }
+        }
+        .get(u) {
+          if u.url == "http://s3.local/mybucket/db/missing.smdb" {
+            .ok(Reply(status: 404, headers: [], body: []))
+          } else if u.url == "http://s3.local/mybucket?list-type=2&prefix=db%2Fgenerations%2F" {
+            xml = "<ListBucketResult><Contents><Key>db/generations/g1/snapshots/00000001_0000000000000001_0000000000001000.smdb</Key><Size>42</Size></Contents></ListBucketResult>"
+            mut body_bs: List[Byte] = []
+            raw = xml.bytes
+            loop i in 0..raw.size {
+              push(mut body_bs, raw[i])
+            }
+            .ok(Reply(status: 200, headers: [], body: body_bs))
+          } else {
+            .ok(Reply(status: 200, headers: [], body: [9, 8, 7]))
+          }
+        }
+        .delete(_) {
+          seen_delete = true
+          .ok(Reply(status: 204, headers: [], body: []))
+        }
+        _ { .ok(Reply(status: 200, headers: [], body: [])) }
+      }
+    },
+    body: {
+      s3_cfg = sql.s3_config("http://s3.local", "mybucket", prefix: "db", auth_header: "Bearer tok123")
+      with sql.s3_backup_sink(s3_cfg)
+      r1 = sql.put_if_absent("k1", [1, 2])
+      r2 = sql.put_if_absent("k1", [1, 2])
+      r3 = sql.put_if_absent("k2", [3])
+      r4 = sql.get("missing.smdb")
+      r5 = sql.list("generations/")
+      r6 = sql.remove("k1")
+      ok1 = match r1 {
+        .ok(_) { true }
+        _ { false }
+      }
+      ok2 = match r2 {
+        .err(.already_exists(_)) { true }
+        _ { false }
+      }
+      ok3 = match r3 {
+        .err(.transient(_)) { true }
+        _ { false }
+      }
+      ok4 = match r4 {
+        .err(.not_found(_)) { true }
+        _ { false }
+      }
+      ok5 = match r5 {
+        .ok(xs) { xs.size == 1 and xs[0].key == "generations/g1/snapshots/00000001_0000000000000001_0000000000001000.smdb" and xs[0].size == 42 }
+        _ { false }
+      }
+      ok6 = match r6 {
+        .ok(_) { true }
+        _ { false }
+      }
+      print("s3_results:{ok1}:{ok2}:{ok3}:{ok4}:{ok5}:{ok6}")
+    },
+  )
+  print("s3_headers:{seen_if_none_match}:{seen_auth}:{seen_delete}")
+}
+"#;
+    let out = run_eval(source);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "conflicts:1");
+    assert_eq!(lines[1], "conflict_log:true");
+    assert_eq!(lines[2], "preserved:4:1:4");
+    assert_eq!(lines[3], "s3_results:true:true:true:true:true:true");
+    assert_eq!(lines[4], "s3_headers:true:true:true");
+}
+
+fn sql_replication_non_blocking_retry_queue_telemetry_and_retention_pruning() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs (memory as fs_memory)
+use std.sql
+use std.telemetry (capture as capture_telemetry)
+use std.time (Time, instant)
+
+struct Ev {
+  id: Int
+  msg: str
+}
+
+fn main() <Console, Alloc> {
+  evs: sql.Table[Ev] = sql.table("evs")
+  with sql.memory_backup_sink([])
+  with fs_memory([])
+
+  // 1. Transient outage: first 2 puts fail, commits must NOT fail or block!
+  mut clock_ms: 0..4611686018427387904 = 1000
+  cap = capture_telemetry {
+    Time(
+      now: { instant(clock_ms) },
+      sleep: fn(_) {},
+      body: {
+        cfg = sql.backup_config(
+          "gen-retry",
+          retention_ms: 3000,
+          min_snapshots_to_keep: 1,
+          base_backoff_ms: 100,
+          max_backoff_ms: 1000,
+          checkpoint_frames: 2,
+        )
+        // Simulate 2 transient put failures during writes
+        mut rep = sql.fail_next_backup_puts(2) {
+          mut r = sql.start_replicator("retry.smdb", cfg)
+          _ = sql.open_replicated_with("retry.smdb", mut r) {
+            r1 = sql.insert(evs, Ev(id: 1, msg: "during_outage_1"))
+            r2 = sql.insert(evs, Ev(id: 2, msg: "during_outage_2"))
+            ok1 = match r1 {
+              .ok(_) { true }
+              .err(_) { false }
+            }
+            ok2 = match r2 {
+              .ok(_) { true }
+              .err(_) { false }
+            }
+            print("commits_ok:{ok1}:{ok2}")
+          }
+          r
+        }
+        st_during = sql.replication_status(rep)
+        print("during_lag:{st_during.pending_items > 0}:{st_during.lag_bytes > 0}")
+
+        // Advance clock past exponential backoff (100ms) and flush retry queue
+        clock_ms = 2000
+        st_after = sql.flush_replicator(mut rep)
+        print("after_flush:{st_after.pending_items}:{st_after.lag_bytes}:{st_after.last_replicated_epoch}:{st_after.last_replicated_seq}")
+
+        // 2. Write two more checkpoints at t=2500 and t=10000 to trigger retention pruning
+        clock_ms = 2500
+        _ = sql.open_replicated_with("retry.smdb", mut rep) {
+          _ = sql.insert(evs, Ev(id: 3, msg: "batch2_a"))
+          _ = sql.insert(evs, Ev(id: 4, msg: "batch2_b"))
+        }
+        clock_ms = 10000
+        _ = sql.open_replicated_with("retry.smdb", mut rep) {
+          _ = sql.insert(evs, Ev(id: 5, msg: "batch3_a"))
+          _ = sql.insert(evs, Ev(id: 6, msg: "batch3_b"))
+        }
+        st_final = sql.replication_status(rep)
+        print("pruned:{st_final.pruned_objects > 0}:{st_final.last_replicated_epoch}")
+      },
+    )
+  }
+
+  // Verify telemetry captured both non-zero lag during outage and zero lag after recovery
+  mut saw_nonzero_lag = false
+  mut saw_zero_lag = false
+  mut saw_retry_warn = false
+  mut saw_epoch_metric = false
+  loop i in 0..cap.events.size {
+    ev = cap.events[i]
+    if ev.message == "sql.wal.replication_retry" {
+      saw_retry_warn = true
+    }
+    if ev.message == "sql.wal.replication_metrics" {
+      loop a in 0..ev.attrs.size {
+        if ev.attrs[a].key == "wal_replication_lag_bytes" {
+          match ev.attrs[a].value {
+            .integer(n) {
+              if n > 0 { saw_nonzero_lag = true }
+              if n == 0 { saw_zero_lag = true }
+            }
+            _ {}
+          }
+        }
+        if ev.attrs[a].key == "last_replicated_epoch" {
+          saw_epoch_metric = true
+        }
+      }
+    }
+  }
+  print("telemetry:{saw_retry_warn}:{saw_nonzero_lag}:{saw_zero_lag}:{saw_epoch_metric}")
+
+  // Verify latest restore still succeeds with all 6 rows after retention pruning
+  with fs_memory([])
+  match sql.restore("pruned_restored.smdb", .latest) {
+    .ok(_) {
+      _ = sql.open_ro("pruned_restored.smdb") {
+        match sql.from(evs) |> sql.count() {
+          .ok(n) { print("restored_count:{n}") }
+          .err(e) { print("count_err:{e}") }
+        }
+      }
+    }
+    .err(e) { print("restore_err:{e}") }
+  }
+}
+"#;
+    let out = run_eval(source);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "commits_ok:true:true");
+    assert_eq!(lines[1], "during_lag:true:true");
+    assert_eq!(lines[2], "after_flush:0:0:1:2");
+    assert_eq!(lines[3], "pruned:true:3");
+    assert_eq!(lines[4], "telemetry:true:true:true:true");
+    assert_eq!(lines[5], "restored_count:6");
+}
+
+fn sql_restore_rejects_corrupted_snapshot_and_wal_checksums() {
+    let source = r#"
+use std.bits (bit_xor)
+use std.console (Console, print)
+use std.fs (memory as fs_memory)
+use std.list (push)
+use std.sql
+use std.telemetry (capture as capture_telemetry)
+use std.time (Time, instant)
+
+struct Item {
+  id: Int
+  v: str
+}
+
+fn flip_byte(bs: List[Byte], at: Nat) -> List[Byte] <Alloc> {
+  mut acc: List[Byte] = []
+  loop i in 0..bs.size {
+    if i == at {
+      push(mut acc, bit_xor(bs[i], 255))
+    } else {
+      push(mut acc, bs[i])
+    }
+  }
+  acc
+}
+
+fn main() <Console, Alloc> {
+  items: sql.Table[Item] = sql.table("items")
+  with sql.memory_backup_sink([])
+
+  mut clock_ms: 0..4611686018427387904 = 1000
+  cap = capture_telemetry {
+    Time(
+      now: {
+        t = clock_ms
+        if t < 1000000000 {
+          clock_ms = t + 1000
+        }
+        instant(t)
+      },
+      sleep: fn(_) {},
+      body: {
+        with fs_memory([])
+        cfg = sql.backup_config("gen-corrupt", checkpoint_frames: 2)
+        _ = sql.open_replicated("c.smdb", cfg) {
+          _ = sql.insert(items, Item(id: 1, v: "a"))
+          _ = sql.insert(items, Item(id: 2, v: "b"))
+          _ = sql.insert(items, Item(id: 3, v: "c"))
+        }
+      },
+    )
+  }
+  _ = cap
+
+  // Corrupt the post-checkpoint WAL segment and verify restore rejects it
+  match sql.list("generations/gen-corrupt/wal/") {
+    .ok(wals) {
+      if wals.size > 0 {
+        wal_key = wals[wals.size - 1].key
+        match sql.get(wal_key) {
+          .ok(orig_wal) {
+            _ = sql.put(wal_key, flip_byte(orig_wal, 12))
+            with fs_memory([])
+            match sql.restore("bad_wal.smdb", .latest) {
+              .ok(_) { print("bad_wal:unexpected_ok") }
+              .err(_) { print("bad_wal:rejected") }
+            }
+            // Restore good WAL
+            _ = sql.put(wal_key, orig_wal)
+          }
+          .err(e) { print("wal_get_err:{e}") }
+        }
+      }
+    }
+    .err(e) { print("wal_list_err:{e}") }
+  }
+
+  // Corrupt the snapshot and verify restore rejects it
+  match sql.list("generations/gen-corrupt/snapshots/") {
+    .ok(snaps) {
+      if snaps.size > 0 {
+        snap_key = snaps[snaps.size - 1].key
+        match sql.get(snap_key) {
+          .ok(orig_snap) {
+            _ = sql.put(snap_key, flip_byte(orig_snap, 10))
+            with fs_memory([])
+            match sql.restore("bad_snap.smdb", .latest) {
+              .ok(_) { print("bad_snap:unexpected_ok") }
+              .err(_) { print("bad_snap:rejected") }
+            }
+          }
+          .err(e) { print("snap_get_err:{e}") }
+        }
+      }
+    }
+    .err(e) { print("snap_list_err:{e}") }
+  }
+}
+"#;
+    let out = run_eval(source);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "bad_wal:rejected");
+    assert_eq!(lines[1], "bad_snap:rejected");
+}
+
+fn sql_pruning_preserves_pitr_anchor_wal_segments() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs (memory as fs_memory)
+use std.sql
+use std.telemetry (capture as capture_telemetry)
+use std.time (Time, instant)
+
+struct Item {
+  id: Int
+  v: str
+}
+
+fn main() <Console, Alloc> {
+  items: sql.Table[Item] = sql.table("items")
+  with sql.memory_backup_sink([])
+  with fs_memory([])
+
+  // retention_ms = 5000. At t=10000, cutoff = 5000.
+  // Epoch 1 snapshot at t=1000 is the PITR anchor for [5000, 10000].
+  // Epoch 1 WAL at t=2000 (seq 3) is < cutoff, but belongs to oldest_kept_epoch (1),
+  // so pruning MUST keep it to allow PITR to t=5500 without a sequence gap!
+  mut clock_ms: 0..4611686018427387904 = 1000
+  cap = capture_telemetry {
+    Time(
+      now: { instant(clock_ms) },
+      sleep: fn(_) {},
+      body: {
+        cfg = sql.backup_config(
+          "gen-anchor",
+          retention_ms: 5000,
+          min_snapshots_to_keep: 1,
+          checkpoint_frames: 2,
+        )
+        mut rep = sql.start_replicator("anchor.smdb", cfg)
+        // Epoch 0 -> Epoch 1 snapshot at t=1000 (seq 1, 2)
+        clock_ms = 1000
+        _ = sql.open_replicated_with("anchor.smdb", mut rep) {
+          _ = sql.insert(items, Item(id: 1, v: "a"))
+          _ = sql.insert(items, Item(id: 2, v: "b"))
+        }
+        // Epoch 1 WAL frame seq 3 at t=2000 (< cutoff 5000!), then seq 4 at t=6000 -> Epoch 2 snapshot
+        _ = sql.open_replicated_with("anchor.smdb", mut rep) {
+          clock_ms = 2000
+          _ = sql.insert(items, Item(id: 3, v: "c"))
+          clock_ms = 6000
+          _ = sql.insert(items, Item(id: 4, v: "d"))
+        }
+        // Epoch 2 WAL frames seq 5, 6 at t=10000 -> Epoch 3 snapshot (triggers pruning with cutoff=5000)
+        clock_ms = 10000
+        _ = sql.open_replicated_with("anchor.smdb", mut rep) {
+          _ = sql.insert(items, Item(id: 5, v: "e"))
+          _ = sql.insert(items, Item(id: 6, v: "f"))
+        }
+      },
+    )
+  }
+  _ = cap
+
+  // PITR to t=5500 (inside [5000, 10000]) needs anchor snapshot ep=1 (seq 2, t=1000) + ep=1 WAL seq 3 (t=2000)
+  with fs_memory([])
+  match sql.restore("pitr_anchor.smdb", .at_timestamp_ms(5500)) {
+    .ok(rep) {
+      print("pitr_ok:{rep.restored_epoch}:{rep.restored_seq}:{rep.frames_replayed}")
+      _ = sql.open_ro("pitr_anchor.smdb") {
+        match sql.from(items) |> sql.count() {
+          .ok(n) { print("pitr_count:{n}") }
+          .err(e) { print("count_err:{e}") }
+        }
+      }
+    }
+    .err(e) { print("pitr_err:{e}") }
+  }
+}
+"#;
+    let out = run_eval(source);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "pitr_ok:1:3:1");
+    assert_eq!(lines[1], "pitr_count:3");
+}
+
+fn sql_retry_queue_fifo_ordering_and_stalled_status() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs (memory as fs_memory)
+use std.sql
+use std.telemetry (capture as capture_telemetry)
+use std.time (Time, instant)
+
+struct Row {
+  id: Int
+  v: str
+}
+
+fn main() <Console, Alloc> {
+  rows: sql.Table[Row] = sql.table("rows")
+  with sql.memory_backup_sink([])
+  with fs_memory([])
+
+  mut clock_ms: 0..4611686018427387904 = 1000
+  cap = capture_telemetry {
+    Time(
+      now: { instant(clock_ms) },
+      sleep: fn(_) {},
+      body: {
+        cfg = sql.backup_config(
+          "gen-fifo",
+          max_retries: 2,
+          base_backoff_ms: 500,
+          max_backoff_ms: 1000,
+          checkpoint_frames: 16,
+        )
+        with sql.fail_next_backup_puts(2)
+        // Frame 1 fails transiently (fail 1/2) -> stays at head in backoff until t=1500.
+        // Frames 2 and 3 MUST NOT be uploaded out of order ahead of frame 1!
+        mut rep = sql.start_replicator("fifo.smdb", cfg)
+        _ = sql.open_replicated_with("fifo.smdb", mut rep) {
+          _ = sql.insert(rows, Row(id: 1, v: "one"))
+          _ = sql.insert(rows, Row(id: 2, v: "two"))
+          _ = sql.insert(rows, Row(id: 3, v: "three"))
+        }
+        st1 = sql.replication_status(rep)
+        objs1 = match sql.list("generations/gen-fifo/") {
+          .ok(xs) { xs.size }
+          .err(_) { 99 }
+        }
+        print("after_fail1:{st1.last_replicated_seq}:{st1.pending_items}:{objs1}:{st1.stalled}")
+
+        // Before backoff window expires (t=1200), flush must keep FIFO blocked
+        clock_ms = 1200
+        st2 = sql.flush_replicator(mut rep)
+        print("before_backoff:{st2.last_replicated_seq}:{st2.pending_items}")
+
+        // Second failure (fail 2/2) reaches max_retries=2 -> marks stalled=true, does NOT drop frame 1!
+        clock_ms = 1600
+        st3 = sql.flush_replicator(mut rep)
+        print("stalled:{st3.stalled}:{st3.last_error.size > 0}:{st3.pending_items}:{st3.last_replicated_seq}")
+
+        // Once sink recovers and backoff elapses, all 3 frames drain in strict FIFO order!
+        clock_ms = 3000
+        st4 = sql.flush_replicator(mut rep)
+        print("recovered:{st4.stalled}:{st4.pending_items}:{st4.last_replicated_seq}")
+      },
+    )
+  }
+  _ = cap
+
+  with fs_memory([])
+  match sql.restore("fifo_restored.smdb", .latest) {
+    .ok(report) { print("restored:{report.restored_seq}:{report.frames_replayed}") }
+    .err(e) { print("restore_err:{e}") }
+  }
+}
+"#;
+    let out = run_eval(source);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "after_fail1:0:3:0:false");
+    assert_eq!(lines[1], "before_backoff:0:3");
+    assert_eq!(lines[2], "stalled:true:true:3:0");
+    assert_eq!(lines[3], "recovered:false:0:3");
+    assert_eq!(lines[4], "restored:3:3");
+}
+
+fn sql_restore_rejects_sequence_gaps_and_handles_timestamp_pitr_multi_gen() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs (memory as fs_memory)
+use std.sql
+use std.telemetry (capture as capture_telemetry)
+use std.time (Time, instant)
+
+struct Row {
+  id: Int
+  v: str
+}
+
+fn main() <Console, Alloc> {
+  rows: sql.Table[Row] = sql.table("rows")
+  with sql.memory_backup_sink([])
+
+  // 1. Sequence gap rejection: write seq 1, 2, 3, delete seq 2 from sink -> restore MUST reject!
+  mut clock_ms: 0..4611686018427387904 = 1000
+  cap1 = capture_telemetry {
+    Time(
+      now: { instant(clock_ms) },
+      sleep: fn(_) {},
+      body: {
+        with fs_memory([])
+        cfg = sql.backup_config("gen-gap", checkpoint_frames: 16)
+        _ = sql.open_replicated("gap.smdb", cfg) {
+          clock_ms = 1000
+          _ = sql.insert(rows, Row(id: 1, v: "a"))
+          clock_ms = 2000
+          _ = sql.insert(rows, Row(id: 2, v: "b"))
+          clock_ms = 3000
+          _ = sql.insert(rows, Row(id: 3, v: "c"))
+        }
+      },
+    )
+  }
+  _ = cap1
+  _ = sql.remove("generations/gen-gap/wal/00000000_0000000000000002_0000000000000002_0000000000002000.smwl")
+  with fs_memory([])
+  match sql.restore("gap_out.smdb", .latest, gen_id: .some("gen-gap")) {
+    .ok(_) { print("gap:unexpected_ok") }
+    .err(_) { print("gap:rejected") }
+  }
+
+  // 2. Prefix replay under .at_timestamp_ms with clock skew (t=1000, t=3000, t=2000):
+  //    .at_timestamp_ms(2500) MUST stop at seq 1 and NOT apply seq 3!
+  cap2 = capture_telemetry {
+    Time(
+      now: { instant(clock_ms) },
+      sleep: fn(_) {},
+      body: {
+        with fs_memory([])
+        cfg = sql.backup_config("gen-skew", checkpoint_frames: 16)
+        _ = sql.open_replicated("skew.smdb", cfg) {
+          clock_ms = 1000
+          _ = sql.insert(rows, Row(id: 1, v: "s1"))
+          clock_ms = 3000
+          _ = sql.insert(rows, Row(id: 2, v: "s2"))
+          clock_ms = 2000
+          _ = sql.insert(rows, Row(id: 3, v: "s3"))
+        }
+      },
+    )
+  }
+  _ = cap2
+  match sql.restore("skew_out.smdb", .at_timestamp_ms(2500), gen_id: .some("gen-skew")) {
+    .ok(rep) { print("skew:{rep.restored_seq}:{rep.frames_replayed}") }
+    .err(e) { print("skew_err:{e}") }
+  }
+
+  // 3. Multi-generation auto-selection with .at_timestamp_ms:
+  //    gen-old has t=1000, 2000; gen-new has t=5000, 6000.
+  //    restore(.at_timestamp_ms(2500)) with gen_id: .none MUST pick gen-old!
+  with sql.memory_backup_sink([])
+  cap3 = capture_telemetry {
+    Time(
+      now: { instant(clock_ms) },
+      sleep: fn(_) {},
+      body: {
+        with fs_memory([])
+        _ = sql.open_replicated("old.smdb", sql.backup_config("gen-old", checkpoint_frames: 16)) {
+          clock_ms = 1000
+          _ = sql.insert(rows, Row(id: 1, v: "old1"))
+          clock_ms = 2000
+          _ = sql.insert(rows, Row(id: 2, v: "old2"))
+        }
+        with fs_memory([])
+        _ = sql.open_replicated("new.smdb", sql.backup_config("gen-new", checkpoint_frames: 16)) {
+          clock_ms = 5000
+          _ = sql.insert(rows, Row(id: 10, v: "new1"))
+          clock_ms = 6000
+          _ = sql.insert(rows, Row(id: 11, v: "new2"))
+          clock_ms = 7000
+          _ = sql.insert(rows, Row(id: 12, v: "new3"))
+        }
+      },
+    )
+  }
+  _ = cap3
+  match sql.restore("multi_out.smdb", .at_timestamp_ms(2500)) {
+    .ok(rep) { print("multi_gen:{rep.gen_id}:{rep.restored_seq}:{rep.frames_replayed}") }
+    .err(e) { print("multi_err:{e}") }
+  }
+}
+"#;
+    let out = run_eval(source);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "gap:rejected");
+    assert_eq!(lines[1], "skew:1:1");
+    assert_eq!(lines[2], "multi_gen:gen-old:2:2");
+}
+
+fn sql_s3_list_pagination_percent_encoding_and_sync_replicator() {
+    let source = r#"
+use std.console (Console, print)
+use std.fetch (Fetch, Reply)
+use std.fs (memory as fs_memory)
+use std.list (push)
+use std.sql
+use std.telemetry (capture as capture_telemetry)
+use std.time (Time, instant)
+
+fn bytes_of_str(s: str) -> List[Byte] <Alloc> {
+  mut acc: List[Byte] = []
+  raw = s.bytes
+  loop i in 0..raw.size {
+    push(mut acc, raw[i])
+  }
+  acc
+}
+
+fn main() <Console, Alloc> {
+  // 1. S3 ListObjectsV2 pagination + percent-encoding of prefix & continuation-token
+  mut page1_ok = false
+  mut page2_ok = false
+  Fetch(
+    send: fn(req) {
+      match req {
+        .get(u) {
+          if u.url == "http://s3.local/bkt?list-type=2&prefix=p%2Fgenerations%2F" {
+            page1_ok = true
+            xml1 = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok+1/2=3</NextContinuationToken><Contents><Key>p/generations/g1/wal/a.smwl</Key><Size>10</Size></Contents></ListBucketResult>"
+            .ok(Reply(status: 200, headers: [], body: bytes_of_str(xml1)))
+          } else if u.url == "http://s3.local/bkt?list-type=2&prefix=p%2Fgenerations%2F&continuation-token=tok%2B1%2F2%3D3" {
+            page2_ok = true
+            xml2 = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>p/generations/g1/wal/b.smwl</Key><Size>20</Size></Contents></ListBucketResult>"
+            .ok(Reply(status: 200, headers: [], body: bytes_of_str(xml2)))
+          } else {
+            .ok(Reply(status: 404, headers: [], body: []))
+          }
+        }
+        _ { .ok(Reply(status: 200, headers: [], body: [])) }
+      }
+    },
+    body: {
+      cfg = sql.s3_config("http://s3.local", "bkt", prefix: "p")
+      with sql.s3_backup_sink(cfg)
+      match sql.list("generations/") {
+        .ok(objs) {
+          if objs.size == 2 {
+            print("s3_pages:{objs.size}:{objs[0].key}:{objs[1].key}")
+          } else {
+            print("s3_pages:wrong:{objs.size}")
+          }
+        }
+        .err(e) { print("s3_pages_err:{e}") }
+      }
+    },
+  )
+  print("s3_urls:{page1_ok}:{page2_ok}")
+
+  // 2. sync_replicator called twice on an epoch-0 DB does NOT re-enqueue initial snapshot
+  with fs_memory([])
+  with sql.memory_backup_sink([])
+  _ = sql.open("empty.smdb") { () }
+  _ = sql.checkpoint("empty.smdb")
+  cap = capture_telemetry {
+    Time(
+      now: { instant(1000) },
+      sleep: fn(_) {},
+      body: {
+        mut rep = sql.start_replicator("empty.smdb", sql.backup_config("gen-sync"))
+        _ = sql.sync_replicator(mut rep)
+        st2_res = sql.sync_replicator(mut rep)
+        match st2_res {
+          .ok(st) {
+            snaps = match sql.list("generations/gen-sync/snapshots/") {
+              .ok(xs) { xs.size }
+              .err(_) { 99 }
+            }
+            print("sync_idempotent:{snaps}:{st.conflict_count}:{st.pending_items}")
+          }
+          .err(e) { print("sync_err:{e}") }
+        }
+      },
+    )
+  }
+  _ = cap
+}
+"#;
+    let out = run_eval(source);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "s3_pages:2:generations/g1/wal/a.smwl:generations/g1/wal/b.smwl");
+    assert_eq!(lines[1], "s3_urls:true:true");
+    assert_eq!(lines[2], "sync_idempotent:1:0:0");
+}
