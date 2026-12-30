@@ -106,17 +106,17 @@ fn a_trait_function_not_listed_by_the_file_is_not_called_bare() {
     let shapes = "\n\
                   pub struct S {\n  pub w: i32\n}\n\n\
                   pub fn make(w: i32) -> S { S(w: w) }\n\n\
-                  pub trait TA[X] {\n  fn measure(x: X) -> i32\n}\n\n\
-                  impl TA[S] {\n  fn measure(x: S) -> i32 { x.w }\n}\n";
+                  pub trait TA[X] {\n  fn weigh(x: X) -> i32\n}\n\n\
+                  impl TA[S] {\n  fn weigh(x: S) -> i32 { x.w }\n}\n";
     let source = "use shapes (S, TA, make)\n\n\
-                  fn main() {\n  x = measure(make(1))\n}\n";
+                  fn main() {\n  x = weigh(make(1))\n}\n";
     let Err(found) = lower_project(source.as_bytes(), &[("shapes", shapes)]) else {
         panic!("accepted unlisted trait function call");
     };
     assert!(
         found
             .iter()
-            .any(|e| e.message.contains("no function named `measure`")),
+            .any(|e| e.message.contains("no function named `weigh`")),
         "{found:?}"
     );
 }
