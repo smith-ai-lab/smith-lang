@@ -1766,6 +1766,24 @@ pub fn decode_agent_dream_48(
   pred48
 }
 
+// Returns the rotated agent index `(tick + slot) % agent_count` so no agent
+// systematically monopolizes shared compute or food pickups ahead of others.
+pub fn round_robin_agent_idx(tick: u64, slot: 0..4, agent_count: 1..5) -> 0..4 {
+  start: 0..4 = tick % agent_count
+  (start + slot) % agent_count
+}
+
+// Splits `total_budget_ms` fairly across `agent_count` agents with a
+// guaranteed floor of `min_per_agent_ms` so no agent ever receives 0 ms.
+pub fn fair_agent_budget_ms(
+  total_budget_ms: Nat,
+  agent_count: 1..5,
+  min_per_agent_ms: Nat,
+) -> Nat {
+  share: Nat = total_budget_ms / agent_count
+  if share < min_per_agent_ms { min_per_agent_ms } else { share }
+}
+
 // Output of a single simultaneous multi-agent sensorimotor tick at canonical
 // `48x64` sharing slow/medium Cortex and Policy weights while preserving
 // per-agent fast working state.
@@ -1776,6 +1794,9 @@ pub struct MultiAgentStep48 {
   pub fast_states: [4]AgentFastState
   pub policy_traces: [4]AgentPolicyTrace
   pub motors: [4, 2]f32
+  pub agent_settle_steps: [4]Nat
+  pub agent_plan_depths: [4]Nat
+  pub first_agent: 0..4
   pub focal_pred48: Obs[48, 64]
   pub focal_free_energy: f32
   pub focal_deq_iters: Nat
@@ -1815,7 +1836,7 @@ fn trace_forage_rate(trace: AgentPolicyTrace) -> f32 {
 // Simultaneous multi-agent continual-learning step (headless / unbudgeted).
 // Each active agent maintains its own fast working state (`AgentFastState` +
 // `AgentPolicyTrace`) while sharing and updating the common slow/medium Cortex
-// and Policy weights online.
+// and Policy weights online in round-robin order across ticks.
 pub fn multi_agent_step_48(
   world: MultiWorldState,
   shared_cx: Cortex,
@@ -1829,6 +1850,9 @@ pub fn multi_agent_step_48(
   mut cur_fast = fast_states
   mut cur_traces = policy_traces
   mut motors: [4, 2]f32 = zeros()
+  mut agent_settle_steps: [4]Nat = [0, 0, 0, 0]
+  mut agent_plan_depths: [4]Nat = [0, 0, 0, 0]
+  first_agent: 0..4 = round_robin_agent_idx(world.step_count, 0, world.agent_count)
 
   mut focal_pred48: Obs[48, 64] = uniform_obs[48, 64](0.5)
   mut focal_fe: f32 = 0.0
@@ -1850,7 +1874,8 @@ pub fn multi_agent_step_48(
   mut gate_sum: f32 = 0.0
   mut settle_sum: f32 = 0.0
 
-  loop i in 0..world.agent_count {
+  loop slot in 0..world.agent_count {
+    i: 0..4 = round_robin_agent_idx(world.step_count, slot, world.agent_count)
     obs48: Obs[48, 64] = observe_agent[48, 64](world, i)
 
     cx_i = attach_agent_fast_state(cur_cx, cur_fast[i])
@@ -1867,6 +1892,8 @@ pub fn multi_agent_step_48(
 
     motors[i, 0] = safe_clamp(choice.motor[0], -1.0, 1.0, 0.0)
     motors[i, 1] = safe_clamp(choice.motor[1], -1.0, 1.0, 0.0)
+    agent_settle_steps[i] = c_step.settle_steps
+    agent_plan_depths[i] = choice.plan_depth
 
     fe_sum = fe_sum + c_step.free_energy
     tr_sum = tr_sum + tr_err
@@ -1923,6 +1950,9 @@ pub fn multi_agent_step_48(
     fast_states: cur_fast,
     policy_traces: cur_traces,
     motors: motors,
+    agent_settle_steps: agent_settle_steps,
+    agent_plan_depths: agent_plan_depths,
+    first_agent: first_agent,
     focal_pred48: focal_pred48,
     focal_free_energy: focal_fe,
     focal_deq_iters: focal_deq,
@@ -1950,8 +1980,9 @@ pub fn multi_agent_step_48(
 }
 
 // Real-time wall-clock budgeted simultaneous multi-agent step at canonical
-// `48x64` sharing a single `ai_budget_ms` 60 FPS frame deadline across all
-// `world.agent_count` agents. Takes pre-pooled `focal_obs48` for the focal agent.
+// `48x64` sharing `ai_budget_ms` fairly across all `world.agent_count` agents
+// with a guaranteed per-agent minimum time slice and round-robin agent order
+// per tick. Takes pre-pooled `focal_obs48` for the focal agent.
 pub fn multi_agent_step_framed_48(
   world: MultiWorldState,
   focal_obs48: Obs[48, 64],
@@ -1960,7 +1991,7 @@ pub fn multi_agent_step_framed_48(
   fast_states: [4]AgentFastState,
   policy_traces: [4]AgentPolicyTrace,
   focal: 0..4,
-  ai_start: Instant,
+  _ai_start: Instant,
   ai_budget_ms: Nat,
   perception_cap_ms: Nat,
   plan_cap_ms: Nat,
@@ -1970,6 +2001,9 @@ pub fn multi_agent_step_framed_48(
   mut cur_fast = fast_states
   mut cur_traces = policy_traces
   mut motors: [4, 2]f32 = zeros()
+  mut agent_settle_steps: [4]Nat = [0, 0, 0, 0]
+  mut agent_plan_depths: [4]Nat = [0, 0, 0, 0]
+  first_agent: 0..4 = round_robin_agent_idx(world.step_count, 0, world.agent_count)
 
   mut focal_pred48: Obs[48, 64] = uniform_obs[48, 64](0.5)
   mut focal_fe: f32 = 0.0
@@ -1991,38 +2025,42 @@ pub fn multi_agent_step_framed_48(
   mut gate_sum: f32 = 0.0
   mut settle_sum: f32 = 0.0
 
-  n_agents: Nat = world.agent_count
-  per_perc_cap: Nat = if perception_cap_ms >= n_agents {
-    perception_cap_ms / n_agents
-  } else {
-    1
-  }
-  per_plan_cap: Nat = if plan_cap_ms >= n_agents {
-    plan_cap_ms / n_agents
-  } else {
-    1
-  }
+  // Guaranteed fair per-agent budget slice (at least 2 ms: >= 1 ms perception + >= 1 ms plan)
+  // so no agent ever receives 0 ms or starves behind an earlier agent.
+  per_agent_budget = fair_agent_budget_ms(ai_budget_ms, world.agent_count, 2)
+  perc_q: Nat = perception_cap_ms / world.agent_count
+  perc_r: Nat = perception_cap_ms % world.agent_count
+  perc_ceil: Nat = if perc_r > 0 and perc_q < 18446744073709551615 { perc_q + 1 } else { perc_q }
+  per_perc_cap: Nat = if perc_ceil < 1 { 1 } else { perc_ceil }
+  plan_q: Nat = plan_cap_ms / world.agent_count
+  plan_r: Nat = plan_cap_ms % world.agent_count
+  plan_ceil: Nat = if plan_r > 0 and plan_q < 18446744073709551615 { plan_q + 1 } else { plan_q }
+  per_plan_cap: Nat = if plan_ceil < 1 { 1 } else { plan_ceil }
+  max_perc_slice: Nat = if per_agent_budget > 1 { per_agent_budget - 1 } else { 1 }
+  perc_budget_raw: Nat = if max_perc_slice < per_perc_cap { max_perc_slice } else { per_perc_cap }
+  perc_budget: Nat = if perc_budget_raw < 1 { 1 } else { perc_budget_raw }
 
-  loop i in 0..world.agent_count {
+  loop slot in 0..world.agent_count {
+    i: 0..4 = round_robin_agent_idx(world.step_count, slot, world.agent_count)
     obs48: Obs[48, 64] = if i == focal {
       focal_obs48
     } else {
       observe_agent[48, 64](world, i)
     }
 
-    used_0 = elapsed_ms(ai_start)
-    rem_0: Nat = if used_0 < ai_budget_ms { ai_budget_ms - used_0 } else { 0 }
-    rem_1_raw: Nat = if rem_0 < per_perc_cap { rem_0 } else { per_perc_cap }
-    rem_1: Nat = if rem_1_raw < 1 { 1 } else { rem_1_raw }
+    // Measure each agent's brain (PC settle + planner) against its own fair
+    // per-agent slice starting after its camera observation is ready.
+    agent_start = now()
 
     cx_i = attach_agent_fast_state(cur_cx, cur_fast[i])
-    c_step = perceive_and_learn_budgeted_48(cx_i, obs48, rem_1)
+    c_step = perceive_and_learn_budgeted_48(cx_i, obs48, perc_budget)
     cur_fast[i] = extract_agent_fast_state(c_step.cortex)
     cur_cx = c_step.cortex
 
-    used_1 = elapsed_ms(ai_start)
-    rem_after_1: Nat = if used_1 < ai_budget_ms { ai_budget_ms - used_1 } else { 0 }
-    rem_2: Nat = if rem_after_1 < per_plan_cap { rem_after_1 } else { per_plan_cap }
+    agent_used = elapsed_ms(agent_start)
+    agent_rem: Nat = if agent_used < per_agent_budget { per_agent_budget - agent_used } else { 0 }
+    rem_2_raw: Nat = if agent_rem < per_plan_cap { agent_rem } else { per_plan_cap }
+    rem_2: Nat = if rem_2_raw < 1 { 1 } else { rem_2_raw }
 
     pol_i = attach_agent_policy_trace(cur_pol, cur_traces[i])
     (pol1, cur_s, px_err, tr_err, _hm_err) = update_policy_online[2](c_step, pol_i, obs48)
@@ -2033,6 +2071,8 @@ pub fn multi_agent_step_framed_48(
 
     motors[i, 0] = safe_clamp(choice.motor[0], -1.0, 1.0, 0.0)
     motors[i, 1] = safe_clamp(choice.motor[1], -1.0, 1.0, 0.0)
+    agent_settle_steps[i] = c_step.settle_steps
+    agent_plan_depths[i] = choice.plan_depth
 
     fe_sum = fe_sum + c_step.free_energy
     tr_sum = tr_sum + tr_err
@@ -2089,6 +2129,9 @@ pub fn multi_agent_step_framed_48(
     fast_states: cur_fast,
     policy_traces: cur_traces,
     motors: motors,
+    agent_settle_steps: agent_settle_steps,
+    agent_plan_depths: agent_plan_depths,
+    first_agent: first_agent,
     focal_pred48: focal_pred48,
     focal_free_energy: focal_fe,
     focal_deq_iters: focal_deq,

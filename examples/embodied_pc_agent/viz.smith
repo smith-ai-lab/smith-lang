@@ -1401,23 +1401,25 @@ pub fn profile_frame_stages_res[h: Pos, w: Pos](
   t_all = now()
 
   loop i in 0..n {
-    ai_start = now()
+    t_obs = now()
     obs: Obs[h, w] = if use_gpu_device {
       observe[h, w](cur_w)
     } else {
       with gpu.cpu()
       observe[h, w](cur_w)
     }
-    render_obs_ms = wrapping_add(render_obs_ms, elapsed_ms(ai_start))
+    render_obs_ms = wrapping_add(render_obs_ms, elapsed_ms(t_obs))
 
-    t_cp = now()
+    // Start the AI budget after camera rendering so observation rendering does
+    // not steal the brain's 10 ms time slice.
+    ai_start = now()
     tick = if use_gpu_device {
       agent_step_framed_with_obs[h, w, 2](cur_w, obs, cur_cx, cur_pol, ai_start, ai_budget_ms, 5, 3)
     } else {
       with gpu.cpu()
       agent_step_framed_with_obs[h, w, 2](cur_w, obs, cur_cx, cur_pol, ai_start, ai_budget_ms, 5, 3)
     }
-    cortex_policy_ms = wrapping_add(cortex_policy_ms, elapsed_ms(t_cp))
+    cortex_policy_ms = wrapping_add(cortex_policy_ms, elapsed_ms(ai_start))
 
     t1 = now()
     cur_obs48: Obs[48, 64] = Obs(rgb: pool_to_48x64[h, w](tick.obs.rgb), body: tick.obs.body)
@@ -1719,7 +1721,6 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
           has_prev_frame_time = true
 
           if not paused {
-            ai_start = now()
             prev_mean_pred = cur_mean_pred
             had_prev_mean = sim.policy_traces[focal_agent].has_prev and not focal_switched
             prev_flow_pred = cur_flow_pred
@@ -1733,6 +1734,10 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
               observe_agent[h, w](sim.mw, focal_agent)
             }
             focal_obs48: Obs[48, 64] = Obs(rgb: pool_to_48x64[h, w](focal_obs.rgb), body: focal_obs.body)
+
+            // Start the AI frame budget after camera rendering so 640x480
+            // observation rendering does not steal the brain's 10 ms budget.
+            ai_start = now()
 
             (next_sim, tick) = step_multi_sim_48(sim, focal_obs48, focal_agent, ai_start, ai_budget_ms, use_gpu)
             sim = next_sim

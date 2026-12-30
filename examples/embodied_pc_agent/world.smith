@@ -1495,11 +1495,14 @@ pub fn step_multi_world(state: MultiWorldState, motors: [4, 2]f32) -> MultiWorld
 
   next_step = wrapping_add(state.step_count, 1)
 
-  // 5. Food competition: closest active agent inside food_touch_radius() claims it.
+  // 5. Food competition: closest active agent inside food_touch_radius() claims it
+  //    (with round-robin tie-breaking across ticks).
   mut winner_found = false
   mut winner_idx: 0..4 = 0
   mut winner_dist: f32 = food_touch_radius() + 1.0
-  loop i in 0..state.agent_count {
+  food_start: 0..4 = state.step_count % state.agent_count
+  loop slot in 0..state.agent_count {
+    i: 0..4 = (food_start + slot) % state.agent_count
     ag = agents[i]
     fdx = nbx - ag.x
     fdy = nby - ag.y
