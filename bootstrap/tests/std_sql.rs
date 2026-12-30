@@ -5591,12 +5591,15 @@ use std.sql (Sql)
 struct User {
   id: Int
   name: str
+  tag: Option[str]
 }
 
 struct Purchase {
   id: Int
   user_id: Int
   amount: Int
+  owner_tag: Option[str]
+  note: Option[str]
 }
 
 struct Note {
@@ -5613,18 +5616,20 @@ fn run_scenario(with_indexes: bool) -> Result[str, sql.Error] <Sql, Alloc> {
   if with_indexes {
     try sql.create_primary_index(users, "pk_users") { u -> u.id }
     try sql.create_index(orders, "idx_orders_user_id") { o -> o.user_id }
+    try sql.create_index(orders, "idx_orders_owner_tag") { o -> o.owner_tag }
+    try sql.create_index(orders, "idx_orders_note") { o -> o.note }
     try sql.create_index(notes, "idx_notes_order_id") { n -> n.order_id }
   }
 
-  try sql.insert(users, User(id: 1, name: "Ada"))
-  try sql.insert(users, User(id: 2, name: "Bob"))
-  try sql.insert(users, User(id: 3, name: "Cal"))
-  try sql.insert(users, User(id: 4, name: "Dan"))
+  try sql.insert(users, User(id: 1, name: "Ada", tag: .some("vip")))
+  try sql.insert(users, User(id: 2, name: "Bob", tag: .none))
+  try sql.insert(users, User(id: 3, name: "Cal", tag: .none))
+  try sql.insert(users, User(id: 4, name: "Dan", tag: .some("std")))
 
-  try sql.insert(orders, Purchase(id: 10, user_id: 1, amount: 40))
-  try sql.insert(orders, Purchase(id: 11, user_id: 1, amount: 90))
-  try sql.insert(orders, Purchase(id: 12, user_id: 3, amount: 60))
-  try sql.insert(orders, Purchase(id: 13, user_id: 99, amount: 500))
+  try sql.insert(orders, Purchase(id: 10, user_id: 1, amount: 40, owner_tag: .some("vip"), note: .none))
+  try sql.insert(orders, Purchase(id: 11, user_id: 1, amount: 90, owner_tag: .none, note: .some("rush")))
+  try sql.insert(orders, Purchase(id: 12, user_id: 3, amount: 60, owner_tag: .none, note: .none))
+  try sql.insert(orders, Purchase(id: 13, user_id: 99, amount: 500, owner_tag: .some("vip"), note: .none))
 
   try sql.insert(notes, Note(id: 100, order_id: 11, body: "vip"))
   try sql.insert(notes, Note(id: 101, order_id: 12, body: "ok"))
@@ -5646,6 +5651,18 @@ fn run_scenario(with_indexes: bool) -> Result[str, sql.Error] <Sql, Alloc> {
     |> sql.order_by(.asc) { ((_, o), _) -> o.id }
     |> sql.all())
 
+  // NULL column-to-column join key: NULL == NULL must not match under either scan
+  null_key_rows = try (sql.from(users)
+    |> sql.inner_join(orders) { a, b -> a.tag == b.owner_tag }
+    |> sql.order_by(.asc) { (_, b) -> b.id }
+    |> sql.all())
+
+  // Right-side IS NULL predicate in ON must stay residual and match NULL notes
+  null_note_rows = try (sql.from(users)
+    |> sql.inner_join(orders) { u, o -> u.id == o.user_id and o.note == .none }
+    |> sql.order_by(.asc) { (_, o) -> o.id }
+    |> sql.all())
+
   mut summary = "I:{inner_rows.size}:"
   loop i in 0..inner_rows.size {
     (u, o) = inner_rows[i]
@@ -5659,6 +5676,16 @@ fn run_scenario(with_indexes: bool) -> Result[str, sql.Error] <Sql, Alloc> {
       .none { "-" }
     }
     summary = "{summary}{u.name}:{o.id}:{tag},"
+  }
+  summary = "{summary}|NK:{null_key_rows.size}:"
+  loop i in 0..null_key_rows.size {
+    (a, b) = null_key_rows[i]
+    summary = "{summary}{a.name}={b.id},"
+  }
+  summary = "{summary}|NN:{null_note_rows.size}:"
+  loop i in 0..null_note_rows.size {
+    (u, o) = null_note_rows[i]
+    summary = "{summary}{u.name}={o.id},"
   }
   .ok(summary)
 }
@@ -5680,7 +5707,7 @@ fn main() <Console, Alloc> {
     assert_eq!(lines[0], "eq:true");
     assert_eq!(
         lines[1],
-        "res:I:2:Ada=11/90,Cal=12/60,|L:5|C:3:Ada:10:-,Ada:11:vip,Cal:12:ok,"
+        "res:I:2:Ada=11/90,Cal=12/60,|L:5|C:3:Ada:10:-,Ada:11:vip,Cal:12:ok,|NK:2:Ada=10,Ada=13,|NN:2:Ada=10,Cal=12,"
     );
 }
 
@@ -5792,10 +5819,3 @@ fn main() <Alloc> {
 "#;
     check_refused(local_bind_in_on, &["sql.inner_join"]);
 }
-
-
-
-
-
-
-

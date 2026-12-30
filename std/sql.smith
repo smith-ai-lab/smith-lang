@@ -7930,7 +7930,7 @@ fn extract_join_eq_specs(on: Expr, right_slot: Nat) -> List[JoinEqSpec] <Alloc> 
           .eq {
             match c.left {
               .qualified_column(tc) {
-                if tc.table_idx == right_slot and expr_refs_only_before(c.right, right_slot, 64) {
+                if tc.table_idx == right_slot and not is_null_expr(c.right) and expr_refs_only_before(c.right, right_slot, 64) {
                   push(mut specs, JoinEqSpec(right_col: tc.column, left_expr: clone_expr(c.right)))
                 }
               }
@@ -7938,7 +7938,7 @@ fn extract_join_eq_specs(on: Expr, right_slot: Nat) -> List[JoinEqSpec] <Alloc> 
             }
             match c.right {
               .qualified_column(tc) {
-                if tc.table_idx == right_slot and expr_refs_only_before(c.left, right_slot, 64) {
+                if tc.table_idx == right_slot and not is_null_expr(c.left) and expr_refs_only_before(c.left, right_slot, 64) {
                   push(mut specs, JoinEqSpec(right_col: tc.column, left_expr: clone_expr(c.left)))
                 }
               }
