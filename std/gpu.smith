@@ -413,6 +413,13 @@ fn window_update_texture[h: Pos, w: Pos](tex_id: u64, pixels: [h, w, 3]f32) {
   ()
 }
 
+fn window_blit_buffer_to_texture[h: Pos, w: Pos](
+  tex_id: u64,
+  buf: Buffer[[h, w, 3]f32],
+) -> bool {
+  false
+}
+
 fn window_draw_texture[T](tex_id: u64, min: Vec2, max: Vec2, extra: T) {
   ()
 }
@@ -438,9 +445,11 @@ pub fn blit_buffer_to_texture[h: Pos, w: Pos](
   buf: Buffer[[h, w, 3]f32],
 ) <Gpu> {
   touch_gpu()
-  pixels = read(buf)
-  tex.pixels = pixels
-  window_update_texture(tex.id, pixels)
+  if not window_blit_buffer_to_texture(tex.id, buf) {
+    pixels = read(buf)
+    tex.pixels = pixels
+    window_update_texture(tex.id, pixels)
+  }
 }
 
 fn clamp01(x: f32) -> f32 {

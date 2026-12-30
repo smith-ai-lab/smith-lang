@@ -48,6 +48,14 @@ pub const ONCE: &[Test] = &[
         "blit_buffer_to_texture_api_and_cpu_offscreen_parity",
         blit_buffer_to_texture_api_and_cpu_offscreen_parity,
     ),
+    (
+        "gpu_buffer_auto_free_ir_and_semantics",
+        gpu_buffer_auto_free_ir_and_semantics,
+    ),
+    (
+        "blit_buffer_to_texture_native_ir_and_all_targets",
+        blit_buffer_to_texture_native_ir_and_all_targets,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -62,6 +70,14 @@ pub const MACHINE: &[Test] = &[
     (
         "blit_buffer_to_texture_native_gpu_zero_copy",
         blit_buffer_to_texture_native_gpu_zero_copy,
+    ),
+    (
+        "gpu_buffer_auto_free_loop_stress_and_no_double_free",
+        gpu_buffer_auto_free_loop_stress_and_no_double_free,
+    ),
+    (
+        "blit_buffer_to_texture_smith_window_ipc_dispatch",
+        blit_buffer_to_texture_smith_window_ipc_dispatch,
     ),
 ];
 
@@ -349,6 +365,7 @@ type DrawnTextureRecord = (u64, u32, u32, [f32; 2], [f32; 2], Vec<u8>);
 struct WireTestBackend {
     uploaded: Vec<(u64, u32, u32, Vec<u8>)>,
     updated: Vec<(u64, u32, u32, Vec<u8>)>,
+    blitted: Vec<(u64, u32, u32, Vec<u8>)>,
     drawn: Vec<DrawnTextureRecord>,
 }
 
@@ -357,6 +374,7 @@ impl WireTestBackend {
         Self {
             uploaded: Vec::new(),
             updated: Vec::new(),
+            blitted: Vec::new(),
             drawn: Vec::new(),
         }
     }
@@ -398,6 +416,17 @@ impl WindowBackend for WireTestBackend {
         rgba8: &[u8],
     ) -> Result<(), String> {
         self.updated.push((tex_id, width, height, rgba8.to_vec()));
+        Ok(())
+    }
+
+    fn blit_buffer_to_texture(
+        &mut self,
+        tex_id: u64,
+        width: u32,
+        height: u32,
+        rgb_f32: &[u8],
+    ) -> Result<(), String> {
+        self.blitted.push((tex_id, width, height, rgb_f32.to_vec()));
         Ok(())
     }
 
@@ -1162,4 +1191,412 @@ fn main() <Console, Alloc> {
         );
     }
 }
+
+fn program_calls_function(prog: &scalar::Program, target_name: &str) -> bool {
+    prog.functions.iter().any(|f| {
+        f.blocks.iter().any(|b| {
+            b.instructions.iter().any(|inst| {
+                matches!(
+                    inst.op,
+                    scalar::Op::Call { function, .. }
+                        if prog.functions.get(function).is_some_and(|g| g.name == target_name)
+                )
+            })
+        })
+    })
+}
+
+fn start_calls_function(prog: &scalar::Program, target_name: &str) -> bool {
+    let Some(start_fn) = prog.functions.get(prog.main) else {
+        return false;
+    };
+    start_fn.blocks.iter().any(|b| {
+        b.instructions.iter().any(|inst| {
+            matches!(
+                inst.op,
+                scalar::Op::Call { function, .. }
+                    if prog.functions.get(function).is_some_and(|g| g.name == target_name)
+            )
+        })
+    })
+}
+
+fn gpu_buffer_auto_free_ir_and_semantics() {
+    // 1. Dropping a `Buffer[T]` without `gpu.download` emits `<gpu_free>`.
+    let drop_only = r#"use std.gpu (Buffer)
+use std.gpu
+
+fn main() <Gpu> {
+  xs: [4]f32 = [1.0, 2.0, 3.0, 4.0]
+  buf: Buffer[[4]f32] = gpu.upload(xs)
+  _ = gpu.read(buf)
+}
+"#;
+    let prog_drop = lower(drop_only.as_bytes()).expect("lower drop-only Buffer program");
+    assert!(
+        program_calls_function(&prog_drop, "<gpu_free>"),
+        "dropping std.gpu.Buffer[T] must emit <gpu_free>"
+    );
+
+    // 2. Taking a `Buffer[T]` into `gpu.download(take buf)` frees via `<gpu_download>`
+    //    and must NOT emit a second `<gpu_free>` in `main`.
+    let download_only = r#"use std.gpu (Buffer)
+use std.gpu
+
+fn main() <Gpu> {
+  xs: [4]f32 = [1.0, 2.0, 3.0, 4.0]
+  buf: Buffer[[4]f32] = gpu.upload(xs)
+  _ = gpu.download(take buf)
+}
+"#;
+    let prog_dl = lower(download_only.as_bytes()).expect("lower download-only Buffer program");
+    assert!(
+        start_calls_function(&prog_dl, "<gpu_download>"),
+        "gpu.download(take buf) must emit <gpu_download>"
+    );
+    assert!(
+        !start_calls_function(&prog_dl, "<gpu_free>"),
+        "gpu.download(take buf) must not double-free via <gpu_free>"
+    );
+
+    // 3. Overwritten `mut`, conditional branches, struct/tuple/enum-held `Buffer[T]`,
+    //    and `HalfBuffer` all check, lower, evaluate cleanly, and compile on all targets.
+    let complex_src = r#"use std.console (Console, print)
+use std.gpu (Buffer, HalfBuffer)
+use std.gpu
+
+struct Holder {
+  buf: Buffer[[4]f32]
+}
+
+enum MaybeBuf {
+  none
+  some: Buffer[[4]f32]
+}
+
+fn main() <Console, Alloc> {
+  res = gpu.cpu {
+    a: [4]f32 = [1.0, 2.0, 3.0, 4.0]
+    b: [4]f32 = [5.0, 6.0, 7.0, 8.0]
+    // Overwrite mut Buffer[T] (old handle freed before new is assigned).
+    mut mb: Buffer[[4]f32] = gpu.upload(a)
+    mb = gpu.upload(b)
+    v1 = gpu.download(take mb)
+
+    // Conditional branch: one branch downloads, one drops.
+    mut acc: f32 = v1[0]
+    loop i in 0..4 {
+      tmp: Buffer[[4]f32] = gpu.upload(a)
+      if i % 2 == 0 {
+        dl = gpu.download(take tmp)
+        acc = acc + dl[1]
+      } else {
+        peek = gpu.read(tmp)
+        acc = acc + peek[2]
+      }
+    }
+
+    // Struct, tuple, and enum holding Buffer[T] dropped at end of scope.
+    h = Holder(buf: gpu.upload(a))
+    pair = (gpu.upload(b), 1)
+    eb: MaybeBuf = .some(gpu.upload(a))
+    hb: HalfBuffer[[4]u16] = gpu.upload_f16(a)
+    _ = gpu.read(h.buf)
+    (pbuf, _tag) = pair
+    _ = gpu.read(pbuf)
+    e_val: f32 = match eb {
+      .none { 0.0 }
+      .some(inner) { gpu.read(inner)[0] }
+    }
+    _ = e_val
+    _ = gpu.download_f16(take hb)
+    acc
+  }
+  print("{res}")
+}
+"#;
+    check(complex_src.as_bytes()).expect("check complex Buffer drop program");
+    let prog = lower(complex_src.as_bytes()).expect("lower complex Buffer drop program");
+    assert!(
+        program_calls_function(&prog, "<gpu_free>"),
+        "complex Buffer drop program must emit <gpu_free>"
+    );
+    let outcome = scalar::run(&prog);
+    assert_eq!(outcome.status, 0);
+    // 5.0 + 2.0 + 3.0 + 2.0 + 3.0 = 15.0
+    assert_eq!(String::from_utf8_lossy(&outcome.stdout), "15.0\n");
+
+    for &target in Target::ALL {
+        compile(complex_src.as_bytes(), target)
+            .unwrap_or_else(|e| panic!("complex Buffer drop failed to compile for {target:?}: {e:?}"));
+    }
+}
+
+fn blit_buffer_to_texture_native_ir_and_all_targets() {
+    // 1. Direct `gpu.blit_buffer_to_texture(mut tex, buf)` lowers to
+    //    `<window_blit_buffer_to_texture>` (and not `<window_update_texture>`).
+    let direct_src = r#"use std.gpu (Buffer, Texture)
+use std.gpu
+
+fn main() <Gpu> {
+  p1: [2, 2, 3]f32 = for _r, _c, _k { 0.0 }
+  p2: [2, 2, 3]f32 = for _r, _c, _k { 0.5 }
+  mut tex: Texture[2, 2] = gpu.texture_rgb(p1)
+  buf: Buffer[[2, 2, 3]f32] = gpu.upload(p2)
+  gpu.blit_buffer_to_texture(mut tex, buf)
+}
+"#;
+    let prog = lower(direct_src.as_bytes()).expect("lower direct blit_buffer_to_texture");
+    assert!(
+        program_calls_function(&prog, "<window_blit_buffer_to_texture>"),
+        "gpu.blit_buffer_to_texture must lower to <window_blit_buffer_to_texture>"
+    );
+    assert!(
+        !program_calls_function(&prog, "<window_update_texture>"),
+        "direct gpu.blit_buffer_to_texture must not call <window_update_texture>"
+    );
+
+    // 2. Struct-field `mut state.tex` also works cleanly and matches offscreen pixels.
+    let field_src = r#"use std.console (Console, print)
+use std.gpu (Buffer, Frame, Texture, Vec2, Vec4)
+use std.gpu
+
+struct State {
+  tex: Texture[1, 1]
+}
+
+fn main() <Console, Alloc> {
+  px = gpu.cpu {
+    init: [1, 1, 3]f32 = [[[0.0, 0.0, 0.0]]]
+    mut state = State(tex: gpu.texture_rgb(init))
+    rgb: [1, 1, 3]f32 = [[[0.25, 0.5, 0.75]]]
+    buf: Buffer[[1, 1, 3]f32] = gpu.upload(rgb)
+    gpu.blit_buffer_to_texture(mut state.tex, buf)
+    frame = gpu.offscreen[1, 1] { f: mut Frame ->
+      gpu.draw_texture(mut f, state.tex, Vec2(x: -1.0, y: -1.0), Vec2(x: 1.0, y: 1.0))
+    }
+    frame[0, 0]
+  }
+  print("{px.x},{px.y},{px.z},{px.w}")
+}
+"#;
+    let field_prog = lower(field_src.as_bytes()).expect("lower field blit_buffer_to_texture");
+    assert!(
+        program_calls_function(&field_prog, "<window_blit_buffer_to_texture>"),
+        "struct-field blit_buffer_to_texture must emit <window_blit_buffer_to_texture>"
+    );
+    let out = scalar::run(&field_prog);
+    assert_eq!(out.status, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "0.25,0.5,0.75,1.0\n"
+    );
+
+    for &target in Target::ALL {
+        compile(direct_src.as_bytes(), target)
+            .unwrap_or_else(|e| panic!("blit_buffer_to_texture failed to compile for {target:?}: {e:?}"));
+    }
+}
+
+fn gpu_buffer_auto_free_loop_stress_and_no_double_free() {
+    let Some(host) = Target::host() else {
+        eprintln!("skipping gpu_buffer_auto_free_loop_stress_and_no_double_free: unknown host");
+        return;
+    };
+
+    // Upload and drop 2100 Buffers in a loop (> 2x Vulkan's BUF_CAP = 1024),
+    // exercising scope drop, mut overwrite, conditional download vs drop, and
+    // struct-held Buffer drop without leaking or double-freeing.
+    let stress_body = r#"
+  data: [4]f32 = [1.0, 2.0, 3.0, 4.0]
+  mut total: f32 = 0.0
+  loop i in 0..2100 {
+    b: Buffer[[4]f32] = gpu.upload(data)
+    if i % 3 == 0 {
+      dl = gpu.download(take b)
+      total = total + dl[0]
+    } else {
+      mut m: Buffer[[4]f32] = gpu.upload(data)
+      m = gpu.upload(data)
+      h = Holder(buf: gpu.upload(data))
+      _ = gpu.read(b)
+      _ = gpu.read(m)
+      _ = gpu.read(h.buf)
+      total = total + 1.0
+    }
+  }
+  total
+"#;
+
+    // 1. Under `gpu.cpu()` (always runs, even without a hardware GPU).
+    let cpu_src = format!(
+        r#"use std.console (Console, print)
+use std.gpu (Buffer)
+use std.gpu
+
+struct Holder {{
+  buf: Buffer[[4]f32]
+}}
+
+fn main() <Console, Alloc> {{
+  res = gpu.cpu {{
+{stress_body}
+  }}
+  print("{{res}}")
+}}
+"#
+    );
+    let cpu_bytes = compile(cpu_src.as_bytes(), host).expect("compile Buffer drop stress (cpu)");
+    let cpu_path = crate::scratch::path(&host.executable_name("gpu_buf_drop_stress_cpu"));
+    crate::executable::write(&cpu_path, &cpu_bytes);
+    let mut cpu_cmd = std::process::Command::new(&cpu_path);
+    let cpu_out = crate::clock::output_within(&mut cpu_cmd, true).expect("run Buffer drop stress (cpu)");
+    assert!(
+        cpu_out.status.success(),
+        "Buffer drop stress (cpu) failed: {:?}\nstderr: {}",
+        cpu_out.status,
+        String::from_utf8_lossy(&cpu_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&cpu_out.stdout), "2100.0\n");
+
+    // 2. Directly on native hardware GPU (Vulkan/Metal) when available,
+    //    proving >2000 uploads/drops do not exhaust Vulkan's BUF_CAP = 1024 table.
+    let has_gpu = VulkanContext::new().is_some() || MetalContext::new().is_some();
+    if has_gpu {
+        let gpu_src = format!(
+            r#"use std.console (Console, print)
+use std.gpu (Buffer)
+use std.gpu
+
+struct Holder {{
+  buf: Buffer[[4]f32]
+}}
+
+fn run_stress() -> f32 <Gpu> {{
+{stress_body}
+}}
+
+fn main() <Console, Alloc, Gpu> {{
+  res = run_stress()
+  print("{{res}}")
+}}
+"#
+        );
+        let gpu_bytes =
+            compile(gpu_src.as_bytes(), host).expect("compile Buffer drop stress (native gpu)");
+        let gpu_path = crate::scratch::path(&host.executable_name("gpu_buf_drop_stress_native"));
+        crate::executable::write(&gpu_path, &gpu_bytes);
+        let mut gpu_cmd = std::process::Command::new(&gpu_path);
+        let gpu_out = crate::clock::output_within(&mut gpu_cmd, true)
+            .expect("run Buffer drop stress (native gpu)");
+        assert!(
+            gpu_out.status.success(),
+            "Buffer drop stress (native gpu) failed: {:?}\nstderr: {}",
+            gpu_out.status,
+            String::from_utf8_lossy(&gpu_out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&gpu_out.stdout), "2100.0\n");
+    } else {
+        eprintln!("native GPU Buffer drop stress skipped: no Vulkan/Metal device");
+    }
+}
+
+fn blit_buffer_to_texture_smith_window_ipc_dispatch() {
+    let Some(host) = Target::host() else {
+        eprintln!("skipping blit_buffer_to_texture_smith_window_ipc_dispatch: unknown host");
+        return;
+    };
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt;
+
+        unsafe extern "C" {
+            fn dup2(from: i32, to: i32) -> i32;
+            fn fcntl(fd: i32, command: i32, argument: i32) -> i32;
+        }
+        const F_SETFD: i32 = 2;
+
+        let win_src = r#"use std.gpu (Buffer, Frame, Texture, Vec2, Vec4)
+use std.gpu
+use std.window (Win, Window)
+use std.window
+
+fn main() <Window, Gpu, Diverge> {
+  init: [2, 2, 3]f32 = for _r, _c, _k { 0.0 }
+  rgb: [2, 2, 3]f32 = [
+    [[1.0, 0.0, 0.5], [0.25, 0.75, 1.0]],
+    [[0.0, 1.0, 0.0], [0.5, 0.5, 0.25]],
+  ]
+  mut tex: Texture[2, 2] = gpu.texture_rgb(init)
+  buf: Buffer[[2, 2, 3]f32] = gpu.upload(rgb)
+  gpu.blit_buffer_to_texture(mut tex, buf)
+  window.open("BlitIPC", 64, 64) { win: mut Win ->
+    window.render(mut win) { frame: mut Frame ->
+      gpu.clear(mut frame, Vec4(x: 0.0, y: 0.0, z: 0.0, w: 1.0))
+      gpu.draw_texture(mut frame, tex, Vec2(x: -1.0, y: -1.0), Vec2(x: 1.0, y: 1.0))
+    }
+    _ = window.next_event(mut win)
+  }
+}
+"#;
+        let win_bytes = compile(win_src.as_bytes(), host).expect("compile blit window ipc");
+        let win_path = crate::scratch::path(&host.executable_name("gpu_blit_ipc"));
+        crate::executable::write(&win_path, &win_bytes);
+
+        let (client_sock, server_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let server_handle = std::thread::spawn(move || {
+            serve_stream_with_backend(server_sock, WireTestBackend::new())
+        });
+
+        let client_fd = client_sock.as_raw_fd();
+        let mut cmd = std::process::Command::new(&win_path);
+        cmd.env("SMITH_WINDOW_FD", "1");
+        unsafe {
+            cmd.pre_exec(move || {
+                if client_fd == WINDOW_FD {
+                    fcntl(WINDOW_FD, F_SETFD, 0);
+                } else if dup2(client_fd, WINDOW_FD) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child_out = crate::clock::output_within(&mut cmd, true).expect("run blit ipc exe");
+        drop(client_sock);
+        let backend = server_handle.join().expect("window server thread");
+
+        assert!(
+            child_out.status.success(),
+            "blit ipc exe failed: {:?}\nstderr: {}",
+            child_out.status,
+            String::from_utf8_lossy(&child_out.stderr)
+        );
+        assert_eq!(backend.uploaded.len(), 1, "expected 1 uploaded texture");
+        assert!(
+            backend.updated.is_empty(),
+            "native blit must dispatch OP_WIN_BLIT_BUFFER_TO_TEXTURE, not OP_WIN_UPDATE_TEXTURE"
+        );
+        assert_eq!(
+            backend.blitted.len(),
+            1,
+            "expected 1 native blit_buffer_to_texture IPC call"
+        );
+        let (tex_id, w, h, ref bytes) = backend.blitted[0];
+        assert_eq!(tex_id, 1);
+        assert_eq!((w, h), (2, 2));
+        let expected_f32: [f32; 12] = [
+            1.0, 0.0, 0.5, 0.25, 0.75, 1.0, 0.0, 1.0, 0.0, 0.5, 0.5, 0.25,
+        ];
+        let mut expected_bytes = Vec::with_capacity(48);
+        for v in expected_f32 {
+            expected_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(bytes, &expected_bytes, "blitted RGB f32 payload mismatch");
+        assert_eq!(backend.drawn.len(), 1, "expected 1 drawn texture");
+    }
+}
+
 

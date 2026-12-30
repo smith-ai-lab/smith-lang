@@ -381,7 +381,13 @@ fn intersection<'m>(states: impl Iterator<Item = &'m Moved>) -> Vec<Own> {
 fn may_hold(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
     let parts: Vec<Ty> = match ty {
         Ty::Param(_) | Ty::List(_) => return true,
-        Ty::Struct(s, _) if Some(*s) == defs.task => return true,
+        Ty::Struct(s, _)
+            if Some(*s) == defs.task
+                || Some(*s) == defs.gpu_buffer
+                || Some(*s) == defs.gpu_half_buffer =>
+        {
+            return true;
+        }
         Ty::Struct(s, _) if defs.handles.iter().any(|(h, _)| h == s) => return true,
         Ty::Struct(s, _) if defs.files.iter().any(|(h, _)| h == s) => return true,
         Ty::Struct(s, args) => defs.fields[*s].iter().map(|t| t.subst(args)).collect(),
@@ -408,7 +414,13 @@ fn holds_concrete_owned(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
     let parts: Vec<Ty> = match ty {
         Ty::Param(_) => return false,
         Ty::List(_) => return true,
-        Ty::Struct(s, _) if Some(*s) == defs.task => return true,
+        Ty::Struct(s, _)
+            if Some(*s) == defs.task
+                || Some(*s) == defs.gpu_buffer
+                || Some(*s) == defs.gpu_half_buffer =>
+        {
+            return true;
+        }
         Ty::Struct(s, _) if defs.handles.iter().any(|(h, _)| h == s) => return true,
         Ty::Struct(s, _) if defs.files.iter().any(|(h, _)| h == s) => return true,
         Ty::Struct(s, args) => defs.fields[*s].iter().map(|t| t.subst(args)).collect(),

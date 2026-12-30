@@ -240,6 +240,8 @@ pub enum Runtime {
     WindowUploadTexture,
     /// Updates an existing 2D GPU texture in place on the window runtime.
     WindowUpdateTexture,
+    /// Blits a GPU-resident `[h, w, 3]f32` buffer directly into a 2D GPU texture on the window runtime.
+    WindowBlitBufferToTexture,
     /// Records a 2D textured-quad draw call into the active window frame.
     WindowDrawTexture,
     /// Partitions `[0, total)` across OS worker threads calling `worker_addr(start, end, ctx)`.
@@ -328,6 +330,7 @@ impl Runtime {
             Runtime::WindowDraw => "<window_draw>",
             Runtime::WindowUploadTexture => "<window_upload_texture>",
             Runtime::WindowUpdateTexture => "<window_update_texture>",
+            Runtime::WindowBlitBufferToTexture => "<window_blit_buffer_to_texture>",
             Runtime::WindowDrawTexture => "<window_draw_texture>",
             Runtime::ParallelFor => "<parallel_for>",
             Runtime::GemmF32Rows => "<gemm_f32_rows>",
@@ -535,6 +538,12 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
             place(Runtime::WindowEnabled),
             place(Runtime::WindowWriteAll),
             place(Runtime::WindowReadAll),
+        ),
+        Runtime::WindowBlitBufferToTexture => super::window::blit_buffer_to_texture(
+            place(Runtime::WindowEnabled),
+            place(Runtime::WindowWriteAll),
+            place(Runtime::WindowReadAll),
+            place(Runtime::GpuDownload),
         ),
         Runtime::WindowDrawTexture => super::window::draw_texture(
             place(Runtime::WindowEnabled),

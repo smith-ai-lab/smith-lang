@@ -41,6 +41,7 @@ pub const OP_WIN_CLEAR: u32 = 10;
 pub const OP_WIN_UPLOAD_TEXTURE: u32 = 11;
 pub const OP_WIN_UPDATE_TEXTURE: u32 = 12;
 pub const OP_WIN_DRAW_TEXTURE: u32 = 13;
+pub const OP_WIN_BLIT_BUFFER_TO_TEXTURE: u32 = 14;
 
 /// Shader payload kind embedded inside a compiled native executable for
 /// `OP_WIN_REGISTER_PIPELINE`.
@@ -328,6 +329,17 @@ pub trait WindowBackend {
         Ok(())
     }
 
+    fn blit_buffer_to_texture(
+        &mut self,
+        tex_id: u64,
+        width: u32,
+        height: u32,
+        rgb_f32: &[u8],
+    ) -> Result<(), String> {
+        let rgba8 = rgb_f32_bytes_to_rgba8(rgb_f32);
+        self.update_texture(tex_id, width, height, &rgba8)
+    }
+
     fn present_frame_ops(
         &mut self,
         win_id: u64,
@@ -425,6 +437,19 @@ impl WindowBackend for NativeWindowBackend {
     ) -> Result<(), String> {
         for win in self.windows.values_mut() {
             win.sync_texture_rgba8(tex_id, width, height, rgba8)?;
+        }
+        Ok(())
+    }
+
+    fn blit_buffer_to_texture(
+        &mut self,
+        tex_id: u64,
+        width: u32,
+        height: u32,
+        rgb_f32: &[u8],
+    ) -> Result<(), String> {
+        for win in self.windows.values_mut() {
+            win.blit_buffer_to_texture(tex_id, width, height, rgb_f32)?;
         }
         Ok(())
     }
@@ -919,6 +944,29 @@ pub fn serve_stream_with_backend<S: Read + Write, B: WindowBackend>(
                         stored.rgba8 = rgba8;
                     }
                     updated
+                } else {
+                    false
+                };
+                write_u32(&mut stream, u32::from(ok))?;
+                stream.flush()
+            })(),
+            OP_WIN_BLIT_BUFFER_TO_TEXTURE => (|| {
+                let tex_id = read_u64(&mut stream)?;
+                let width = read_u32(&mut stream)?;
+                let height = read_u32(&mut stream)?;
+                let byte_len = read_u32(&mut stream)? as usize;
+                let rgb_bytes = read_bytes_capped(&mut stream, byte_len, MAX_TEXTURE_BYTES)?;
+                let expected = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|n| n.checked_mul(12));
+                let ok = if let Some(stored) = textures.get_mut(&tex_id)
+                    && stored.width == width
+                    && stored.height == height
+                    && expected == Some(rgb_bytes.len())
+                {
+                    backend
+                        .blit_buffer_to_texture(tex_id, width, height, &rgb_bytes)
+                        .is_ok()
                 } else {
                     false
                 };

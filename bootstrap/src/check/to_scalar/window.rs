@@ -891,6 +891,140 @@ impl<'a> Lowering<'a> {
         Some((gives.clone(), Vec::new()))
     }
 
+    /// Lowers `std.gpu.window_blit_buffer_to_texture[h: Pos, w: Pos](tex_id: u64, buf: Buffer[[h, w, 3]f32]) -> bool`.
+    pub(super) fn gpu_window_blit_buffer_to_texture_call(
+        &mut self,
+        out: &mut Out<'a>,
+        call: &'a Call,
+        gives: &Ty,
+        env: &[Ty],
+    ) -> Option<(Ty, Vec<form::Value>)> {
+        if call.args.len() != 2 {
+            return None;
+        }
+        let (_, id_vals) = self.expr(out, &call.args[0].value, env);
+        if id_vals.len() != 1 {
+            return None;
+        }
+        let (buf_ty, raw_buf_vals) = self.expr(out, &call.args[1].value, env);
+        let Ty::Struct(_, ref t_args) = buf_ty else {
+            return None;
+        };
+        let inner_ty = t_args.first()?.clone();
+        let buf_vals = self.open(out, &buf_ty, &raw_buf_vals);
+        if buf_vals.is_empty() {
+            return None;
+        }
+        let buf_handle = buf_vals[0];
+        let buf_host_vals = &buf_vals[1..];
+        let (host_ptr, w, h, byte_len) =
+            self.texture_rgb_ptr_and_dims(out, &inner_ty, buf_host_vals)?;
+        let w_v = out.int(form::Bits::B32, i128::from(w));
+        let h_v = out.int(form::Bits::B32, i128::from(h));
+        let blen = out.int(form::Bits::B64, i128::from(byte_len));
+        let ok = self.call_runtime(
+            out,
+            Runtime::WindowBlitBufferToTexture,
+            vec![id_vals[0], buf_handle, host_ptr, w_v, h_v, blen],
+            vec![form::Type::Int(form::Bits::B8)],
+        )[0];
+        Some((gives.clone(), vec![ok]))
+    }
+
+    /// Lowers `std.gpu.blit_buffer_to_texture[h: Pos, w: Pos](tex: mut Texture[h, w], buf: Buffer[[h, w, 3]f32])`
+    /// directly to `Runtime::WindowBlitBufferToTexture` (native Metal/Vulkan
+    /// compute blit), falling back cleanly to updating `tex.pixels` when running
+    /// headless, in `gpu.offscreen`, or under `gpu.cpu()`.
+    pub(super) fn gpu_blit_buffer_to_texture_call(
+        &mut self,
+        out: &mut Out<'a>,
+        call: &'a Call,
+        gives: &Ty,
+        env: &[Ty],
+    ) -> Option<(Ty, Vec<form::Value>)> {
+        if call.args.len() != 2 {
+            return None;
+        }
+        let given_back = call.args[0].given_back;
+        let (tex_at_opt, tex_ty, raw_tex_vals) = if given_back {
+            let (ty, vals) = self.expr(out, &call.args[0].value, env);
+            (None, ty, vals)
+        } else {
+            let Expr::Name { name: tex_name, .. } = &call.args[0].value else {
+                return None;
+            };
+            let tex_at = out.find(tex_name)?;
+            let ty = out.names()[tex_at].ty.clone();
+            let vals = out.read(tex_at);
+            (Some(tex_at), ty, vals)
+        };
+        let tex_vals = self.open(out, &tex_ty, &raw_tex_vals);
+        if tex_vals.len() < 2 {
+            return None;
+        }
+        let tex_id = tex_vals[0];
+        let old_tex_pixels = &tex_vals[1..];
+
+        let (buf_ty, raw_buf_vals) = self.expr(out, &call.args[1].value, env);
+        let Ty::Struct(_, ref t_args) = buf_ty else {
+            return None;
+        };
+        let inner_ty = t_args.first()?.clone();
+        let buf_vals = self.open(out, &buf_ty, &raw_buf_vals);
+        if buf_vals.is_empty() {
+            return None;
+        }
+        let buf_handle = buf_vals[0];
+        let buf_host_vals = &buf_vals[1..];
+        let (host_ptr, w, h, byte_len) =
+            self.texture_rgb_ptr_and_dims(out, &inner_ty, buf_host_vals)?;
+        let w_v = out.int(form::Bits::B32, i128::from(w));
+        let h_v = out.int(form::Bits::B32, i128::from(h));
+        let blen = out.int(form::Bits::B64, i128::from(byte_len));
+        let handled = self.call_runtime(
+            out,
+            Runtime::WindowBlitBufferToTexture,
+            vec![tex_id, buf_handle, host_ptr, w_v, h_v, blen],
+            vec![form::Type::Int(form::Bits::B8)],
+        )[0];
+
+        let native_blk = out.new_block();
+        let fallback_blk = out.new_block();
+        let done_blk = out.new_block();
+        let done_params: Vec<form::Value> = old_tex_pixels
+            .iter()
+            .map(|&v| out.fresh(out.types[v.0]))
+            .collect();
+        out.blocks[done_blk].params = done_params.clone();
+        out.switch_to(handled, vec![fallback_blk, native_blk]);
+
+        out.current = native_blk;
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: done_blk,
+            args: old_tex_pixels.to_vec(),
+        });
+
+        out.current = fallback_blk;
+        let downloaded =
+            self.download_gpu_values(out, buf_handle, &inner_ty, buf_host_vals, false, false);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: done_blk,
+            args: downloaded,
+        });
+
+        out.current = done_blk;
+        let mut new_tex_vals = Vec::with_capacity(1 + done_params.len());
+        new_tex_vals.push(tex_id);
+        new_tex_vals.extend(done_params);
+        let closed_tex = self.close(out, &tex_ty, new_tex_vals);
+        if given_back {
+            Some((gives.clone(), closed_tex))
+        } else {
+            out.assign(tex_at_opt.expect("checked"), closed_tex);
+            Some((gives.clone(), Vec::new()))
+        }
+    }
+
     /// Lowers `std.gpu.window_draw_texture(tex_id, min, max, extra)`:
     /// - When `extra` is `()`, calls `Runtime::WindowDrawTexture`.
     /// - When `extra` is `(pixels: Slice[Vec4], idx: Nat, color: Vec4)`,
