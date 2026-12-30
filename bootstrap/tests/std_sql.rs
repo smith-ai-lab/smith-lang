@@ -133,6 +133,18 @@ pub const ONCE: &[Test] = &[
         "sql_typed_select_projection_and_dialect_rendering",
         sql_typed_select_projection_and_dialect_rendering,
     ),
+    (
+        "sql_scalar_aggregates_count_sum_min_and_null_empty_semantics",
+        sql_scalar_aggregates_count_sum_min_and_null_empty_semantics,
+    ),
+    (
+        "sql_group_by_having_select_group_and_dialect_rendering",
+        sql_group_by_having_select_group_and_dialect_rendering,
+    ),
+    (
+        "sql_aggregates_and_group_by_compile_time_refusals",
+        sql_aggregates_and_group_by_compile_time_refusals,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -4673,6 +4685,542 @@ fn main() <Alloc> {
 "#;
     check_refused(bad_select_unknown_col, &["missing"]);
 }
+
+fn sql_scalar_aggregates_count_sum_min_and_null_empty_semantics() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs (memory as fs_memory)
+use std.sql
+use std.sql (Sql)
+
+struct Ledger {
+  id: Int
+  category: str
+  amount: Int
+  bonus: Option[Int]
+}
+
+struct CatOnly {
+  category: str
+}
+
+fn show_nat(tag: str, res: Result[Nat, sql.Error]) <Console, Alloc> {
+  match res {
+    .ok(n) { print("{tag}:ok:{n}") }
+    .err(e) { print("{tag}:err:{e}") }
+  }
+}
+
+fn show_opt_int(tag: str, res: Result[Option[Int], sql.Error]) <Console, Alloc> {
+  match res {
+    .ok(.none) { print("{tag}:none") }
+    .ok(.some(v)) { print("{tag}:some:{v}") }
+    .err(e) { print("{tag}:err:{e}") }
+  }
+}
+
+fn show_opt_opt_int(tag: str, res: Result[Option[Option[Int]], sql.Error]) <Console, Alloc> {
+  match res {
+    .ok(.none) { print("{tag}:none") }
+    .ok(.some(.none)) { print("{tag}:some_none") }
+    .ok(.some(.some(v))) { print("{tag}:some:{v}") }
+    .err(e) { print("{tag}:err:{e}") }
+  }
+}
+
+fn run_agg_suite(prefix: str) <Sql, Console, Alloc> {
+  ledger: sql.Table[Ledger] = sql.table("ledger")
+
+  // Untouched table semantics
+  show_nat("{prefix}_untouched_count", sql.from(ledger) |> sql.count())
+  show_opt_int("{prefix}_untouched_sum", sql.from(ledger) |> sql.sum { r -> r.amount })
+  show_opt_int("{prefix}_untouched_min", sql.from(ledger) |> sql.min { r -> r.amount })
+
+  _ = sql.insert(ledger, Ledger(id: 1, category: "food", amount: 50, bonus: .some(10)))
+  _ = sql.insert(ledger, Ledger(id: 2, category: "food", amount: -15, bonus: .none))
+  _ = sql.insert(ledger, Ledger(id: 3, category: "rent", amount: 1200, bonus: .some(25)))
+  _ = sql.insert(ledger, Ledger(id: 4, category: "misc", amount: 0, bonus: .none))
+  _ = sql.insert(ledger, Ledger(id: 5, category: "misc", amount: 5, bonus: .none))
+
+  show_nat("{prefix}_all_count", sql.from(ledger) |> sql.count())
+  show_nat("{prefix}_food_count", sql.from(ledger) |> sql.where { r -> r.category == "food" } |> sql.count())
+  show_nat(
+    "{prefix}_distinct_cats",
+    sql.from(ledger) |> sql.select { r -> CatOnly(category: r.category) } |> sql.distinct() |> sql.count(),
+  )
+  show_opt_int("{prefix}_all_sum", sql.from(ledger) |> sql.sum { r -> r.amount })
+  show_opt_int("{prefix}_food_sum", sql.from(ledger) |> sql.where { r -> r.category == "food" } |> sql.sum { r -> r.amount })
+  show_opt_int("{prefix}_all_min", sql.from(ledger) |> sql.min { r -> r.amount })
+  show_opt_int("{prefix}_rent_min", sql.from(ledger) |> sql.where { r -> r.category == "rent" } |> sql.min { r -> r.amount })
+
+  // Nullable column with mixed NULL / non-NULL vs all-NULL subset
+  show_opt_opt_int("{prefix}_bonus_sum", sql.from(ledger) |> sql.sum { r -> r.bonus })
+  show_opt_opt_int("{prefix}_bonus_min", sql.from(ledger) |> sql.min { r -> r.bonus })
+  show_opt_opt_int(
+    "{prefix}_misc_bonus_sum",
+    sql.from(ledger) |> sql.where { r -> r.category == "misc" } |> sql.sum { r -> r.bonus },
+  )
+  show_opt_opt_int(
+    "{prefix}_misc_bonus_min",
+    sql.from(ledger) |> sql.where { r -> r.category == "misc" } |> sql.min { r -> r.bonus },
+  )
+
+  // Empty after delete
+  _ = sql.from(ledger) |> sql.delete()
+  show_nat("{prefix}_empty_count", sql.from(ledger) |> sql.count())
+  show_opt_int("{prefix}_empty_sum", sql.from(ledger) |> sql.sum { r -> r.amount })
+  show_opt_int("{prefix}_empty_min", sql.from(ledger) |> sql.min { r -> r.amount })
+}
+
+fn capture_render(dialect: sql.Dialect, body: fn() -> () <Sql>) -> (str, Nat) <Alloc> {
+  mut last_sql = ""
+  mut last_params: Nat = 0
+  sql.Sql(
+    query: fn(stmt) {
+      r = match dialect {
+        .sqlite { sql.render_sqlite(stmt) }
+        .postgres { sql.render_postgres(stmt) }
+      }
+      last_sql = r.sql
+      last_params = r.params.size
+      .ok([])
+    },
+    execute: fn(_) { .ok(0) },
+    begin: { .ok(sql.make_tx(1)) },
+    commit: fn(tx) {
+      _ = sql.release_tx(take tx)
+      .ok(())
+    },
+    rollback: fn(tx) {
+      _ = sql.release_tx(take tx)
+      .ok(())
+    },
+    body: body,
+  )
+  (last_sql, last_params)
+}
+
+fn main() <Console, Alloc> {
+  sql.memory {
+    run_agg_suite("mem")
+  }
+  fs_memory([]) {
+    _ = sql.open("/agg.db") {
+      run_agg_suite("open")
+    }
+  }
+
+  ledger: sql.Table[Ledger] = sql.table("ledger")
+  cat = "food"
+  (sq_cnt, sq_cnt_p) = capture_render(.sqlite) {
+    _ = sql.from(ledger) |> sql.where { r -> r.category == cat } |> sql.count()
+  }
+  (pg_cnt, pg_cnt_p) = capture_render(.postgres) {
+    _ = sql.from(ledger) |> sql.where { r -> r.category == cat } |> sql.count()
+  }
+  (sq_dcnt, _) = capture_render(.sqlite) {
+    _ = sql.from(ledger) |> sql.select { r -> CatOnly(category: r.category) } |> sql.distinct() |> sql.count()
+  }
+  (pg_dcnt, _) = capture_render(.postgres) {
+    _ = sql.from(ledger) |> sql.select { r -> CatOnly(category: r.category) } |> sql.distinct() |> sql.count()
+  }
+  (sq_sum, sq_sum_p) = capture_render(.sqlite) {
+    _ = sql.from(ledger) |> sql.where { r -> r.category == cat } |> sql.sum { r -> r.amount }
+  }
+  (pg_sum, pg_sum_p) = capture_render(.postgres) {
+    _ = sql.from(ledger) |> sql.where { r -> r.category == cat } |> sql.sum { r -> r.amount }
+  }
+  (sq_min, sq_min_p) = capture_render(.sqlite) {
+    _ = sql.from(ledger) |> sql.where { r -> r.category == cat } |> sql.min { r -> r.amount }
+  }
+  (pg_min, pg_min_p) = capture_render(.postgres) {
+    _ = sql.from(ledger) |> sql.where { r -> r.category == cat } |> sql.min { r -> r.amount }
+  }
+  print("sq_cnt:{sq_cnt_p}:{sq_cnt}")
+  print("pg_cnt:{pg_cnt_p}:{pg_cnt}")
+  print("sq_dcnt:{sq_dcnt}")
+  print("pg_dcnt:{pg_dcnt}")
+  print("sq_sum:{sq_sum_p}:{sq_sum}")
+  print("pg_sum:{pg_sum_p}:{pg_sum}")
+  print("sq_min:{sq_min_p}:{sq_min}")
+  print("pg_min:{pg_min_p}:{pg_min}")
+}
+"#;
+    let out = run_eval(source);
+    let expected_suite = |p: &str| {
+        format!(
+            concat!(
+                "{p}_untouched_count:ok:0\n",
+                "{p}_untouched_sum:none\n",
+                "{p}_untouched_min:none\n",
+                "{p}_all_count:ok:5\n",
+                "{p}_food_count:ok:2\n",
+                "{p}_distinct_cats:ok:3\n",
+                "{p}_all_sum:some:1240\n",
+                "{p}_food_sum:some:35\n",
+                "{p}_all_min:some:-15\n",
+                "{p}_rent_min:some:1200\n",
+                "{p}_bonus_sum:some:35\n",
+                "{p}_bonus_min:some:10\n",
+                "{p}_misc_bonus_sum:none\n",
+                "{p}_misc_bonus_min:none\n",
+                "{p}_empty_count:ok:0\n",
+                "{p}_empty_sum:none\n",
+                "{p}_empty_min:none\n",
+            ),
+            p = p
+        )
+    };
+    let expected = format!(
+        "{}{}{}",
+        expected_suite("mem"),
+        expected_suite("open"),
+        concat!(
+            "sq_cnt:1:SELECT COUNT(*) FROM \"ledger\" WHERE \"category\" = ?\n",
+            "pg_cnt:1:SELECT COUNT(*) FROM \"ledger\" WHERE \"category\" = $1\n",
+            "sq_dcnt:SELECT COUNT(*) FROM (SELECT DISTINCT \"category\" FROM \"ledger\") AS \"_distinct\"\n",
+            "pg_dcnt:SELECT COUNT(*) FROM (SELECT DISTINCT \"category\" FROM \"ledger\") AS \"_distinct\"\n",
+            "sq_sum:1:SELECT SUM(\"amount\") FROM \"ledger\" WHERE \"category\" = ?\n",
+            "pg_sum:1:SELECT SUM(\"amount\") FROM \"ledger\" WHERE \"category\" = $1\n",
+            "sq_min:1:SELECT MIN(\"amount\") FROM \"ledger\" WHERE \"category\" = ?\n",
+            "pg_min:1:SELECT MIN(\"amount\") FROM \"ledger\" WHERE \"category\" = $1\n",
+        )
+    );
+    assert_eq!(out, expected);
+}
+
+fn sql_group_by_having_select_group_and_dialect_rendering() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs (memory as fs_memory)
+use std.sql
+use std.sql (Sql)
+
+struct Expense {
+  id: Int
+  household_id: str
+  category: str
+  year: Int
+  amount: Int
+  tip: Option[Int]
+}
+
+struct CategoryTotal {
+  category: str
+  n: Nat
+  total: Int
+  lo: Int
+  hi: Int
+}
+
+struct HouseholdCatTotal {
+  household_id: str
+  category: str
+  n: Nat
+  total: Int
+  tip_sum: Option[Int]
+}
+
+struct NullableBucket {
+  tip: Option[Int]
+  n: Nat
+  total: Int
+}
+
+fn run_group_suite(prefix: str) <Sql, Console, Alloc> {
+  expenses: sql.Table[Expense] = sql.table("expenses")
+
+  // Empty / untouched table returns empty list
+  match (sql.from(expenses)
+    |> sql.group_by { e -> e.category }
+    |> sql.select_group { e -> CategoryTotal(category: e.category, n: sql.agg_count(), total: sql.agg_sum(e.amount), lo: sql.agg_min(e.amount), hi: sql.agg_max(e.amount)) }
+    |> sql.all()) {
+    .ok(xs) { print("{prefix}_empty:{xs.size}") }
+    .err(e) { print("{prefix}_empty:err:{e}") }
+  }
+
+  _ = sql.insert(expenses, Expense(id: 1, household_id: "h1", category: "food", year: 2026, amount: 40, tip: .some(5)))
+  _ = sql.insert(expenses, Expense(id: 2, household_id: "h1", category: "food", year: 2026, amount: 60, tip: .none))
+  _ = sql.insert(expenses, Expense(id: 3, household_id: "h1", category: "rent", year: 2026, amount: 1000, tip: .none))
+  _ = sql.insert(expenses, Expense(id: 4, household_id: "h2", category: "food", year: 2026, amount: 25, tip: .some(3)))
+  _ = sql.insert(expenses, Expense(id: 5, household_id: "h2", category: "food", year: 2026, amount: 75, tip: .some(7)))
+  _ = sql.insert(expenses, Expense(id: 6, household_id: "h1", category: "food", year: 2025, amount: 999, tip: .some(99)))
+
+  // Single-key GROUP BY + WHERE + HAVING + ORDER BY
+  min_total = 150
+  match (sql.from(expenses)
+    |> sql.where { e -> e.year == 2026 }
+    |> sql.group_by { e -> e.category }
+    |> sql.having { g -> sql.agg_count() > 1 and sql.agg_sum(g.amount) >= min_total }
+    |> sql.select_group { e -> CategoryTotal(category: e.category, n: sql.agg_count(), total: sql.agg_sum(e.amount), lo: sql.agg_min(e.amount), hi: sql.agg_max(e.amount)) }
+    |> sql.order_by(.desc) { g -> g.total }
+    |> sql.all()) {
+    .ok(xs) {
+      print("{prefix}_single:{xs.size}")
+      loop i in 0..xs.size {
+        print("{prefix}_s:{xs[i].category}:{xs[i].n}:{xs[i].total}:{xs[i].lo}:{xs[i].hi}")
+      }
+    }
+    .err(e) { print("{prefix}_single:err:{e}") }
+  }
+
+  // Composite multi-key GROUP BY + ORDER BY + LIMIT + OFFSET + nullable aggregate
+  match (sql.from(expenses)
+    |> sql.where { e -> e.year == 2026 }
+    |> sql.group_by { e -> (e.household_id, e.category) }
+    |> sql.select_group { e -> HouseholdCatTotal(household_id: e.household_id, category: e.category, n: sql.agg_count(), total: sql.agg_sum(e.amount), tip_sum: sql.agg_sum(e.tip)) }
+    |> sql.order_by(.asc) { g -> g.household_id }
+    |> sql.order_by(.asc) { g -> g.category }
+    |> sql.all()) {
+    .ok(xs) {
+      print("{prefix}_multi:{xs.size}")
+      loop i in 0..xs.size {
+        ts = match xs[i].tip_sum {
+          .some(v) { "{v}" }
+          .none { "none" }
+        }
+        print("{prefix}_m:{xs[i].household_id}:{xs[i].category}:{xs[i].n}:{xs[i].total}:{ts}")
+      }
+    }
+    .err(e) { print("{prefix}_multi:err:{e}") }
+  }
+
+  // Chained LIMIT + OFFSET on grouped query + count() over grouped query
+  grouped_q = sql.from(expenses)
+    |> sql.where { e -> e.year == 2026 }
+    |> sql.group_by { e -> (e.household_id, e.category) }
+    |> sql.select_group { e -> HouseholdCatTotal(household_id: e.household_id, category: e.category, n: sql.agg_count(), total: sql.agg_sum(e.amount), tip_sum: sql.agg_sum(e.tip)) }
+    |> sql.order_by(.asc) { g -> g.household_id }
+    |> sql.order_by(.asc) { g -> g.category }
+  match (grouped_q |> sql.limit(1) |> sql.offset(1) |> sql.all()) {
+    .ok(xs) {
+      if xs.size == 1 {
+        print("{prefix}_page:{xs[0].household_id}:{xs[0].category}:{xs[0].total}")
+      } else {
+        print("{prefix}_page:bad:{xs.size}")
+      }
+    }
+    .err(e) { print("{prefix}_page:err:{e}") }
+  }
+  match (grouped_q |> sql.count()) {
+    .ok(n) { print("{prefix}_gcount:{n}") }
+    .err(e) { print("{prefix}_gcount:err:{e}") }
+  }
+
+  // NULL grouping keys group together
+  match (sql.from(expenses)
+    |> sql.where { e -> e.year == 2026 }
+    |> sql.group_by { e -> e.tip }
+    |> sql.having { g -> g.tip == .none }
+    |> sql.select_group { e -> NullableBucket(tip: e.tip, n: sql.agg_count(), total: sql.agg_sum(e.amount)) }
+    |> sql.all()) {
+    .ok(xs) {
+      if xs.size == 1 {
+        print("{prefix}_nullgrp:{xs[0].n}:{xs[0].total}")
+      } else {
+        print("{prefix}_nullgrp:bad:{xs.size}")
+      }
+    }
+    .err(e) { print("{prefix}_nullgrp:err:{e}") }
+  }
+}
+
+fn main() <Console, Alloc> {
+  sql.memory {
+    run_group_suite("mem")
+  }
+  fs_memory([]) {
+    _ = sql.open("/grp.db") {
+      run_group_suite("open")
+    }
+  }
+
+  // Dialect rendering parity: SQLite `?` vs PostgreSQL `$1, $2, ...`
+  expenses: sql.Table[Expense] = sql.table("expenses")
+  target_year = 2026
+  min_total = 150
+  q = sql.from(expenses)
+    |> sql.where { e -> e.year == target_year }
+    |> sql.group_by { e -> (e.household_id, e.category) }
+    |> sql.having { g -> sql.agg_count() > 1 and sql.agg_sum(g.amount) >= min_total }
+    |> sql.select_group { e -> CategoryTotal(category: e.category, n: sql.agg_count(), total: sql.agg_sum(e.amount), lo: sql.agg_min(e.amount), hi: sql.agg_max(e.amount)) }
+    |> sql.order_by(.desc) { g -> g.total }
+    |> sql.limit(5)
+    |> sql.offset(1)
+
+  sq = sql.render_query_sqlite(q)
+  pg = sql.render_query_postgres(q)
+  print("sq:{sq.params.size}:{sq.sql}")
+  print("pg:{pg.params.size}:{pg.sql}")
+}
+"#;
+    let out = run_eval(source);
+    let expected_suite = |p: &str| {
+        format!(
+            concat!(
+                "{p}_empty:0\n",
+                "{p}_single:1\n",
+                "{p}_s:food:4:200:25:75\n",
+                "{p}_multi:3\n",
+                "{p}_m:h1:food:2:100:5\n",
+                "{p}_m:h1:rent:1:1000:none\n",
+                "{p}_m:h2:food:2:100:10\n",
+                "{p}_page:h1:rent:1000\n",
+                "{p}_gcount:3\n",
+                "{p}_nullgrp:2:1060\n",
+            ),
+            p = p
+        )
+    };
+    let expected = format!(
+        "{}{}{}",
+        expected_suite("mem"),
+        expected_suite("open"),
+        concat!(
+            "sq:2:SELECT \"category\", COUNT(*) AS \"n\", SUM(\"amount\") AS \"total\", MIN(\"amount\") AS \"lo\", MAX(\"amount\") AS \"hi\" FROM \"expenses\" WHERE \"year\" = ? GROUP BY \"household_id\", \"category\" HAVING (COUNT(*) > 1 AND SUM(\"amount\") >= ?) ORDER BY \"total\" DESC LIMIT 5 OFFSET 1\n",
+            "pg:2:SELECT \"category\", COUNT(*) AS \"n\", SUM(\"amount\") AS \"total\", MIN(\"amount\") AS \"lo\", MAX(\"amount\") AS \"hi\" FROM \"expenses\" WHERE \"year\" = $1 GROUP BY \"household_id\", \"category\" HAVING (COUNT(*) > 1 AND SUM(\"amount\") >= $2) ORDER BY \"total\" DESC LIMIT 5 OFFSET 1\n",
+        )
+    );
+    assert_eq!(out, expected);
+}
+
+fn sql_aggregates_and_group_by_compile_time_refusals() {
+    let bad_sum_missing_col = r#"
+use std.sql
+use std.sql (Sql)
+
+struct Expense {
+  id: Int
+  amount: Int
+}
+
+fn f(expenses: sql.Table[Expense]) -> Result[Option[Int], sql.Error] <Sql, Alloc> {
+  sql.from(expenses) |> sql.sum { e -> e.missing }
+}
+
+fn main() <Alloc> {
+  sql.memory {
+    t: sql.Table[Expense] = sql.table("expenses")
+    _ = f(t)
+  }
+}
+"#;
+    check_refused(bad_sum_missing_col, &["missing"]);
+
+    let bad_min_non_col = r#"
+use std.sql
+use std.sql (Sql)
+
+struct Expense {
+  id: Int
+  amount: Int
+}
+
+fn f(expenses: sql.Table[Expense]) -> Result[Option[Int], sql.Error] <Sql, Alloc> {
+  sql.from(expenses) |> sql.min { _ -> 42 }
+}
+
+fn main() <Alloc> {
+  sql.memory {
+    t: sql.Table[Expense] = sql.table("expenses")
+    _ = f(t)
+  }
+}
+"#;
+    check_refused(bad_min_non_col, &["sql.min"]);
+
+    let bad_group_by_missing_col = r#"
+use std.sql
+
+struct Expense {
+  id: Int
+  category: str
+}
+
+fn f(expenses: sql.Table[Expense]) -> sql.GroupedQuery[Expense] <Alloc> {
+  sql.from(expenses) |> sql.group_by { e -> e.nope }
+}
+
+fn main() <Alloc> {
+  t: sql.Table[Expense] = sql.table("expenses")
+  _ = f(t)
+}
+"#;
+    check_refused(bad_group_by_missing_col, &["nope"]);
+
+    let bad_agg_in_where = r#"
+use std.sql
+
+struct Expense {
+  id: Int
+  amount: Int
+}
+
+fn f(expenses: sql.Table[Expense]) -> sql.Query[Expense] <Alloc> {
+  sql.from(expenses) |> sql.where { _ -> sql.agg_count() > 1 }
+}
+
+fn main() <Alloc> {
+  t: sql.Table[Expense] = sql.table("expenses")
+  _ = f(t)
+}
+"#;
+    check_refused(bad_agg_in_where, &["sql.where"]);
+
+    let bad_agg_sum_const_in_having = r#"
+use std.sql
+
+struct Expense {
+  id: Int
+  category: str
+  amount: Int
+}
+
+fn f(expenses: sql.Table[Expense]) -> sql.GroupedQuery[Expense] <Alloc> {
+  sql.from(expenses)
+    |> sql.group_by { e -> e.category }
+    |> sql.having { _ -> sql.agg_sum(42) > 10 }
+}
+
+fn main() <Alloc> {
+  t: sql.Table[Expense] = sql.table("expenses")
+  _ = f(t)
+}
+"#;
+    check_refused(bad_agg_sum_const_in_having, &["sql.agg_sum"]);
+
+    let bad_select_group_helper_call = r#"
+use std.sql
+
+struct Expense {
+  id: Int
+  category: str
+  amount: Int
+}
+
+struct Out {
+  category: str
+  x: Int
+}
+
+fn helper(n: Int) -> Int {
+  n
+}
+
+fn f(expenses: sql.Table[Expense]) -> sql.Query[Out] <Alloc> {
+  sql.from(expenses)
+    |> sql.group_by { e -> e.category }
+    |> sql.select_group { e -> Out(category: e.category, x: helper(e.amount)) }
+}
+
+fn main() <Alloc> {
+  t: sql.Table[Expense] = sql.table("expenses")
+  _ = f(t)
+}
+"#;
+    check_refused(bad_select_group_helper_call, &["sql.select_group"]);
+}
+
 
 
 
