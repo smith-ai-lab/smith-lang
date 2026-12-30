@@ -27,6 +27,9 @@ pub struct CallSummaries {
     /// For each function `k`, `arg_to_result[k][a][r]` is whether result `r`
     /// can alias or hold memory reachable from parameter `a`.
     arg_to_result: Vec<Vec<Vec<bool>>>,
+    /// For each function `k`, `result_to_result[k][r1][r2]` is whether result
+    /// `r1` and result `r2` can alias or share memory.
+    result_to_result: Vec<Vec<Vec<bool>>>,
     /// For each function `k`, `arg_stored[k][a]` is whether `k` (or a callee)
     /// stores an address or 64-bit word into memory reachable from parameter `a`.
     arg_stored: Vec<Vec<bool>>,
@@ -38,7 +41,6 @@ pub struct CallSummaries {
 impl CallSummaries {
     /// Computes interprocedural aliasing and mutation summaries to fixed point.
     pub fn compute(program: &Program, forced: &[bool]) -> CallSummaries {
-        let nf = program.functions.len();
         let mut summaries = CallSummaries {
             arg_to_result: program
                 .functions
@@ -48,6 +50,15 @@ impl CallSummaries {
                     let np = f.blocks.first().map_or(0, |b| b.params.len());
                     let nr = f.results.len();
                     vec![vec![forced[k]; nr]; np]
+                })
+                .collect(),
+            result_to_result: program
+                .functions
+                .iter()
+                .enumerate()
+                .map(|(k, f)| {
+                    let nr = f.results.len();
+                    vec![vec![forced[k]; nr]; nr]
                 })
                 .collect(),
             arg_stored: program
@@ -68,12 +79,8 @@ impl CallSummaries {
         let holds_ty = |ty: Type| ty == Type::Address || ty == Type::Int(Bits::B64);
         loop {
             let mut changed = false;
-            for k in 0..nf {
-                if forced[k] {
-                    continue;
-                }
-                let f = &program.functions[k];
-                if f.blocks.is_empty() {
+            for (k, f) in program.functions.iter().enumerate() {
+                if forced[k] || f.blocks.is_empty() {
                     continue;
                 }
                 let (mut groups, constant, stored_groups) = grouped_with(f, Some(&summaries));
@@ -98,6 +105,35 @@ impl CallSummaries {
                                     summaries.arg_to_result[k][a][r] = true;
                                     changed = true;
                                 }
+                            }
+                        }
+                    }
+                }
+                let nr = f.results.len();
+                if nr > 1 {
+                    let mut return_groups: Vec<Vec<usize>> = vec![Vec::new(); nr];
+                    for block in &f.blocks {
+                        if let End::Return(values) = &block.end {
+                            for (r, rv) in values.iter().enumerate() {
+                                if holds_ty(f.types[rv.0]) && !constant[rv.0] {
+                                    let gr = groups.find(rv.0);
+                                    if !return_groups[r].contains(&gr) {
+                                        return_groups[r].push(gr);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for r1 in 0..nr {
+                        for r2 in (r1 + 1)..nr {
+                            if !summaries.result_to_result[k][r1][r2]
+                                && return_groups[r1]
+                                    .iter()
+                                    .any(|g| return_groups[r2].contains(g))
+                            {
+                                summaries.result_to_result[k][r1][r2] = true;
+                                summaries.result_to_result[k][r2][r1] = true;
+                                changed = true;
                             }
                         }
                     }
@@ -143,6 +179,15 @@ impl CallSummaries {
             .get(function)
             .and_then(|v| v.get(arg_idx))
             .and_then(|v| v.get(result_idx))
+            .copied()
+            .unwrap_or(true)
+    }
+
+    pub fn result_to_result(&self, function: usize, r1: usize, r2: usize) -> bool {
+        self.result_to_result
+            .get(function)
+            .and_then(|v| v.get(r1))
+            .and_then(|v| v.get(r2))
             .copied()
             .unwrap_or(true)
     }
@@ -747,6 +792,19 @@ fn grouped_with(f: &Function, summaries: Option<&CallSummaries>) -> (Groups, Vec
                                     }
                                 }
                             }
+                            for (r1, res1) in i.results.iter().enumerate() {
+                                if !holds(res1) || constant[res1.0] {
+                                    continue;
+                                }
+                                for (r2, res2) in i.results.iter().enumerate().skip(r1 + 1) {
+                                    if holds(res2)
+                                        && !constant[res2.0]
+                                        && s.result_to_result(*function, r1, r2)
+                                    {
+                                        join(*res1, *res2);
+                                    }
+                                }
+                            }
                         }
                     } else {
                         let held: Vec<Value> = (args.iter().chain(&i.results))
@@ -896,18 +954,20 @@ pub struct CarryRing {
     /// Number of generation slots in the ring (2 for direct overwrite, 3 for
     /// 1-step shift register `prev = cur; cur = fresh`).
     pub slots: usize,
-    /// Indices in `header.params` of the depth-1 roots whose overwrite triggers
-    /// ring rotation.
+    /// Indices in `header.params` of all depth-1 roots and depth-2 shifted
+    /// parameters whose change triggers ring rotation.
     pub roots: Vec<usize>,
-    /// For each back-edge (parallel to `back_edges`), whether every root in
-    /// `roots` is statically guaranteed freshly allocated (no runtime check).
+    /// For each back-edge (parallel to `back_edges`), whether every depth-1
+    /// root is statically guaranteed freshly allocated and every depth-2
+    /// shifted parameter is statically guaranteed shifted (no runtime check).
     pub unconditional_back: Vec<bool>,
     /// Whether any value in this ring's groups escapes the loop (used in a
     /// block outside `inside` or returned from the function).
     pub escapes_loop: bool,
-    /// Whether any value in this ring's groups escapes the function (returned
-    /// or crosses an explicit `with arena()`), so on exit the ring's stacks
-    /// move into `results` rather than `temporaries`.
+    /// Whether any value in this ring's groups escapes the function (returned,
+    /// kept in a region, or crosses an explicit `with arena()`) or escapes an
+    /// enclosing loop, so on exit the ring's stacks move into `results` rather
+    /// than `temporaries`.
     pub escapes_function: bool,
     /// For each value in the function, whether allocations producing it inside
     /// this loop belong to this carry ring.
@@ -1090,50 +1150,43 @@ pub fn carry_rings(
         }
     }
 
+    struct ClassifyCtx<'a> {
+        f: &'a Function,
+        def_of: &'a [Option<Def>],
+        incoming: &'a [Vec<(usize, usize)>],
+        summaries: &'a CallSummaries,
+    }
+
     fn classify_arg(
+        ctx: &ClassifyCtx<'_>,
         v: Value,
         self_idx: usize,
-        header: usize,
-        inside: &[bool],
-        f: &Function,
-        def_of: &[Option<Def>],
-        incoming: &[Vec<(usize, usize)>],
-        summaries: &CallSummaries,
+        l: &NaturalLoop,
         visiting: &mut Vec<usize>,
     ) -> BackKind {
         if visiting.contains(&v.0) {
             return BackKind::Unknown;
         }
-        let Some(def) = def_of[v.0] else {
+        let Some(def) = ctx.def_of[v.0] else {
             return BackKind::Unknown;
         };
         match def {
             Def::Param(b, pi) => {
-                if b == header {
+                if b == l.header {
                     return BackKind::Same(pi);
                 }
-                if !inside[b] {
+                if !l.inside[b] {
                     return BackKind::Unknown;
                 }
                 visiting.push(v.0);
                 let mut acc: Option<BackKind> = None;
-                for &(pred, j) in &incoming[b] {
-                    if !inside[pred] {
+                for &(pred, j) in &ctx.incoming[b] {
+                    if !l.inside[pred] {
                         acc = Some(BackKind::Unknown);
                         break;
                     }
-                    let jump = &jumps(&f.blocks[pred].end)[j];
-                    let k = classify_arg(
-                        jump.args[pi],
-                        self_idx,
-                        header,
-                        inside,
-                        f,
-                        def_of,
-                        incoming,
-                        summaries,
-                        visiting,
-                    );
+                    let jump = &jumps(&ctx.f.blocks[pred].end)[j];
+                    let k = classify_arg(ctx, jump.args[pi], self_idx, l, visiting);
                     acc = Some(match acc {
                         None => k,
                         Some(prev) => combine_back_kind(prev, k, self_idx),
@@ -1146,38 +1199,30 @@ pub fn carry_rings(
                 acc.unwrap_or(BackKind::Unknown)
             }
             Def::Inst(b, ii, ri) => {
-                let inst = &f.blocks[b].instructions[ii];
+                let inst = &ctx.f.blocks[b].instructions[ii];
                 match &inst.op {
                     Op::Constant(Constant::Data(_) | Constant::Null) => BackKind::Fresh,
                     Op::System {
                         call: System::Allocate | System::OwnedFreeze,
                         ..
-                    } if inside[b] => BackKind::Fresh,
+                    } if l.inside[b] => BackKind::Fresh,
                     Op::Call { function, .. }
-                        if inside[b] && summaries.result_is_fresh(*function, ri) =>
+                        if l.inside[b] && ctx.summaries.result_is_fresh(*function, ri) =>
                     {
                         BackKind::Fresh
                     }
-                    Op::Binary { a, .. } if inside[b] && f.types[v.0] == Type::Address => {
+                    Op::Binary { a, .. } if l.inside[b] && ctx.f.types[v.0] == Type::Address => {
                         visiting.push(v.0);
-                        let k = classify_arg(
-                            *a, self_idx, header, inside, f, def_of, incoming, summaries, visiting,
-                        );
+                        let k = classify_arg(ctx, *a, self_idx, l, visiting);
                         visiting.pop();
                         k
                     }
                     Op::Choose {
                         then, otherwise, ..
-                    } if inside[b] => {
+                    } if l.inside[b] => {
                         visiting.push(v.0);
-                        let kt = classify_arg(
-                            *then, self_idx, header, inside, f, def_of, incoming, summaries,
-                            visiting,
-                        );
-                        let ko = classify_arg(
-                            *otherwise, self_idx, header, inside, f, def_of, incoming, summaries,
-                            visiting,
-                        );
+                        let kt = classify_arg(ctx, *then, self_idx, l, visiting);
+                        let ko = classify_arg(ctx, *otherwise, self_idx, l, visiting);
                         visiting.pop();
                         combine_back_kind(kt, ko, self_idx)
                     }
@@ -1187,10 +1232,22 @@ pub fn carry_rings(
         }
     }
 
+    let classify_ctx = ClassifyCtx {
+        f,
+        def_of: &def_of,
+        incoming: &incoming,
+        summaries,
+    };
+
+    let loop_escapes: Vec<Vec<bool>> = loops
+        .iter()
+        .map(|ol| loop_escape_groups(f, ol, &mut groups, &constant).1)
+        .collect();
+
     let mut result_rings: Vec<CarryRing> = Vec::new();
     let mut claimed_value = vec![false; n];
 
-    for l in &loops {
+    for (li, l) in loops.iter().enumerate() {
         if l.entries.is_empty() || l.back_edges.is_empty() {
             continue;
         }
@@ -1244,6 +1301,15 @@ pub fn carry_rings(
                     }
                     _ => {}
                 }
+            }
+        }
+
+        // Exclude any group that has a non-constant `Int(B64)` header parameter
+        // (e.g. an enum payload such as `Option[str]`), since `CarryRing` only
+        // tracks `Type::Address` header parameters.
+        for p in &f.blocks[l.header].params {
+            if f.types[p.0] == Type::Int(Bits::B64) && !constant[p.0] {
+                loop_forbidden[groups.find(p.0)] = true;
             }
         }
 
@@ -1307,17 +1373,7 @@ pub fn carry_rings(
                 for &(b, j) in &l.back_edges {
                     let jump = &jumps(&f.blocks[b].end)[j];
                     let mut visiting = Vec::new();
-                    let k = classify_arg(
-                        jump.args[pi],
-                        pi,
-                        l.header,
-                        &l.inside,
-                        f,
-                        &def_of,
-                        &incoming,
-                        summaries,
-                        &mut visiting,
-                    );
+                    let k = classify_arg(&classify_ctx, jump.args[pi], pi, l, &mut visiting);
                     if k == BackKind::Unknown {
                         ok = false;
                         break;
@@ -1398,17 +1454,19 @@ pub fn carry_rings(
             }
             let unconditional_back: Vec<bool> = (0..l.back_edges.len())
                 .map(|bi| {
-                    param_indices
-                        .iter()
-                        .enumerate()
-                        .filter(|(idx, _)| is_root[*idx])
-                        .all(|(idx, _)| per_param[idx][bi] == BackKind::Fresh)
+                    param_indices.iter().enumerate().all(|(idx, &pi)| {
+                        if is_root[idx] {
+                            per_param[idx][bi] == BackKind::Fresh
+                        } else {
+                            matches!(per_param[idx][bi], BackKind::Same(from) if from != pi)
+                        }
+                    })
                 })
                 .collect();
             eligible.push(EligibleGroup {
                 group: g,
                 slots: max_depth + 1,
-                roots,
+                roots: param_indices,
                 unconditional_back,
             });
         }
@@ -1515,7 +1573,13 @@ pub fn carry_rings(
                 .map(|bi| bucket.iter().all(|e| e.unconditional_back[bi]))
                 .collect();
             let escapes_loop = group_ids.iter().any(|&g| escapes_loop_group[g]);
-            let escapes_function = group_ids.iter().any(|&g| fn_escapes[g]);
+            let escapes_function = group_ids.iter().any(|&g| {
+                fn_escapes[g]
+                    || loops
+                        .iter()
+                        .enumerate()
+                        .any(|(oi, ol)| oi != li && ol.inside[l.header] && loop_escapes[oi][g])
+            });
             let mut owns = vec![false; n];
             for v in 0..n {
                 if made[v]
