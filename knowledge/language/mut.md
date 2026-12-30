@@ -6,6 +6,7 @@ status: partial
 built:
   - "`mut` and `=`, an error for assigning to a name that is not a `mut`"
   - "a `mut` with no stated type given the smallest range that holds the value it starts as and every value it is given, in the order the body is read, as [Inference](inference.md) says"
+  - "`+=`, `-=`, `*=`, and `/=` on a `mut` local, a field of a `mut`, or an indexed element of a `mut`, for floats and whole numbers (including range narrowing and loop range inference)"
 ---
 
 # Mutable locals

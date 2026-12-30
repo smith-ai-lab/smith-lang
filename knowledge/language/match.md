@@ -9,6 +9,7 @@ built:
   - "not a `match` on a range of whole numbers that is complete without a bare name"
   - "the block of a `match` written as a statement ends in `()`, so a value that it ends in is refused as a value that nothing uses"
   - "`expr is pattern`, a `bool` expression testing whether a value matches a pattern without variable bindings"
+  - "inferring the payload type parameter of a generic `Result`, `Option`, or `Flow` call in a `match` scrutinee (such as `match json.from_json(raw)`) from the `match`'s expected type, sibling arms, or direct typed uses of the bound payload variable"
 ---
 
 # Match

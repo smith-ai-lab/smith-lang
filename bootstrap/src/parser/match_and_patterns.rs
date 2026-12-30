@@ -121,7 +121,6 @@ impl Parser<'_> {
             self.bump();
             ty = Some(self.ty()?);
         }
-        self.assignment_not_built()?;
         self.expect_punct("=", "`=`")?;
         let value = self.expr()?;
         Ok(Stmt::Destructure { pattern, ty, value })

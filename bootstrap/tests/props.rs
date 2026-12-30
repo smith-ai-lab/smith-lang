@@ -1447,7 +1447,6 @@ fn file_with_syntax_errors(g: &mut Gen) -> (String, Vec<(Pos, &'static str)>) {
         ("mut x = (1)", "(4)", Some("not supported yet")),
         ("x = (1)", "(5)", Some("not supported yet")),
         ("print(\"a\" ", "\"b\")", Some("`,` or `)`")),
-        ("x.y ", "+= \"a\"", Some("not supported yet")),
         ("", ")", Some("statement")),
     ];
     const ITEMS: &[Line] = &[

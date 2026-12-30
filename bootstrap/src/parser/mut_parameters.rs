@@ -370,7 +370,7 @@ fn returns_in(e: &mut Expr, names: &[&str], (f, gives, errors): Within) {
 
 /// Lowers each call that passes places `mut` in the statements, and in the
 /// blocks inside them, that is a line of its own or the whole right-hand side
-/// of a binding or an assignment.
+/// of a binding or an assignment (including wrapped in `try`).
 fn statements(stmts: &mut Vec<Stmt>) {
     let mut out = Vec::with_capacity(stmts.len());
     for mut stmt in stmts.drain(..) {
@@ -379,6 +379,13 @@ fn statements(stmts: &mut Vec<Stmt>) {
             Stmt::Expr(Expr::Call(call)) if lowered(&call).is_some() => {
                 out.extend(assigned(call, None));
             }
+            Stmt::Expr(expr) => match take_try_mut_call(expr) {
+                TryMutCall::Found(call, rebuild) => {
+                    let kept = Kept::Then(Box::new(move |value| Stmt::Expr(rebuild(value))));
+                    out.extend(assigned(call, Some(kept)));
+                }
+                TryMutCall::Other(expr) => out.push(Stmt::Expr(expr)),
+            },
             Stmt::Define {
                 name,
                 pos,
@@ -400,6 +407,31 @@ fn statements(stmts: &mut Vec<Stmt>) {
                 };
                 out.extend(assigned(call, Some(kept)));
             }
+            Stmt::Define {
+                name,
+                pos,
+                ty,
+                var,
+                value,
+            } => match take_try_mut_call(value) {
+                TryMutCall::Found(call, rebuild) => {
+                    let kept = Kept::Then(Box::new(move |value| Stmt::Define {
+                        name,
+                        pos,
+                        ty,
+                        var,
+                        value: rebuild(value),
+                    }));
+                    out.extend(assigned(call, Some(kept)));
+                }
+                TryMutCall::Other(value) => out.push(Stmt::Define {
+                    name,
+                    pos,
+                    ty,
+                    var,
+                    value,
+                }),
+            },
             Stmt::Assign {
                 name,
                 pos,
@@ -416,10 +448,92 @@ fn statements(stmts: &mut Vec<Stmt>) {
                 }));
                 out.extend(assigned(call, Some(kept)));
             }
-            stmt => out.push(stmt),
+            Stmt::Assign {
+                name,
+                pos,
+                fields,
+                at,
+                value,
+            } => match take_try_mut_call(value) {
+                TryMutCall::Found(call, rebuild) => {
+                    let kept = Kept::Then(Box::new(move |value| Stmt::Assign {
+                        name,
+                        pos,
+                        fields,
+                        at,
+                        value: rebuild(value),
+                    }));
+                    out.extend(assigned(call, Some(kept)));
+                }
+                TryMutCall::Other(value) => out.push(Stmt::Assign {
+                    name,
+                    pos,
+                    fields,
+                    at,
+                    value,
+                }),
+            },
+            Stmt::Destructure { pattern, ty, value } => match take_try_mut_call(value) {
+                TryMutCall::Found(call, rebuild) => {
+                    let kept = Kept::Then(Box::new(move |value| Stmt::Destructure {
+                        pattern,
+                        ty,
+                        value: rebuild(value),
+                    }));
+                    out.extend(assigned(call, Some(kept)));
+                }
+                TryMutCall::Other(value) => out.push(Stmt::Destructure { pattern, ty, value }),
+            },
         }
     }
     *stmts = out;
+}
+
+enum TryMutCall {
+    Found(Call, Box<dyn FnOnce(Expr) -> Expr>),
+    Other(Expr),
+}
+
+/// If `expr` is a `try call(...)` whose `call` passes at least one place `mut`,
+/// extracts `call` from `Try.split(call)` and returns `Found(call, rebuild)`
+/// where `rebuild(held)` restores the `try` expression with `held` as the
+/// operand of `Try.split`.
+fn take_try_mut_call(expr: Expr) -> TryMutCall {
+    let Expr::Match(mut m) = expr else {
+        return TryMutCall::Other(expr);
+    };
+    if m.form != Form::Try {
+        return TryMutCall::Other(Expr::Match(m));
+    }
+    let has_mut_call = matches!(
+        &m.of,
+        Expr::Call(split_call)
+            if matches!(
+                split_call.args.first().map(|a| &a.value),
+                Some(Expr::Call(call)) if lowered(call).is_some()
+            )
+    );
+    if !has_mut_call {
+        return TryMutCall::Other(Expr::Match(m));
+    }
+    let Expr::Call(ref mut split_call) = m.of else {
+        unreachable!();
+    };
+    let placeholder = Expr::Tuple {
+        items: Vec::new(),
+        pos: m.pos,
+    };
+    let taken = std::mem::replace(&mut split_call.args[0].value, placeholder);
+    let Expr::Call(call) = taken else {
+        unreachable!();
+    };
+    let rebuild = Box::new(move |held: Expr| {
+        if let Expr::Call(ref mut split_call) = m.of {
+            split_call.args[0].value = held;
+        }
+        Expr::Match(m)
+    });
+    TryMutCall::Found(call, rebuild)
 }
 
 /// What a call that passes places `mut` does with what its function gives:

@@ -1230,6 +1230,17 @@ type Named = (String, Pos);
 /// one: a field of a name, or of a field of one.
 type Element = Option<Box<(Expr, Expr)>>;
 
+/// Maps a compound assignment operator to its arithmetic operator.
+fn compound_arith_op(op: &str) -> ArithOp {
+    match op {
+        "+=" => ArithOp::Add,
+        "-=" => ArithOp::Sub,
+        "*=" => ArithOp::Mul,
+        "/=" => ArithOp::Div,
+        _ => unreachable!("compound assignment operator"),
+    }
+}
+
 fn place(expr: &Expr) -> Option<(String, Pos, Vec<Named>, Element)> {
     if let Expr::Index { of, index, .. } = expr {
         let (name, pos, fields) = match &**of {
@@ -2265,6 +2276,32 @@ impl Parser<'_> {
                     self.bump();
                     self.definition(name, pos, false)
                 }
+                Tok::Punct(op @ ("+=" | "-=" | "*=" | "/=")) => {
+                    let op = compound_arith_op(op);
+                    let name = name.clone();
+                    truth_named(&name, pos)?;
+                    self.bump();
+                    let op_pos = self.pos();
+                    self.bump();
+                    self.skip_newlines();
+                    let right = self.expr()?;
+                    let value = Expr::Arith {
+                        op,
+                        left: Box::new(Expr::Name {
+                            name: name.clone(),
+                            pos,
+                        }),
+                        right: Box::new(right),
+                        op_pos,
+                    };
+                    Ok(Stmt::Define {
+                        name,
+                        pos,
+                        ty: None,
+                        var: false,
+                        value,
+                    })
+                }
                 _ => {
                     let expr = self.expr()?;
                     if self.tok() == &Tok::Punct("=")
@@ -2280,7 +2317,28 @@ impl Parser<'_> {
                             value,
                         });
                     }
-                    self.assignment_not_built()?;
+                    if let Tok::Punct(op @ ("+=" | "-=" | "*=" | "/=")) = self.tok()
+                        && let Some((name, pos, fields, at)) = place(&expr)
+                    {
+                        let op = compound_arith_op(op);
+                        let op_pos = self.pos();
+                        self.bump();
+                        self.skip_newlines();
+                        let right = self.expr()?;
+                        let value = Expr::Arith {
+                            op,
+                            left: Box::new(expr),
+                            right: Box::new(right),
+                            op_pos,
+                        };
+                        return Ok(Stmt::Assign {
+                            name,
+                            pos,
+                            fields,
+                            at,
+                            value,
+                        });
+                    }
                     Ok(Stmt::Expr(expr))
                 }
             },
@@ -2328,7 +2386,6 @@ impl Parser<'_> {
             };
             ty = Some(written?);
         }
-        self.assignment_not_built()?;
         self.expect_punct("=", "`=`")?;
         let value = self.expr()?;
         Ok(Stmt::Define {
@@ -2338,17 +2395,6 @@ impl Parser<'_> {
             var,
             value,
         })
-    }
-
-    /// The error for an accumulating assignment, which the compiler does not
-    /// build yet.
-    fn assignment_not_built(&self) -> Result<(), Error> {
-        match self.tok() {
-            Tok::Punct(op @ ("+=" | "-=" | "*=" | "/=")) => {
-                Err(Error::unsupported(self.pos(), &format!("`{op}`")))
-            }
-            _ => Ok(()),
-        }
     }
 
     /// The error for a token that would continue an expression, which the

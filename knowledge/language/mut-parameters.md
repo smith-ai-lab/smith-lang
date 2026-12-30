@@ -15,6 +15,7 @@ built:
   - "`mut` before a parameter of a trait's function, of an `impl`'s, of an operation of an effect, and of a function type that is the type of a parameter, each lowered as a function's is, so a program is built to the code of the one written with `take` and the value added to the result, and a call of each, a trait's function called in a function bound by the trait among them, marks `mut` and keeps what it gives as a function's call does"
   - "an `impl` that marks `mut` a parameter its trait's function does not, or does not mark one it does, refused at the parameter, naming the trait"
   - "a lambda that marks a parameter `mut` with its type, passed where a function type or an operation marks it, which changes it as a function does, and a lambda that marks a parameter the function type or the operation does not, or does not mark one it does, refused at the parameter; a lambda that changes a parameter and gives a result with its result's type left out, one bound to a name, and `mut` in a function type that is not the type of a parameter are not built"
+  - "`try` wrapping a call that passes `mut`, as a statement (`try f(mut x)`), the right-hand side of a binding (`v = try f(mut x)`, `v: T = try f(mut x)`, `_ = try f(mut x)`), an assignment (`a.b = try f(mut x)`), or a destructuring"
 ---
 
 # Changing a value in place
@@ -63,7 +64,7 @@ The first is called `step(mut c)`, and the second `c = step(take c)`. Every valu
 - **The call is marked.** `step(c)` is refused when the parameter is `mut`, with the fix "write `step(mut c)`", and `mut c` is refused where the parameter is not `mut`. A line that changes a name says so.
 - **What is passed can be assigned.** It is a `mut`, or a field or an item of one, as `step(mut cs[0])` or `step(mut doc.cursor)`. `step(mut Cursor(at: 0, line: 1))` is refused, as nothing would see the change.
 - **One place is passed once.** `swap(mut a, mut a)` is refused, and so is `swap(mut doc, mut doc.cursor)`, as both name the cursor. Two places that are not one are passed together.
-- **The call stands alone.** A call that passes `mut` is a line of its own, or, when its function gives a result, the whole right-hand side of a binding or an assignment, as [Giving a result](#giving-a-result) shows. Anywhere else, as an argument of another call, an operand, or a condition, it is refused with where it may stand.
+- **The call stands alone.** A call that passes `mut` is a line of its own, or, when its function gives a result, the whole right-hand side of a binding or an assignment, optionally wrapped in [`try`](try.md), as [Giving a result](#giving-a-result) shows. Anywhere else, as an argument of another call, an operand, or a condition, it is refused with where it may stand.
 - **The parameter is not kept.** A function cannot store a `mut` parameter, return it, or give it to a lambda that outlives the call. It changes the value and gives it back when it returns, and nothing else holds it. Reassigning the parameter whole (`m = f(take m)`) may pass it to a `take` parameter, since the new value immediately replaces it.
 
 ## Giving a result
