@@ -1519,7 +1519,107 @@ fn blit_buffer_to_texture_smith_window_ipc_dispatch() {
         }
         const F_SETFD: i32 = 2;
 
-        let win_src = r#"use std.gpu (Buffer, Frame, Texture, Vec2, Vec4)
+        let expected_f32: [f32; 12] = [
+            1.0, 0.0, 0.5, 0.25, 0.75, 1.0, 0.0, 1.0, 0.0, 0.5, 0.5, 0.25,
+        ];
+        let mut expected_bytes = Vec::with_capacity(48);
+        for v in expected_f32 {
+            expected_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let expected_rgba8 =
+            smith::target::window_runtime::rgb_f32_bytes_to_rgba8(&expected_bytes);
+
+        let run_blit_ipc = |exe_name: &str, src: &str| {
+            let win_bytes = compile(src.as_bytes(), host).expect("compile blit window ipc");
+            let win_path = crate::scratch::path(&host.executable_name(exe_name));
+            crate::executable::write(&win_path, &win_bytes);
+
+            let (client_sock, server_sock) = UnixStream::pair().expect("UnixStream::pair");
+            let server_handle = std::thread::spawn(move || {
+                serve_stream_with_backend(server_sock, WireTestBackend::new())
+            });
+
+            let client_fd = client_sock.as_raw_fd();
+            let mut cmd = std::process::Command::new(&win_path);
+            cmd.env("SMITH_WINDOW_FD", "1");
+            unsafe {
+                cmd.pre_exec(move || {
+                    if client_fd == WINDOW_FD {
+                        fcntl(WINDOW_FD, F_SETFD, 0);
+                    } else if dup2(client_fd, WINDOW_FD) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let child_out = crate::clock::output_within(&mut cmd, true).expect("run blit ipc exe");
+            drop(client_sock);
+            let backend = server_handle.join().expect("window server thread");
+
+            assert!(
+                child_out.status.success(),
+                "{exe_name} failed: {:?}\nstderr: {}",
+                child_out.status,
+                String::from_utf8_lossy(&child_out.stderr)
+            );
+            assert_eq!(backend.uploaded.len(), 1, "expected 1 uploaded texture");
+            assert!(
+                backend.updated.is_empty(),
+                "native blit must dispatch OP_WIN_BLIT_BUFFER_TO_TEXTURE, not OP_WIN_UPDATE_TEXTURE"
+            );
+            assert_eq!(
+                backend.blitted.len(),
+                1,
+                "expected 1 native blit_buffer_to_texture IPC call"
+            );
+            let (tex_id, w, h, ref bytes) = backend.blitted[0];
+            assert_eq!(tex_id, 1);
+            assert_eq!((w, h), (2, 2));
+            assert_eq!(bytes, &expected_bytes, "blitted RGB f32 payload mismatch");
+            assert_eq!(backend.drawn.len(), 1, "expected 1 drawn texture");
+            let (drawn_tex_id, drawn_w, drawn_h, _, _, ref drawn_rgba8) = backend.drawn[0];
+            assert_eq!(drawn_tex_id, 1);
+            assert_eq!((drawn_w, drawn_h), (2, 2));
+            assert_eq!(
+                drawn_rgba8, &expected_rgba8,
+                "drawn texture pixels must reflect pre-open blit_buffer_to_texture update"
+            );
+        };
+
+        // 1. Always runs (even on headless CI without Vulkan/Metal): exercises
+        //    OP_WIN_BLIT_BUFFER_TO_TEXTURE over IPC via `host_ptr` under `gpu.cpu`.
+        let cpu_win_src = r#"use std.gpu (Buffer, Frame, Texture, Vec2, Vec4)
+use std.gpu
+use std.window (Win, Window)
+use std.window
+
+fn main() <Window, Diverge> {
+  gpu.cpu {
+    init: [2, 2, 3]f32 = for _r, _c, _k { 0.0 }
+    rgb: [2, 2, 3]f32 = [
+      [[1.0, 0.0, 0.5], [0.25, 0.75, 1.0]],
+      [[0.0, 1.0, 0.0], [0.5, 0.5, 0.25]],
+    ]
+    mut tex: Texture[2, 2] = gpu.texture_rgb(init)
+    buf: Buffer[[2, 2, 3]f32] = gpu.upload(rgb)
+    gpu.blit_buffer_to_texture(mut tex, buf)
+    window.open("BlitIPC", 64, 64) { win: mut Win ->
+      window.render(mut win) { frame: mut Frame ->
+        gpu.clear(mut frame, Vec4(x: 0.0, y: 0.0, z: 0.0, w: 1.0))
+        gpu.draw_texture(mut frame, tex, Vec2(x: -1.0, y: -1.0), Vec2(x: 1.0, y: 1.0))
+      }
+      _ = window.next_event(mut win)
+    }
+  }
+}
+"#;
+        run_blit_ipc("gpu_blit_ipc_cpu", cpu_win_src);
+
+        // 2. When a hardware GPU (Vulkan/Metal) is present, also exercise the
+        //    native `buf_handle != 0` staging download + IPC blit round-trip.
+        let has_gpu = VulkanContext::new().is_some() || MetalContext::new().is_some();
+        if has_gpu {
+            let native_win_src = r#"use std.gpu (Buffer, Frame, Texture, Vec2, Vec4)
 use std.gpu
 use std.window (Win, Window)
 use std.window
@@ -1542,60 +1642,10 @@ fn main() <Window, Gpu, Diverge> {
   }
 }
 "#;
-        let win_bytes = compile(win_src.as_bytes(), host).expect("compile blit window ipc");
-        let win_path = crate::scratch::path(&host.executable_name("gpu_blit_ipc"));
-        crate::executable::write(&win_path, &win_bytes);
-
-        let (client_sock, server_sock) = UnixStream::pair().expect("UnixStream::pair");
-        let server_handle = std::thread::spawn(move || {
-            serve_stream_with_backend(server_sock, WireTestBackend::new())
-        });
-
-        let client_fd = client_sock.as_raw_fd();
-        let mut cmd = std::process::Command::new(&win_path);
-        cmd.env("SMITH_WINDOW_FD", "1");
-        unsafe {
-            cmd.pre_exec(move || {
-                if client_fd == WINDOW_FD {
-                    fcntl(WINDOW_FD, F_SETFD, 0);
-                } else if dup2(client_fd, WINDOW_FD) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+            run_blit_ipc("gpu_blit_ipc_native", native_win_src);
+        } else {
+            eprintln!("native GPU blit IPC test skipped: no Vulkan/Metal device");
         }
-        let child_out = crate::clock::output_within(&mut cmd, true).expect("run blit ipc exe");
-        drop(client_sock);
-        let backend = server_handle.join().expect("window server thread");
-
-        assert!(
-            child_out.status.success(),
-            "blit ipc exe failed: {:?}\nstderr: {}",
-            child_out.status,
-            String::from_utf8_lossy(&child_out.stderr)
-        );
-        assert_eq!(backend.uploaded.len(), 1, "expected 1 uploaded texture");
-        assert!(
-            backend.updated.is_empty(),
-            "native blit must dispatch OP_WIN_BLIT_BUFFER_TO_TEXTURE, not OP_WIN_UPDATE_TEXTURE"
-        );
-        assert_eq!(
-            backend.blitted.len(),
-            1,
-            "expected 1 native blit_buffer_to_texture IPC call"
-        );
-        let (tex_id, w, h, ref bytes) = backend.blitted[0];
-        assert_eq!(tex_id, 1);
-        assert_eq!((w, h), (2, 2));
-        let expected_f32: [f32; 12] = [
-            1.0, 0.0, 0.5, 0.25, 0.75, 1.0, 0.0, 1.0, 0.0, 0.5, 0.5, 0.25,
-        ];
-        let mut expected_bytes = Vec::with_capacity(48);
-        for v in expected_f32 {
-            expected_bytes.extend_from_slice(&v.to_le_bytes());
-        }
-        assert_eq!(bytes, &expected_bytes, "blitted RGB f32 payload mismatch");
-        assert_eq!(backend.drawn.len(), 1, "expected 1 drawn texture");
     }
 }
 
