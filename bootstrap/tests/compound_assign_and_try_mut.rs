@@ -23,6 +23,10 @@ pub const ONCE: &[Test] = &[
     ),
     ("compound_assign_floats", compound_assign_floats),
     (
+        "compound_assign_evaluates_index_expression_once",
+        compound_assign_evaluates_index_expression_once,
+    ),
+    (
         "compound_assign_refuses_out_of_range_and_non_mut",
         compound_assign_refuses_out_of_range_and_non_mut,
     ),
@@ -133,6 +137,35 @@ fn main() <Console, Alloc> {
 }
 "#;
     assert_eq!(run(source), says(&["7.75 5.0 4.5 8.0"]));
+}
+
+fn compound_assign_evaluates_index_expression_once() {
+    let source = r#"use std.console (Console, print)
+
+fn next_idx() -> 0..2 <Console> {
+  print("idx")
+  1
+}
+
+fn next_row() -> 0..2 <Console> {
+  print("row")
+  1
+}
+
+fn next_col() -> 0..2 <Console> {
+  print("col")
+  0
+}
+
+fn main() <Console, Alloc> {
+  mut fs: List[f64] = [10.0, 20.0]
+  fs[next_idx()] += 5.0
+  mut m: [2, 2]f64 = [[1.0, 2.0], [3.0, 4.0]]
+  m[next_row(), next_col()] += 10.0
+  print("{fs[0]} {fs[1]} {m[1, 0]}")
+}
+"#;
+    assert_eq!(run(source), says(&["idx", "row", "col", "10.0 25.0 13.0"]));
 }
 
 fn compound_assign_refuses_out_of_range_and_non_mut() {

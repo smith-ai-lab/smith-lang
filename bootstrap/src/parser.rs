@@ -1241,6 +1241,68 @@ fn compound_arith_op(op: &str) -> ArithOp {
     }
 }
 
+/// For an indexed compound assignment `xs[idx] += rhs`, binds any non-trivial
+/// index expression once to a synthetic local before the assignment so it is
+/// evaluated exactly once and reused for both the read and the write.
+fn hoist_compound_index(expr: Expr, at: Element, op_pos: Pos) -> (Vec<Stmt>, Expr, Element) {
+    let Some(at_box) = at else {
+        return (Vec::new(), expr, None);
+    };
+    let (of, index) = *at_box;
+    let is_trivial = |e: &Expr| matches!(e, Expr::Name { .. } | Expr::Number { .. });
+    let mut lead = Vec::new();
+    let new_index = match index {
+        e if is_trivial(&e) => e,
+        Expr::Tuple { items, pos } => {
+            let mut new_items = Vec::with_capacity(items.len());
+            for (i, item) in items.into_iter().enumerate() {
+                if is_trivial(&item) {
+                    new_items.push(item);
+                } else {
+                    let ipos = item.pos();
+                    let name = format!("compound@{}:{}.idx{i}", op_pos.line, op_pos.col);
+                    lead.push(Stmt::Define {
+                        name: name.clone(),
+                        pos: ipos,
+                        ty: None,
+                        var: false,
+                        value: item,
+                    });
+                    new_items.push(Expr::Name { name, pos: ipos });
+                }
+            }
+            Expr::Tuple {
+                items: new_items,
+                pos,
+            }
+        }
+        other => {
+            let ipos = other.pos();
+            let name = format!("compound@{}:{}.idx", op_pos.line, op_pos.col);
+            lead.push(Stmt::Define {
+                name: name.clone(),
+                pos: ipos,
+                ty: None,
+                var: false,
+                value: other,
+            });
+            Expr::Name { name, pos: ipos }
+        }
+    };
+    if lead.is_empty() {
+        return (lead, expr, Some(Box::new((of, new_index))));
+    }
+    let left = match expr {
+        Expr::Index { of: eof, pos, .. } => Expr::Index {
+            of: eof,
+            index: Box::new(new_index.clone()),
+            pos,
+        },
+        other => other,
+    };
+    (lead, left, Some(Box::new((of, new_index))))
+}
+
 fn place(expr: &Expr) -> Option<(String, Pos, Vec<Named>, Element)> {
     if let Expr::Index { of, index, .. } = expr {
         let (name, pos, fields) = match &**of {
@@ -2244,6 +2306,7 @@ impl Parser<'_> {
         match self.statement_line()? {
             Line::With(wrapper) => block.wrap(*wrapper),
             Line::Stmt(stmt) => block.inner.push(*stmt),
+            Line::Stmts(stmts) => block.inner.extend(stmts),
         }
         Ok(())
     }
@@ -2252,7 +2315,7 @@ impl Parser<'_> {
         let line = if self.tok() == &Tok::Keyword("with") {
             Line::With(Box::new(self.with()?))
         } else {
-            Line::Stmt(Box::new(self.statement()?))
+            self.statement()?
         };
         match self.tok() {
             Tok::Newline | Tok::Punct("}") => Ok(line),
@@ -2261,7 +2324,7 @@ impl Parser<'_> {
         }
     }
 
-    fn statement(&mut self) -> Result<Stmt, Error> {
+    fn statement(&mut self) -> Result<Line, Error> {
         let pos = self.pos();
         match self.tok() {
             Tok::Ident(name) => match self.next_tok() {
@@ -2269,7 +2332,7 @@ impl Parser<'_> {
                     let name = name.clone();
                     truth_named(&name, pos)?;
                     self.bump();
-                    self.definition(name, pos, false)
+                    Ok(Line::Stmt(Box::new(self.definition(name, pos, false)?)))
                 }
                 Tok::Punct(op @ ("+=" | "-=" | "*=" | "/=")) => {
                     let op = compound_arith_op(op);
@@ -2289,13 +2352,13 @@ impl Parser<'_> {
                         right: Box::new(right),
                         op_pos,
                     };
-                    Ok(Stmt::Define {
+                    Ok(Line::Stmt(Box::new(Stmt::Define {
                         name,
                         pos,
                         ty: None,
                         var: false,
                         value,
-                    })
+                    })))
                 }
                 _ => {
                     let expr = self.expr()?;
@@ -2304,13 +2367,13 @@ impl Parser<'_> {
                     {
                         self.bump();
                         let value = self.expr()?;
-                        return Ok(Stmt::Assign {
+                        return Ok(Line::Stmt(Box::new(Stmt::Assign {
                             name,
                             pos,
                             fields,
                             at,
                             value,
-                        });
+                        })));
                     }
                     if let Tok::Punct(op @ ("+=" | "-=" | "*=" | "/=")) = self.tok()
                         && let Some((name, pos, fields, at)) = place(&expr)
@@ -2320,32 +2383,38 @@ impl Parser<'_> {
                         self.bump();
                         self.skip_newlines();
                         let right = self.expr()?;
+                        let (mut lead, left, at) = hoist_compound_index(expr, at, op_pos);
                         let value = Expr::Arith {
                             op,
-                            left: Box::new(expr),
+                            left: Box::new(left),
                             right: Box::new(right),
                             op_pos,
                         };
-                        return Ok(Stmt::Assign {
+                        let assign = Stmt::Assign {
                             name,
                             pos,
                             fields,
                             at,
                             value,
-                        });
+                        };
+                        if lead.is_empty() {
+                            return Ok(Line::Stmt(Box::new(assign)));
+                        }
+                        lead.push(assign);
+                        return Ok(Line::Stmts(lead));
                     }
-                    Ok(Stmt::Expr(expr))
+                    Ok(Line::Stmt(Box::new(Stmt::Expr(expr))))
                 }
             },
             Tok::Keyword("mut") => {
                 self.bump();
                 let (name, pos) = self.defined("the name of the `mut`")?;
-                self.definition(name, pos, true)
+                Ok(Line::Stmt(Box::new(self.definition(name, pos, true)?)))
             }
-            Tok::Punct("(") => self.tuple_statement(),
+            Tok::Punct("(") => Ok(Line::Stmt(Box::new(self.tuple_statement()?))),
             Tok::Keyword("break") => {
                 self.bump();
-                Ok(Stmt::Expr(Expr::Break { pos }))
+                Ok(Line::Stmt(Box::new(Stmt::Expr(Expr::Break { pos }))))
             }
             Tok::Keyword("return") => {
                 self.bump();
@@ -2353,9 +2422,12 @@ impl Parser<'_> {
                     Tok::Newline | Tok::Punct("}") | Tok::Eof => None,
                     _ => Some(Box::new(self.expr()?)),
                 };
-                Ok(Stmt::Expr(Expr::Return { value, pos }))
+                Ok(Line::Stmt(Box::new(Stmt::Expr(Expr::Return {
+                    value,
+                    pos,
+                }))))
             }
-            tok if starts_expression(tok) => Ok(Stmt::Expr(self.expr()?)),
+            tok if starts_expression(tok) => Ok(Line::Stmt(Box::new(Stmt::Expr(self.expr()?)))),
             tok => Err(self.expected("a statement", tok)),
         }
     }

@@ -143,9 +143,10 @@ pub(super) fn fallback(pos: Pos, left: Expr, right: Expr) -> Expr {
     }))
 }
 
-/// A line of a block: a statement, or a `with`.
+/// A line of a block: one or more statements, or a `with`.
 pub(super) enum Line {
     Stmt(Box<Stmt>),
+    Stmts(Vec<Stmt>),
     With(Box<Wrapper>),
 }
 
