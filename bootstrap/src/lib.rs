@@ -20,6 +20,8 @@ pub mod target;
 pub mod testing;
 pub mod timings;
 mod values;
+pub mod wasm_decode;
+pub use wasm_decode as bytecode_decode;
 pub mod work;
 
 use target::Target;
