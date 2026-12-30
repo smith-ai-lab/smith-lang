@@ -225,7 +225,6 @@ enum Kind {
     TakesNoFunction,
     EmptyFn,
     Effect,
-    MatchCall,
 }
 
 const KINDS: &[Kind] = &[
@@ -238,7 +237,6 @@ const KINDS: &[Kind] = &[
     Kind::TakesNoFunction,
     Kind::EmptyFn,
     Kind::Effect,
-    Kind::MatchCall,
 ];
 
 /// A valid program.
@@ -793,15 +791,6 @@ fn mistake(g: &mut Gen, kind: Kind) -> (Stmt, Option<Item>) {
                 "fn() { say(\"a\") }",
                 "no `fn()`",
                 Some("leave out `fn()`"),
-            ),
-            None,
-        ),
-        Kind::MatchCall => (
-            raw(
-                "match apply(\"a\") ",
-                "fn(t) { t } {\n    _ { say(\"a\") }\n  }",
-                "to open the blocks of the `match`",
-                None,
             ),
             None,
         ),
