@@ -3618,7 +3618,7 @@ fn run_all() -> Result[(), sql.Error] <Sql, Console, Alloc> {
     |> sql.do_update { existing, incoming ->
       Finding(..existing, summary: incoming.summary, updated_at: incoming.updated_at)
     }
-    |> sql.exec())
+    |> sql.apply())
   all_f = try (sql.from(findings) |> sql.all())
   print("f_count:{exec_n}:{all_f.size}")
 
@@ -3737,7 +3737,7 @@ fn tweak(s: str) -> str { s }
 fn bad(items: sql.Table[Item], row: Item) -> Result[Nat, sql.Error] <Sql, Alloc> {
   sql.upsert(items, row, on_conflict: { x -> x.id })
     |> sql.do_update { e, i -> Item(..e, name: tweak(i.name)) }
-    |> sql.exec()
+    |> sql.apply()
 }
 
 fn main() <Alloc> {
@@ -3881,7 +3881,7 @@ fn run_all() -> Result[(), sql.Error] <Sql, Console, Alloc> {
     on_conflict: { t -> t.id },
   )
     |> sql.do_update { e, i -> Task(..e, status: i.status, priority: i.priority) }
-    |> sql.exec())
+    |> sql.apply())
 
   open_after = try (sql.from(tasks) |> sql.where { t -> t.status == "open" } |> sql.all())
   arch_after = try (sql.from(tasks) |> sql.where { t -> t.status == "archived" } |> sql.all())
@@ -3911,7 +3911,7 @@ fn run_all() -> Result[(), sql.Error] <Sql, Console, Alloc> {
       on_conflict: { t -> t.id },
     )
       |> sql.do_update { e, i -> Task(..e, status: i.status, priority: i.priority) }
-      |> sql.exec())
+      |> sql.apply())
     .err(.query("abort"))
   }
   _ = rb
