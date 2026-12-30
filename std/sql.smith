@@ -10051,16 +10051,52 @@ fn s3_full_key(config: S3Config, key: str) -> str <Alloc> {
   }
 }
 
+fn hex_upper_digit(n: Byte) -> Byte {
+  d = bit_and(n, 15)
+  if d < 10 { 48 + d } else { 55 + d }
+}
+
+fn s3_is_unreserved(b: Byte) -> bool {
+  (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 95 or b == 46 or b == 126
+}
+
+fn s3_percent_encode(s: str) -> str <Alloc> {
+  raw = s.bytes
+  mut bytes: List[Byte] = []
+  loop i in 0..raw.size {
+    b = raw[i]
+    if s3_is_unreserved(b) {
+      push(mut bytes, b)
+    } else {
+      push(mut bytes, 37)
+      push(mut bytes, hex_upper_digit(shift_right(b, 4)))
+      push(mut bytes, hex_upper_digit(b))
+    }
+  }
+  match from_utf8(freeze(take bytes)) {
+    .ok(encoded) { encoded }
+    .err(_) { "" }
+  }
+}
+
 fn s3_object_url(config: S3Config, key: str) -> str <Alloc> {
   base = trim_trailing_slash(config.endpoint)
   full = s3_full_key(config, key)
   "{base}/{config.bucket}/{full}"
 }
 
-fn s3_list_url(config: S3Config, prefix: str) -> str <Alloc> {
+fn s3_list_url(config: S3Config, prefix: str, continuation_token: Option[str]) -> str <Alloc> {
   base = trim_trailing_slash(config.endpoint)
-  full = s3_full_key(config, prefix)
-  "{base}/{config.bucket}?list-type=2&prefix={full}"
+  full = s3_percent_encode(s3_full_key(config, prefix))
+  match continuation_token {
+    .some(tok) {
+      enc_tok = s3_percent_encode(tok)
+      "{base}/{config.bucket}?list-type=2&prefix={full}&continuation-token={enc_tok}"
+    }
+    .none {
+      "{base}/{config.bucket}?list-type=2&prefix={full}"
+    }
+  }
 }
 
 fn s3_headers(config: S3Config, if_none_match: bool) -> Result[List[(HeaderName, HeaderValue)], BackupError] <Alloc> {
@@ -10118,7 +10154,29 @@ fn parse_decimal_nat(s: str) -> Option[Nat] {
   }
 }
 
-fn parse_s3_list_xml(xml: str, strip_prefix: str) -> List[BackupObject] <Alloc> {
+fn extract_xml_tag(xml: str, open_tag: str, close_tag: str) -> Option[str] {
+  open_idx = match str_find_from(xml, open_tag, 0) {
+    .some(idx) { idx }
+    .none { return .none }
+  }
+  if xml.size < open_tag.size or open_idx > xml.size - open_tag.size {
+    return .none
+  }
+  val_start: Nat = open_idx + open_tag.size
+  close_idx = match str_find_from(xml, close_tag, val_start) {
+    .some(idx) { idx }
+    .none { return .none }
+  }
+  .some(str_slice(xml, val_start, close_idx))
+}
+
+struct S3ListPage {
+  objects: List[BackupObject]
+  is_truncated: bool
+  next_token: Option[str]
+}
+
+fn parse_s3_list_page_xml(xml: str, strip_prefix: str) -> S3ListPage <Alloc> {
   mut acc: List[BackupObject] = []
   mut pos: Nat = 0
   clean_prefix = trim_trailing_slash(trim_leading_slash(strip_prefix))
@@ -10174,7 +10232,12 @@ fn parse_s3_list_xml(xml: str, strip_prefix: str) -> List[BackupObject] <Alloc> 
     push(mut acc, BackupObject(key: rel_key, size: obj_size))
     pos = next_pos
   }
-  sort_backup_objects(acc)
+  is_trunc = match extract_xml_tag(xml, "<IsTruncated>", "</IsTruncated>") {
+    .some(v) { v == "true" }
+    .none { false }
+  }
+  next_tok = extract_xml_tag(xml, "<NextContinuationToken>", "</NextContinuationToken>")
+  S3ListPage(objects: acc, is_truncated: is_trunc, next_token: next_tok)
 }
 
 // S3 / Cloudflare R2-compatible `BackupSink` handler built on `std.fetch`.
@@ -10238,23 +10301,51 @@ pub fn s3_backup_sink[T](
       }
     },
     list: fn(prefix) {
-      hs = try s3_headers(config, false)
-      url = s3_list_url(config, prefix)
-      reply = match fetch_send(Request.get(Url(url: url, most: config.max_body_bytes, headers: hs))) {
-        .ok(r) { r }
-        .err(e) { return .err(fetch_error_to_backup(e)) }
-      }
-      if reply.status >= 200 and reply.status < 300 {
-        xml = match from_utf8(freeze(take reply.body)) {
-          .ok(t) { t }
-          .err(_) { return .err(.storage("invalid UTF-8 in S3 ListObjectsV2 response")) }
+      mut all_objs: List[BackupObject] = []
+      mut token: Option[str] = .none
+      mut finished = false
+      loop _page in 0..1000 {
+        hs = try s3_headers(config, false)
+        url = s3_list_url(config, prefix, token)
+        reply = match fetch_send(Request.get(Url(url: url, most: config.max_body_bytes, headers: hs))) {
+          .ok(r) { r }
+          .err(e) { return .err(fetch_error_to_backup(e)) }
         }
-        .ok(parse_s3_list_xml(xml, config.prefix))
-      } else if reply.status == 429 or reply.status >= 500 {
-        .err(.transient("S3 LIST {prefix} returned HTTP {reply.status}"))
-      } else {
-        .err(.storage("S3 LIST {prefix} returned HTTP {reply.status}"))
+        if reply.status >= 200 and reply.status < 300 {
+          xml = match from_utf8(freeze(take reply.body)) {
+            .ok(t) { t }
+            .err(_) { return .err(.storage("invalid UTF-8 in S3 ListObjectsV2 response")) }
+          }
+          page = parse_s3_list_page_xml(xml, config.prefix)
+          loop i in 0..page.objects.size {
+            push(mut all_objs, page.objects[i])
+          }
+          if page.is_truncated {
+            match page.next_token {
+              .some(nt) {
+                if nt.size == 0 {
+                  return .err(.storage("truncated S3 ListObjectsV2 response missing NextContinuationToken"))
+                }
+                token = .some(nt)
+              }
+              .none {
+                return .err(.storage("truncated S3 ListObjectsV2 response missing NextContinuationToken"))
+              }
+            }
+          } else {
+            finished = true
+            break
+          }
+        } else if reply.status == 429 or reply.status >= 500 {
+          return .err(.transient("S3 LIST {prefix} returned HTTP {reply.status}"))
+        } else {
+          return .err(.storage("S3 LIST {prefix} returned HTTP {reply.status}"))
+        }
       }
+      if not finished {
+        return .err(.storage("S3 LIST {prefix} exceeded pagination page limit"))
+      }
+      .ok(sort_backup_objects(all_objs))
     },
     remove: fn(key) {
       hs = try s3_headers(config, false)
@@ -10318,6 +10409,8 @@ pub struct ReplicationStatus {
   pub lag_bytes: Nat
   pub conflict_count: Nat
   pub pruned_objects: Nat
+  pub stalled: bool
+  pub last_error: str
 }
 
 enum ReplicationKind {
@@ -10343,8 +10436,11 @@ pub struct Replicator {
   last_synced_epoch: u32
   last_synced_wal_offset: Nat
   last_synced_seq: u64
+  synced_initial: bool
   conflict_count: Nat
   pruned_objects: Nat
+  stalled: bool
+  last_error: str
   pending: List[PendingUpload]
 }
 
@@ -10677,12 +10773,12 @@ fn prune_retention_at(config: BackupConfig, now_ms: u64) -> Result[Nat, Error] <
     }
   }
 
-  // Delete compacted WAL segments strictly older than the retention cutoff
-  // whose epoch has been superseded by a newer snapshot.
-  latest_snap_epoch = snaps[snaps.size - 1].epoch
+  // Delete compacted WAL segments strictly older than both the oldest kept
+  // snapshot's epoch and the retention cutoff (never deleting WAL segments
+  // belonging to `oldest_kept_epoch` or newer so PITR inside the window stays intact).
   loop i in 0..raw_wals.size {
     w = raw_wals[i]
-    should_delete = w.last_ts_ms < cutoff and (w.epoch < oldest_kept_epoch or w.epoch < latest_snap_epoch)
+    should_delete = w.epoch < oldest_kept_epoch and w.last_ts_ms < cutoff
     if should_delete {
       match remove(w.key) {
         .ok(_) {
@@ -10727,16 +10823,23 @@ fn clone_pending_upload(u: PendingUpload) -> PendingUpload <Alloc> {
 fn drain_pending_uploads(rep: mut Replicator, now_ms: u64) <BackupSink, Log, Alloc> {
   mut remaining: List[PendingUpload] = []
   mut uploaded_snapshot = false
+  mut blocked = false
   loop i in 0..rep.pending.size {
     if i >= rep.pending.size {
       break
     }
     item = rep.pending[i]
-    if item.next_retry_at_ms > now_ms {
+    // Enforce strict FIFO / head-of-line ordering: if the head item is still
+    // waiting for backoff or fails transiently, keep all subsequent items
+    // queued so sequence order and last_replicated_seq/epoch never invert.
+    if blocked or item.next_retry_at_ms > now_ms {
+      blocked = true
       push(mut remaining, clone_pending_upload(item))
     } else {
       match put_if_absent(item.key, item.data) {
         .ok(_) {
+          rep.stalled = false
+          rep.last_error = ""
           if item.epoch > rep.last_replicated_epoch {
             rep.last_replicated_epoch = item.epoch
           }
@@ -10761,24 +10864,31 @@ fn drain_pending_uploads(rep: mut Replicator, now_ms: u64) <BackupSink, Log, All
             ],
           )
         }
-        .err(_) {
+        .err(e) {
+          // Never silently drop a failed WAL segment or snapshot: keep it at
+          // the head of the queue with backoff capped at `max_backoff_ms`,
+          // surface fault state in `stalled` / `last_error`, and block later
+          // items so no sequence gap is ever created.
+          blocked = true
           delay = backoff_delay_ms(rep.config.base_backoff_ms, rep.config.max_backoff_ms, item.attempts)
           next_attempt = if item.attempts < 1000000000 { item.attempts + 1 } else { item.attempts }
           next_at: u64 = if now_ms <= 18446744073709551615 - delay { now_ms + delay } else { 18446744073709551615 }
-          if next_attempt <= rep.config.max_retries {
-            push(
-              mut remaining,
-              PendingUpload(
-                key: item.key,
-                data: clone_bytes(item.data),
-                kind: item.kind,
-                epoch: item.epoch,
-                last_seq: item.last_seq,
-                attempts: next_attempt,
-                next_retry_at_ms: next_at,
-              ),
-            )
+          if next_attempt >= rep.config.max_retries {
+            rep.stalled = true
           }
+          rep.last_error = "{e}"
+          push(
+            mut remaining,
+            PendingUpload(
+              key: item.key,
+              data: clone_bytes(item.data),
+              kind: item.kind,
+              epoch: item.epoch,
+              last_seq: item.last_seq,
+              attempts: next_attempt,
+              next_retry_at_ms: next_at,
+            ),
+          )
           log_warn(
             "sql.wal.replication_retry",
             [
@@ -10816,6 +10926,8 @@ pub fn replication_status(rep: Replicator) -> ReplicationStatus {
     lag_bytes: pending_lag_bytes(rep.pending),
     conflict_count: rep.conflict_count,
     pruned_objects: rep.pruned_objects,
+    stalled: rep.stalled,
+    last_error: rep.last_error,
   )
 }
 
@@ -10828,8 +10940,11 @@ pub fn start_replicator(path: str, config: BackupConfig) -> Replicator {
     last_synced_epoch: 0,
     last_synced_wal_offset: 0,
     last_synced_seq: 0,
+    synced_initial: false,
     conflict_count: 0,
     pruned_objects: 0,
+    stalled: false,
+    last_error: "",
     pending: [],
   )
 }
@@ -10896,6 +11011,63 @@ fn enqueue_snapshot_upload(
   )
 }
 
+fn upgrade_v1_wal_delta_to_v2(
+  wal_bytes: List[Byte],
+  start_off: Nat,
+  wal_epoch: u32,
+  start_seq_exclusive: u64,
+  now_ms: u64,
+) -> Result[(List[Byte], u64, u64, u64), Error] <Alloc> {
+  mut v2_buf = wal_header_bytes(wal_epoch)
+  mut pos: Nat = start_off
+  mut cur_seq: u64 = start_seq_exclusive
+  mut first_seq: u64 = 0
+  loop _step in 0..wal_bytes.size {
+    if pos >= wal_bytes.size {
+      break
+    }
+    if wal_bytes.size - pos < 16 {
+      return .err(.storage("truncated v1 WAL frame"))
+    }
+    if wal_bytes[pos] != 83 or wal_bytes[pos + 1] != 77 or wal_bytes[pos + 2] != 87 or wal_bytes[pos + 3] != 70 {
+      return .err(.storage("invalid v1 WAL frame magic"))
+    }
+    payload_len_u32 = try read_u32_le(wal_bytes, pos + 4)
+    payload_len: Nat = payload_len_u32
+    payload_start: Nat = pos + 8
+    if wal_bytes.size - payload_start < 8 {
+      return .err(.storage("truncated v1 WAL frame payload"))
+    }
+    avail = wal_bytes.size - payload_start - 8
+    if payload_len > avail {
+      return .err(.storage("truncated v1 WAL frame payload"))
+    }
+    payload_end: Nat = payload_start + payload_len
+    crc_pos: Nat = payload_end
+    end_pos: Nat = crc_pos + 4
+    next_pos: Nat = end_pos + 4
+    if wal_bytes[end_pos] != 69 or wal_bytes[end_pos + 1] != 78 or wal_bytes[end_pos + 2] != 68 or wal_bytes[end_pos + 3] != 70 {
+      return .err(.storage("invalid v1 WAL frame sentinel"))
+    }
+    expected_crc = try read_u32_le(wal_bytes, crc_pos)
+    actual_crc = checksum32_range(wal_bytes, pos, payload_end)
+    if expected_crc != actual_crc {
+      return .err(.storage("v1 WAL frame checksum mismatch"))
+    }
+    ops = try decode_wal_ops(wal_bytes, payload_start, payload_end)
+    cur_seq = next_wal_seq(cur_seq)
+    if first_seq == 0 {
+      first_seq = cur_seq
+    }
+    v2_frame = encode_wal_frame(cur_seq, now_ms, ops)
+    loop k in 0..v2_frame.size {
+      push(mut v2_buf, v2_frame[k])
+    }
+    pos = next_pos
+  }
+  .ok((v2_buf, first_seq, cur_seq, now_ms))
+}
+
 // Inspect `<path>` and `<path>.wal` and incrementally enqueue any newly
 // appended WAL frames (or a new snapshot if the checkpoint epoch advanced),
 // then attempt a non-blocking flush of due items in the retry queue.
@@ -10904,11 +11076,12 @@ pub fn sync_replicator(rep: mut Replicator) -> Result[ReplicationStatus, Error] 
   match read_all(rep.path) {
     .ok(base_bytes) {
       (snap_db, base_epoch) = try decode_db_with_epoch(take base_bytes)
-      if base_epoch > rep.last_synced_epoch or (rep.last_synced_epoch == 0 and rep.last_synced_wal_offset == 0 and rep.last_synced_seq == 0) {
+      if not rep.synced_initial or base_epoch > rep.last_synced_epoch {
         synced_seq = rep.last_synced_seq
         enqueue_snapshot_upload(mut rep, base_epoch, synced_seq, now_ms, snap_db)
         rep.last_synced_epoch = base_epoch
         rep.last_synced_wal_offset = 0
+        rep.synced_initial = true
       }
     }
     .err(.missing(_)) {}
@@ -10925,40 +11098,67 @@ pub fn sync_replicator(rep: mut Replicator) -> Result[ReplicationStatus, Error] 
           8
         }
         if wal_bytes.size > start_off {
-          mut delta: List[Byte] = wal_header_bytes(wal_epoch)
-          loop i in start_off..wal_bytes.size {
-            push(mut delta, wal_bytes[i])
-          }
-          // Preserve v1 version byte if source WAL was v1
-          if delta.size > 4 and wal_bytes[4] == 1 {
-            delta[4] = 1
-          }
-          match inspect_wal(delta) {
-            .ok(metas) {
-              if metas.size > 0 {
-                first_s = metas[0].seq
-                last_m = metas[metas.size - 1]
-                key = wal_segment_key(rep.config.gen_id, wal_epoch, first_s, last_m.seq, last_m.timestamp_ms)
-                push(
-                  mut rep.pending,
-                  PendingUpload(
-                    key: key,
-                    data: delta,
-                    kind: .wal_segment,
-                    epoch: wal_epoch,
-                    last_seq: last_m.seq,
-                    attempts: 0,
-                    next_retry_at_ms: 0,
-                  ),
-                )
-                rep.last_synced_epoch = wal_epoch
-                rep.last_synced_wal_offset = wal_bytes.size
-                if last_m.seq > rep.last_synced_seq {
-                  rep.last_synced_seq = last_m.seq
+          if wal_bytes[4] == 1 {
+            // Upgrade incremental v1 WAL delta to v2 frames continuing from `last_synced_seq`.
+            match upgrade_v1_wal_delta_to_v2(wal_bytes, start_off, wal_epoch, rep.last_synced_seq, now_ms) {
+              .ok((v2_delta, first_s, last_s, last_ts)) {
+                if first_s > 0 {
+                  key = wal_segment_key(rep.config.gen_id, wal_epoch, first_s, last_s, last_ts)
+                  push(
+                    mut rep.pending,
+                    PendingUpload(
+                      key: key,
+                      data: v2_delta,
+                      kind: .wal_segment,
+                      epoch: wal_epoch,
+                      last_seq: last_s,
+                      attempts: 0,
+                      next_retry_at_ms: 0,
+                    ),
+                  )
+                  rep.last_synced_epoch = wal_epoch
+                  rep.last_synced_wal_offset = wal_bytes.size
+                  rep.synced_initial = true
+                  if last_s > rep.last_synced_seq {
+                    rep.last_synced_seq = last_s
+                  }
                 }
               }
+              .err(_) {}
             }
-            .err(_) {}
+          } else {
+            mut delta: List[Byte] = wal_header_bytes(wal_epoch)
+            loop i in start_off..wal_bytes.size {
+              push(mut delta, wal_bytes[i])
+            }
+            match inspect_wal(delta) {
+              .ok(metas) {
+                if metas.size > 0 {
+                  first_s = metas[0].seq
+                  last_m = metas[metas.size - 1]
+                  key = wal_segment_key(rep.config.gen_id, wal_epoch, first_s, last_m.seq, last_m.timestamp_ms)
+                  push(
+                    mut rep.pending,
+                    PendingUpload(
+                      key: key,
+                      data: delta,
+                      kind: .wal_segment,
+                      epoch: wal_epoch,
+                      last_seq: last_m.seq,
+                      attempts: 0,
+                      next_retry_at_ms: 0,
+                    ),
+                  )
+                  rep.last_synced_epoch = wal_epoch
+                  rep.last_synced_wal_offset = wal_bytes.size
+                  rep.synced_initial = true
+                  if last_m.seq > rep.last_synced_seq {
+                    rep.last_synced_seq = last_m.seq
+                  }
+                }
+              }
+              .err(_) {}
+            }
           }
         }
       }
@@ -11234,8 +11434,11 @@ fn clone_replicator(r: Replicator) -> Replicator <Alloc> {
     last_synced_epoch: r.last_synced_epoch,
     last_synced_wal_offset: r.last_synced_wal_offset,
     last_synced_seq: r.last_synced_seq,
+    synced_initial: r.synced_initial,
     conflict_count: r.conflict_count,
     pruned_objects: r.pruned_objects,
+    stalled: r.stalled,
+    last_error: r.last_error,
     pending: p,
   )
 }
@@ -11399,6 +11602,7 @@ struct StrictReplayResult {
   frames_replayed: Nat
   last_seq: u64
   last_ts: u64
+  reached_cutoff: bool
 }
 
 fn replay_wal_strict_until(
@@ -11410,7 +11614,7 @@ fn replay_wal_strict_until(
 ) -> Result[StrictReplayResult, Error] <Alloc> {
   mut db = clone_db_data(initial)
   if wal_bytes.size == 0 {
-    return .ok(StrictReplayResult(db: db, frames_replayed: 0, last_seq: min_seq_exclusive, last_ts: 0))
+    return .ok(StrictReplayResult(db: db, frames_replayed: 0, last_seq: min_seq_exclusive, last_ts: 0, reached_cutoff: false))
   }
   if wal_bytes.size < 8 {
     return .err(.storage("truncated WAL header in backup segment"))
@@ -11432,6 +11636,8 @@ fn replay_wal_strict_until(
   mut frames_applied: Nat = 0
   mut last_seq: u64 = min_seq_exclusive
   mut last_ts: u64 = 0
+  mut expected_seq: u64 = next_wal_seq(min_seq_exclusive)
+  mut reached_cutoff = false
   loop _step in 0..wal_bytes.size {
     if pos >= wal_bytes.size {
       break
@@ -11479,21 +11685,31 @@ fn replay_wal_strict_until(
     if frames_seen < 1000000000 {
       frames_seen = frames_seen + 1
     }
-    in_target = match target {
-      .latest { true }
-      .at_seq(limit_seq) { frame_seq <= limit_seq }
-      .at_timestamp_ms(limit_ts) { frame_ts <= limit_ts }
-    }
-    if in_target and frame_seq > min_seq_exclusive {
-      apply_wal_ops(mut db, ops)
-      if frames_applied < 1000000000 {
-        frames_applied = frames_applied + 1
+    if frame_seq > min_seq_exclusive {
+      if frame_seq != expected_seq {
+        return .err(.storage("non-contiguous WAL frame sequence during restore: expected {expected_seq}, found {frame_seq}"))
       }
-      if frame_seq > last_seq {
-        last_seq = frame_seq
+      expected_seq = next_wal_seq(frame_seq)
+      in_target = match target {
+        .latest { true }
+        .at_seq(limit_seq) { frame_seq <= limit_seq }
+        .at_timestamp_ms(limit_ts) { frame_ts <= limit_ts }
       }
-      if frame_ts > last_ts {
-        last_ts = frame_ts
+      if not in_target {
+        // Preserve strict prefix semantics even under clock skew, while
+        // continuing to validate checksums of remaining frames in the segment.
+        reached_cutoff = true
+      } else if not reached_cutoff {
+        apply_wal_ops(mut db, ops)
+        if frames_applied < 1000000000 {
+          frames_applied = frames_applied + 1
+        }
+        if frame_seq > last_seq {
+          last_seq = frame_seq
+        }
+        if frame_ts > last_ts {
+          last_ts = frame_ts
+        }
       }
     }
     pos = next_pos
@@ -11503,6 +11719,7 @@ fn replay_wal_strict_until(
     frames_replayed: frames_applied,
     last_seq: last_seq,
     last_ts: last_ts,
+    reached_cutoff: reached_cutoff,
   ))
 }
 
@@ -11514,18 +11731,56 @@ fn snapshot_eligible(s: ParsedSnapshotKey, target: RestoreTarget) -> bool {
   }
 }
 
-fn wal_eligible(w: ParsedWalKey, target: RestoreTarget) -> bool {
+fn wal_eligible_for_target(
+  w: ParsedWalKey,
+  target: RestoreTarget,
+) -> Result[Option[(u64, u64)], Error] <BackupSink, Alloc> {
   match target {
-    .latest { true }
-    .at_seq(limit_seq) { w.first_seq <= limit_seq }
-    .at_timestamp_ms(_) { true }
+    .latest { .ok(.some((w.last_seq, w.last_ts_ms))) }
+    .at_seq(limit_seq) {
+      if w.first_seq <= limit_seq {
+        eff_seq = if w.last_seq < limit_seq { w.last_seq } else { limit_seq }
+        .ok(.some((eff_seq, w.last_ts_ms)))
+      } else {
+        .ok(.none)
+      }
+    }
+    .at_timestamp_ms(limit_ts) {
+      if w.last_ts_ms <= limit_ts {
+        .ok(.some((w.last_seq, w.last_ts_ms)))
+      } else {
+        wal_bytes = match get(w.key) {
+          .ok(bs) { bs }
+          .err(e) { return .err(.storage("{e}")) }
+        }
+        metas = try inspect_wal(wal_bytes)
+        mut found = false
+        mut best_s: u64 = 0
+        mut best_t: u64 = 0
+        loop i in 0..metas.size {
+          if metas[i].timestamp_ms <= limit_ts {
+            found = true
+            best_s = metas[i].seq
+            best_t = metas[i].timestamp_ms
+          } else {
+            break
+          }
+        }
+        if found {
+          .ok(.some((best_s, best_t)))
+        } else {
+          .ok(.none)
+        }
+      }
+    }
   }
 }
 
 // Reconstruct a clean local database at `path` from the latest eligible
 // checksummed snapshot and WAL segments in `BackupSink`, up to the latest
 // commit or a point-in-time sequence number / timestamp. Verifies FNV-1a
-// checksums end-to-end and rejects any corrupted snapshot or WAL segment.
+// checksums and contiguous WAL sequence numbers end-to-end, rejecting any
+// corrupted snapshot, corrupted WAL frame, or missing WAL segment.
 pub fn restore(
   path: str,
   target: RestoreTarget;
@@ -11558,21 +11813,30 @@ pub fn restore(
   }
 
   // Determine target generation if not explicitly specified: pick the generation
-  // with the highest eligible (seq, epoch) across snapshots and WAL segments.
+  // with the highest eligible (timestamp/seq, epoch) across snapshots and WALs.
   chosen_gen = match gen_id {
     .some(g) { g }
     .none {
       mut best_gen = ""
       mut best_seq: u64 = 0
+      mut best_ts: u64 = 0
       mut best_epoch: u32 = 0
       mut found_any = false
       loop i in 0..all_snaps.size {
         s = all_snaps[i]
         if snapshot_eligible(s, target) {
-          better = not found_any or s.seq > best_seq or (s.seq == best_seq and s.epoch >= best_epoch)
+          better = match target {
+            .at_timestamp_ms(_) {
+              not found_any or s.timestamp_ms > best_ts or (s.timestamp_ms == best_ts and (s.seq > best_seq or (s.seq == best_seq and s.epoch >= best_epoch)))
+            }
+            _ {
+              not found_any or s.seq > best_seq or (s.seq == best_seq and s.epoch >= best_epoch)
+            }
+          }
           if better {
             best_gen = s.gen_id
             best_seq = s.seq
+            best_ts = s.timestamp_ms
             best_epoch = s.epoch
             found_any = true
           }
@@ -11580,14 +11844,26 @@ pub fn restore(
       }
       loop i in 0..all_wals.size {
         w = all_wals[i]
-        if wal_eligible(w, target) {
-          better = not found_any or w.last_seq > best_seq or (w.last_seq == best_seq and w.epoch >= best_epoch)
-          if better {
-            best_gen = w.gen_id
-            best_seq = w.last_seq
-            best_epoch = w.epoch
-            found_any = true
+        elig = try wal_eligible_for_target(w, target)
+        match elig {
+          .some((w_seq, w_ts)) {
+            better = match target {
+              .at_timestamp_ms(_) {
+                not found_any or w_ts > best_ts or (w_ts == best_ts and (w_seq > best_seq or (w_seq == best_seq and w.epoch >= best_epoch)))
+              }
+              _ {
+                not found_any or w_seq > best_seq or (w_seq == best_seq and w.epoch >= best_epoch)
+              }
+            }
+            if better {
+              best_gen = w.gen_id
+              best_seq = w_seq
+              best_ts = w_ts
+              best_epoch = w.epoch
+              found_any = true
+            }
           }
+          .none {}
         }
       }
       if not found_any {
@@ -11607,7 +11883,7 @@ pub fn restore(
 
   mut gen_wals: List[ParsedWalKey] = []
   loop i in 0..all_wals.size {
-    if all_wals[i].gen_id == chosen_gen and wal_eligible(all_wals[i], target) {
+    if all_wals[i].gen_id == chosen_gen {
       push(mut gen_wals, all_wals[i])
     }
   }
@@ -11634,9 +11910,27 @@ pub fn restore(
   }
 
   mut total_replayed: Nat = 0
+  mut stopped_at_target = false
   loop i in 0..sorted_wals.size {
+    if stopped_at_target {
+      break
+    }
     w = sorted_wals[i]
     if w.epoch == base_epoch and w.last_seq > current_seq {
+      // Check if we have already reached an explicit sequence target before
+      // requiring the next segment.
+      at_seq_limit = match target {
+        .at_seq(limit_seq) { current_seq >= limit_seq }
+        _ { false }
+      }
+      if at_seq_limit {
+        stopped_at_target = true
+        break
+      }
+      expected_next = next_wal_seq(current_seq)
+      if w.first_seq > expected_next {
+        return .err(.storage("missing WAL segment: sequence gap before seq {w.first_seq} (expected {expected_next})"))
+      }
       wal_bytes = match get(w.key) {
         .ok(bs) { bs }
         .err(e) { return .err(.storage("{e}")) }
@@ -11654,6 +11948,10 @@ pub fn restore(
         if rep_res.last_ts > current_ts {
           current_ts = rep_res.last_ts
         }
+      }
+      if rep_res.reached_cutoff {
+        stopped_at_target = true
+        break
       }
     }
   }

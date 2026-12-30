@@ -7108,7 +7108,7 @@ struct Resolver<'l, 'a, 'm> {
     next_project: usize,
     /// The module of the standard library that exports each name, the first of
     /// them where two do, which is worked out when an error first needs it.
-    homes: std::cell::OnceCell<HashMap<std::borrow::Cow<'a, str>, &'a str>>,
+    homes: std::cell::OnceCell<HashMap<String, &'a str>>,
     /// Merkle key graph for on-disk user module caching, when enabled.
     merkle: Option<&'m mut module_cache::MerkleGraph>,
     /// Shifted verified spans loaded from cache-hit user modules.
@@ -7158,55 +7158,36 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
     /// written with `pub` at the start of a line, as `fn`, `struct`, `enum`,
     /// `trait`, or `effect`, and the operations of an effect that are exported
     /// are its indented `pub fn` lines, so the names are read off those lines.
-    fn homes(&self) -> &HashMap<std::borrow::Cow<'a, str>, &'a str> {
+    fn homes(&self) -> &HashMap<String, &'a str> {
         self.homes.get_or_init(|| {
-            let mut homes = HashMap::with_capacity(1200);
-            let scan_name = |line: &str, in_effect: &mut bool| -> Option<(usize, usize)> {
-                let operation = (*in_effect).then(|| line.trim_start().strip_prefix("pub fn "));
-                *in_effect &= line != "}";
-                let rest = operation.flatten().or_else(|| {
-                    let rest = [
-                        "pub fn ",
-                        "pub struct ",
-                        "pub enum ",
-                        "pub trait ",
-                        "pub effect ",
-                    ]
-                    .into_iter()
-                    .find_map(|start| line.strip_prefix(start))?;
-                    *in_effect = line.starts_with("pub effect ");
-                    Some(rest)
-                })?;
-                let start = rest.as_ptr() as usize - line.as_ptr() as usize;
-                let end = rest
-                    .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-                    .unwrap_or(rest.len());
-                Some((start, start + end))
-            };
+            let mut homes = HashMap::new();
             for module in self.library.module_names() {
                 let Some(source) = self.library.source(&format!("std.{module}")) else {
                     continue;
                 };
                 let mut in_effect = false;
-                match source {
-                    std::borrow::Cow::Borrowed(src) => {
-                        for line in src.lines() {
-                            if let Some((s, e)) = scan_name(line, &mut in_effect) {
-                                homes
-                                    .entry(std::borrow::Cow::Borrowed(&line[s..e]))
-                                    .or_insert(module);
-                            }
-                        }
-                    }
-                    std::borrow::Cow::Owned(src) => {
-                        for line in src.lines() {
-                            if let Some((s, e)) = scan_name(line, &mut in_effect) {
-                                homes
-                                    .entry(std::borrow::Cow::Owned(line[s..e].to_string()))
-                                    .or_insert(module);
-                            }
-                        }
-                    }
+                for line in source.lines() {
+                    let operation = in_effect.then(|| line.trim_start().strip_prefix("pub fn "));
+                    in_effect &= line != "}";
+                    let Some(rest) = operation.flatten().or_else(|| {
+                        let rest = [
+                            "pub fn ",
+                            "pub struct ",
+                            "pub enum ",
+                            "pub trait ",
+                            "pub effect ",
+                        ]
+                        .into_iter()
+                        .find_map(|start| line.strip_prefix(start))?;
+                        in_effect = line.starts_with("pub effect ");
+                        Some(rest)
+                    }) else {
+                        continue;
+                    };
+                    let end = rest
+                        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .unwrap_or(rest.len());
+                    homes.entry(rest[..end].to_string()).or_insert(module);
                 }
             }
             homes
