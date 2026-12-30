@@ -239,7 +239,7 @@ fn writes_the_arrow_form(text: &str) -> bool {
                 let called = before
                     .chars()
                     .next_back()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ']');
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ']' || c == '{');
                 if !called {
                     return true;
                 }
