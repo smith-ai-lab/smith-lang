@@ -1,6 +1,7 @@
 use std.bits (bit_and, shift_right)
 use std.int (clamp, wrapping_add, wrapping_mul)
 use std.list (push)
+use std.text (append_ascii, finish, new)
 
 // A point in time and a span of time, which are two types and not two numbers.
 // Both hold milliseconds, from 0 to one below 2^62, so that a point and a span
@@ -117,5 +118,666 @@ fn system_sleep(span: Duration) <Alloc> {
     result = __system(11, wait, rest)
     if result != -4 { break }
     left = clock_milliseconds(word(rest, 0), word(rest, 8))
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Civil calendar types, pure date/time arithmetic, and embedded IANA zones.
+// ---------------------------------------------------------------------------
+
+pub struct CivilDate {
+  pub year: 1970..10000
+  pub month: 1..13
+  pub day: 1..32
+}
+
+pub struct CivilTime {
+  pub hour: 0..24
+  pub minute: 0..60
+  pub second: 0..60
+}
+
+pub enum Weekday {
+  mon
+  tue
+  wed
+  thu
+  fri
+  sat
+  sun
+}
+
+pub enum DateError {
+  invalid_year
+  invalid_month
+  invalid_day
+  invalid_time
+  invalid_format
+  out_of_range
+}
+
+impl Fmt[DateError] {
+  fn fmt(value: DateError) -> str <Alloc> {
+    match value {
+      .invalid_year { "invalid year (expected 1970..10000)" }
+      .invalid_month { "invalid month (expected 1..13)" }
+      .invalid_day { "invalid day for month and year" }
+      .invalid_time { "invalid time (expected 00:00:00..23:59:59)" }
+      .invalid_format { "invalid date format (expected YYYY-MM-DD)" }
+      .out_of_range { "date out of supported range (1970..10000)" }
+    }
+  }
+}
+
+pub struct UnknownTimeZone {
+  pub name: str
+}
+
+impl Fmt[UnknownTimeZone] {
+  fn fmt(value: UnknownTimeZone) -> str <Alloc> {
+    "unknown time zone: {value.name}"
+  }
+}
+
+// A compact pure-Smith representation of an IANA time zone and its DST rule.
+// Rule fields are private so a caller can only obtain valid zones via `utc()`
+// or `zone(name)`.
+pub struct TimeZone {
+  pub name: str
+  std_offset: -1080..1081
+  dst_offset: -1080..1081
+  has_dst: bool
+  start_month: 1..13
+  start_week: 1..6
+  start_dow: 0..7
+  start_minutes: 0..1440
+  start_is_utc: bool
+  end_month: 1..13
+  end_week: 1..6
+  end_dow: 0..7
+  end_minutes: 0..1440
+  end_is_utc: bool
+}
+
+pub struct ZonedDateTime {
+  pub instant: Instant
+  pub date: CivilDate
+  pub time: CivilTime
+  pub weekday: Weekday
+  pub offset_minutes: -1080..1081
+  pub zone: TimeZone
+}
+
+// Explicit result of mapping a local civil date and time into an `Instant`
+// under a `TimeZone`:
+// - `.unique(at)` for normal unambiguous local times
+// - `.ambiguous((earlier, later))` for fall-back repeated hours
+// - `.gap(after)` for spring-forward skipped hours, giving the first valid
+//   instant after the gap
+pub enum Resolve {
+  unique: Instant
+  ambiguous: (Instant, Instant)
+  gap: Instant
+}
+
+pub fn is_leap_year(year: 1970..10000) -> bool {
+  (year % 4 == 0) and ((year % 100 != 0) or (year % 400 == 0))
+}
+
+pub fn days_in_month(year: 1970..10000, month: 1..13) -> 28..32 {
+  if month == 2 {
+    if is_leap_year(year) { 29 } else { 28 }
+  } else if month == 4 or month == 6 or month == 9 or month == 11 {
+    30
+  } else {
+    31
+  }
+}
+
+pub fn civil_date(year: Int, month: Int, day: Int) -> Result[CivilDate, DateError] {
+  if year < 1970 or year >= 10000 { return .err(.invalid_year) }
+  if month < 1 or month >= 13 { return .err(.invalid_month) }
+  dim = days_in_month(year, month)
+  if day < 1 or day > dim { return .err(.invalid_day) }
+  .ok(CivilDate(year: year, month: month, day: day))
+}
+
+pub fn civil_time(hour: Int, minute: Int, second: Int) -> Result[CivilTime, DateError] {
+  if hour < 0 or hour >= 24 { return .err(.invalid_time) }
+  if minute < 0 or minute >= 60 { return .err(.invalid_time) }
+  if second < 0 or second >= 60 { return .err(.invalid_time) }
+  .ok(CivilTime(hour: hour, minute: minute, second: second))
+}
+
+// Days since 1970-01-01 for a valid Gregorian date in 1970..10000.
+// 1970-01-01 -> 0; 9999-12-31 -> 2932896.
+fn days_from_civil(year: 1970..10000, month: 1..13, day: 1..32) -> 0..2932897 {
+  y = if month <= 2 { year - 1 } else { year }
+  era = y / 400
+  yoe = y - era * 400
+  m_adj = if month > 2 { month - 3 } else { month + 9 }
+  doy = (153 * m_adj + 2) / 5 + day - 1
+  doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  days = era * 146097 + doe - 719468
+  clamp(days)
+}
+
+// Inverse of `days_from_civil`: maps days since 1970-01-01 to `CivilDate`.
+fn civil_from_days(days: 0..2932897) -> CivilDate {
+  z: Int = days + 719468
+  era: Int = z / 146097
+  doe: Int = z - era * 146097
+  yoe: Int = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  y: Int = yoe + era * 400
+  doy: Int = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  mp: Int = (5 * doy + 2) / 153
+  d: Int = doy - (153 * mp + 2) / 5 + 1
+  m: Int = if mp < 10 { mp + 3 } else { mp - 9 }
+  yr: Int = if m <= 2 { y + 1 } else { y }
+  year_c: 1970..10000 = clamp(yr)
+  month_c: 1..13 = clamp(m)
+  day_c: 1..32 = clamp(d)
+  CivilDate(year: year_c, month: month_c, day: day_c)
+}
+
+// Day of week as 0 = Sunday .. 6 = Saturday. 1970-01-01 was Thursday (4).
+fn dow_from_days(days: 0..2932897) -> 0..7 {
+  (days + 4) % 7
+}
+
+fn weekday_from_dow(dow: 0..7) -> Weekday {
+  if dow == 0 {
+    .sun
+  } else if dow == 1 {
+    .mon
+  } else if dow == 2 {
+    .tue
+  } else if dow == 3 {
+    .wed
+  } else if dow == 4 {
+    .thu
+  } else if dow == 5 {
+    .fri
+  } else {
+    .sat
+  }
+}
+
+fn dow_of_weekday(w: Weekday) -> 0..7 {
+  match w {
+    .sun { 0 }
+    .mon { 1 }
+    .tue { 2 }
+    .wed { 3 }
+    .thu { 4 }
+    .fri { 5 }
+    .sat { 6 }
+  }
+}
+
+pub fn weekday_of(d: CivilDate) -> Weekday {
+  weekday_from_dow(dow_from_days(days_from_civil(d.year, d.month, d.day)))
+}
+
+pub fn add_days(d: CivilDate, n: Int) -> Result[CivilDate, DateError] {
+  base: Int = days_from_civil(d.year, d.month, d.day)
+  if n < -base or n > 2932896 - base {
+    return .err(.out_of_range)
+  }
+  target: 0..2932897 = base + n
+  .ok(civil_from_days(target))
+}
+
+pub fn start_of_week(d: CivilDate, first: Weekday) -> Result[CivilDate, DateError] {
+  cur = dow_of_weekday(weekday_of(d))
+  fst = dow_of_weekday(first)
+  back: Int = (cur + 7 - fst) % 7
+  add_days(d, -back)
+}
+
+pub fn start_of_month(d: CivilDate) -> CivilDate {
+  CivilDate(year: d.year, month: d.month, day: 1)
+}
+
+fn parse_digit(b: Byte) -> Option[0..10] {
+  if b >= '0' and b <= '9' { .some(b - '0') } else { .none }
+}
+
+pub fn parse_date(s: str) -> Result[CivilDate, DateError] {
+  if s.size != 10 { return .err(.invalid_format) }
+  if s[4] != '-' or s[7] != '-' { return .err(.invalid_format) }
+  y0 = match parse_digit(s[0]) {
+    .some(d) { d }
+    .none { return .err(.invalid_format) }
+  }
+  y1 = match parse_digit(s[1]) {
+    .some(d) { d }
+    .none { return .err(.invalid_format) }
+  }
+  y2 = match parse_digit(s[2]) {
+    .some(d) { d }
+    .none { return .err(.invalid_format) }
+  }
+  y3 = match parse_digit(s[3]) {
+    .some(d) { d }
+    .none { return .err(.invalid_format) }
+  }
+  m0 = match parse_digit(s[5]) {
+    .some(d) { d }
+    .none { return .err(.invalid_format) }
+  }
+  m1 = match parse_digit(s[6]) {
+    .some(d) { d }
+    .none { return .err(.invalid_format) }
+  }
+  d0 = match parse_digit(s[8]) {
+    .some(d) { d }
+    .none { return .err(.invalid_format) }
+  }
+  d1 = match parse_digit(s[9]) {
+    .some(d) { d }
+    .none { return .err(.invalid_format) }
+  }
+  year: Int = y0 * 1000 + y1 * 100 + y2 * 10 + y3
+  month: Int = m0 * 10 + m1
+  day: Int = d0 * 10 + d1
+  civil_date(year, month, day)
+}
+
+pub fn format_date(d: CivilDate) -> str <Alloc> {
+  y0: 0..10 = d.year / 1000
+  y1: 0..10 = (d.year / 100) % 10
+  y2: 0..10 = (d.year / 10) % 10
+  y3: 0..10 = d.year % 10
+  m0: 0..10 = d.month / 10
+  m1: 0..10 = d.month % 10
+  d0: 0..10 = d.day / 10
+  d1: 0..10 = d.day % 10
+  mut buf = new()
+  append_ascii(mut buf, 48 + y0)
+  append_ascii(mut buf, 48 + y1)
+  append_ascii(mut buf, 48 + y2)
+  append_ascii(mut buf, 48 + y3)
+  append_ascii(mut buf, 45)
+  append_ascii(mut buf, 48 + m0)
+  append_ascii(mut buf, 48 + m1)
+  append_ascii(mut buf, 45)
+  append_ascii(mut buf, 48 + d0)
+  append_ascii(mut buf, 48 + d1)
+  finish(take buf)
+}
+
+// ---------------------------------------------------------------------------
+// TimeZone constructors and embedded IANA rule table
+// ---------------------------------------------------------------------------
+
+fn fixed_zone(name: str, offset: -1080..1081) -> TimeZone {
+  TimeZone(
+    name: name,
+    std_offset: offset,
+    dst_offset: offset,
+    has_dst: false,
+    start_month: 1,
+    start_week: 1,
+    start_dow: 0,
+    start_minutes: 0,
+    start_is_utc: true,
+    end_month: 1,
+    end_week: 1,
+    end_dow: 0,
+    end_minutes: 0,
+    end_is_utc: true,
+  )
+}
+
+// US & Canada DST: 2nd Sunday of March 02:00 local -> 1st Sunday of November 02:00 local.
+fn us_zone(name: str, std_offset: -1080..1081, dst_offset: -1080..1081) -> TimeZone {
+  TimeZone(
+    name: name,
+    std_offset: std_offset,
+    dst_offset: dst_offset,
+    has_dst: true,
+    start_month: 3,
+    start_week: 2,
+    start_dow: 0,
+    start_minutes: 120,
+    start_is_utc: false,
+    end_month: 11,
+    end_week: 1,
+    end_dow: 0,
+    end_minutes: 120,
+    end_is_utc: false,
+  )
+}
+
+// Europe DST: last Sunday of March 01:00 UTC -> last Sunday of October 01:00 UTC.
+fn eu_zone(name: str, std_offset: -1080..1081, dst_offset: -1080..1081) -> TimeZone {
+  TimeZone(
+    name: name,
+    std_offset: std_offset,
+    dst_offset: dst_offset,
+    has_dst: true,
+    start_month: 3,
+    start_week: 5,
+    start_dow: 0,
+    start_minutes: 60,
+    start_is_utc: true,
+    end_month: 10,
+    end_week: 5,
+    end_dow: 0,
+    end_minutes: 60,
+    end_is_utc: true,
+  )
+}
+
+// Australia Southern-Hemisphere DST: 1st Sunday of October 02:00 local -> 1st Sunday of April 03:00 local.
+fn au_zone(name: str, std_offset: -1080..1081, dst_offset: -1080..1081) -> TimeZone {
+  TimeZone(
+    name: name,
+    std_offset: std_offset,
+    dst_offset: dst_offset,
+    has_dst: true,
+    start_month: 10,
+    start_week: 1,
+    start_dow: 0,
+    start_minutes: 120,
+    start_is_utc: false,
+    end_month: 4,
+    end_week: 1,
+    end_dow: 0,
+    end_minutes: 180,
+    end_is_utc: false,
+  )
+}
+
+// New Zealand Southern-Hemisphere DST: last Sunday of September 02:00 local -> 1st Sunday of April 03:00 local.
+fn nz_zone(name: str, std_offset: -1080..1081, dst_offset: -1080..1081) -> TimeZone {
+  TimeZone(
+    name: name,
+    std_offset: std_offset,
+    dst_offset: dst_offset,
+    has_dst: true,
+    start_month: 9,
+    start_week: 5,
+    start_dow: 0,
+    start_minutes: 120,
+    start_is_utc: false,
+    end_month: 4,
+    end_week: 1,
+    end_dow: 0,
+    end_minutes: 180,
+    end_is_utc: false,
+  )
+}
+
+// Chile Southern-Hemisphere DST: 1st Sunday of September 00:00 local -> 1st Sunday of April 00:00 local.
+fn cl_zone(name: str, std_offset: -1080..1081, dst_offset: -1080..1081) -> TimeZone {
+  TimeZone(
+    name: name,
+    std_offset: std_offset,
+    dst_offset: dst_offset,
+    has_dst: true,
+    start_month: 9,
+    start_week: 1,
+    start_dow: 0,
+    start_minutes: 0,
+    start_is_utc: false,
+    end_month: 4,
+    end_week: 1,
+    end_dow: 0,
+    end_minutes: 0,
+    end_is_utc: false,
+  )
+}
+
+// Egypt DST: last Friday of April 00:00 local -> last Friday of October 00:00 local.
+fn eg_zone(name: str, std_offset: -1080..1081, dst_offset: -1080..1081) -> TimeZone {
+  TimeZone(
+    name: name,
+    std_offset: std_offset,
+    dst_offset: dst_offset,
+    has_dst: true,
+    start_month: 4,
+    start_week: 5,
+    start_dow: 5,
+    start_minutes: 0,
+    start_is_utc: false,
+    end_month: 10,
+    end_week: 5,
+    end_dow: 5,
+    end_minutes: 0,
+    end_is_utc: false,
+  )
+}
+
+pub fn utc() -> TimeZone {
+  fixed_zone("UTC", 0)
+}
+
+fn zone_utc(name: str) -> Option[TimeZone] {
+  if name == "UTC" or name == "GMT" or name == "Etc/UTC" or name == "Etc/GMT" or name == "Etc/GMT+0" or name == "Etc/GMT-0" or name == "Etc/UCT" or name == "UCT" or name == "GMT0" or name == "Universal" or name == "Z" {
+    return .some(utc())
+  }
+  .none
+}
+
+fn zone_americas(name: str) -> Option[TimeZone] {
+  if name == "America/Los_Angeles" or name == "US/Pacific" { return .some(us_zone("America/Los_Angeles", -480, -420)) }
+  if name == "America/Denver" or name == "US/Mountain" { return .some(us_zone("America/Denver", -420, -360)) }
+  if name == "America/Chicago" or name == "US/Central" { return .some(us_zone("America/Chicago", -360, -300)) }
+  if name == "America/New_York" or name == "US/Eastern" { return .some(us_zone("America/New_York", -300, -240)) }
+  if name == "America/Anchorage" or name == "US/Alaska" { return .some(us_zone("America/Anchorage", -540, -480)) }
+  if name == "America/Phoenix" or name == "US/Arizona" { return .some(fixed_zone("America/Phoenix", -420)) }
+  if name == "Pacific/Honolulu" or name == "US/Hawaii" { return .some(fixed_zone("Pacific/Honolulu", -600)) }
+  if name == "America/Toronto" or name == "Canada/Eastern" { return .some(us_zone("America/Toronto", -300, -240)) }
+  if name == "America/Vancouver" or name == "Canada/Pacific" { return .some(us_zone("America/Vancouver", -480, -420)) }
+  if name == "America/Edmonton" or name == "Canada/Mountain" { return .some(us_zone("America/Edmonton", -420, -360)) }
+  if name == "America/Winnipeg" or name == "Canada/Central" { return .some(us_zone("America/Winnipeg", -360, -300)) }
+  if name == "America/Halifax" or name == "Canada/Atlantic" { return .some(us_zone("America/Halifax", -240, -180)) }
+  if name == "America/St_Johns" or name == "Canada/Newfoundland" { return .some(us_zone("America/St_Johns", -210, -150)) }
+  if name == "America/Mexico_City" { return .some(fixed_zone("America/Mexico_City", -360)) }
+  if name == "America/Sao_Paulo" { return .some(fixed_zone("America/Sao_Paulo", -180)) }
+  if name == "America/Argentina/Buenos_Aires" or name == "America/Buenos_Aires" { return .some(fixed_zone("America/Argentina/Buenos_Aires", -180)) }
+  if name == "America/Bogota" { return .some(fixed_zone("America/Bogota", -300)) }
+  if name == "America/Lima" { return .some(fixed_zone("America/Lima", -300)) }
+  if name == "America/Santiago" { return .some(cl_zone("America/Santiago", -240, -180)) }
+  .none
+}
+
+fn zone_europe(name: str) -> Option[TimeZone] {
+  if name == "Europe/London" or name == "GB" { return .some(eu_zone("Europe/London", 0, 60)) }
+  if name == "Europe/Dublin" { return .some(eu_zone("Europe/Dublin", 0, 60)) }
+  if name == "Europe/Lisbon" { return .some(eu_zone("Europe/Lisbon", 0, 60)) }
+  if name == "Europe/Paris" { return .some(eu_zone("Europe/Paris", 60, 120)) }
+  if name == "Europe/Berlin" { return .some(eu_zone("Europe/Berlin", 60, 120)) }
+  if name == "Europe/Amsterdam" { return .some(eu_zone("Europe/Amsterdam", 60, 120)) }
+  if name == "Europe/Madrid" { return .some(eu_zone("Europe/Madrid", 60, 120)) }
+  if name == "Europe/Rome" { return .some(eu_zone("Europe/Rome", 60, 120)) }
+  if name == "Europe/Zurich" { return .some(eu_zone("Europe/Zurich", 60, 120)) }
+  if name == "Europe/Stockholm" { return .some(eu_zone("Europe/Stockholm", 60, 120)) }
+  if name == "Europe/Warsaw" { return .some(eu_zone("Europe/Warsaw", 60, 120)) }
+  if name == "Europe/Brussels" { return .some(eu_zone("Europe/Brussels", 60, 120)) }
+  if name == "Europe/Vienna" { return .some(eu_zone("Europe/Vienna", 60, 120)) }
+  if name == "Europe/Prague" { return .some(eu_zone("Europe/Prague", 60, 120)) }
+  if name == "Europe/Oslo" { return .some(eu_zone("Europe/Oslo", 60, 120)) }
+  if name == "Europe/Copenhagen" { return .some(eu_zone("Europe/Copenhagen", 60, 120)) }
+  if name == "Europe/Athens" { return .some(eu_zone("Europe/Athens", 120, 180)) }
+  if name == "Europe/Helsinki" { return .some(eu_zone("Europe/Helsinki", 120, 180)) }
+  if name == "Europe/Bucharest" { return .some(eu_zone("Europe/Bucharest", 120, 180)) }
+  if name == "Europe/Kyiv" or name == "Europe/Kiev" { return .some(eu_zone("Europe/Kyiv", 120, 180)) }
+  if name == "Europe/Moscow" { return .some(fixed_zone("Europe/Moscow", 180)) }
+  if name == "Europe/Istanbul" or name == "Asia/Istanbul" { return .some(fixed_zone("Europe/Istanbul", 180)) }
+  .none
+}
+
+fn zone_asia_pacific(name: str) -> Option[TimeZone] {
+  if name == "Asia/Tokyo" or name == "Japan" { return .some(fixed_zone("Asia/Tokyo", 540)) }
+  if name == "Asia/Seoul" { return .some(fixed_zone("Asia/Seoul", 540)) }
+  if name == "Asia/Shanghai" or name == "Asia/Chongqing" or name == "PRC" { return .some(fixed_zone("Asia/Shanghai", 480)) }
+  if name == "Asia/Hong_Kong" or name == "Hongkong" { return .some(fixed_zone("Asia/Hong_Kong", 480)) }
+  if name == "Asia/Singapore" or name == "Singapore" { return .some(fixed_zone("Asia/Singapore", 480)) }
+  if name == "Asia/Taipei" { return .some(fixed_zone("Asia/Taipei", 480)) }
+  if name == "Asia/Manila" { return .some(fixed_zone("Asia/Manila", 480)) }
+  if name == "Asia/Kolkata" or name == "Asia/Calcutta" { return .some(fixed_zone("Asia/Kolkata", 330)) }
+  if name == "Asia/Dubai" { return .some(fixed_zone("Asia/Dubai", 240)) }
+  if name == "Asia/Bangkok" { return .some(fixed_zone("Asia/Bangkok", 420)) }
+  if name == "Asia/Jakarta" { return .some(fixed_zone("Asia/Jakarta", 420)) }
+  if name == "Asia/Riyadh" { return .some(fixed_zone("Asia/Riyadh", 180)) }
+  if name == "Asia/Karachi" { return .some(fixed_zone("Asia/Karachi", 300)) }
+  if name == "Asia/Kathmandu" { return .some(fixed_zone("Asia/Kathmandu", 345)) }
+  if name == "Australia/Sydney" { return .some(au_zone("Australia/Sydney", 600, 660)) }
+  if name == "Australia/Melbourne" { return .some(au_zone("Australia/Melbourne", 600, 660)) }
+  if name == "Australia/Hobart" { return .some(au_zone("Australia/Hobart", 600, 660)) }
+  if name == "Australia/Adelaide" { return .some(au_zone("Australia/Adelaide", 570, 630)) }
+  if name == "Australia/Brisbane" { return .some(fixed_zone("Australia/Brisbane", 600)) }
+  if name == "Australia/Perth" { return .some(fixed_zone("Australia/Perth", 480)) }
+  if name == "Pacific/Auckland" or name == "NZ" { return .some(nz_zone("Pacific/Auckland", 720, 780)) }
+  .none
+}
+
+fn zone_africa(name: str) -> Option[TimeZone] {
+  if name == "Africa/Cairo" { return .some(eg_zone("Africa/Cairo", 120, 180)) }
+  if name == "Africa/Johannesburg" { return .some(fixed_zone("Africa/Johannesburg", 120)) }
+  if name == "Africa/Lagos" { return .some(fixed_zone("Africa/Lagos", 60)) }
+  if name == "Africa/Nairobi" { return .some(fixed_zone("Africa/Nairobi", 180)) }
+  .none
+}
+
+pub fn zone(name: str) -> Result[TimeZone, UnknownTimeZone] {
+  match zone_utc(name) {
+    .some(tz) { return .ok(tz) }
+    .none { }
+  }
+  match zone_americas(name) {
+    .some(tz) { return .ok(tz) }
+    .none { }
+  }
+  match zone_europe(name) {
+    .some(tz) { return .ok(tz) }
+    .none { }
+  }
+  match zone_asia_pacific(name) {
+    .some(tz) { return .ok(tz) }
+    .none { }
+  }
+  match zone_africa(name) {
+    .some(tz) { return .ok(tz) }
+    .none { }
+  }
+  .err(UnknownTimeZone(name: name))
+}
+
+// ---------------------------------------------------------------------------
+// DST transition calculation, `in_zone`, and `to_instant`
+// ---------------------------------------------------------------------------
+
+// Days since 1970-01-01 of the nth (1..4) or last (5) occurrence of `dow`
+// (0 = Sunday .. 6 = Saturday) in `(year, month)`.
+fn nth_weekday_days(year: 1970..10000, month: 1..13, week: 1..6, dow: 0..7) -> 0..2932950 {
+  if week < 5 {
+    first_days = days_from_civil(year, month, 1)
+    first_dow = dow_from_days(first_days)
+    offset = (dow + 7 - first_dow) % 7
+    first_days + offset + (week - 1) * 7
+  } else {
+    dim = days_in_month(year, month)
+    last_days = days_from_civil(year, month, dim)
+    last_dow = dow_from_days(last_days)
+    back = (last_dow + 7 - dow) % 7
+    if last_days >= back { last_days - back } else { 0 }
+  }
+}
+
+fn dst_start_utc(year: 1970..10000, tz: TimeZone) -> Int {
+  day_num = nth_weekday_days(year, tz.start_month, tz.start_week, tz.start_dow)
+  wall_sec = day_num * 86400 + tz.start_minutes * 60
+  if tz.start_is_utc { wall_sec } else { wall_sec - tz.std_offset * 60 }
+}
+
+fn dst_end_utc(year: 1970..10000, tz: TimeZone) -> Int {
+  day_num = nth_weekday_days(year, tz.end_month, tz.end_week, tz.end_dow)
+  wall_sec = day_num * 86400 + tz.end_minutes * 60
+  if tz.end_is_utc { wall_sec } else { wall_sec - tz.dst_offset * 60 }
+}
+
+fn offset_at_utc(utc_sec: Int, tz: TimeZone) -> -1080..1081 {
+  if not tz.has_dst { return tz.std_offset }
+  utc_days_raw: Int = if utc_sec < 0 { 0 } else { utc_sec / 86400 }
+  utc_days: 0..2932897 = clamp(utc_days_raw)
+  year = civil_from_days(utc_days).year
+  start_utc = dst_start_utc(year, tz)
+  end_utc = dst_end_utc(year, tz)
+  is_dst = if start_utc < end_utc {
+    utc_sec >= start_utc and utc_sec < end_utc
+  } else {
+    utc_sec < end_utc or utc_sec >= start_utc
+  }
+  if is_dst { tz.dst_offset } else { tz.std_offset }
+}
+
+fn instant_from_utc_sec(utc_sec: Int) -> Instant {
+  if utc_sec <= 0 { return instant(0) }
+  // 4611686018427387 * 1000 < 2^62
+  if utc_sec >= 4611686018427387 { return instant(4611686018427387000) }
+  ms_val: 0..4611686018427387904 = utc_sec * 1000
+  instant(ms_val)
+}
+
+pub fn in_zone(at: Instant, tz: TimeZone) -> ZonedDateTime {
+  utc_sec: Int = at.ms / 1000
+  offset = offset_at_utc(utc_sec, tz)
+  local_sec_raw: Int = utc_sec + offset * 60
+  // Clamp to representable CivilDate range (1970-01-01 00:00:00 .. 9999-12-31 23:59:59).
+  max_sec: Int = 2932896 * 86400 + 86399
+  local_sec: Int = if local_sec_raw < 0 {
+    0
+  } else if local_sec_raw > max_sec {
+    max_sec
+  } else {
+    local_sec_raw
+  }
+  local_days: 0..2932897 = clamp(local_sec / 86400)
+  sec_of_day: Int = local_sec % 86400
+  hour: 0..24 = clamp(sec_of_day / 3600)
+  minute: 0..60 = clamp((sec_of_day % 3600) / 60)
+  second: 0..60 = clamp(sec_of_day % 60)
+  date = civil_from_days(local_days)
+  time = CivilTime(hour: hour, minute: minute, second: second)
+  weekday = weekday_from_dow(dow_from_days(local_days))
+  ZonedDateTime(
+    instant: at,
+    date: date,
+    time: time,
+    weekday: weekday,
+    offset_minutes: offset,
+    zone: tz,
+  )
+}
+
+pub fn to_instant(date: CivilDate, time: CivilTime, tz: TimeZone) -> Resolve {
+  local_sec: Int = days_from_civil(date.year, date.month, date.day) * 86400 + time.hour * 3600 + time.minute * 60 + time.second
+  if not tz.has_dst {
+    utc_sec: Int = local_sec - tz.std_offset * 60
+    return .unique(instant_from_utc_sec(utc_sec))
+  }
+  cand_std: Int = local_sec - tz.std_offset * 60
+  cand_dst: Int = local_sec - tz.dst_offset * 60
+  std_ok = (cand_std >= 0) and (offset_at_utc(cand_std, tz) == tz.std_offset)
+  dst_ok = (cand_dst >= 0) and (offset_at_utc(cand_dst, tz) == tz.dst_offset)
+  if std_ok and not dst_ok {
+    .unique(instant_from_utc_sec(cand_std))
+  } else if dst_ok and not std_ok {
+    .unique(instant_from_utc_sec(cand_dst))
+  } else if std_ok and dst_ok {
+    if cand_dst <= cand_std {
+      .ambiguous((instant_from_utc_sec(cand_dst), instant_from_utc_sec(cand_std)))
+    } else {
+      .ambiguous((instant_from_utc_sec(cand_std), instant_from_utc_sec(cand_dst)))
+    }
+  } else if cand_std < 0 and cand_dst < 0 {
+    .unique(instant(0))
+  } else {
+    start_utc = dst_start_utc(date.year, tz)
+    .gap(instant_from_utc_sec(start_utc))
   }
 }

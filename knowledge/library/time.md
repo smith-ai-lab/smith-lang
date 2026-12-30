@@ -1,11 +1,12 @@
 ---
 type: specification
 title: Time
-description: std.time, with the Time effect, Instant, a point in time, and Duration, a span of time, two types that hold milliseconds in a private field so that a point is never used as a span, or a number as either.
+description: std.time, with the Time effect, Instant, Duration, range-typed civil dates and times, and embedded IANA time zones with explicit DST resolution.
 status: partial
 built:
   - "`std.time`: `Instant` and `Duration`, each with a private field of `0..4611686018427387904` milliseconds; `ms`, `seconds`, `instant`, `milliseconds`, and `since_1970`; `after`, `between`, `until`, and `elapsed_ms`; and the comparison of two of one type"
   - "`std.time` declares `Time`, with `now` and `sleep` as the page shows them"
+  - "`std.time`: `CivilDate`, `CivilTime`, `Weekday`, `DateError`, `UnknownTimeZone`, `TimeZone`, `ZonedDateTime`, and `Resolve`; `is_leap_year`, `days_in_month`, `civil_date`, `civil_time`, `weekday_of`, `add_days`, `start_of_week`, `start_of_month`, `parse_date`, `format_date`, `utc`, `zone`, `in_zone`, and `to_instant` — all pure (zero OS or effect dependencies) with embedded IANA rules"
   - "`now`, `sleep`, `x509.Certificate.not_before` and `not_after`, `wait_for_time`, `wait_to_read_by`, `wait_to_write_by`, `test_ready_by`, and `time_left` use `Instant` and `Duration`"
   - "on Linux and macOS, on x86-64 and arm64, the system answers both: `now` gives the `Instant` of the system's clock, and `sleep` blocks for at least the `Duration` it is given where no group of tasks is in force; a handler answers both on every target"
   - "`sleep` in a task of a group, which no scheduler is in force of, suspends the task for the duration and runs the others meanwhile, so two tasks that sleep 300 and 100 milliseconds wake in that order and the program takes about 300, and a thousand tasks that each sleep wake once each; the group waits in `epoll` or `kqueue` with the timeout of the nearest time, and under `test_scheduler` the time of the test goes forward to the nearest time when no task can run, so a thousand sleeps of a test take no time"
@@ -75,6 +76,68 @@ A subtraction that has no answer is refused and not a zero, so a later point tak
 An `Instant` and a `Duration` have no `+`, `-`, `*`, or `/`: each is refused with "there is no implementation", `Instant + Instant` among them. `after` and `between` are what add and subtract. `after` gives an `Option` because the answer may be past `2^62` milliseconds, and `between` requires `earlier <= later`, so it always has an answer.
 
 `==`, `<`, and the rest compare two `Instant`s or two `Duration`s. An `Instant` compared with a `Duration`, or with a number, is refused, as two types meet in no comparison.
+
+## Civil dates, times, and time zones
+
+`std.time` also provides pure, range-typed Gregorian calendar types and embedded IANA time zone conversions with no OS `tzdata` or `<Time>`/`<Fs>` effect dependency, so they behave identically on native and WebAssembly targets. Programs that do not call `zone` pay zero binary size for the embedded IANA table through unreachable-item elimination.
+
+```
+pub struct CivilDate {
+  pub year: 1970..10000
+  pub month: 1..13
+  pub day: 1..32
+}
+
+pub struct CivilTime {
+  pub hour: 0..24
+  pub minute: 0..60
+  pub second: 0..60
+}
+
+pub enum Weekday {
+  mon
+  tue
+  wed
+  thu
+  fri
+  sat
+  sun
+}
+
+pub struct ZonedDateTime {
+  pub instant: Instant
+  pub date: CivilDate
+  pub time: CivilTime
+  pub weekday: Weekday
+  pub offset_minutes: -1080..1081
+  pub zone: TimeZone
+}
+
+pub enum Resolve {
+  unique: Instant
+  ambiguous: (Instant, Instant)
+  gap: Instant
+}
+```
+
+`TimeZone` exposes its canonical `pub name: str` while keeping its offset and DST rule fields private, so valid zones are only obtained from `utc()` or `zone(name)`.
+
+| Function | Gives |
+| --- | --- |
+| `is_leap_year(year)` | Whether `year` in `1970..10000` is a Gregorian leap year |
+| `days_in_month(year, month)` | Exact number of days (`28..32`) in `month` of `year` |
+| `civil_date(year, month, day)` | `Result[CivilDate, DateError]`, enforcing month lengths and leap years |
+| `civil_time(hour, minute, second)` | `Result[CivilTime, DateError]`, enforcing `0..24`, `0..60`, `0..60` |
+| `weekday_of(d)` | The `Weekday` of `d` |
+| `add_days(d, n)` | `Result[CivilDate, DateError]` shifted by `n` days (`.err(.out_of_range)` outside `1970..10000`) |
+| `start_of_week(d, first)` | `Result[CivilDate, DateError]` for the start of `d`'s week beginning on `first` |
+| `start_of_month(d)` | The first day of `d`'s month |
+| `parse_date(s)` | `Result[CivilDate, DateError]` parsed from `YYYY-MM-DD` |
+| `format_date(d)` | `str <Alloc>` formatted as zero-padded `YYYY-MM-DD` |
+| `utc()` | The UTC `TimeZone` (fixed offset `0`) |
+| `zone(name)` | `Result[TimeZone, UnknownTimeZone]` from the embedded IANA table (including common aliases such as `US/Pacific` and `Etc/UTC`) |
+| `in_zone(at, tz)` | The `ZonedDateTime` for `at` in `tz`, applying DST rules when active |
+| `to_instant(date, time, tz)` | A `Resolve`: `.unique(at)` for normal local times, `.ambiguous((earlier, later))` for fall-back repeated hours, and `.gap(after)` for spring-forward skipped hours (giving the first valid instant after the gap) |
 
 ## What reads and writes a time
 

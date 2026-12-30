@@ -309,6 +309,13 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
 }
 ",
         ),
+        (_, "TimeZone") => (
+            "TimeZone, utc",
+            "fn main() {
+  f(utc())
+}
+",
+        ),
         (_, "Object") => (
             "Object, read",
             "fn main() <Alloc> {
