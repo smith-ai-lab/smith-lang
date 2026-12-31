@@ -2763,6 +2763,7 @@ impl ComponentWriter {
         unsigned(&mut sec, u64::from(comp_func_idx));
         sec.push(0x00); // no type ascription
         self.write_section(11, &sec);
+        self.func_count += 1;
     }
 }
 
@@ -3116,7 +3117,12 @@ fn encode_component(
     // Suppress unused parameter warning while keeping flat_imports signature clear.
     let _ = flat_imports;
 
-    // Lift & export every component entrypoint.
+    // Lift all component entrypoints first, then export them. Per the
+    // Component Model binary spec, each export appends to its sort's index
+    // space, so emitting all `canon lift`s before all `export`s keeps every
+    // lifted index contiguous (`0..N`) for both spec-compliant decoders and
+    // `validate_component`.
+    let mut lifted_exports: Vec<(&str, u32)> = Vec::with_capacity(spec.exports.len());
     for f in &spec.exports {
         let core_export_fn = cw.alias_core_export(0x00, main_core_inst, &f.wit_name);
         let comp_func_ty = cw.define_func_type(&f.params, f.result.as_ref());
@@ -3129,7 +3135,10 @@ fn encode_component(
             needs_realloc.then_some(core_realloc),
             needs_mem,
         );
-        cw.export_func(&f.wit_name, lifted);
+        lifted_exports.push((&f.wit_name, lifted));
+    }
+    for (wit_name, lifted) in lifted_exports {
+        cw.export_func(wit_name, lifted);
     }
 
     cw.bytes

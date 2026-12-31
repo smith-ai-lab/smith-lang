@@ -120,6 +120,10 @@ pub struct HostImportContext {
     pub needs_ctx: bool,
     /// Layout of memory 0 in the instance context, if the module defines one.
     pub memory0: Option<HostMemLayout>,
+    /// Byte offset of any extra caller-requested context storage in `ctx`
+    /// (zero-initialized by `init_fn`), when `HostImports::with_extra_ctx_bytes`
+    /// requested non-zero bytes.
+    pub extra_ctx_off: Option<u64>,
 }
 
 impl HostImportContext {
@@ -163,12 +167,21 @@ pub type HostImportBuilder =
 #[derive(Default)]
 pub struct HostImports {
     custom: HashMap<(String, String), HostImportBuilder>,
+    extra_ctx_bytes: u64,
 }
 
 impl HostImports {
     /// Creates an empty custom host import registry (built-in imports still apply).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Requests `bytes` of extra zero-initialized storage inside the module's
+    /// instance context struct (e.g. for Component Model resource handle tables
+    /// or cross-instance pointers). Non-zero bytes force `needs_ctx = true`.
+    pub fn with_extra_ctx_bytes(&mut self, bytes: u64) -> &mut Self {
+        self.extra_ctx_bytes = self.extra_ctx_bytes.max(bytes);
+        self
     }
 
     /// Registers a custom host import lowering for `(module, name)`.
@@ -214,6 +227,10 @@ pub struct LoweredModule {
     pub init_fn: Option<usize>,
     /// Defined function index of the module's `start` section, if any.
     pub start_fn: Option<usize>,
+    /// Layout of memory 0 inside the instance context, if the module defines one.
+    pub memory0: Option<HostMemLayout>,
+    /// Byte offset of any extra caller-requested context storage in `ctx`.
+    pub extra_ctx_off: Option<u64>,
 }
 
 impl LoweredModule {
@@ -327,6 +344,7 @@ struct ImportedFunc {
 struct ModuleLayout {
     needs_ctx: bool,
     ctx_bytes: u64,
+    extra_ctx_off: Option<u64>,
     num_defined_funcs: usize,
     imported_funcs: Vec<ImportedFunc>,
     memories: Vec<MemLayout>,
@@ -351,7 +369,7 @@ struct ModuleLayout {
 }
 
 impl ModuleLayout {
-    fn build(module: &WasmModule) -> Result<Self, LowerError> {
+    fn build(module: &WasmModule, extra_ctx_bytes: u64) -> Result<Self, LowerError> {
         let mut imported_funcs = Vec::new();
         for imp in &module.imports {
             match imp.desc {
@@ -384,7 +402,8 @@ impl ModuleLayout {
             || !module.globals.is_empty()
             || !module.tables.is_empty()
             || !module.data.is_empty()
-            || !module.elements.is_empty();
+            || !module.elements.is_empty()
+            || extra_ctx_bytes > 0;
 
         // Canonical structural type IDs: two FuncTypes with equal params and
         // results share the same canonical ID (per Wasm call_indirect spec).
@@ -492,6 +511,15 @@ impl ModuleLayout {
             off += 1;
         }
 
+        let extra_ctx_off = if extra_ctx_bytes > 0 {
+            off = off.next_multiple_of(8);
+            let start = off;
+            off += extra_ctx_bytes;
+            Some(start)
+        } else {
+            None
+        };
+
         // Ensure ctx_bytes is a non-zero multiple of 8 when needs_ctx is true.
         let ctx_bytes = if needs_ctx {
             off.next_multiple_of(8).max(8)
@@ -502,6 +530,7 @@ impl ModuleLayout {
         Ok(Self {
             needs_ctx,
             ctx_bytes,
+            extra_ctx_off,
             num_defined_funcs,
             imported_funcs,
             memories,
@@ -544,6 +573,7 @@ impl ModuleLayout {
                 base_off: m.base_off,
                 bytes_off: m.bytes_off,
             }),
+            extra_ctx_off: self.extra_ctx_off,
         }
     }
 }
@@ -801,7 +831,7 @@ pub fn lower_module_with_hosts(
         )));
     }
 
-    let layout = ModuleLayout::build(module)?;
+    let layout = ModuleLayout::build(module, hosts.extra_ctx_bytes)?;
     let mut export_names: HashMap<usize, String> = HashMap::new();
     let mut exports = Vec::new();
     for exp in &module.exports {
@@ -903,6 +933,8 @@ pub fn lower_module_with_hosts(
         entry,
         init_fn,
         start_fn,
+        memory0: host_ctx.memory0,
+        extra_ctx_off: host_ctx.extra_ctx_off,
     })
 }
 
@@ -922,7 +954,7 @@ pub fn lower_to_program_with_hosts(
 /// Lowers a single defined function (`defined_idx` in `0..module.functions.len()`)
 /// into a `scalar::Function`.
 pub fn lower_function(module: &WasmModule, defined_idx: usize) -> Result<Function, LowerError> {
-    let layout = ModuleLayout::build(module)?;
+    let layout = ModuleLayout::build(module, 0)?;
     let mut helpers = ModuleHelpers::new(module, &layout);
     lower_function_with(module, defined_idx, &layout, &mut helpers)
 }
