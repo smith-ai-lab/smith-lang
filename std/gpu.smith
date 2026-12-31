@@ -427,7 +427,7 @@ fn window_draw_texture[T](tex_id: u64, min: Vec2, max: Vec2, extra: T) {
 // Uploads an `[h, w, 3]f32` RGB image as a persistent 2D GPU texture.
 pub fn texture_rgb[h: Pos, w: Pos](pixels: [h, w, 3]f32) -> Texture[h, w] <Gpu> {
   touch_gpu()
-  id = window_upload_texture(pixels)
+  id = window_upload_texture[h, w](pixels)
   Texture(id: id, pixels: pixels)
 }
 
@@ -435,7 +435,7 @@ pub fn texture_rgb[h: Pos, w: Pos](pixels: [h, w, 3]f32) -> Texture[h, w] <Gpu> 
 pub fn update_texture_rgb[h: Pos, w: Pos](tex: mut Texture[h, w], pixels: [h, w, 3]f32) <Gpu> {
   touch_gpu()
   tex.pixels = pixels
-  window_update_texture(tex.id, pixels)
+  window_update_texture[h, w](tex.id, pixels)
 }
 
 // Updates a 2D GPU texture directly from a GPU-resident RGB float buffer
@@ -445,10 +445,10 @@ pub fn blit_buffer_to_texture[h: Pos, w: Pos](
   buf: Buffer[[h, w, 3]f32],
 ) <Gpu> {
   touch_gpu()
-  if not window_blit_buffer_to_texture(tex.id, buf) {
+  if not window_blit_buffer_to_texture[h, w](tex.id, buf) {
     pixels = read(buf)
     tex.pixels = pixels
-    window_update_texture(tex.id, pixels)
+    window_update_texture[h, w](tex.id, pixels)
   }
 }
 

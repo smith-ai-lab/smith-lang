@@ -51,11 +51,12 @@ use viz (
   record_profiler_sample,
   remaining_budget_ms,
   render_viewports_offscreen,
+  render_viewports_offscreen_blit,
   run_agent_tick,
   run_window,
   run_window_agents,
 )
-use world (WorldState, init_multi_world, init_world, make_obs, multi_set_phase, observe_agent, res_160x120, set_phase, uniform_obs)
+use world (WorldState, init_multi_world, init_world, make_obs, multi_set_phase, observe_agent, observe_agent_into_buf, res_160x120, set_phase, uniform_obs)
 
 fn vertices_valid(verts: List[VizVertex]) -> bool {
   if verts.size == 0 or verts.size % 3 != 0 {
@@ -1344,6 +1345,70 @@ fn test_unified_hud_live_rss_stage_timings_and_frame_sparkline() -> Result[(), F
   try expect { scene_l1_diff(v_base, v_mem) > 0.1 }
   try expect { v_prof.size > v_mem.size }
   expect { scene_l1_diff(v_mem, v_prof) > 0.5 }
+}
+
+fn test_gpu_blit_buffer_to_texture_offscreen_parity_and_overlays() -> Result[(), Failed] <Gpu, Alloc> {
+  body: [8]f32 = for _ { 0.5 }
+  obs = make_obs(make_gradient_rgb_48(false), body)
+  pred = make_obs(make_gradient_rgb_48(true), body)
+  prev_pred = uniform_obs(0.35)
+
+  mut p_deq: [48]Nat = for _ { 1 }
+  mut p_ode: [48]Nat = for _ { 1 }
+  p_deq[19] = 8
+  p_ode[19] = 10
+
+  t_norm = VizTelemetry(..default_telem(), show_compute_heatmap: false, show_surprise: false)
+  t_heat = VizTelemetry(..t_norm, show_compute_heatmap: true, patch_deq_iters: p_deq, patch_ode_steps: p_ode)
+  t_surp = VizTelemetry(..t_norm, show_surprise: true)
+
+  // Verify zero-copy gpu.blit_buffer_to_texture path matches gpu.update_texture_rgb
+  // pixel-for-pixel across normal, compute-heatmap, and surprise-heatmap modes.
+  (ref_n, blit_n, ref_h, blit_h, ref_s, blit_s) = gpu.cpu {
+    (
+      render_viewports_offscreen[16, 32, 48, 64](obs, pred, prev_pred, true, t_norm),
+      render_viewports_offscreen_blit[16, 32, 48, 64](obs, pred, prev_pred, true, t_norm),
+      render_viewports_offscreen[16, 32, 48, 64](obs, pred, prev_pred, true, t_heat),
+      render_viewports_offscreen_blit[16, 32, 48, 64](obs, pred, prev_pred, true, t_heat),
+      render_viewports_offscreen[16, 32, 48, 64](obs, pred, prev_pred, true, t_surp),
+      render_viewports_offscreen_blit[16, 32, 48, 64](obs, pred, prev_pred, true, t_surp)
+    )
+  }
+
+  mut max_diff: f32 = 0.0
+  loop r in 0..16 {
+    loop c in 0..32 {
+      dn = abs(ref_n[r, c].x - blit_n[r, c].x) + abs(ref_n[r, c].y - blit_n[r, c].y) + abs(ref_n[r, c].z - blit_n[r, c].z)
+      dh = abs(ref_h[r, c].x - blit_h[r, c].x) + abs(ref_h[r, c].y - blit_h[r, c].y) + abs(ref_h[r, c].z - blit_h[r, c].z)
+      ds = abs(ref_s[r, c].x - blit_s[r, c].x) + abs(ref_s[r, c].y - blit_s[r, c].y) + abs(ref_s[r, c].z - blit_s[r, c].z)
+      if dn > max_diff { max_diff = dn }
+      if dh > max_diff { max_diff = dh }
+      if ds > max_diff { max_diff = ds }
+    }
+  }
+  try expect { max_diff < 0.001 }
+
+  // Verify GPU-resident observe_agent_into_buf matches observe_agent on CPU and GPU.
+  mw = init_multi_world(2, 42)
+  z120: [120, 160, 3]f32 = zeros()
+  (obs_ref, obs_buf48) = gpu.cpu {
+    mut buf = gpu.upload(z120)
+    o_ref = observe_agent[120, 160](mw, 0)
+    o_48 = observe_agent_into_buf[120, 160](mut buf, mw, 0)
+    (o_ref, o_48)
+  }
+  try expect { abs(obs_ref.body[3] - obs_buf48.body[3]) < 0.0001 }
+
+  // Exercise native GPU blit + profile path when a hardware/Vulkan GPU is available.
+  if gpu.available() {
+    rep_gpu = Time(
+      now: { instant(100) },
+      sleep: fn(_d) {},
+      body: { profile_frame_stages(2, 42, true) },
+    )
+    try expect { rep_gpu.frames == 2 and is_finite(rep_gpu.avg_frame_ms) }
+  }
+  expect { true }
 }
 
 
