@@ -591,10 +591,10 @@ impl<'a> Lowering<'a> {
             && call.args.len() == 2
             && matches!(
                 (
-                    self.typed.type_of(&call.args[0].value, env),
-                    self.typed.type_of(&call.args[1].value, env),
+                    self.typed.type_of(&call.args[0].value, env).strip_unit(),
+                    self.typed.type_of(&call.args[1].value, env).strip_unit(),
                 ),
-                (Ty::Int(a), Ty::Int(b)) if a.wide() || b.wide() || a.hull(b).is_some_and(|h| h.wide())
+                (Ty::Int(a), Ty::Int(b)) if a.wide() || b.wide() || a.hull(*b).is_some_and(|h| h.wide())
             )
     }
 
@@ -604,7 +604,7 @@ impl<'a> Lowering<'a> {
             && call.callee == "fmt"
             && call.args.len() == 1
             && matches!(
-                self.typed.type_of(&call.args[0].value, env),
+                self.typed.type_of(&call.args[0].value, env).strip_unit(),
                 Ty::Int(t) if t.wide()
             )
     }
@@ -617,7 +617,7 @@ impl<'a> Lowering<'a> {
         env: &[Ty],
     ) -> (Ty, Vec<form::Value>) {
         let (ty, values) = self.expr(out, &call.args[0].value, env);
-        let Ty::Int(t) = ty else {
+        let Ty::Int(t) = *ty.strip_unit() else {
             unreachable!("checked")
         };
         let signed = out.int(form::Bits::B8, i128::from(t.signed()));
@@ -641,15 +641,14 @@ impl<'a> Lowering<'a> {
         let defs = self.typed.defs;
         let (ta, a) = self.expr(out, &call.args[0].value, env);
         let (tb, b) = self.expr(out, &call.args[1].value, env);
-        let (Ty::Int(x), Ty::Int(y)) = (ta, tb) else {
+        let (Ty::Int(x), Ty::Int(y)) = (ta.strip_unit(), tb.strip_unit()) else {
             unreachable!("checked")
         };
-        let (a, b) = (self.wide_from(out, x, &a), self.wide_from(out, y, &b));
+        let (a, b) = (self.wide_from(out, *x, &a), self.wide_from(out, *y, &b));
         let equal = self.wide_equal(out, &a, &b);
         // Each side is as signed as the range it was written with, not as the
         // range both are taken at.
-        let signed =
-            |side: &Expr| matches!(self.typed.type_of(side, env), Ty::Int(t) if t.signed());
+        let signed = |side: &Expr| matches!(self.typed.type_of(side, env).strip_unit(), Ty::Int(t) if t.signed());
         let sides = (signed(&call.args[0].value), signed(&call.args[1].value));
         let below = self.wide_less(out, sides, &a, &b);
         let case = |out: &mut Out<'a>, name: &str| {

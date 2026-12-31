@@ -2391,7 +2391,9 @@ impl<'a> Defs<'a> {
             Ty::Text if k != self.fmt => Some(Vec::new()),
             Ty::Nothing => Some(Vec::new()),
             Ty::Int(_) if k == self.hash() => Some(Vec::new()),
-            Ty::Unit(_, _) => Some(Vec::new()),
+            Ty::Unit(inner, _) if k != self.hash() || matches!(inner.as_ref(), Ty::Int(_)) => {
+                Some(Vec::new())
+            }
             Ty::List(of) if k == self.hash() => Some(vec![of[0].clone()]),
             Ty::List(of) | Ty::Slice(of)
                 if k == self.fmt || k == self.repr || k == self.eq || k == self.ord() =>
