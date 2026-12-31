@@ -656,6 +656,16 @@ fn bytecode_embed_object_and_archive_formats() {
         } else {
             assert_eq!(&archive[8..24], b"#1/16           ");
             assert_eq!(&archive[68..84], b"__.SYMDEF SORTED");
+            let magic = 0xfeed_facfu32.to_le_bytes();
+            let pos = archive
+                .windows(4)
+                .position(|w| w == magic)
+                .expect("Mach-O member magic in archive");
+            assert_eq!(
+                pos % 8,
+                0,
+                "64-bit Mach-O archive member must be 8-byte aligned for {target:?} (offset {pos})"
+            );
         }
         // Every exported symbol name must appear in the archive symbol table.
         for (sym, _) in &exports {

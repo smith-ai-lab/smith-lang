@@ -107,7 +107,11 @@ pub fn macho_static_archive(member_name: &str, object: &[u8], symbols: &[&str]) 
         strtab.extend_from_slice(sym.as_bytes());
         strtab.push(0);
     }
-    while strtab.len() % 4 != 0 {
+    // Apple ld requires 64-bit Mach-O archive member payloads (at
+    // member_offset + HEADER_SIZE) to be 8-byte aligned. Since
+    // 8 + 60 + 16 + 4 + 8*N + 4 + 60 = 152 + 8*N is 0 mod 8,
+    // padding strtab to 8 bytes guarantees 8-byte member alignment.
+    while strtab.len() % 8 != 0 {
         strtab.push(0);
     }
 
@@ -116,6 +120,7 @@ pub fn macho_static_archive(member_name: &str, object: &[u8], symbols: &[&str]) 
     let symdef_size = SYMDEF_NAME.len() + 4 + ranlib_bytes as usize + 4 + strtab.len();
     let symdef_padded = symdef_size + (symdef_size & 1);
     let member_offset = (ARCHIVE_MAGIC.len() + HEADER_SIZE + symdef_padded) as u32;
+    debug_assert_eq!((member_offset as usize + HEADER_SIZE) % 8, 0);
 
     let mut out = Vec::with_capacity(
         ARCHIVE_MAGIC.len() + HEADER_SIZE + symdef_padded + HEADER_SIZE + object.len() + 1,
