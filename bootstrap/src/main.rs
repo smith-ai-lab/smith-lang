@@ -2057,27 +2057,38 @@ fn build_wasm_staticlib(
         read.push(absolute(entry));
         std::fs::read(entry).map_err(|e| format!("{}: {e}", entry.display()))
     })?;
-    if smith::wasm_component_aot::is_component_binary(&bytes) {
-        return Err(format!(
-            "{}: `--emit staticlib` currently supports core WebAssembly modules",
-            entry.display()
-        ));
-    }
-    let module = timings.stage("decode", || {
-        let m = smith::wasm_decode::decode_module(&bytes)
-            .map_err(|e| format!("{}: {e}", entry.display()))?;
-        smith::wasm_decode::validate_module(&m).map_err(|e| format!("{}: {e}", entry.display()))?;
-        Ok::<_, String>(m)
-    })?;
-    let embed = timings.stage("lower", || {
-        smith::wasm_lower::lower_embeddable(
-            &module,
-            &smith::wasm_lower::EmbedOptions {
-                prefix: lib_name.clone(),
-            },
-        )
-        .map_err(|e| format!("{}: {e}", entry.display()))
-    })?;
+    let embed = if smith::wasm_component_aot::is_component_binary(&bytes) {
+        let comp = timings.stage("decode", || {
+            smith::wasm_component_aot::decode_component(&bytes)
+                .map_err(|e| format!("{}: {e}", entry.display()))
+        })?;
+        timings.stage("lower", || {
+            smith::wasm_component_aot::lower_component_embeddable(
+                &comp,
+                &smith::wasm_lower::EmbedOptions {
+                    prefix: lib_name.clone(),
+                },
+            )
+            .map_err(|e| format!("{}: {e}", entry.display()))
+        })?
+    } else {
+        let module = timings.stage("decode", || {
+            let m = smith::wasm_decode::decode_module(&bytes)
+                .map_err(|e| format!("{}: {e}", entry.display()))?;
+            smith::wasm_decode::validate_module(&m)
+                .map_err(|e| format!("{}: {e}", entry.display()))?;
+            Ok::<_, String>(m)
+        })?;
+        timings.stage("lower", || {
+            smith::wasm_lower::lower_embeddable(
+                &module,
+                &smith::wasm_lower::EmbedOptions {
+                    prefix: lib_name.clone(),
+                },
+            )
+            .map_err(|e| format!("{}: {e}", entry.display()))
+        })?
+    };
     let optimized = timings.stage("passes", || embed.optimize());
     let exports = embed.exported_symbols();
     let archive = timings.stage("emit", || {

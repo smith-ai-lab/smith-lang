@@ -3988,6 +3988,68 @@ impl<S: System> Writer<'_, S> {
                 call: Call::ComponentImport(_),
                 ..
             } => unreachable!("component imports are lowered only for wasm_component"),
+            Op::System {
+                call: Call::CallIndirectC,
+                args,
+            } => {
+                const C_INT_REGS: [Reg; 6] = [RDI, RSI, RDX, RCX, R8, R9];
+                let c_args = &args[1..];
+                let mut int_count = 0usize;
+                let mut flt_count = 0usize;
+                let mut stack_slots = 0u32;
+                let mut placements: Vec<(Option<Loc>, Option<u32>, u32)> =
+                    Vec::with_capacity(c_args.len());
+                for &arg in c_args {
+                    let ty = self.f.types[arg.0];
+                    let width = size(ty);
+                    if alloc::kind(ty) == 1 {
+                        let idx = flt_count;
+                        flt_count += 1;
+                        if idx < 8 {
+                            placements.push((Some(Loc::Xmm(FLOATS[idx])), None, width));
+                        } else {
+                            let off = stack_slots * 8;
+                            stack_slots += 1;
+                            placements.push((None, Some(off), width));
+                        }
+                    } else {
+                        let idx = int_count;
+                        int_count += 1;
+                        if idx < C_INT_REGS.len() {
+                            placements.push((Some(Loc::Register(C_INT_REGS[idx])), None, width));
+                        } else {
+                            let off = stack_slots * 8;
+                            stack_slots += 1;
+                            placements.push((None, Some(off), width));
+                        }
+                    }
+                }
+                let stack_bytes = stack_slots * 8;
+                let fn_ptr_slot = stack_bytes;
+                let extra = round_up(fn_ptr_slot + 8, 16);
+                let shift = |loc: Loc| match loc {
+                    Loc::Frame(at) => Loc::Frame(at + extra),
+                    other => other,
+                };
+                self.scratch.borrow_mut().fill(None);
+                asm.reserve_stack(extra);
+                self.copy(asm, Loc::Frame(fn_ptr_slot), shift(self.loc(args[0])), 8);
+                let mut reg_moves: Vec<Move<Loc>> = Vec::with_capacity(c_args.len());
+                for (&arg, &(reg_dst, stack_dst, width)) in c_args.iter().zip(&placements) {
+                    let from = shift(self.loc(arg));
+                    if let Some(off) = stack_dst {
+                        self.copy(asm, Loc::Frame(off), from, width);
+                    } else if let Some(to) = reg_dst {
+                        reg_moves.push(Move { to, from, width });
+                    }
+                }
+                self.run(asm, &reg_moves);
+                asm.load(RAX, 8, false, Place::Frame(fn_ptr_slot));
+                asm.call_reg(RAX);
+                asm.release_stack(extra);
+                self.scratch.borrow_mut().fill(None);
+                self.finish(asm, results[0], RAX, false);
+            }
         }
     }
 

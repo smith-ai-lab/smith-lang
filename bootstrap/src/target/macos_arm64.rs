@@ -81,6 +81,7 @@ pub fn emit_object(program: &Program, exports: &[(String, usize)]) -> Vec<u8> {
 struct ObjectMacos;
 
 impl System for ObjectMacos {
+    const DARWIN_STACK: bool = true;
     const RESERVED: u32 = 16;
 
     fn write(asm: &mut Asm, stream: Stream, fail: usize) {
@@ -218,6 +219,7 @@ impl System for ObjectMacos {
 struct Macos<const FILES: bool, const PROCESS: bool>;
 
 impl<const FILES: bool, const PROCESS: bool> System for Macos<FILES, PROCESS> {
+    const DARWIN_STACK: bool = true;
     /// Room for x19 and x20, which the write below keeps its place and its
     /// length in, and puts back.
     const RESERVED: u32 = 16;

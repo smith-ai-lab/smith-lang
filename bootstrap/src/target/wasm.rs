@@ -2347,6 +2347,9 @@ impl Lowering<'_> {
                     self.set(result);
                 }
             }
+            System::CallIndirectC => {
+                unreachable!("indirect C calls are only supported on native targets")
+            }
             System::Raw(crate::scalar::Raw::FetchSend) => {
                 let (send, _) = self.context.fetch.expect("a send is an import");
                 self.get_wrapped(args[0]);

@@ -525,6 +525,10 @@ pub enum System {
     /// its component import index, taking and returning Smith scalar values
     /// bridged through the Canonical ABI adapter.
     ComponentImport(u32),
+    /// Calls an external C-ABI function pointer `args[0]` (`Type::Address`)
+    /// with C-ABI arguments `args[1..]` and returns an `int32_t` status code
+    /// (`Type::Int(Bits::B32)`).
+    CallIndirectC,
 }
 
 /// The calls of the kernel that a program asks for with `System::Raw`, each

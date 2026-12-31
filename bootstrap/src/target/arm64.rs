@@ -1163,6 +1163,9 @@ pub trait System {
     /// Whether the system gives a program its stack one page at a time, so
     /// that a frame of more than `PAGE` bytes is reserved a page at a time.
     const STACK_BY_PAGE: bool = false;
+    /// Whether the C ABI packs sub-8-byte stack arguments by natural alignment
+    /// (Apple Darwin AAPCS64) rather than 8-byte slots (Linux AAPCS64).
+    const DARWIN_STACK: bool = false;
     /// How many bytes at the bottom of every frame a call to the system may
     /// use. A multiple of 16.
     const RESERVED: u32;
@@ -3462,6 +3465,69 @@ impl<S: System> Writer<'_, S> {
                 call: Call::ComponentImport(_),
                 ..
             } => unreachable!("component imports are lowered only for wasm_component"),
+            Op::System {
+                call: Call::CallIndirectC,
+                args,
+            } => {
+                const C_INT_REGS: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+                let c_args = &args[1..];
+                let mut int_count = 0usize;
+                let mut flt_count = 0usize;
+                let mut stack_off = 0u32;
+                let mut placements: Vec<(Option<Loc>, Option<u32>, u32)> =
+                    Vec::with_capacity(c_args.len());
+                for &arg in c_args {
+                    let ty = self.f.types[arg.0];
+                    let width = size(ty);
+                    if alloc::kind(ty) == 1 {
+                        let idx = flt_count;
+                        flt_count += 1;
+                        if idx < 8 {
+                            placements.push((Some(Loc::Float(FLOATS[idx])), None, width));
+                        } else {
+                            let align = if S::DARWIN_STACK { width } else { 8 };
+                            stack_off = round_up(stack_off, align);
+                            let off = stack_off;
+                            stack_off += align;
+                            placements.push((None, Some(off), width));
+                        }
+                    } else {
+                        let idx = int_count;
+                        int_count += 1;
+                        if idx < C_INT_REGS.len() {
+                            placements.push((Some(Loc::Register(C_INT_REGS[idx])), None, width));
+                        } else {
+                            let align = if S::DARWIN_STACK { width } else { 8 };
+                            stack_off = round_up(stack_off, align);
+                            let off = stack_off;
+                            stack_off += align;
+                            placements.push((None, Some(off), width));
+                        }
+                    }
+                }
+                let fn_ptr_slot = round_up(stack_off, 8);
+                let extra = round_up(fn_ptr_slot + 8, 16);
+                let shift = |loc: Loc| match loc {
+                    Loc::Frame(at) => Loc::Frame(at + extra),
+                    other => other,
+                };
+                asm.reserve_stack(extra);
+                self.copy(asm, Loc::Frame(fn_ptr_slot), shift(self.loc(args[0])), 8);
+                let mut reg_moves: Vec<Move<Loc>> = Vec::with_capacity(c_args.len());
+                for (&arg, &(reg_dst, stack_dst, width)) in c_args.iter().zip(&placements) {
+                    let from = shift(self.loc(arg));
+                    if let Some(off) = stack_dst {
+                        self.copy(asm, Loc::Frame(off), from, width);
+                    } else if let Some(to) = reg_dst {
+                        reg_moves.push(Move { to, from, width });
+                    }
+                }
+                self.run(asm, &reg_moves);
+                asm.load(X16, 8, false, Place::Frame(fn_ptr_slot));
+                asm.call_reg(X16);
+                asm.release_stack(extra);
+                self.finish(asm, results[0], X0, false);
+            }
         }
     }
 
