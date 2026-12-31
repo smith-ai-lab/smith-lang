@@ -1574,40 +1574,57 @@ fn parse_stmt(tokens: List[Token], at: Nat, fuel: u64) -> Result[(Node, Nat), Er
 // Expressions (Pratt precedence climbing)
 // ============================================================================
 
-fn binop_prec(t: Tok) -> (u64, bool) {
+fn binop_prec(t: Tok) -> (u64, bool, str) {
   match t {
     .keyword(k) {
       if k == .kw_or {
-        (3, false)
+        (3, false, "or")
       } else if k == .kw_and {
-        (4, false)
+        (4, false, "and")
       } else {
-        (0, false)
+        (0, false, "")
       }
     }
     .punct(pk) {
       if pk == .fallback {
-        (1, true)
+        (1, true, "??")
       } else if pk == .pipe {
-        (2, false)
-      } else if pk == .equal_equal or pk == .bang_equal or pk == .less or pk == .less_equal or pk == .greater or pk == .greater_equal {
-        (6, false)
+        (2, false, "|>")
+      } else if pk == .equal_equal {
+        (6, false, "==")
+      } else if pk == .bang_equal {
+        (6, false, "!=")
+      } else if pk == .less {
+        (6, false, "<")
+      } else if pk == .less_equal {
+        (6, false, "<=")
+      } else if pk == .greater {
+        (6, false, ">")
+      } else if pk == .greater_equal {
+        (6, false, ">=")
       } else if pk == .dot_dot {
-        (7, false)
-      } else if pk == .plus or pk == .minus {
-        (8, false)
-      } else if pk == .star or pk == .slash or pk == .percent or pk == .at_sign {
-        (9, false)
+        (7, false, "..")
+      } else if pk == .plus {
+        (8, false, "+")
+      } else if pk == .minus {
+        (8, false, "-")
+      } else if pk == .star {
+        (9, false, "*")
+      } else if pk == .slash {
+        (9, false, "/")
+      } else if pk == .percent {
+        (9, false, "%")
+      } else if pk == .at_sign {
+        (9, false, "@")
       } else if pk == .caret {
-        (11, true)
+        (11, true, "^")
       } else {
-        (0, false)
+        (0, false, "")
       }
     }
-    other { (0, false) }
+    other { (0, false, "") }
   }
 }
-
 
 fn parse_binop(tokens: List[Token], at: Nat, min_prec: u64, brace_mode: u64, fuel: u64) -> Result[(Node, Nat), ErrPos] <Alloc>
   decreases fuel
@@ -1650,6 +1667,7 @@ fn parse_binop(tokens: List[Token], at: Nat, min_prec: u64, brace_mode: u64, fue
   }
   mut lhs = first
   mut cur = after_first
+  mut last_non_assoc: u64 = 0
   rounds = tokens.size
   loop round in 0..rounds {
     if min_prec <= 2 and at_nl(tokens, cur) {
@@ -1658,19 +1676,27 @@ fn parse_binop(tokens: List[Token], at: Nat, min_prec: u64, brace_mode: u64, fue
     }
     t = tok_at(tokens, cur)
     if is_keyword(t, .kw_is) and min_prec <= 6 {
+      if last_non_assoc == 6 {
+        return .err(ErrPos(at: cur, wanted: 61))
+      }
       p = pos_at(tokens, cur)
       (pat, after_pat) = try parse_pattern(tokens, skip_nl(tokens, next_at(tokens, cur)), fuel - 1)
       lhs = node(.e_is, p, "is", [lhs, pat])
       cur = after_pat
+      last_non_assoc = 6
     } else {
-      (prec, right_assoc) = binop_prec(t)
+      (prec, right_assoc, op_text) = binop_prec(t)
       if prec == 0 or prec < min_prec { break }
+      if (prec == 6 or prec == 7) and last_non_assoc == prec {
+        return .err(ErrPos(at: cur, wanted: 61))
+      }
       p = pos_at(tokens, cur)
       rhs_at = skip_nl(tokens, next_at(tokens, cur))
       if prec == 1 and at_kw(tokens, rhs_at, .kw_break) {
         rhs = leaf(.e_break, pos_at(tokens, rhs_at), "break")
         lhs = node(.e_binary, p, "??", [lhs, rhs])
         cur = next_at(tokens, rhs_at)
+        last_non_assoc = 0
       } else if prec == 1 and at_kw(tokens, rhs_at, .kw_return) {
         after_ret = next_at(tokens, rhs_at)
         nt = tok_at(tokens, after_ret)
@@ -1684,11 +1710,13 @@ fn parse_binop(tokens: List[Token], at: Nat, min_prec: u64, brace_mode: u64, fue
           lhs = node(.e_binary, p, "??", [lhs, rhs])
           cur = after_rval
         }
+        last_non_assoc = 0
       } else {
         next_min = if right_assoc { prec } else { saturating_add(prec, 1) }
         (rhs, after_rhs) = try parse_binop(tokens, rhs_at, next_min, brace_mode, fuel - 1)
-        lhs = node(.e_binary, p, "", [lhs, rhs])
+        lhs = node(.e_binary, p, op_text, [lhs, rhs])
         cur = after_rhs
+        last_non_assoc = if prec == 6 or prec == 7 { prec } else { 0 }
       }
     }
   }
@@ -1928,6 +1956,7 @@ fn parse_fn_lambda(tokens: List[Token], at: Nat, fuel: u64) -> Result[(Node, Nat
       if at_eof(tokens, cur) { return .err(ErrPos(at: cur, wanted: 25)) }
       if at_punct(tokens, cur, .open_bracket) {
         bdepth = saturating_add(bdepth, 1)
+        cur = next_at(tokens, cur)
       } else if at_punct(tokens, cur, .close_bracket) {
         bdepth = saturating_sub(bdepth, 1)
         cur = next_at(tokens, cur)
@@ -1936,6 +1965,7 @@ fn parse_fn_lambda(tokens: List[Token], at: Nat, fuel: u64) -> Result[(Node, Nat
         cur = next_at(tokens, cur)
       }
     }
+    if bdepth != 0 { return .err(ErrPos(at: cur, wanted: 25)) }
   }
   cur = try expect_punct(tokens, cur, .open_paren, 21)
   rounds = tokens.size
@@ -1989,7 +2019,11 @@ fn parse_primary(tokens: List[Token], at: Nat, fuel: u64) -> Result[(Node, Nat),
         match pieces[i] {
           .text(s) { push(mut parts, leaf(.e_string, p, s)) }
           .expr(inner_tokens) {
-            (ex, _) = try parse_binop(inner_tokens, 0, 1, 0, fuel - 1)
+            (ex, after_ex) = try parse_binop(inner_tokens, 0, 1, 0, fuel - 1)
+            end_at = skip_nl(inner_tokens, after_ex)
+            if not at_punct(inner_tokens, end_at, .close_brace) and not at_eof(inner_tokens, end_at) {
+              return .err(ErrPos(at: at, wanted: 60))
+            }
             push(mut parts, take ex)
           }
         }
