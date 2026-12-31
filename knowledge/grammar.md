@@ -15,6 +15,7 @@ built:
   - "`is`: pattern-matching predicate `expr is pattern` at comparison precedence, giving `bool` and refusing variable bindings in `pattern`"
   - "`RAW_STRING`: single-line raw string literals `#\"...\"#`, `##\"...\"##`, and so on (one or more `#` directly before `\"`, closed by `\"` followed by the same number of `#`, with no escapes and no `{...}` interpolation)"
   - "`args`: base-first struct update `\"..\" [ \"take\" ] expr [ \",\" [ arg { \",\" arg } [ \",\" ] ] ]` as the first entry of a struct construction's argument list"
+  - "`unit_def`, unit-annotated types, and numeric literal suffixes: `[ \"pub\" ] \"unit\" IDENT [ \"=\" unit_decl ]`, `<unit_expr>` attached directly with no whitespace to numeric or range types (`f32<m>`, `f64<m / s>`, `0..60<s>`), and trailing alphabetic unit suffixes on decimal literals (`250ms`, `1.5m`, `1.5e-3m`, `60Hz`)"
 ---
 
 # Smith grammar
@@ -27,9 +28,9 @@ This grammar is the single source of truth for syntax. It is a first draft, and 
 - A newline ends a statement, except inside `( )` or `[ ]`, after an operator or comma, or before `|>`, `requires`, `ensures`, `decreases`, `invariant`, and the `{` that opens a function's body, or that opens an `impl`'s after a `requires`, or a `loop`'s after an `invariant`. A block inside `( )` or `[ ]` separates its own statements by newlines as usual.
 - Commas appear only inside `( )` and `[ ]`, in a list of effects in `< >`, between the indices of a `for`, and between the parameters before `->` of a brace lambda. A semicolon appears only in a list of parameters, where it stands once, after the parameters that may be given by position.
 - An identifier, `IDENT`, is a letter or `_` followed by letters, digits, and `_`, and is not a keyword, and is not `_` alone, which is a token of its own: the pattern that throws a value away. The letters are `a` to `z` and `A` to `Z`.
-- The keywords are `and`, `as`, `break`, `decreases`, `derive`, `effect`, `effects`, `else`, `ensures`, `enum`, `fn`, `for`, `if`, `impl`, `in`, `invariant`, `is`, `loop`, `match`, `mut`, `not`, `or`, `out`, `pub`, `requires`, `return`, `struct`, `take`, `trait`, `try`, `use`, `with`, and `without`. The word `type` is a keyword only where an item starts and a name follows it, so it is an identifier anywhere else, as in a parameter named `type`.
+- The keywords are `and`, `as`, `break`, `decreases`, `derive`, `effect`, `effects`, `else`, `ensures`, `enum`, `fn`, `for`, `if`, `impl`, `in`, `invariant`, `is`, `loop`, `match`, `mut`, `not`, `or`, `out`, `pub`, `requires`, `return`, `struct`, `take`, `trait`, `try`, `use`, `with`, and `without`. The words `type` and `unit` are keywords only where an item starts and a name follows them, so each is an identifier anywhere else, as in a parameter named `type` or `unit`.
 - A comment starts with `//`, stands on its own line, and attaches to the definition, parameter, field, case, `requires`, or statement that follows it.
-- A whole number is written in decimal, as `1000`, in hexadecimal after `0x`, as `0xff`, or in binary after `0b`, as `0b1010`. A float has a digit on both sides of its point, as `2.5`, and may end with an exponent, as `2.5e3`, and a decimal number with an exponent alone is a float too, as `1e-5`. An `_` may stand between two digits, as in `1_000_000`. There is no octal form and no suffix that names a type.
+- A whole number is written in decimal, as `1000`, in hexadecimal after `0x`, as `0xff`, or in binary after `0b`, as `0b1010`. A float has a digit on both sides of its point, as `2.5`, and may end with an exponent, as `2.5e3`, and a decimal number with an exponent alone is a float too, as `1e-5`. An `_` may stand between two digits, as in `1_000_000`. A decimal whole number or float may end with an alphabetic unit suffix with no space between the digits and the suffix, as `250ms`, `1.5m`, `1.5e-3m`, or `12em`; an `e` or `E` followed by a digit, `+`, `-`, or the end of the token begins an exponent rather than a suffix. Hexadecimal and binary literals take no suffix, and there is no octal form and no suffix that names a numeric width.
 - A whole number is also written as one character between single quotes, as `'a'`, and it is that character's code. The character is any but `'`, `\`, and a line break, or one of the escapes `\'`, `\\`, `\n`, `\r`, and `\t`.
 - A `-` written where a value may begin, directly before a number, is part of the literal, so `-128` is one literal. After a value, `-` is subtraction.
 - Literals keep their source spelling, so `0x10` and `16` stay distinct in the syntax tree.
@@ -64,7 +65,7 @@ Items inside braces are separated by newlines under the lexical rules above.
 
 ```
 file       = { item } ;
-item       = use | [ "pub" ] ( fn_def | struct_def | alias_def | enum_def | trait_def | effect_def | group_def | value_def )
+item       = use | [ "pub" ] ( fn_def | struct_def | alias_def | enum_def | trait_def | effect_def | group_def | unit_def | value_def )
            | impl_def
            | derive | without ;
 
@@ -92,6 +93,11 @@ case_name  = IDENT | "fn" | "match" | "for" | "loop" ;
 trait_def  = "trait" IDENT generics { "requires" expr } "{" { fn_sig } "}" ;
 effect_def = "effect" IDENT "{" { fn_sig } "}" ;
 group_def  = "effects" IDENT "=" effects ;
+unit_def   = "unit" IDENT [ "=" unit_decl ] ;
+unit_decl  = [ LITERAL [ "/" LITERAL ] [ "*" ] ] unit_expr ;
+unit_expr  = unit_term { ( "*" | "/" ) unit_term } ;
+unit_term  = unit_atom [ "^" [ "-" ] LITERAL ] ;
+unit_atom  = "1" | [ IDENT "." ] IDENT | "(" unit_expr ")" ;
 impl_def   = "impl" [ generics ] IDENT "[" type { "," type } "]" { "requires" expr }
              "{" { fn_def } "}" ;
 derive     = "derive" IDENT "for" IDENT ;
@@ -136,8 +142,8 @@ lambda     = "fn" [ generics ] "(" lambda_arg { "," lambda_arg } ")" [ "->" type
 lambda_arg = ( IDENT | "_" | tuple_pat ) [ ":" [ "take" | "mut" ] type ] ;   (* `mut` before the type of a parameter the lambda changes for its caller, `take` before one it owns *)
 
 type       = statement
-           | [ IDENT "." ] IDENT [ "[" type_arg { "," type_arg } "]" ]
-           | bound ".." bound
+           | [ IDENT "." ] IDENT [ "[" type_arg { "," type_arg } "]" | "<" unit_expr ">" ]
+           | bound ".." bound [ "<" unit_expr ">" ]
            | "[" size { "," size } "]" type
            | "(" [ type { "," type } ] ")"
            | "fn" "(" [ fn_arg { "," fn_arg } ] ")" [ "->" type ] [ effects ] ;
@@ -153,7 +159,7 @@ type_arg   = type | expr ;
 - **A string that is a pattern holds no expression.** A literal is a pattern only in a `match`.
 - **No name lookup.** Parsing never needs to know what a name refers to, so definitions parse independently and in parallel. `x = e` with a bare name is one form to the parser, and the checker decides whether it defines `x` or assigns to a `mut`.
 - **One token of lookahead,** with two linear-time exceptions: a statement that starts like a tuple is read as an expression and converted to a pattern when `=` follows; and after `{` of a lambda, the parser scans ahead for a parameter list followed by `->` (distinguishing `{ x -> ... }` and `{ x: fn(i32) -> i32 -> ... }` from zero-argument blocks `{ x }` and `{ x: fn(i32) -> i32 = f }`).
-- **A `<` after a parameter list or a result opens effects,** since no comparison can stand there, and a comma inside the effects never ends a parameter or a type argument. A function type, as `fn() <Console>`, so ends at its `>`, and a parameter, a `,` or `]`, or a `{` can follow it, with one token of lookahead.
+- **A `<` directly attached to a numeric or range type with no whitespace opens a unit annotation** (`f32<m>`, `f64<m / s>`, `0..60<s>`), while a `<` after a parameter list or after a return type with whitespace opens effects (`fn f() -> f32 <Console>`, `fn g() -> f32<m> <Console>`), since no comparison can stand there, and a comma inside the effects never ends a parameter or a type argument. A function type, as `fn() <Console>`, so ends at its `>`, and a parameter, a `,` or `]`, or a `{` can follow it, with one token of lookahead.
 - **A `;` ends the parameters that may be given by position.** It stands once in a list of parameters, between two parameters or before the first, and before it a parameter is given by position or by name, and after it by name only, as [Functions](language/functions.md#parameters-by-position-and-by-name) says. It stands in no other place, so a call, a statement, and a function type never hold one.
 - **A statement in a type position is a comparison,** such as `value < n`, where `CMP` is one of the comparison operators. It is the type of its proofs.
 - **A bound of a range type is a whole number, a name, or the `size` of a name,** as `0..256`, `0..n`, or `0..xs.size`, and `a..b` is a type only where a type is expected, as it is an expression elsewhere. `a.b` in a type position is a range bound only when `..` follows it; otherwise it is a type of an imported module, as in `m: jsonrpc.Message = ...`, because `..` never follows a type name.

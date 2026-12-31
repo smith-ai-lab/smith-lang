@@ -118,6 +118,7 @@ fn expr_range_type(from: &Expr, to: &Expr, pos: Pos) -> Option<Type> {
         statement: None,
         sizes: Vec::new(),
         param_names: Vec::new(),
+        unit: None,
     })
 }
 
@@ -134,6 +135,7 @@ pub(super) fn expr_type(e: &Expr) -> Option<Type> {
             statement: None,
             sizes: Vec::new(),
             param_names: Vec::new(),
+            unit: None,
         }),
         Expr::Call(c)
             if c.qualifier.is_none()
@@ -162,6 +164,7 @@ pub(super) fn expr_type(e: &Expr) -> Option<Type> {
                 statement: None,
                 sizes: Vec::new(),
                 param_names: Vec::new(),
+                unit: None,
             })
         }
         Expr::Index {
@@ -187,6 +190,7 @@ pub(super) fn expr_type(e: &Expr) -> Option<Type> {
                 statement: None,
                 sizes: Vec::new(),
                 param_names: Vec::new(),
+                unit: None,
             })
         }
         Expr::Tuple { pos, items } => Some(Type {
@@ -198,6 +202,7 @@ pub(super) fn expr_type(e: &Expr) -> Option<Type> {
             statement: None,
             sizes: Vec::new(),
             param_names: Vec::new(),
+            unit: None,
         }),
         _ => None,
     }
@@ -2295,13 +2300,29 @@ impl<'a> Defs<'a> {
     /// the four, which have no parts, and a whole number and a list `Hash`.
     fn given_parts(&self, k: usize, types: &[Ty]) -> Option<Vec<Ty>> {
         if k == self.bounded {
-            return match &types[0] {
+            return match types[0].strip_unit() {
                 Ty::Int(t) if !t.is_empty() => Some(Vec::new()),
                 Ty::Float(_) => Some(Vec::new()),
                 _ => None,
             };
         }
         if k == self.convert() {
+            if let [Ty::Unit(from_inner, from_dim), Ty::Unit(to_inner, to_dim)] = types
+                && from_dim != to_dim
+                && let Some((num, den)) = scale_ratio(from_dim, to_dim, &self.resolved_units)
+            {
+                match (from_inner.as_ref(), to_inner.as_ref()) {
+                    (Ty::Float(a), Ty::Float(b)) if a == b => return Some(Vec::new()),
+                    (Ty::Int(a), Ty::Int(b)) if den == 1 => {
+                        if let Some(scaled) = a.scale_exact(num)
+                            && b.holds(scaled)
+                        {
+                            return Some(Vec::new());
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let Ty::Enum(e, args) = &types[1] else {
                 return None;
             };
@@ -2370,6 +2391,7 @@ impl<'a> Defs<'a> {
             Ty::Text if k != self.fmt => Some(Vec::new()),
             Ty::Nothing => Some(Vec::new()),
             Ty::Int(_) if k == self.hash() => Some(Vec::new()),
+            Ty::Unit(_, _) => Some(Vec::new()),
             Ty::List(of) if k == self.hash() => Some(vec![of[0].clone()]),
             Ty::List(of) | Ty::Slice(of)
                 if k == self.fmt || k == self.repr || k == self.eq || k == self.ord() =>
@@ -2429,7 +2451,7 @@ impl<'a> Defs<'a> {
                 other => return other,
             }
         }
-        if k == self.fmt {
+        if k == self.fmt && !matches!(types[0], Ty::Unit(..)) {
             match self.meets_in(self.repr, &types[0], scope, stack, local, hit_cycle) {
                 Found::Yes(..) => {}
                 other => return other,
@@ -2449,6 +2471,10 @@ impl<'a> Defs<'a> {
         types: Vec<Ty>,
         own: Vec<Ty>,
     ) -> ChosenResult {
+        if k != self.convert() && types.len() == 1 && matches!(types[0], Ty::Unit(..)) {
+            let stripped = vec![types[0].strip_unit().clone()];
+            return self.try_chosen_checked(k, fi, stripped, own);
+        }
         let (all, by) = match self.find(k, &types, &Scope::default(), &mut Vec::new()) {
             Found::Yes(all, by) => (all, by),
             Found::Unknown => return Ok(None),
@@ -3777,6 +3803,7 @@ impl<'a> Checker<'a> {
         if let Want::Ty(
             needed @ (Ty::Int(_)
             | Ty::Float(_)
+            | Ty::Unit(..)
             | Ty::Text
             | Ty::Nothing
             | Ty::Enum(..)
@@ -4154,6 +4181,56 @@ impl<'a> Checker<'a> {
         types: &[Ty],
     ) -> Error {
         let defs = self.defs;
+        if k == defs.convert()
+            && let [Ty::Unit(from_inner, from_dim), Ty::Unit(to_inner, to_dim)] = types
+            && from_dim != to_dim
+        {
+            let from_u = from_dim.format(&defs.file.units);
+            let to_u = to_dim.format(&defs.file.units);
+            match scale_ratio(from_dim, to_dim, &defs.resolved_units) {
+                None => {
+                    return Error::new(
+                        call.pos,
+                        format!(
+                            "cannot convert `{}` to `{}`: units `{from_u}` and `{to_u}` have incompatible dimensions",
+                            defs.text(&types[0], body.scope),
+                            defs.text(&types[1], body.scope),
+                        ),
+                    );
+                }
+                Some((num, den))
+                    if matches!(
+                        (from_inner.as_ref(), to_inner.as_ref()),
+                        (Ty::Int(_), Ty::Int(_))
+                    ) && den != 1 =>
+                {
+                    return Error::new(
+                        call.pos,
+                        format!(
+                            "cannot convert whole number `{}` to `{}` with `Convert.convert`: scaling by `{num} / {den}` would truncate whole numbers",
+                            defs.text(&types[0], body.scope),
+                            defs.text(&types[1], body.scope),
+                        ),
+                    )
+                    .with_fix("divide explicitly (or convert through floats)");
+                }
+                Some((num, 1))
+                    if let (Ty::Int(a), Ty::Int(b)) = (from_inner.as_ref(), to_inner.as_ref()) =>
+                {
+                    return Error::new(
+                        call.pos,
+                        format!(
+                            "cannot convert `{}` to `{}`: multiplying `{}` by `{num}` does not fit `{}`",
+                            defs.text(&types[0], body.scope),
+                            defs.text(&types[1], body.scope),
+                            defs.spelling(*a),
+                            defs.spelling(*b),
+                        ),
+                    );
+                }
+                _ => {}
+            }
+        }
         // A whole number goes to a range that holds every value of it as it is.
         if k == defs.convert()
             && let [Ty::Int(from), Ty::Int(to)] = types

@@ -88,4 +88,4 @@ So an `f32` plus an `f64` is an `f64`. The other arithmetic operators, `Eq`, and
 
 Except for an enum's own single-step unique-case wrapping, nothing is converted without a call. User-defined `impl Convert` and float widening stay explicit: operators call `Convert.convert` in these implementations, [`try`](try.md) calls it on a failure, and everywhere else it is written.
 
-Next: [Lambdas](lambdas.md)
+Next: [Units of measure](units.md)

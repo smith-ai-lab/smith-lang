@@ -99,7 +99,7 @@ impl<'a> Lowering<'a> {
             Some(Scalar::Int(n)) => n,
             other => unreachable!("worked out as its scalars: {other:?}"),
         };
-        match ty {
+        match ty.strip_unit() {
             Ty::Text | Ty::Slice(_) | Ty::List(_) => {
                 let at = match scalars.next() {
                     Some(Scalar::Address(at)) => at,
@@ -182,6 +182,7 @@ impl<'a> Lowering<'a> {
                 }
                 into.extend(places);
             }
+            Ty::Unit(..) => unreachable!("unit stripped"),
             Ty::Param(_)
             | Ty::Fn(_)
             | Ty::Named(_)

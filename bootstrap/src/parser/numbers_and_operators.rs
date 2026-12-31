@@ -48,17 +48,18 @@ pub(super) fn number(text: String, negative: bool, pos: Pos) -> Result<Expr, Err
             pos,
         });
     }
-    let (digits, base) = match (text.strip_prefix("0x"), text.strip_prefix("0b")) {
+    let (num_text, _suffix) = crate::lexer::split_number_suffix(&text);
+    let (digits, base) = match (num_text.strip_prefix("0x"), num_text.strip_prefix("0b")) {
         (Some(rest), _) => (rest, 16),
         (_, Some(rest)) => (rest, 2),
-        _ if text.contains(['.', 'e', 'E']) => {
+        _ if num_text.contains(['.', 'e', 'E']) => {
             return Ok(Expr::Float {
                 text,
                 negative,
                 pos,
             });
         }
-        _ => (text.as_str(), 10),
+        _ => (num_text, 10),
     };
     let mut magnitude = 0u128;
     for c in digits.chars().filter(|c| *c != '_') {

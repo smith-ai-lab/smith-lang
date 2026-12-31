@@ -38,7 +38,7 @@ impl<'a> Lowering<'a> {
     ) -> (Ty, Vec<form::Value>) {
         let typed = self.typed;
         let ty = typed.type_of(expr, env);
-        let Ty::Int(t) = ty else {
+        let Ty::Int(t) = *ty.strip_unit() else {
             unreachable!("checked")
         };
         let value = signed(magnitude, negative);
@@ -65,7 +65,7 @@ impl<'a> Lowering<'a> {
     ) -> (Ty, Vec<form::Value>) {
         let typed = self.typed;
         let ty = typed.type_of(expr, env);
-        if let Ty::Float(_) = ty {
+        if let Ty::Float(_) = ty.strip_unit() {
             return self.float_operation(out, (op, left, right, op_pos), ty, env);
         }
         if matches!(ty, Ty::Array(..) | Ty::Matrix(..) | Ty::DynArray(..)) {
@@ -81,15 +81,20 @@ impl<'a> Lowering<'a> {
         let b = self.expr(out, right, env).1;
         // The numbers are two words when the result is, and when a quotient or
         // a remainder is taken of numbers that are, whose result is smaller.
-        if matches!(&ty, Ty::Int(t) if t.wide()) || matches!(&taken, Ty::Int(t) if t.wide()) {
+        if matches!(ty.strip_unit(), Ty::Int(t) if t.wide())
+            || matches!(taken.strip_unit(), Ty::Int(t) if t.wide())
+        {
             let not_negative = matches!(
-                typed.type_of(left, env),
+                typed.type_of(left, env).strip_unit(),
                 Ty::Int(t) if t.min() >= 0
             );
             // Two numbers of 64 bits or fewer that are both signed or both not
             // have a product whose halves are the two results of one
             // instruction, and no product of the words above is needed.
-            let halves = match (typed.type_of(left, env), typed.type_of(right, env)) {
+            let halves = match (
+                typed.type_of(left, env).strip_unit(),
+                typed.type_of(right, env).strip_unit(),
+            ) {
                 (Ty::Int(l), Ty::Int(r)) if !l.wide() && !r.wide() && l.signed() == r.signed() => {
                     Some(if l.signed() {
                         form::Binary::MulHighS
@@ -115,10 +120,10 @@ impl<'a> Lowering<'a> {
                 // parameter, a signed `%` below 64 bits may take the least
                 // number by -1, which `valid` allows, so it is taken to twice
                 // the size, as a `%` of whole numbers is.
-                if let (ArithOp::Rem, Ty::Int(t)) = (op, &taken)
+                if let (ArithOp::Rem, Ty::Int(t)) = (op, taken.strip_unit())
                     && t.signed()
                     && t.bits() < 64
-                    && !matches!(typed.types[&addr(left)], Ty::Int(_))
+                    && !matches!(typed.types[&addr(left)].strip_unit(), Ty::Int(_))
                 {
                     let wide = Int::sized(true, 2 * t.bits());
                     let (a, b) = (
@@ -172,7 +177,7 @@ impl<'a> Lowering<'a> {
         }
         let a = self.expr(out, left, env).1[0];
         if op == ArithOp::Pow {
-            let Ty::Float(size) = ty else {
+            let Ty::Float(size) = *ty.strip_unit() else {
                 unreachable!("checked")
             };
             let fbits = float_bits(size);
@@ -333,7 +338,7 @@ impl<'a> Lowering<'a> {
         (op, right): (ArithOp, &'a Expr),
         (ty, taken, a, b): (Ty, Ty, form::Value, form::Value),
     ) -> (Ty, Vec<form::Value>) {
-        let (Ty::Int(result), Ty::Int(at)) = (&ty, &taken) else {
+        let (Ty::Int(result), Ty::Int(at)) = (ty.strip_unit(), taken.strip_unit()) else {
             unreachable!("checked")
         };
         let bits = bits_of(*at);
@@ -372,9 +377,9 @@ impl<'a> Lowering<'a> {
         matches!(&call.qualifier, Some((q, _)) if q == if name == "eq" { "Eq" } else { "Ord" })
             && call.callee == name
             && call.args.len() == 2
-            && match typed.type_of(&call.args[0].value, env) {
+            && match typed.type_of(&call.args[0].value, env).strip_unit() {
                 Ty::Int(_) | Ty::Float(_) => true,
-                Ty::Enum(e, _) => e == typed.defs.boolean,
+                Ty::Enum(e, _) => *e == typed.defs.boolean,
                 _ => false,
             }
     }
@@ -388,7 +393,7 @@ impl<'a> Lowering<'a> {
     ) -> (Ty, Vec<form::Value>) {
         let (ta, a) = self.expr(out, &call.args[0].value, env);
         let (tb, b) = self.expr(out, &call.args[1].value, env);
-        if let (Ty::Float(_), Ty::Float(_)) = (&ta, &tb) {
+        if let (Ty::Float(_), Ty::Float(_)) = (ta.strip_unit(), tb.strip_unit()) {
             return (self.typed.defs.bool_ty(), vec![out.float_equal(a[0], b[0])]);
         }
         if let Some(mixed) = Mixed::of(&ta, &tb) {
@@ -397,7 +402,7 @@ impl<'a> Lowering<'a> {
                 vec![mixed.stand(out, a[0], b[0]).0],
             );
         }
-        if matches!(&ta, Ty::Int(t) if t.wide()) {
+        if matches!(ta.strip_unit(), Ty::Int(t) if t.wide()) {
             return (
                 self.typed.defs.bool_ty(),
                 vec![self.wide_equal(out, &a, &b)],
@@ -461,13 +466,13 @@ impl<'a> Lowering<'a> {
         let a = a_all[0];
         let (other, b_all) = self.expr(out, &call.args[1].value, env);
         let b = b_all[0];
-        if let (Ty::Float(_), Ty::Float(_)) = (&ty, &other) {
+        if let (Ty::Float(_), Ty::Float(_)) = (ty.strip_unit(), other.strip_unit()) {
             return self.float_comparison(out, answers, (a, b));
         }
         if let Some(mixed) = Mixed::of(&ty, &other) {
             return self.mixed_comparison(out, mixed, answers, (a, b));
         }
-        if let Ty::Int(t) = &ty
+        if let Ty::Int(t) = ty.strip_unit()
             && t.wide()
         {
             // `a <= b` is not `b < a`, and `a >= b` is not `a < b`.
@@ -481,8 +486,7 @@ impl<'a> Lowering<'a> {
             // Each side is as signed as the range it was written with: the range
             // both are taken at may hold a number above what a signed word of
             // 128 bits does and a negative one.
-            let signed =
-                |side: &Expr| matches!(self.typed.type_of(side, env), Ty::Int(t) if t.signed());
+            let signed = |side: &Expr| matches!(self.typed.type_of(side, env).strip_unit(), Ty::Int(t) if t.signed());
             let (first, second) = (signed(&call.args[0].value), signed(&call.args[1].value));
             let sides = if std::ptr::eq(x, &a_all) {
                 (first, second)
@@ -496,7 +500,7 @@ impl<'a> Lowering<'a> {
             let one = out.int(form::Bits::B8, 1);
             return Some(vec![out.binary(form::Binary::Xor, below, one)]);
         }
-        let less = match ty {
+        let less = match ty.strip_unit() {
             Ty::Int(t) if t.signed() => form::Compare::LessS,
             _ => form::Compare::LessU,
         };
@@ -1864,7 +1868,7 @@ pub(super) struct Mixed {
 impl Mixed {
     /// Whether the two types are such ranges.
     pub(super) fn of(first: &Ty, second: &Ty) -> Option<Mixed> {
-        let (Ty::Int(a), Ty::Int(b)) = (first, second) else {
+        let (Ty::Int(a), Ty::Int(b)) = (first.strip_unit(), second.strip_unit()) else {
             return None;
         };
         if a == b || a.hull(*b).is_some() {

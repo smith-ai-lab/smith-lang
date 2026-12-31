@@ -482,6 +482,7 @@ fn env_struct_named(cx: &Cx, l: &Lambda, inferred: bool, name: String) -> Option
                 statement: None,
                 sizes: Vec::new(),
                 param_names: Vec::new(),
+                unit: None,
             },
             function: None,
             default: None,

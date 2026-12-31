@@ -13,7 +13,7 @@ use crate::parser::outline::{Kind as PieceKind, Piece};
 use crate::parser::{
     Arg, ArithOp, Arm, ArraySize, Bound, Call, Derive, EffectDef, Enum, Expr, Field, File, For,
     Form, Function, Generic, Impl, Lambda, Listed, Loop, Match, Over, Param, Part, Pattern,
-    Qualified, Range, Stmt, Struct, Trait, Type, Use, Without,
+    Qualified, Range, Stmt, Struct, Trait, Type, UnitDef, UnitExpr, Use, Without,
 };
 
 use super::codec::{Decoder, Encoder};
@@ -156,6 +156,7 @@ fn encode_piece(w: &mut Encoder, p: &Piece) {
         PieceKind::Without => 6,
         PieceKind::Impl => 7,
         PieceKind::Derive => 8,
+        PieceKind::Unit => 9,
     });
     w.bool(p.public);
     w.usize(p.name.0);
@@ -176,6 +177,7 @@ fn decode_piece(r: &mut Decoder<'_>) -> Option<Piece> {
         6 => PieceKind::Without,
         7 => PieceKind::Impl,
         8 => PieceKind::Derive,
+        9 => PieceKind::Unit,
         _ => return None,
     };
     let public = r.bool()?;
@@ -197,6 +199,7 @@ fn encode_file(w: &mut Encoder, f: &File) {
     w.slice(&f.enums, |w, x| encode_enum(w, x));
     w.slice(&f.traits, |w, x| encode_trait(w, x));
     w.slice(&f.effects, encode_effect);
+    w.slice(&f.units, |w, x| encode_unit_def(w, x));
     w.slice(&f.impls, |w, x| encode_impl(w, x));
     w.slice(&f.withouts, encode_without);
     w.slice(&f.derives, encode_derive);
@@ -230,6 +233,7 @@ fn decode_file(r: &mut Decoder<'_>) -> Option<File> {
     let enums = r.arc_vec(decode_enum)?;
     let traits = r.arc_vec(decode_trait)?;
     let effects = r.vec(decode_effect)?;
+    let units = r.arc_vec(decode_unit_def)?;
     let impls = r.arc_vec(decode_impl)?;
     let withouts = r.vec(decode_without)?;
     let derives = r.vec(decode_derive)?;
@@ -249,6 +253,7 @@ fn decode_file(r: &mut Decoder<'_>) -> Option<File> {
         enums,
         traits,
         effects,
+        units,
         impls,
         withouts,
         derives,
@@ -644,6 +649,92 @@ fn decode_derive(r: &mut Decoder<'_>) -> Option<Derive> {
     })
 }
 
+fn encode_unit_def(w: &mut Encoder, u: &UnitDef) {
+    w.str(&u.name);
+    w.pos(u.pos);
+    w.opt(&u.expr, encode_unit_expr);
+}
+
+fn decode_unit_def(r: &mut Decoder<'_>) -> Option<UnitDef> {
+    let name = r.string()?;
+    let pos = r.pos()?;
+    let expr = r.opt(decode_unit_expr)?;
+    Some(UnitDef { name, pos, expr })
+}
+
+fn encode_unit_expr(w: &mut Encoder, u: &UnitExpr) {
+    match u {
+        UnitExpr::One(p) => {
+            w.u8(0);
+            w.pos(*p);
+        }
+        UnitExpr::Name(n, p) => {
+            w.u8(1);
+            w.str(n);
+            w.pos(*p);
+        }
+        UnitExpr::Scale {
+            num,
+            den,
+            inner,
+            pos,
+        } => {
+            w.u8(2);
+            w.u128(*num);
+            w.u128(*den);
+            encode_unit_expr(w, inner);
+            w.pos(*pos);
+        }
+        UnitExpr::Mul(a, b, p) => {
+            w.u8(3);
+            encode_unit_expr(w, a);
+            encode_unit_expr(w, b);
+            w.pos(*p);
+        }
+        UnitExpr::Div(a, b, p) => {
+            w.u8(4);
+            encode_unit_expr(w, a);
+            encode_unit_expr(w, b);
+            w.pos(*p);
+        }
+        UnitExpr::Pow(base, exp, p) => {
+            w.u8(5);
+            encode_unit_expr(w, base);
+            w.i128(i128::from(*exp));
+            w.pos(*p);
+        }
+    }
+}
+
+fn decode_unit_expr(r: &mut Decoder<'_>) -> Option<UnitExpr> {
+    match r.u8()? {
+        0 => Some(UnitExpr::One(r.pos()?)),
+        1 => Some(UnitExpr::Name(r.string()?, r.pos()?)),
+        2 => Some(UnitExpr::Scale {
+            num: r.u128()?,
+            den: r.u128()?,
+            inner: Box::new(decode_unit_expr(r)?),
+            pos: r.pos()?,
+        }),
+        3 => Some(UnitExpr::Mul(
+            Box::new(decode_unit_expr(r)?),
+            Box::new(decode_unit_expr(r)?),
+            r.pos()?,
+        )),
+        4 => Some(UnitExpr::Div(
+            Box::new(decode_unit_expr(r)?),
+            Box::new(decode_unit_expr(r)?),
+            r.pos()?,
+        )),
+        5 => Some(UnitExpr::Pow(
+            Box::new(decode_unit_expr(r)?),
+            i32::try_from(r.i128()?).ok()?,
+            r.pos()?,
+        )),
+        _ => None,
+    }
+}
+
 fn encode_type(w: &mut Encoder, t: &Type) {
     w.str(&t.name);
     w.pos(t.pos);
@@ -665,6 +756,7 @@ fn encode_type(w: &mut Encoder, t: &Type) {
         }
     });
     w.slice(&t.param_names, |w, n| w.opt(n, |w, s| w.str(s)));
+    w.opt(&t.unit, |w, u| encode_unit_expr(w, u));
 }
 
 fn decode_type(r: &mut Decoder<'_>) -> Option<Type> {
@@ -680,6 +772,7 @@ fn decode_type(r: &mut Decoder<'_>) -> Option<Type> {
         _ => None,
     })?;
     let param_names = r.vec(|r| r.opt(Decoder::string))?;
+    let unit = r.opt(|r| Some(Box::new(decode_unit_expr(r)?)))?;
     Some(Type {
         name,
         pos,
@@ -689,6 +782,7 @@ fn decode_type(r: &mut Decoder<'_>) -> Option<Type> {
         statement,
         sizes,
         param_names,
+        unit,
     })
 }
 

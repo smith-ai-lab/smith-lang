@@ -1534,7 +1534,7 @@ pub(super) fn is_comptime_immutable(defs: &Defs, ty: &Ty) -> bool {
             return true;
         }
         match ty {
-            Ty::Text | Ty::Int(_) | Ty::Float(_) => true,
+            Ty::Text | Ty::Int(_) | Ty::Float(_) | Ty::Unit(_, _) => true,
             Ty::Slice(args) | Ty::Array(args, _) | Ty::Matrix(args, _) | Ty::DynArray(args, _) => {
                 args.iter().all(|t| check(defs, t, seen, hit_cycle))
             }
@@ -2784,6 +2784,7 @@ fn dynamic_type_reason(defs: &Defs, ty: &Ty) -> Option<&'static str> {
             Ty::Text => Some("`str` has a dynamic size"),
             Ty::Int(_)
             | Ty::Float(_)
+            | Ty::Unit(_, _)
             | Ty::Nothing
             | Ty::Proof
             | Ty::Param(_)

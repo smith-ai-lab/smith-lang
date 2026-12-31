@@ -55,24 +55,34 @@ impl<'a> Lowering<'a> {
         let types = self.scalars(ty);
         let a = out.params(&types);
         let (result, results) = if k == defs.convert() {
-            (
-                self.case_of(&mut out, &given[1], ty, &a),
-                self.scalars(&given[1]),
-            )
+            if let [Ty::Unit(from_inner, from_dim), Ty::Unit(to_inner, to_dim)] = given {
+                (
+                    self.scale_unit(&mut out, from_inner, from_dim, to_inner, to_dim, &a),
+                    self.scalars(&given[1]),
+                )
+            } else {
+                (
+                    self.case_of(&mut out, &given[1], ty, &a),
+                    self.scalars(&given[1]),
+                )
+            }
         } else if k == defs.fmt {
-            let text = self.run(&mut out, defs.repr, ty, a);
+            let text = self.run(&mut out, defs.repr, ty.strip_unit(), a);
             (text, self.scalars(&Ty::Text))
         } else if k == defs.repr {
-            (self.repr(&mut out, ty, &a), self.scalars(&Ty::Text))
+            (
+                self.repr(&mut out, ty.strip_unit(), &a),
+                self.scalars(&Ty::Text),
+            )
         } else if k == defs.ord() {
             let b = out.params(&types);
-            let order = self.ordered(&mut out, ty, &a, &b);
+            let order = self.ordered(&mut out, ty.strip_unit(), &a, &b);
             (vec![order], self.scalars(&Ty::Enum(defs.order, Vec::new())))
         } else if k == defs.hash() {
-            (vec![self.hash(&mut out, ty, &a)], vec![WORD])
+            (vec![self.hash(&mut out, ty.strip_unit(), &a)], vec![WORD])
         } else {
             let b = out.params(&types);
-            let same = self.equal(&mut out, ty, &a, &b);
+            let same = self.equal(&mut out, ty.strip_unit(), &a, &b);
             (vec![same], self.scalars(&defs.bool_ty()))
         };
         out.blocks[out.current].end = form::End::Return(result);
@@ -85,13 +95,65 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// Lowers `Convert.convert` between two scaled units sharing a base
+    /// dimension: exact integer multiplication when `den == 1`, or float
+    /// scaling for floats.
+    fn scale_unit(
+        &self,
+        out: &mut Out<'a>,
+        from_inner: &Ty,
+        from_dim: &Dim,
+        to_inner: &Ty,
+        to_dim: &Dim,
+        a: &[form::Value],
+    ) -> Vec<form::Value> {
+        let (num, den) =
+            scale_ratio(from_dim, to_dim, &self.typed.defs.resolved_units).expect("checked");
+        match (from_inner, to_inner) {
+            (Ty::Int(from), Ty::Int(to)) => {
+                debug_assert_eq!(den, 1);
+                let bits = bits_of(*to);
+                let resized = out.resize(from.signed(), a[0], bits);
+                if num == 1 {
+                    vec![resized]
+                } else {
+                    let factor = out.int(bits, num as i128);
+                    vec![out.binary(form::Binary::Mul, resized, factor)]
+                }
+            }
+            (Ty::Float(f), Ty::Float(_)) => {
+                let fbits = float_bits(*f);
+                let fty = form::Type::Float(fbits);
+                let mk_const = |out: &mut Out<'a>, v: f64| match fbits {
+                    form::FloatBits::F32 => {
+                        out.constant(form::Constant::Float((v as f32).to_bits() as u64), fty)
+                    }
+                    form::FloatBits::F64 => out.constant(form::Constant::Float(v.to_bits()), fty),
+                };
+                if num == den {
+                    vec![a[0]]
+                } else if den == 1 {
+                    let k = mk_const(out, num as f64);
+                    vec![out.float_binary(form::FloatBinary::Mul, a[0], k)]
+                } else if num == 1 {
+                    let k = mk_const(out, den as f64);
+                    vec![out.float_binary(form::FloatBinary::Div, a[0], k)]
+                } else {
+                    let k = mk_const(out, (num as f64) / (den as f64));
+                    vec![out.float_binary(form::FloatBinary::Mul, a[0], k)]
+                }
+            }
+            _ => unreachable!("checked"),
+        }
+    }
+
     /// The function `fi` of `Bounded` given to a non-empty integer range or
     /// float type: `min_value` (`fi == 0`) gives its least value, and
     /// `max_value` (`fi == 1`) gives its greatest value.
     fn bounded_of(&mut self, fi: usize, ty: &Ty) -> form::Function {
         let mut out = Out::new();
         let results = self.scalars(ty);
-        let values = match ty {
+        let values = match ty.strip_unit() {
             Ty::Int(t) => {
                 if fi == 0 {
                     let min = t.min();

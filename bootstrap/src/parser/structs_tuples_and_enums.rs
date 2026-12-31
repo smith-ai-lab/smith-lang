@@ -100,6 +100,7 @@ impl Parser<'_> {
                     statement: None,
                     sizes: Vec::new(),
                     param_names: Vec::new(),
+                    unit: None,
                 };
             }
             let mut default = None;
@@ -207,6 +208,7 @@ impl Parser<'_> {
                 statement: None,
                 sizes: Vec::new(),
                 param_names: Vec::new(),
+                unit: None,
             };
             self.bump();
             let result = self.type_or_statement()?;
@@ -232,6 +234,7 @@ impl Parser<'_> {
             statement: None,
             sizes: Vec::new(),
             param_names: Vec::new(),
+            unit: None,
         })
     }
 

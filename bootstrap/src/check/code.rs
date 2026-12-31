@@ -3517,6 +3517,7 @@ impl<'a> Evaluator<'a> {
                 statement: None,
                 sizes: Vec::new(),
                 param_names: Vec::new(),
+                unit: None,
             };
         match ty {
             Ty::Float(Float::F32) => Some(mk("f32".to_string(), Vec::new(), false)),
@@ -3552,6 +3553,7 @@ impl<'a> Evaluator<'a> {
                         statement: None,
                         sizes: Vec::new(),
                         param_names: Vec::new(),
+                        unit: None,
                     })
                 }
             }
