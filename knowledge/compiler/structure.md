@@ -5,6 +5,7 @@ description: The compiler's pipeline stages, keeping nothing of an older Smith, 
 status: partial
 built:
   - "`hole(name)` in place of an expression or a proof (a parameter, a result, or a field), which `smith check` and `smith hole` report in source order with its type, the effects its function declares, and its `ensures` or proof goal, while checking the code after it and reporting every other error, exempting its function from unused-effect warnings, and refusing `smith build` and `smith run` naming the hole"
+  - "`smith build <file.wasm> [-o <out>] [--target <t>]` and `smith run <file.wasm>` directly decode, lower, optimize, and AOT-compile core WebAssembly binaries to native executables"
 ---
 
 # Structure
@@ -21,12 +22,12 @@ The compiler is lazy. It starts from the roots and does only the work they reach
 
 | Command | Roots |
 | --- | --- |
-| `smith build`, `smith run` | `main` |
+| `smith build`, `smith run` | `main` (or a `.wasm` binary AOT-compiled directly to native code) |
 | `smith test --name x` | That test |
 | `smith test` | Every test |
 | `smith check` | `main`, every test, and a library's public items |
 
-- `smith run prog.smith one two` gives the program the words after the file's name, `one` and `two`, as the words it was started with, whatever they look like, so a flag among them is the program's and not the compiler's. A flag before the file's name is `smith`'s or the command's, as [Where a flag goes](../language/command-line.md#where-a-flag-goes) says. `smith build` takes no words. The words are given as the system gives them, whatever bytes they hold, so a word that is not valid UTF-8 ends the program as it ends the executable, with the same output and status. An argument of the compiler's own, such as the file's name, that is not valid UTF-8 is an error in the usual form, and `smith` never ends in a panic over its arguments.
+- `smith run prog.smith one two` gives the program the words after the file's name, `one` and `two`, as the words it was started with, whatever they look like, so a flag among them is the program's and not the compiler's. A flag before the file's name is `smith`'s or the command's, as [Where a flag goes](../language/command-line.md#where-a-flag-goes) says. `smith build` takes no words and accepts `-o <out>` to write the executable to an explicit path. The words are given as the system gives them, whatever bytes they hold, so a word that is not valid UTF-8 ends the program as it ends the executable, with the same output and status. An argument of the compiler's own, such as the file's name, that is not valid UTF-8 is an error in the usual form, and `smith` never ends in a panic over its arguments.
 - Checking a body needs only the signatures of what it calls. Running it needs those bodies too, all the way down.
 - Code that no root reaches is not compiled, so it can hold an error while a single test runs. That lets a new design be tried with one test before every caller is updated. The error surfaces when a command whose roots reach it is run.
 - `grad(f)` needs the body of `f` and of everything it calls. Its type depends only on the signature of `f`, so checking stays local, and whether `f` can be differentiated is decided when the code is built.

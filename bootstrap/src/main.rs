@@ -18,9 +18,9 @@ mod new;
 mod watch;
 
 const USAGE: &str =
-    "usage: smith [--timings] build [--target <target>] [--map] [--emit-wit] [--check-wit <file>.wit] [<file>.smith | <task>]
+    "usage: smith [--timings] build [--target <target>] [-o <out>] [--map] [--emit-wit] [--check-wit <file>.wit] [<file>.smith | <file>.wasm | <task>]
        smith [--timings] <task> [--<flag> <value>...]
-       smith [--timings] run [--target <target>] [<file>.smith [<word>...]]
+       smith [--timings] run [--target <target>] [<file>.smith | <file>.wasm [<word>...]]
        smith [--timings] check [<file>.smith | <dir>]
        smith [--timings] hole [<file>.smith]
        smith [--timings] test [<file>_test.smith | <dir>...] [--name <text>] [--seed <n>]
@@ -51,6 +51,8 @@ fn main() -> ExitCode {
 struct Request {
     target: Target,
     entry: PathBuf,
+    /// Optional explicit output executable path (`-o <out>`).
+    output: Option<PathBuf>,
     /// Project root when `entry` was resolved relative to an enclosing `project.smith`.
     root: Option<PathBuf>,
     /// The task of `project.smith` the executable starts at, when a name that is
@@ -158,15 +160,33 @@ fn command(args: &[OsString]) -> Result<ExitCode, String> {
             }
         }
         "run" => {
-            let request = request(rest, true, timings)?;
+            let mut request = request(rest, true, timings)?;
             if Target::host() != Some(request.target) {
                 return Err(format!(
                     "smith run runs only programs for this machine, and {} is not its target",
                     request.target.name()
                 ));
             }
+            let is_wasm = request.entry.extension().is_some_and(|e| e == "wasm");
+            let temp_bin = if is_wasm {
+                let stem = request
+                    .entry
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("module");
+                let unique = format!("smith_aot_{}_{}", std::process::id(), stem);
+                let path = std::env::temp_dir().join(request.target.executable_name(&unique));
+                request.output = Some(path.clone());
+                Some(path)
+            } else {
+                None
+            };
             let (executable, uses_gpu, uses_window) = build_with_runtime(&request)?;
-            run_to_the_end(&executable, &request.words, uses_gpu, uses_window)
+            let outcome = run_to_the_end(&executable, &request.words, uses_gpu, uses_window);
+            if let Some(tmp) = temp_bin {
+                let _ = std::fs::remove_file(tmp);
+            }
+            outcome
         }
         "check" => check(rest, timings),
         "hole" => hole(rest, timings),
@@ -204,6 +224,7 @@ fn package_target(root: Option<&Path>) -> Result<Option<Target>, String> {
 fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request, String> {
     let mut target_arg: Option<String> = None;
     let mut entry = None;
+    let mut output = None;
     let mut task = None;
     let mut map = false;
     let mut emit_wit = false;
@@ -218,6 +239,11 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
                 return Err("--target needs a target name".to_string());
             };
             target_arg = Some(text(name)?.to_string());
+        } else if arg == "-o" && !with_words {
+            let Some(path) = args.next() else {
+                return Err("-o needs an output file path".to_string());
+            };
+            output = Some(PathBuf::from(text(path)?));
         } else if arg == "--report" && !with_words {
             let Some(path) = args.next() else {
                 return Err("--report needs a file path".to_string());
@@ -239,12 +265,18 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
             return Err(format!("unknown flag `{arg}`\n{USAGE}"));
         } else if entry.is_some() || task.is_some() {
             return Err(format!("only one file can be built\n{USAGE}"));
-        } else if !with_words && !arg.ends_with(".smith") {
+        } else if !with_words && !arg.ends_with(".smith") && !arg.ends_with(".wasm") {
             task = Some(arg.to_string());
         } else {
+            let is_wasm = arg.ends_with(".wasm");
             entry = Some(PathBuf::from(arg));
             if with_words {
-                words = args.by_ref().cloned().collect();
+                let rest: Vec<OsString> = args.by_ref().cloned().collect();
+                words = if is_wasm && rest.first().and_then(|s| s.to_str()) == Some("--") {
+                    rest[1..].to_vec()
+                } else {
+                    rest
+                };
             }
         }
     }
@@ -279,7 +311,8 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
         Some("host") if report.is_some() => host_target()?,
         Some(name) => parse_target(name)?,
         None => {
-            let from_project = if task.is_none() {
+            let is_wasm = entry.extension().is_some_and(|e| e == "wasm");
+            let from_project = if task.is_none() && !is_wasm {
                 package_target(root.as_deref())?
             } else {
                 None
@@ -299,6 +332,7 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
     Ok(Request {
         target,
         entry,
+        output,
         root,
         task,
         timings,
@@ -1474,7 +1508,7 @@ fn try_build_workspace(args: &[OsString], timings: bool) -> Result<Option<ExitCo
                 return Ok(None);
             };
             target_arg = Some(text(name)?.to_string());
-        } else if arg == "--report" {
+        } else if arg == "--report" || arg == "-o" {
             return Ok(None);
         } else if arg == "--emit-wit" {
             emit_wit = true;
@@ -1534,6 +1568,7 @@ fn try_build_workspace(args: &[OsString], timings: bool) -> Result<Option<ExitCo
             let req = Request {
                 target,
                 entry: main_path,
+                output: None,
                 root: Some(member.dir.clone()),
                 task: None,
                 timings,
@@ -1796,6 +1831,9 @@ fn build_timed(
         return build_task(task, request, timings, read)
             .map(|(path, uses_gpu, uses_window)| (path, Vec::new(), uses_gpu, uses_window));
     }
+    if request.entry.extension().is_some_and(|e| e == "wasm") {
+        return build_wasm_aot(request, timings, read);
+    }
     let entry = &request.entry;
     let (stem, source, files) = timings.stage("read", || {
         read.push(absolute(entry));
@@ -1843,7 +1881,10 @@ fn build_timed(
     } else {
         stem
     };
-    let output = cwd.join(request.target.executable_name(&name.to_string_lossy()));
+    let output = match &request.output {
+        Some(path) => path.clone(),
+        None => cwd.join(request.target.executable_name(&name.to_string_lossy())),
+    };
     let mut beside_paths = Vec::new();
     timings
         .stage("write", || {
@@ -1860,6 +1901,55 @@ fn build_timed(
         })
         .map_err(|e: std::io::Error| format!("{}: {e}", output.display()))?;
     Ok((output, beside_paths, uses_gpu, uses_window))
+}
+
+/// AOT-compiles a core WebAssembly `.wasm` binary directly into a native
+/// executable via `wasm_decode -> wasm_lower -> scalar::passes -> Target::emit`.
+fn build_wasm_aot(
+    request: &Request,
+    timings: &mut Timings,
+    read: &mut Vec<PathBuf>,
+) -> Result<(PathBuf, Vec<PathBuf>, bool, bool), String> {
+    let entry = &request.entry;
+    if !request.target.is_machine_code() || request.target.is_freestanding() {
+        return Err(format!(
+            "cannot AOT-compile {} to target `{}`; choose a native target",
+            entry.display(),
+            request.target.name()
+        ));
+    }
+    let stem = entry
+        .file_stem()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{}: missing file stem", entry.display()))?;
+    let bytes = timings.stage("read", || {
+        read.push(absolute(entry));
+        std::fs::read(entry).map_err(|e| format!("{}: {e}", entry.display()))
+    })?;
+    let module = timings.stage("decode", || {
+        let m = smith::wasm_decode::decode_module(&bytes)
+            .map_err(|e| format!("{}: {e}", entry.display()))?;
+        smith::wasm_decode::validate_module(&m).map_err(|e| format!("{}: {e}", entry.display()))?;
+        Ok::<_, String>(m)
+    })?;
+    let program = timings.stage("lower", || {
+        smith::wasm_lower::lower_to_program(&module)
+            .map_err(|e| format!("{}: {e}", entry.display()))
+    })?;
+    let optimized = timings.stage("passes", || smith::scalar::passes(&program));
+    let executable = timings.stage("emit", || request.target.emit(&optimized));
+    let output = match &request.output {
+        Some(path) => path.clone(),
+        None => {
+            let cwd =
+                std::env::current_dir().map_err(|e| format!("cannot find this folder: {e}"))?;
+            cwd.join(request.target.executable_name(&stem.to_string_lossy()))
+        }
+    };
+    timings
+        .stage("write", || write_executable(&output, &executable, true))
+        .map_err(|e: std::io::Error| format!("{}: {e}", output.display()))?;
+    Ok((output, Vec::new(), false, false))
 }
 
 /// Writes the executable, replacing any file already there, and lets the
@@ -2160,6 +2250,7 @@ fn run_task(task: &str, flags: &[OsString], timings: bool) -> Result<ExitCode, S
     let request = Request {
         target,
         entry: PathBuf::from("main.smith"),
+        output: None,
         root: None,
         task: Some(task.to_string()),
         timings,
@@ -2305,6 +2396,7 @@ fn watch_command(name: &str, rest: &[OsString], timings: bool) -> Result<ExitCod
             let request = Request {
                 target,
                 entry: PathBuf::from("main.smith"),
+                output: None,
                 root: None,
                 task: Some(task.to_string()),
                 timings,
