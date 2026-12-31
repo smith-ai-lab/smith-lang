@@ -1903,8 +1903,9 @@ fn build_timed(
     Ok((output, beside_paths, uses_gpu, uses_window))
 }
 
-/// AOT-compiles a core WebAssembly `.wasm` binary directly into a native
-/// executable via `wasm_decode -> wasm_lower -> scalar::passes -> Target::emit`.
+/// AOT-compiles a core WebAssembly module (`\0asm\x01\0\0\0`) or Component Model
+/// binary (`\0asm\x0d\0\x01\0`) directly into a native executable via
+/// `decode -> lower -> scalar::passes -> Target::emit`.
 fn build_wasm_aot(
     request: &Request,
     timings: &mut Timings,
@@ -1926,16 +1927,29 @@ fn build_wasm_aot(
         read.push(absolute(entry));
         std::fs::read(entry).map_err(|e| format!("{}: {e}", entry.display()))
     })?;
-    let module = timings.stage("decode", || {
-        let m = smith::wasm_decode::decode_module(&bytes)
-            .map_err(|e| format!("{}: {e}", entry.display()))?;
-        smith::wasm_decode::validate_module(&m).map_err(|e| format!("{}: {e}", entry.display()))?;
-        Ok::<_, String>(m)
-    })?;
-    let program = timings.stage("lower", || {
-        smith::wasm_lower::lower_to_program(&module)
-            .map_err(|e| format!("{}: {e}", entry.display()))
-    })?;
+    let program = if smith::wasm_component_aot::is_component_binary(&bytes) {
+        let component = timings.stage("decode", || {
+            smith::wasm_component_aot::decode_component(&bytes)
+                .map_err(|e| format!("{}: {e}", entry.display()))
+        })?;
+        timings.stage("lower", || {
+            smith::wasm_component_aot::lower_component(&component)
+                .map(|c| c.into_program())
+                .map_err(|e| format!("{}: {e}", entry.display()))
+        })?
+    } else {
+        let module = timings.stage("decode", || {
+            let m = smith::wasm_decode::decode_module(&bytes)
+                .map_err(|e| format!("{}: {e}", entry.display()))?;
+            smith::wasm_decode::validate_module(&m)
+                .map_err(|e| format!("{}: {e}", entry.display()))?;
+            Ok::<_, String>(m)
+        })?;
+        timings.stage("lower", || {
+            smith::wasm_lower::lower_to_program(&module)
+                .map_err(|e| format!("{}: {e}", entry.display()))
+        })?
+    };
     let optimized = timings.stage("passes", || smith::scalar::passes(&program));
     let executable = timings.stage("emit", || request.target.emit(&optimized));
     let output = match &request.output {

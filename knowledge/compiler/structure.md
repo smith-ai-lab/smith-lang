@@ -5,7 +5,7 @@ description: The compiler's pipeline stages, keeping nothing of an older Smith, 
 status: partial
 built:
   - "`hole(name)` in place of an expression or a proof (a parameter, a result, or a field), which `smith check` and `smith hole` report in source order with its type, the effects its function declares, and its `ensures` or proof goal, while checking the code after it and reporting every other error, exempting its function from unused-effect warnings, and refusing `smith build` and `smith run` naming the hole"
-  - "`smith build <file.wasm> [-o <out>] [--target <t>]` and `smith run <file.wasm>` directly decode, lower, optimize, and AOT-compile core WebAssembly binaries to native executables"
+  - "`smith build <file.wasm> [-o <out>] [--target <t>]` and `smith run <file.wasm>` auto-detect core WebAssembly modules (`\\0asm\\x01\\x00\\x00\\x00`) and WebAssembly Component Model binaries (`\\0asm\\x0d\\x00\\x01\\x00`), directly decoding, lowering (with Canonical ABI adapters for components), optimizing, and AOT-compiling them to native executables"
 ---
 
 # Structure
