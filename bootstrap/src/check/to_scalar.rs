@@ -2161,6 +2161,7 @@ impl<'a> Lowering<'a> {
             }
             Ty::Int(t) => put(form::Type::Int(bits_of(*t))),
             Ty::Float(f) => put(form::Type::Float(float_bits(*f))),
+            Ty::Unit(inner, _) => recurse(inner, put),
             Ty::Struct(s, args) => {
                 let secret_field = in_secret || defs.secret == Some(*s);
                 for f in &defs.fields[*s] {
@@ -4394,6 +4395,14 @@ impl<'a> Lowering<'a> {
                 let wide = out.resize(from.signed(), values[0], bits_of(to));
                 (Ty::Int(to), vec![wide])
             }
+            (Ty::Unit(inner, dim), Some(&to)) if let Ty::Int(from) = inner.as_ref() => {
+                let resized = if to.wide() {
+                    self.wide_from(out, *from, &values)
+                } else {
+                    vec![out.resize(from.signed(), values[0], bits_of(to))]
+                };
+                (Ty::Unit(Box::new(Ty::Int(to)), dim.clone()), resized)
+            }
             _ => (ty, values),
         };
         let given = match self.typed.wrapped.get(&addr(expr)) {
@@ -4484,11 +4493,12 @@ impl<'a> Lowering<'a> {
                 ..
             } => self.number(out, expr, (*magnitude, *negative), env),
             Expr::Float { text, negative, .. } => {
-                let Ty::Float(float) = typed.type_of(expr, env) else {
+                let ty = typed.type_of(expr, env);
+                let Ty::Float(float) = *ty.strip_unit() else {
                     unreachable!("checked")
                 };
                 let bits = float.bits_of(text, *negative).expect("checked");
-                (Ty::Float(float), vec![out.float(float_bits(float), bits)])
+                (ty, vec![out.float(float_bits(float), bits)])
             }
             Expr::Interp { parts, .. } => self.interpolation(out, parts, env),
             Expr::Name { name, .. } => match out.find(name) {

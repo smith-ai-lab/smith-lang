@@ -28,6 +28,9 @@ pub use structs_tuples_and_enums::{CaseDef, Enum, Field, Struct};
 mod top_values;
 pub(crate) use top_values::{function_name as top_value_fn_name, value_name};
 mod traits;
+mod units;
+pub(crate) use units::gcd_u128;
+pub use units::{UnitDef, UnitExpr};
 
 use effects_with_and_try::{Block, Line, split};
 pub use effects_with_and_try::{EffectDef, is_operation};
@@ -52,6 +55,7 @@ pub struct File {
     pub enums: Vec<Arc<Enum>>,
     pub traits: Vec<Arc<Trait>>,
     pub effects: Vec<EffectDef>,
+    pub units: Vec<Arc<UnitDef>>,
     pub impls: Vec<Arc<Impl>>,
     pub withouts: Vec<Without>,
     pub derives: Vec<Derive>,
@@ -285,6 +289,9 @@ pub struct Type {
     /// `fn(i: Nat, p: i < n) -> ...`, in parameter order. Empty when none
     /// of the parameters is named or when this is not a function type.
     pub param_names: Vec<Option<String>>,
+    /// The optional unit-of-measure annotation attached to a numeric or range
+    /// type, written `f32<m>`, `f64<m / s>`, or `0..60<s>`.
+    pub unit: Option<Box<UnitExpr>>,
 }
 
 /// A dimension of an array or matrix type: a compile-time constant or an
@@ -370,7 +377,7 @@ impl Type {
     /// How the type is written in the source.
     pub fn written(&self) -> String {
         let args: Vec<String> = self.args.iter().map(Type::written).collect();
-        if let Some((first, end)) = &self.range {
+        let base = if let Some((first, end)) = &self.range {
             format!("{}..{}", first.written(), end.written())
         } else if !self.sizes.is_empty() {
             let sizes: Vec<String> = self.sizes.iter().map(ArraySize::written).collect();
@@ -410,6 +417,10 @@ impl Type {
                 self.name.split('@').next().unwrap_or(&self.name),
                 args.join(", ")
             )
+        };
+        match &self.unit {
+            Some(u) => format!("{base}<{}>", u.written()),
+            None => base,
         }
     }
 
@@ -905,6 +916,7 @@ fn parse_file(
     let mut enums = Vec::new();
     let mut traits = Vec::new();
     let mut effects = Vec::new();
+    let mut units = Vec::new();
     let mut impls = Vec::new();
     let mut withouts = Vec::new();
     let mut derives = Vec::new();
@@ -916,6 +928,8 @@ fn parse_file(
         // with `main` can also export items for tests or other modules.
         let pub_type =
             matches!(p.peek(1), Tok::Ident(w) if w == "type") && matches!(p.peek(2), Tok::Ident(_));
+        let pub_unit =
+            matches!(p.peek(1), Tok::Ident(w) if w == "unit") && matches!(p.peek(2), Tok::Ident(_));
         let pub_value =
             matches!(p.peek(1), Tok::Ident(_)) && matches!(p.peek(2), Tok::Punct(":" | "="));
         if p.tok() == &Tok::Keyword("pub")
@@ -925,6 +939,7 @@ fn parse_file(
                     Tok::Keyword("fn" | "struct" | "enum" | "trait" | "effect" | "effects")
                 )
                 || pub_type
+                || pub_unit
                 || pub_value)
         {
             public = true;
@@ -932,6 +947,7 @@ fn parse_file(
         }
         let before = (functions.len(), structs.len(), enums.len(), traits.len());
         let effects_before = effects.len();
+        let units_before = units.len();
         let is_use = p.tok() == &Tok::Keyword("use");
         let late = items && is_use;
         if !matches!(p.tok(), Tok::Eof | Tok::Keyword("use")) {
@@ -993,6 +1009,15 @@ fn parse_file(
             Tok::Ident(word) if word == "type" && matches!(p.peek(1), Tok::Ident(_)) => {
                 match p.alias() {
                     Ok(s) => structs.push(s),
+                    Err(e) => {
+                        p.errors.push(e);
+                        p.skip_item(start);
+                    }
+                }
+            }
+            Tok::Ident(word) if word == "unit" && matches!(p.peek(1), Tok::Ident(_)) => {
+                match p.unit_def() {
+                    Ok(u) => units.push(u),
                     Err(e) => {
                         p.errors.push(e);
                         p.skip_item(start);
@@ -1095,6 +1120,7 @@ fn parse_file(
                     .iter()
                     .map(|e: &EffectDef| e.name.clone()),
             );
+            exports.extend(units[units_before..].iter().map(|u| u.name.clone()));
         }
     }
     top_values::read_as_calls(&mut functions, &mut p.errors);
@@ -1121,6 +1147,7 @@ fn parse_file(
             enums: share(enums),
             traits: share(traits),
             effects,
+            units: share(units),
             impls: share(impls),
             withouts,
             derives,
@@ -1159,6 +1186,11 @@ fn written_names(tokens: &[Token], into: &mut HashSet<String>) {
             Tok::Ident(name) => {
                 into.insert(name.clone());
             }
+            Tok::Number(text) => {
+                if let (_, Some(suffix)) = crate::lexer::split_number_suffix(text) {
+                    into.insert(suffix.to_string());
+                }
+            }
             Tok::Interp(pieces) => {
                 for piece in pieces {
                     if let Piece::Expr(inner) = piece {
@@ -1191,7 +1223,12 @@ fn ident_uses(tokens: &[Token], before: Option<&Tok>, into: &mut Vec<(String, Po
                     && matches!(
                         tokens.get(i + 1).map(|t| &t.tok),
                         Some(Tok::Punct("=" | "["))
-                    ));
+                    ))
+                    || (previous == Some(&Tok::Ident("unit".to_string()))
+                        && matches!(
+                            tokens.get(i + 1).map(|t| &t.tok),
+                            Some(Tok::Punct("=") | Tok::Newline | Tok::Eof) | None
+                        ));
                 let label = matches!(tokens.get(i + 1).map(|t| &t.tok), Some(Tok::Punct(":")));
                 let hole_call = name == "hole"
                     && previous != Some(&Tok::Punct("."))
@@ -1208,6 +1245,11 @@ fn ident_uses(tokens: &[Token], before: Option<&Tok>, into: &mut Vec<(String, Po
                 };
                 if !named && !label && !hole_call && !hole_label {
                     into.push((name.clone(), token.pos));
+                }
+            }
+            Tok::Number(text) => {
+                if let (_, Some(suffix)) = crate::lexer::split_number_suffix(text) {
+                    into.push((suffix.to_string(), token.pos));
                 }
             }
             Tok::Interp(pieces) => {
@@ -1951,6 +1993,7 @@ impl Parser<'_> {
                 statement: None,
                 sizes,
                 param_names: Vec::new(),
+                unit: None,
             });
         }
         self.unbuilt.push(Error::unsupported(pos, "an array type"));
@@ -1971,6 +2014,7 @@ impl Parser<'_> {
                     statement: None,
                     sizes: Vec::new(),
                     param_names: Vec::new(),
+                    unit: None,
                 }),
                 _ => {}
             }
@@ -1986,6 +2030,7 @@ impl Parser<'_> {
             statement: None,
             sizes: Vec::new(),
             param_names: Vec::new(),
+            unit: None,
         })
     }
 
@@ -2057,6 +2102,21 @@ impl Parser<'_> {
         }
     }
 
+    /// The position immediately after the previous token (on the same line),
+    /// used to require `<unit>` annotations to be attached without whitespace.
+    fn prev_end_pos(&self) -> Option<Pos> {
+        let prev = self.tokens.get(self.at.checked_sub(1)?)?;
+        let len = match &prev.tok {
+            Tok::Ident(s) | Tok::Number(s) => s.len(),
+            Tok::Punct(s) => s.len(),
+            _ => return None,
+        };
+        Some(Pos {
+            line: prev.pos.line,
+            col: prev.pos.col + len,
+        })
+    }
+
     /// Parses a type: a name, and the types in brackets after it, if any.
     fn ty(&mut self) -> Result<Type, Error> {
         let pos = self.pos();
@@ -2087,6 +2147,13 @@ impl Parser<'_> {
                     self.bump();
                     args = self.types()?;
                 }
+                let unit = if args.is_empty()
+                    && let Some(end_pos) = self.prev_end_pos()
+                {
+                    self.parse_unit_annotation(end_pos)?
+                } else {
+                    None
+                };
                 Ok(Type {
                     name,
                     pos,
@@ -2096,6 +2163,7 @@ impl Parser<'_> {
                     statement: None,
                     sizes: Vec::new(),
                     param_names: Vec::new(),
+                    unit,
                 })
             }
             Tok::Number(_) | Tok::Punct("-") => self.range_type(pos, names, None),
@@ -2127,6 +2195,11 @@ impl Parser<'_> {
             )
             .with_fix("bind the number to a name first, and write the name"));
         }
+        let unit = if let Some(end_pos) = self.prev_end_pos() {
+            self.parse_unit_annotation(end_pos)?
+        } else {
+            None
+        };
         match (&first, &end) {
             (Bound::Number(min), Bound::Number(end)) => {
                 if end.checked_sub(1).is_none_or(|max| max < min - 1) {
@@ -2160,6 +2233,7 @@ impl Parser<'_> {
                     statement: None,
                     sizes: Vec::new(),
                     param_names: Vec::new(),
+                    unit: None,
                 });
             }
             _ => {}
@@ -2173,6 +2247,7 @@ impl Parser<'_> {
             statement: None,
             sizes: Vec::new(),
             param_names: Vec::new(),
+            unit,
         })
     }
 
@@ -3179,10 +3254,11 @@ fn share<T>(items: Vec<T>) -> Vec<Arc<T>> {
 fn writes_float(token: &Token) -> bool {
     match &token.tok {
         Tok::Number(text) => {
-            !text.starts_with(['\'', '0']) && text.contains(['.', 'e', 'E'])
-                || text.starts_with("0.")
-                || text.starts_with("0e")
-                || text.starts_with("0E")
+            let (num, _) = crate::lexer::split_number_suffix(text);
+            !num.starts_with(['\'', '0']) && num.contains(['.', 'e', 'E'])
+                || num.starts_with("0.")
+                || num.starts_with("0e")
+                || num.starts_with("0E")
         }
         Tok::Ident(name) => name == "f32" || name == "f64",
         // The expressions in a string are tokens too.

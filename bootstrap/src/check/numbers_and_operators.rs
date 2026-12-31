@@ -290,6 +290,18 @@ impl Int {
         other.holds_in(self)
     }
 
+    /// Exact range obtained by multiplying every number in `self` by positive
+    /// integer `factor`, or `None` if the scaled bounds exceed 128 bits.
+    pub(super) fn scale_exact(self, factor: u128) -> Option<Int> {
+        let f = Edge {
+            negative: false,
+            size: factor,
+        };
+        let low = self.bottom().mul(f)?;
+        let high = self.top().mul(f)?;
+        Int::between_bounds(low, high)
+    }
+
     /// Whether the range is one of the named sizes.
     pub(super) fn is_size(self) -> bool {
         self.size_name().is_some()
@@ -810,7 +822,7 @@ fn float_of_place(wanted: &Want) -> &Want {
 
 pub(super) fn flexible(e: &Expr) -> bool {
     match e {
-        Expr::Number { .. } => true,
+        Expr::Number { text, .. } => crate::lexer::split_number_suffix(text).1.is_none(),
         Expr::Arith { left, right, .. } => flexible(left) && flexible(right),
         Expr::Match(m) => literal_blocks(m),
         _ => false,
@@ -1016,6 +1028,9 @@ impl<'a> Checker<'a> {
     ) -> Ty {
         let wanted = match want {
             Want::Ty(t @ (Ty::Int(_) | Ty::Flex(_) | Ty::Float(_))) => Want::Ty(t.clone()),
+            Want::Ty(Ty::Unit(inner, _)) if matches!(inner.as_ref(), Ty::Float(_)) => {
+                Want::Ty(inner.as_ref().clone())
+            }
             _ => Want::Any,
         };
         let defs = self.defs;
@@ -1031,17 +1046,18 @@ impl<'a> Checker<'a> {
         // alone, where the exact range of the result fits a type, and takes
         // the type of the number where it does not.
         let (l, r) = match (flexible(left), flexible(right)) {
-            // `-x`, which is a float, float array, or `Vector` struct with its sign flipped.
+            // `-x`, which is a float, unit-typed float, float array, or `Vector` struct with its sign flipped.
             (true, false) if unary => {
                 let by = match want {
                     Want::Ty(Ty::Float(_) | Ty::Array(..) | Ty::Matrix(..) | Ty::DynArray(..)) => {
                         want
                     }
+                    Want::Ty(Ty::Unit(inner, _)) if matches!(inner.as_ref(), Ty::Float(_)) => want,
                     Want::Ty(t) if defs.vector_float(t).is_some() => want,
                     _ => &Want::Any,
                 };
                 let r = self.expr(body, right, by);
-                if matches!(r, Ty::Float(_)) || defs.vector_float(&r).is_some() {
+                if matches!(r.strip_unit(), Ty::Float(_)) || defs.vector_float(&r).is_some() {
                     return r;
                 }
                 if let Some((elem, _)) = for_arrays::any_array_shape(&r) {
@@ -1179,7 +1195,7 @@ impl<'a> Checker<'a> {
         };
         let symbol = op.symbol();
         if matches!(op, ArithOp::Div | ArithOp::Rem)
-            && let Ty::Int(b) = &r
+            && let Ty::Int(b) = r.strip_unit()
             && b.min() <= 0
             && 0 <= b.max()
         {
@@ -1446,6 +1462,141 @@ impl<'a> Checker<'a> {
                 }
                 (None, None) => {}
             }
+        }
+        if matches!(&l, Ty::Unit(..)) || matches!(&r, Ty::Unit(..)) {
+            if l.unknown() || r.unknown() {
+                return Ty::Unknown;
+            }
+            let (l_base, l_dim_opt) = l.split_unit();
+            let (r_base, r_dim_opt) = r.split_unit();
+            let l_dim = l_dim_opt.cloned().unwrap_or_else(Dim::one);
+            let r_dim = r_dim_opt.cloned().unwrap_or_else(Dim::one);
+            let res_dim = match op {
+                ArithOp::Sub if unary => r_dim.clone(),
+                ArithOp::Add | ArithOp::Sub | ArithOp::Rem => {
+                    if l_dim != r_dim {
+                        let ld = l_dim.format(&defs.file.units);
+                        let rd = r_dim.format(&defs.file.units);
+                        let a = defs.describe(&l, body.scope);
+                        let b = defs.describe(&r, body.scope);
+                        self.errors.push(Error::new(
+                            op_pos,
+                            format!(
+                                "`{symbol}` requires matching units, and the sides have units `{ld}` ({a}) and `{rd}` ({b})"
+                            ),
+                        ));
+                        return Ty::Unknown;
+                    }
+                    l_dim.clone()
+                }
+                ArithOp::Mul => l_dim.mul(&r_dim),
+                ArithOp::Div => l_dim.div(&r_dim),
+                ArithOp::Pow => {
+                    if let Expr::Number {
+                        magnitude,
+                        negative,
+                        ..
+                    } = right
+                        && r_dim.is_empty()
+                        && let Ok(mag) = i32::try_from(*magnitude)
+                    {
+                        let exp = if *negative { -mag } else { mag };
+                        l_dim.pow(exp)
+                    } else {
+                        let a = defs.describe(&l, body.scope);
+                        let b = defs.describe(&r, body.scope);
+                        self.errors.push(Error::new(
+                            op_pos,
+                            format!("`^` on a unit-typed value requires a dimensionless constant integer exponent, and the sides are {a} and {b}"),
+                        ));
+                        return Ty::Unknown;
+                    }
+                }
+            };
+            return match (l_base, r_base) {
+                (Ty::Int(a), Ty::Int(b))
+                    if a == b
+                        && exact(op, *a, *b).is_some_and(|e| e.wide() && !a.wide())
+                        && self.would_fit(body, expr, *a) =>
+                {
+                    Ty::with_dim(Ty::Int(*a), res_dim)
+                }
+                (Ty::Int(a), Ty::Int(b)) if let Some(exact) = exact(op, *a, *b) => {
+                    let at = match op {
+                        ArithOp::Div | ArithOp::Rem => a.hull(*b).and_then(|h| h.hull(exact)),
+                        _ => Some(exact),
+                    }
+                    .unwrap_or(exact);
+                    let at = match op {
+                        ArithOp::Rem
+                            if at.signed()
+                                && a.min() == at.holder().min()
+                                && b.min() < 0
+                                && at.holder().bits() < 64 =>
+                        {
+                            Int::sized(true, 2 * at.holder().bits())
+                        }
+                        _ => at,
+                    };
+                    for (side, own) in [(left, *a), (right, *b)] {
+                        if own != at {
+                            self.widened.insert(addr(side), at);
+                        }
+                    }
+                    Ty::with_dim(Ty::Int(exact), res_dim)
+                }
+                (Ty::Float(a), Ty::Float(b)) if a == b && op != ArithOp::Rem => {
+                    Ty::with_dim(Ty::Float(*a), res_dim)
+                }
+                (Ty::Float(a), Ty::Int(b))
+                    if op == ArithOp::Pow
+                        && ((b.min() >= 0 && b.max() <= u64::MAX as i128)
+                            || matches!(
+                                right,
+                                Expr::Number {
+                                    negative: false,
+                                    ..
+                                }
+                            )) =>
+                {
+                    Ty::with_dim(Ty::Float(*a), res_dim)
+                }
+                (Ty::Float(_), Ty::Float(_)) if op == ArithOp::Rem => {
+                    self.errors
+                        .push(Error::unsupported(op_pos, "`%` of floats"));
+                    Ty::Unknown
+                }
+                (Ty::Float(_), Ty::Float(_)) => {
+                    self.errors.push(Error::unsupported(
+                        op_pos,
+                        "an `f32` and an `f64` in one operator",
+                    ));
+                    Ty::Unknown
+                }
+                (Ty::Float(_), Ty::Int(_) | Ty::Flex(_))
+                | (Ty::Int(_) | Ty::Flex(_), Ty::Float(_)) => {
+                    let (a, b) = (defs.describe(&l, body.scope), defs.describe(&r, body.scope));
+                    self.errors.push(
+                        Error::new(
+                            op_pos,
+                            format!(
+                                "`{symbol}` takes two whole numbers or two floats, and the sides \
+                                 are {a} and {b}"
+                            ),
+                        )
+                        .with_fix("`float(n)` makes a float of a whole number"),
+                    );
+                    Ty::Unknown
+                }
+                _ => {
+                    let (a, b) = (defs.describe(&l, body.scope), defs.describe(&r, body.scope));
+                    self.errors.push(Error::new(
+                        op_pos,
+                        format!("`{symbol}` cannot combine {a} and {b}"),
+                    ));
+                    Ty::Unknown
+                }
+            };
         }
         let gives = match (&l, &r) {
             (Ty::Unknown, _) | (_, Ty::Unknown) => return Ty::Unknown,
@@ -1842,6 +1993,11 @@ impl<'a> Checker<'a> {
     /// fixed-size float arrays (`2.0 * a`, `a * 2.0`, `a / 2.0`) and `Vector`
     /// structs.
     fn float_side_want(&self, other: &Ty) -> Want {
+        if let Ty::Unit(inner, _) = other
+            && matches!(inner.as_ref(), Ty::Float(_))
+        {
+            return Want::Ty(inner.as_ref().clone());
+        }
         if let Some((elem @ Ty::Float(_), _)) = for_arrays::any_array_shape(other) {
             return Want::Ty(elem.clone());
         }
@@ -1945,11 +2101,35 @@ impl<'a> Checker<'a> {
         want: &Want,
     ) -> Ty {
         let defs = self.defs;
+        let (_, suffix) = crate::lexer::split_number_suffix(text);
+        let unit_dim = if let Some(u_name) = suffix {
+            let Some(dim) = resolve_unit_name(
+                u_name,
+                pos,
+                &defs.resolved_units,
+                &defs.unit_names,
+                &defs.resolution,
+            ) else {
+                self.errors
+                    .push(Error::new(pos, format!("unknown unit `{u_name}`")));
+                return Ty::Unknown;
+            };
+            Some(dim)
+        } else {
+            None
+        };
         let float = match want {
             Want::Ty(Ty::Float(float)) => *float,
+            Want::Ty(Ty::Unit(inner, _))
+                if unit_dim.is_some()
+                    && let Ty::Float(float) = inner.as_ref() =>
+            {
+                *float
+            }
             Want::Any | Want::Unused | Want::Ty(Ty::Unknown | Ty::Flex(_)) => Float::F64,
             Want::Ty(Ty::Enum(e, args))
-                if !defs.withouts.contains(&(defs.convert(), Def::Enum(*e)))
+                if unit_dim.is_none()
+                    && !defs.withouts.contains(&(defs.convert(), Def::Enum(*e)))
                     && !args.iter().any(Ty::unknown) =>
             {
                 let float_cases: Vec<Float> = defs.cases[*e]
@@ -1972,9 +2152,13 @@ impl<'a> Checker<'a> {
             }
             Want::Ty(needed) => {
                 let needed = defs.describe(needed, body.scope);
+                let got = match &unit_dim {
+                    Some(d) => format!("a float with unit `{}`", d.format(&defs.file.units)),
+                    None => "a float".to_string(),
+                };
                 self.errors.push(Error::new(
                     pos,
-                    format!("this is a float, where {needed} is needed"),
+                    format!("this is {got}, where {needed} is needed"),
                 ));
                 return Ty::Unknown;
             }
@@ -1994,7 +2178,10 @@ impl<'a> Checker<'a> {
                 ),
             ));
         }
-        Ty::Float(float)
+        match unit_dim {
+            Some(dim) => Ty::with_dim(Ty::Float(float), dim),
+            None => Ty::Float(float),
+        }
     }
 
     /// Checks a whole number literal, which becomes the type that is wanted
@@ -2013,63 +2200,123 @@ impl<'a> Checker<'a> {
             negative: negative && magnitude != 0,
             size: magnitude,
         };
+        let suffix = match expr {
+            Expr::Number { text, .. } => crate::lexer::split_number_suffix(text).1,
+            _ => None,
+        };
+        let unit_dim = if let Some(u_name) = suffix {
+            let Some(dim) = resolve_unit_name(
+                u_name,
+                pos,
+                &defs.resolved_units,
+                &defs.unit_names,
+                &defs.resolution,
+            ) else {
+                self.errors
+                    .push(Error::new(pos, format!("unknown unit `{u_name}`")));
+                return Ty::Unknown;
+            };
+            Some(dim)
+        } else {
+            None
+        };
         // A character outside ASCII takes more than one byte in a text.
         let wide = expr_is_wide_character(expr, magnitude);
-        let int = match want {
-            Want::Ty(Ty::Int(int)) => *int,
-            Want::Any | Want::Unused => Int::I64,
-            Want::Ty(t @ (Ty::Unknown | Ty::Flex(_))) => return t.clone(),
-            Want::Ty(Ty::Enum(e, args))
-                if !defs.withouts.contains(&(defs.convert(), Def::Enum(*e)))
-                    && !args.iter().any(Ty::unknown) =>
-            {
-                let int_cases: Vec<Int> = defs.cases[*e]
-                    .iter()
-                    .filter_map(|held| match held.as_ref().map(|h| h.subst(args)) {
-                        Some(Ty::Int(n)) => Some(n),
-                        _ => None,
-                    })
-                    .collect();
-                let picked = if int_cases.len() == 1 {
-                    Some(int_cases[0])
-                } else if int_cases.len() > 1 {
-                    let fitting: Vec<Int> = int_cases
-                        .iter()
-                        .copied()
-                        .filter(|n| {
-                            !edge.less(n.bottom())
-                                && !n.top().less(edge)
-                                && !(wide && n.bits() == 8)
-                        })
-                        .collect();
-                    (fitting.len() == 1).then(|| fitting[0])
-                } else {
-                    None
-                };
-                match picked {
-                    Some(int) => int,
-                    None => {
-                        let needed = defs.describe(&Ty::Enum(*e, args.clone()), body.scope);
+        let int = if let Some(dim) = &unit_dim {
+            match want {
+                Want::Ty(Ty::Unit(inner, want_dim)) if dim == want_dim => {
+                    if let Ty::Int(int) = inner.as_ref() {
+                        *int
+                    } else {
+                        let needed =
+                            defs.describe(&Ty::Unit(inner.clone(), want_dim.clone()), body.scope);
                         self.errors.push(Error::new(
                             pos,
-                            format!("this is a number, where {needed} is needed"),
+                            format!(
+                                "this is a whole number with unit `{}`, where {needed} is needed",
+                                dim.format(&defs.file.units)
+                            ),
                         ));
                         return Ty::Unknown;
                     }
                 }
+                Want::Any | Want::Unused | Want::Ty(Ty::Unknown | Ty::Flex(_)) => {
+                    Int::between_bounds(edge, edge).unwrap_or(Int::I64)
+                }
+                Want::Ty(needed) => {
+                    let needed = defs.describe(needed, body.scope);
+                    self.errors.push(Error::new(
+                        pos,
+                        format!(
+                            "this has unit `{}`, where {needed} is needed",
+                            dim.format(&defs.file.units)
+                        ),
+                    ));
+                    return Ty::Unknown;
+                }
+                Want::Proof => {
+                    self.errors
+                        .push(Error::new(pos, "this is a number, where a proof is needed"));
+                    return Ty::Unknown;
+                }
             }
-            Want::Ty(needed) => {
-                let needed = defs.describe(needed, body.scope);
-                self.errors.push(Error::new(
-                    pos,
-                    format!("this is a number, where {needed} is needed"),
-                ));
-                return Ty::Unknown;
-            }
-            Want::Proof => {
-                self.errors
-                    .push(Error::new(pos, "this is a number, where a proof is needed"));
-                return Ty::Unknown;
+        } else {
+            match want {
+                Want::Ty(Ty::Int(int)) => *int,
+                Want::Any | Want::Unused => Int::I64,
+                Want::Ty(t @ (Ty::Unknown | Ty::Flex(_))) => return t.clone(),
+                Want::Ty(Ty::Enum(e, args))
+                    if !defs.withouts.contains(&(defs.convert(), Def::Enum(*e)))
+                        && !args.iter().any(Ty::unknown) =>
+                {
+                    let int_cases: Vec<Int> = defs.cases[*e]
+                        .iter()
+                        .filter_map(|held| match held.as_ref().map(|h| h.subst(args)) {
+                            Some(Ty::Int(n)) => Some(n),
+                            _ => None,
+                        })
+                        .collect();
+                    let picked = if int_cases.len() == 1 {
+                        Some(int_cases[0])
+                    } else if int_cases.len() > 1 {
+                        let fitting: Vec<Int> = int_cases
+                            .iter()
+                            .copied()
+                            .filter(|n| {
+                                !edge.less(n.bottom())
+                                    && !n.top().less(edge)
+                                    && !(wide && n.bits() == 8)
+                            })
+                            .collect();
+                        (fitting.len() == 1).then(|| fitting[0])
+                    } else {
+                        None
+                    };
+                    match picked {
+                        Some(int) => int,
+                        None => {
+                            let needed = defs.describe(&Ty::Enum(*e, args.clone()), body.scope);
+                            self.errors.push(Error::new(
+                                pos,
+                                format!("this is a number, where {needed} is needed"),
+                            ));
+                            return Ty::Unknown;
+                        }
+                    }
+                }
+                Want::Ty(needed) => {
+                    let needed = defs.describe(needed, body.scope);
+                    self.errors.push(Error::new(
+                        pos,
+                        format!("this is a number, where {needed} is needed"),
+                    ));
+                    return Ty::Unknown;
+                }
+                Want::Proof => {
+                    self.errors
+                        .push(Error::new(pos, "this is a number, where a proof is needed"));
+                    return Ty::Unknown;
+                }
             }
         };
         let fits = !edge.less(int.bottom()) && !int.top().less(edge);
@@ -2099,7 +2346,10 @@ impl<'a> Checker<'a> {
                 ),
             ));
         }
-        Ty::Int(int)
+        match unit_dim {
+            Some(dim) => Ty::with_dim(Ty::Int(int), dim),
+            None => Ty::Int(int),
+        }
     }
 
     /// Checks a call of a function the compiler builds for the prelude: it

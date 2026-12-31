@@ -532,6 +532,52 @@ fn first_why(a: Option[str], b: Option[str]) -> Option[str] {
   }
 }
 
+// The byte offset where the numeric part of a decimal literal ends and an
+// optional trailing unit suffix begins, or `text.size` if there is none.
+fn number_part_end(bytes: Slice[Byte]) -> Nat {
+  n = bytes.size
+  mut i: Nat = 0
+  loop k in 0..n {
+    c = bytes[k]
+    if is_digit(c) or c == '_' { i = k + 1 } else { break }
+  }
+  if i < n and bytes[i] == '.' {
+    i = i + 1
+    loop k in i..n {
+      c = bytes[k]
+      if is_digit(c) or c == '_' { i = k + 1 } else { break }
+    }
+  }
+  if i < n and (bytes[i] == 'e' or bytes[i] == 'E') {
+    has_exp = if i + 1 >= n {
+      true
+    } else {
+      nxt = bytes[i + 1]
+      nxt == '+' or nxt == '-' or is_digit(nxt)
+    }
+    if has_exp {
+      i = i + 1
+      if i < n and (bytes[i] == '+' or bytes[i] == '-') { i = i + 1 }
+      loop k in i..n {
+        c = bytes[k]
+        if is_digit(c) or c == '_' { i = k + 1 } else { break }
+      }
+    }
+  }
+  if i < n and is_letter(bytes[i]) {
+    mut ok = true
+    loop k in i..n {
+      if not is_word_byte(bytes[k]) {
+        ok = false
+        break
+      }
+    }
+    if ok { i } else { n }
+  } else {
+    n
+  }
+}
+
 // Why the text of a number, as the lexer reads it, is not written as the
 // lexical rules say, or none when it is.
 fn check_number(text: str) -> Option[str] <Alloc> {
@@ -541,21 +587,23 @@ fn check_number(text: str) -> Option[str] <Alloc> {
   } else if starts_with(text, "0b") {
     digits(part(bytes, 2, text.size), 2, "binary")
   } else {
-    mantissa_end = match index_of(text, 'e') {
+    num_end = number_part_end(bytes)
+    num = part(bytes, 0, num_end)
+    mantissa_end = match index_of(num, 'e') {
       .some(at) {
-        match index_of(text, 'E') {
+        match index_of(num, 'E') {
           .some(other) { if other < at { other } else { at } }
           .none { at }
         }
       }
       .none {
-        match index_of(text, 'E') {
+        match index_of(num, 'E') {
           .some(other) { other }
-          .none { text.size }
+          .none { num.size }
         }
       }
     }
-    mantissa = part(bytes, 0, mantissa_end)
+    mantissa = part(num, 0, mantissa_end)
     whole_end = match index_of(mantissa, '.') {
       .some(at) { at }
       .none { mantissa.size }
@@ -566,12 +614,12 @@ fn check_number(text: str) -> Option[str] <Alloc> {
     } else {
       .none
     }
-    third = if mantissa_end < text.size {
+    third = if mantissa_end < num.size {
       mut from = mantissa_end + 1
-      loop i in from..text.size {
-        if text[i] == '+' or text[i] == '-' { from = i + 1 } else { break }
+      loop i in from..num.size {
+        if num[i] == '+' or num[i] == '-' { from = i + 1 } else { break }
       }
-      digits(part(bytes, from, text.size), 10, "decimal")
+      digits(part(num, from, num.size), 10, "decimal")
     } else {
       .none
     }

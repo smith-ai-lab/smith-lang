@@ -332,6 +332,43 @@ impl Parser<'_> {
         }
     }
 
+    /// If token `at` is a `<` directly attached (no whitespace) to the
+    /// previous token, returns the index of the matching `>` of a unit
+    /// annotation so statement/effect scanners skip over `<unit_expr>`.
+    fn unit_annotation_end(&self, at: usize) -> Option<usize> {
+        let lt = self.tokens.get(at)?;
+        if lt.tok != Tok::Punct("<") {
+            return None;
+        }
+        let prev = self.tokens.get(at.checked_sub(1)?)?;
+        let prev_len = match &prev.tok {
+            Tok::Ident(s) | Tok::Number(s) => s.len(),
+            Tok::Punct(s) => s.len(),
+            _ => return None,
+        };
+        if lt.pos
+            != (Pos {
+                line: prev.pos.line,
+                col: prev.pos.col + prev_len,
+            })
+        {
+            return None;
+        }
+        let mut i = at + 1;
+        let mut depth = 0usize;
+        while let Some(tok) = self.tokens.get(i) {
+            match &tok.tok {
+                Tok::Punct("(") => depth += 1,
+                Tok::Punct(")") if depth > 0 => depth -= 1,
+                Tok::Punct(">") if depth == 0 => return Some(i),
+                Tok::Punct("{" | "," | "=") | Tok::Newline | Tok::Eof => return None,
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
     /// Reads the type of a parameter when it is a statement, which ends at the
     /// `,` or `)` that ends the parameter, or at the `=` of its default.
     pub(super) fn param_statement_type(&mut self) -> Option<Type> {
@@ -340,8 +377,13 @@ impl Parser<'_> {
         }
         let mut depth = 0usize;
         let mut found = false;
-        for (i, token) in self.tokens[self.at..].iter().enumerate() {
+        let mut i = 0usize;
+        while let Some(token) = self.tokens.get(self.at + i) {
             match &token.tok {
+                Tok::Punct("<") if let Some(end) = self.unit_annotation_end(self.at + i) => {
+                    i = end - self.at + 1;
+                    continue;
+                }
                 Tok::Punct("<") if self.effects_at(self.at + i) => return None,
                 Tok::Punct("(" | "[" | "{") => depth += 1,
                 Tok::Punct(")" | "]" | "}") if depth == 0 => break,
@@ -352,6 +394,7 @@ impl Parser<'_> {
                 Tok::Eof => break,
                 _ => {}
             }
+            i += 1;
         }
         if !found {
             return None;
@@ -398,6 +441,7 @@ impl Parser<'_> {
             statement: Some(Box::new(statement)),
             sizes: Vec::new(),
             param_names: Vec::new(),
+            unit: None,
         })
     }
 
@@ -408,8 +452,13 @@ impl Parser<'_> {
             return None;
         }
         let mut compared = false;
-        for (i, token) in self.tokens[self.at..].iter().enumerate() {
+        let mut i = 0usize;
+        while let Some(token) = self.tokens.get(self.at + i) {
             match &token.tok {
+                Tok::Punct("<") if let Some(end) = self.unit_annotation_end(self.at + i) => {
+                    i = end - self.at + 1;
+                    continue;
+                }
                 Tok::Punct("<") if compared && self.effects_at(self.at + i) => {
                     return Some(token.pos);
                 }
@@ -421,6 +470,7 @@ impl Parser<'_> {
                 | Tok::Eof => return None,
                 _ => {}
             }
+            i += 1;
         }
         None
     }
@@ -432,8 +482,13 @@ impl Parser<'_> {
         if self.tok() == &Tok::Keyword("fn") {
             return false;
         }
-        for (i, token) in self.tokens[self.at..].iter().enumerate() {
+        let mut i = 0usize;
+        while let Some(token) = self.tokens.get(self.at + i) {
             match &token.tok {
+                Tok::Punct("<") if let Some(end) = self.unit_annotation_end(self.at + i) => {
+                    i = end - self.at + 1;
+                    continue;
+                }
                 Tok::Punct("<") if self.effects_at(self.at + i) => return false,
                 Tok::Punct("==" | "!=" | "<" | "<=" | ">" | ">=")
                 | Tok::Keyword("and" | "or" | "not") => return true,
@@ -443,6 +498,7 @@ impl Parser<'_> {
                 | Tok::Eof => return false,
                 _ => {}
             }
+            i += 1;
         }
         false
     }
@@ -603,6 +659,7 @@ impl Parser<'_> {
             statement: None,
             sizes: Vec::new(),
             param_names: Vec::new(),
+            unit: None,
         };
         let own = if self.tok() == &Tok::Punct("->") {
             self.bump();
@@ -644,6 +701,7 @@ impl Parser<'_> {
             statement: None,
             sizes: Vec::new(),
             param_names,
+            unit: None,
         };
         let takes = marks.iter().map(|(t, m, _, _)| *t || *m).collect();
         let muts = marks.iter().map(|m| m.1).collect();

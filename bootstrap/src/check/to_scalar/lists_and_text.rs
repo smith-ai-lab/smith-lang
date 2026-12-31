@@ -1176,7 +1176,7 @@ impl<'a> Lowering<'a> {
         to: &Ty,
         values: Vec<form::Value>,
     ) -> Vec<form::Value> {
-        let signed = matches!(from, Ty::Int(t) if t.min() < 0);
+        let signed = matches!(from.strip_unit(), Ty::Int(t) if t.min() < 0);
         let wanted = self.scalars(to);
         (values.into_iter().zip(wanted))
             .map(|(value, want)| match (out.types[value.0], want) {

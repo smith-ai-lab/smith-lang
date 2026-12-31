@@ -56,7 +56,10 @@ mod statements;
 mod structs_tuples_and_enums;
 mod to_scalar;
 mod traits;
+mod units;
 mod values;
+
+use units::{Dim, ResolvedUnit, eval_type_unit, resolve_all_units, resolve_unit_name, scale_ratio};
 
 use crate::core;
 use crate::diag::{Error, Pos};
@@ -403,6 +406,7 @@ fn clone_file_shallow(file: &File) -> File {
         enums: file.enums.clone(),
         traits: file.traits.clone(),
         effects: file.effects.clone(),
+        units: file.units.clone(),
         impls: file.impls.clone(),
         withouts: file.withouts.clone(),
         derives: file.derives.clone(),
@@ -435,6 +439,7 @@ struct CachedStdPiece {
     enums: Vec<Arc<Enum>>,
     traits: Vec<Arc<Trait>>,
     effects: Vec<crate::parser::EffectDef>,
+    units: Vec<Arc<crate::parser::UnitDef>>,
     impls: Vec<Arc<Impl>>,
     withouts: Vec<crate::parser::Without>,
     derives: Vec<crate::parser::Derive>,
@@ -452,6 +457,7 @@ impl CachedStdPiece {
             enums: file.enums,
             traits: file.traits,
             effects: file.effects,
+            units: file.units,
             impls: file.impls,
             withouts: file.withouts,
             derives: file.derives,
@@ -469,6 +475,7 @@ impl CachedStdPiece {
             enums: self.enums.clone(),
             traits: self.traits.clone(),
             effects: self.effects.clone(),
+            units: self.units.clone(),
             impls: self.impls.clone(),
             withouts: self.withouts.clone(),
             derives: self.derives.clone(),
@@ -919,6 +926,10 @@ enum Ty {
     Int(Int),
     /// A float type.
     Float(Float),
+    /// A numeric type (`Ty::Int` or `Ty::Float`) tagged with a non-empty
+    /// compile-time physical dimension. Erases completely to its inner type
+    /// during scalar lowering.
+    Unit(Box<Ty>, Dim),
     /// A struct, by its place in the file's structs, with a type for each
     /// of its type parameters.
     Struct(usize, Vec<Ty>),
@@ -1086,7 +1097,8 @@ impl Float {
     /// is `None` where the number is too large for the type, as the literal
     /// is then an infinity, which no literal is.
     pub(crate) fn bits_of(self, text: &str, negative: bool) -> Option<u64> {
-        let digits: String = text.chars().filter(|c| *c != '_').collect();
+        let (num_text, _) = crate::lexer::split_number_suffix(text);
+        let digits: String = num_text.chars().filter(|c| *c != '_').collect();
         let (bits, finite) = match self {
             Float::F32 => {
                 let x: f32 = digits.parse().ok()?;
@@ -1106,6 +1118,32 @@ impl Float {
 }
 
 impl Ty {
+    /// Wraps a numeric type in a compile-time dimension, erasing directly to
+    /// `inner` when `dim` is dimensionless (empty) or `inner` is unknown.
+    pub(super) fn with_dim(inner: Ty, dim: Dim) -> Ty {
+        if dim.is_empty() || inner.unknown() {
+            inner
+        } else {
+            Ty::Unit(Box::new(inner), dim)
+        }
+    }
+
+    /// Splits a type into its underlying numeric type and optional non-empty dimension.
+    pub(super) fn split_unit(&self) -> (&Ty, Option<&Dim>) {
+        match self {
+            Ty::Unit(inner, dim) => (inner, Some(dim)),
+            other => (other, None),
+        }
+    }
+
+    /// Erases any compile-time unit wrapper, returning the underlying scalar type.
+    pub(super) fn strip_unit(&self) -> &Ty {
+        match self {
+            Ty::Unit(inner, _) => inner,
+            other => other,
+        }
+    }
+
     /// The struct `s` with these types, or unknown if one of them is.
     fn structure(s: usize, args: Vec<Ty>) -> Ty {
         if args.contains(&Ty::Unknown) {
@@ -1721,6 +1759,7 @@ fn impl_head(ty: &Ty) -> Option<ImplHead> {
         Ty::Text => Some(ImplHead::Text),
         Ty::Int(_) => Some(ImplHead::Int),
         Ty::Float(_) => Some(ImplHead::Float),
+        Ty::Unit(inner, _) => impl_head(inner),
         Ty::Struct(s, _) => Some(ImplHead::Struct(*s)),
         Ty::Enum(e, _) => Some(ImplHead::Enum(*e)),
         Ty::Tuple(_) => Some(ImplHead::Tuple),
@@ -1773,6 +1812,11 @@ struct Defs<'a> {
     types: ScopeTable<'a, Item>,
     /// The declared effects and effect groups, keyed by `(defining_module, name)`.
     effect_names: ScopeTable<'a, usize>,
+    /// The declared units of measure, keyed by `(defining_module, name)`.
+    unit_names: ScopeTable<'a, usize>,
+    /// Resolved dimensions and exact rational scaling factors for every `UnitDef`
+    /// in `file.units`, indexed in parallel with `file.units`.
+    resolved_units: Vec<ResolvedUnit>,
     /// The functions of traits with each name, as the trait and the
     /// function's place in it.
     trait_fns: Map<&'a str, Vec<(usize, usize)>>,
@@ -2536,6 +2580,37 @@ impl<'a> Defs<'a> {
     /// The type a type written in the source stands for, among the type
     /// parameters of `scope`. Mistakes go in `errors`.
     fn resolve(&self, t: &Type, scope: &Scope, errors: &mut Vec<Error>) -> Ty {
+        let base = self.resolve_inner(t, scope, errors);
+        let Some(uexpr) = &t.unit else {
+            return base;
+        };
+        if base.unknown() {
+            return Ty::Unknown;
+        }
+        let Some(dim) = eval_type_unit(
+            uexpr,
+            &self.resolved_units,
+            &self.unit_names,
+            &self.resolution,
+            errors,
+        ) else {
+            return Ty::Unknown;
+        };
+        match base {
+            Ty::Int(_) | Ty::Float(_) => Ty::with_dim(base, dim),
+            Ty::Unit(inner, existing) => Ty::with_dim(*inner, existing.mul(&dim)),
+            other => {
+                let got = self.describe(&other, scope);
+                errors.push(Error::new(
+                    uexpr.pos(),
+                    format!("units apply only to numeric types, and this is {got}"),
+                ));
+                Ty::Unknown
+            }
+        }
+    }
+
+    fn resolve_inner(&self, t: &Type, scope: &Scope, errors: &mut Vec<Error>) -> Ty {
         let name = t.name.as_str();
         if t.unbuilt() || (name.contains('@') && self.refused_qualified.contains(&t.pos)) {
             return Ty::Unknown;
@@ -3417,6 +3492,13 @@ impl<'a> Defs<'a> {
             Ty::Text => TEXT.to_string(),
             Ty::Int(int) => self.spelling(*int).to_string(),
             Ty::Float(float) => float.written().to_string(),
+            Ty::Unit(inner, dim) => {
+                format!(
+                    "{}<{}>",
+                    self.text(inner, scope),
+                    dim.format(&self.file.units)
+                )
+            }
             // A lambda that holds the values of what it reads is of the function
             // type it has, as no source writes the struct that holds them.
             Ty::Struct(s, args) if self.env_lambda(*s).is_some() => {
@@ -4659,6 +4741,10 @@ fn check_file(
     for (i, e) in file.effects.iter().enumerate() {
         effect_names.insert(e.pos, &e.name, i);
     }
+    let mut unit_names: ScopeTable<usize> = ScopeTable::default();
+    for (i, u) in file.units.iter().enumerate() {
+        unit_names.insert(u.pos, &u.name, i);
+    }
     check_groups(&file, &resolution, &effect_names, &mut errors);
     declarations(
         &file,
@@ -4673,6 +4759,7 @@ fn check_file(
         functions: function_names,
         types,
         effects: effect_names,
+        units: unit_names,
         trait_fns,
     };
     let mut roots = roots_of(&file, start_at, whole);
@@ -4741,6 +4828,7 @@ fn check_file(
                     n.trait_fns,
                     n.types,
                     n.effects,
+                    n.units,
                     &items,
                     &reached_types,
                     refused_qualified,
@@ -4807,6 +4895,7 @@ fn check_file(
             n.trait_fns,
             n.types,
             n.effects,
+            n.units,
             &items,
             &reached_types,
             refused_qualified,
@@ -4841,6 +4930,7 @@ fn check_file(
         names.trait_fns,
         names.types,
         names.effects,
+        names.units,
         &items,
         &reached_types,
         refused_qualified,
@@ -5086,6 +5176,7 @@ fn rebuild_names(file: &File) -> Names<'_> {
     let mut types: ScopeTable<Item> = ScopeTable::default();
     let mut trait_fns: Map<&str, Vec<(usize, usize)>> = Map::default();
     let mut effects: ScopeTable<usize> = ScopeTable::default();
+    let mut units: ScopeTable<usize> = ScopeTable::default();
     for (i, f) in file.functions.iter().enumerate() {
         functions.insert(f.pos, &f.name, i);
     }
@@ -5107,10 +5198,14 @@ fn rebuild_names(file: &File) -> Names<'_> {
     for (i, e) in file.effects.iter().enumerate() {
         effects.insert(e.pos, &e.name, i);
     }
+    for (i, u) in file.units.iter().enumerate() {
+        units.insert(u.pos, &u.name, i);
+    }
     Names {
         functions,
         types,
         effects,
+        units,
         trait_fns,
     }
 }
@@ -5126,11 +5221,13 @@ fn build_defs<'a>(
     trait_fns: Map<&'a str, Vec<(usize, usize)>>,
     types: ScopeTable<'a, Item>,
     effect_names: ScopeTable<'a, usize>,
+    unit_names: ScopeTable<'a, usize>,
     items: &Items,
     reached_types: &[Def],
     refused_qualified: &'a [Pos],
     errors: &mut Vec<Error>,
 ) -> Defs<'a> {
+    let resolved_units = resolve_all_units(file, &unit_names, &resolution, errors);
     let mut defs = Defs {
         file,
         whole,
@@ -5140,6 +5237,8 @@ fn build_defs<'a>(
         function_names,
         types,
         effect_names,
+        unit_names,
+        resolved_units,
         trait_fns,
         cyclic: vec![false; file.structs.len()],
         cyclic_enums: vec![false; file.enums.len()],
@@ -5742,6 +5841,7 @@ struct Names<'a> {
     functions: ScopeTable<'a, usize>,
     types: ScopeTable<'a, Item>,
     effects: ScopeTable<'a, usize>,
+    units: ScopeTable<'a, usize>,
     trait_fns: Map<&'a str, Vec<(usize, usize)>>,
 }
 
@@ -5851,6 +5951,7 @@ impl<'a> Names<'a> {
             functions: ScopeTable::default(),
             types: ScopeTable::default(),
             effects: ScopeTable::default(),
+            units: ScopeTable::default(),
             trait_fns: Map::default(),
         };
         for (i, f) in file.functions.iter().enumerate() {
@@ -5858,6 +5959,9 @@ impl<'a> Names<'a> {
         }
         for (i, e) in file.effects.iter().enumerate() {
             names.effects.insert(e.pos, &e.name, i);
+        }
+        for (i, u) in file.units.iter().enumerate() {
+            names.units.insert(u.pos, &u.name, i);
         }
         for (i, s) in file.structs.iter().enumerate() {
             names.types.insert(s.pos, &s.name, Item::Struct(i));
@@ -7051,6 +7155,7 @@ fn defined_names(file: &File) -> HashSet<&str> {
     .chain(file.structs.iter().map(|s| s.name.as_str()))
     .chain(file.enums.iter().map(|e| e.name.as_str()))
     .chain(file.effects.iter().map(|e| e.name.as_str()))
+    .chain(file.units.iter().map(|u| u.name.as_str()))
     .chain(file.traits.iter().flat_map(|t| {
         std::iter::once(t.name.as_str()).chain(t.functions.iter().map(|f| f.name.as_str()))
     }))
@@ -7390,6 +7495,7 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
                 PieceKind::Use
                 | PieceKind::Trait
                 | PieceKind::Effect
+                | PieceKind::Unit
                 | PieceKind::Without
                 | PieceKind::Derive => true,
                 PieceKind::Struct | PieceKind::Enum => LEANED_ON.contains(&(name, word)),
@@ -7446,6 +7552,7 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
                 file.uses.append(&mut found.uses);
                 file.traits.append(&mut found.traits);
                 file.effects.append(&mut found.effects);
+                file.units.append(&mut found.units);
                 file.withouts.append(&mut found.withouts);
                 file.derives.append(&mut found.derives);
                 if p.kind == PieceKind::Effect {
@@ -8314,9 +8421,11 @@ fn splice<'a>(
             let piece = lazy.pieces.list[at];
             let text = &lazy.source[piece.name.0..piece.name.1];
             let now = match piece.kind {
-                PieceKind::Trait | PieceKind::Effect | PieceKind::Without | PieceKind::Derive => {
-                    true
-                }
+                PieceKind::Trait
+                | PieceKind::Effect
+                | PieceKind::Unit
+                | PieceKind::Without
+                | PieceKind::Derive => true,
                 PieceKind::Struct | PieceKind::Enum => {
                     LEANED_ON.contains(&(lazy.naming.name.as_str(), text))
                 }
@@ -8420,6 +8529,7 @@ fn expand_properties(file: &mut File) {
                 statement: None,
                 sizes: Vec::new(),
                 param_names: Vec::new(),
+                unit: None,
             },
             default: None,
             take: true,
@@ -8657,6 +8767,7 @@ fn add_items(file: &mut File, found: File, held: &HashSet<String>) {
     file.traits
         .extend(found.traits.into_iter().filter(|t| keep(&t.name)));
     file.effects.extend(found.effects);
+    file.units.extend(found.units);
     file.impls.extend(found.impls);
     file.withouts.extend(found.withouts);
     file.derives.extend(found.derives);
@@ -10095,6 +10206,7 @@ impl<'a> Typed<'a> {
             gives,
             Ty::Int(_)
                 | Ty::Float(_)
+                | Ty::Unit(..)
                 | Ty::Flex(_)
                 | Ty::Array(..)
                 | Ty::Matrix(..)
@@ -10199,7 +10311,10 @@ impl<'a> Typed<'a> {
                 return to.subst(env);
             }
             match self.widened.get(&addr(arg)) {
-                Some(wide) => Ty::Int(*wide),
+                Some(wide) => match self.type_of(arg, env) {
+                    Ty::Unit(_, dim) => Ty::Unit(Box::new(Ty::Int(*wide)), dim),
+                    _ => Ty::Int(*wide),
+                },
                 None if self.named.contains(&addr(arg)) => Ty::Named(self.fn_values[&addr(arg)]),
                 None => self.type_of(arg, env),
             }
@@ -11646,6 +11761,21 @@ impl<'a> Checker<'a> {
             (Ty::Int(g), Ty::Int(n)) => {
                 self.widened.insert(addr(value), *n);
                 self.enters(body, value, (*g, *n));
+            }
+            // A unit-typed range widens or narrows like a plain range when the
+            // two dimensions match.
+            (Ty::Unit(gi, gd), Ty::Unit(ni, nd))
+                if gd == nd
+                    && let (Ty::Int(g), Ty::Int(n)) = (gi.as_ref(), ni.as_ref()) =>
+            {
+                if n.holds(*g) {
+                    if g != n {
+                        self.widened.insert(addr(value), *n);
+                    }
+                } else {
+                    self.widened.insert(addr(value), *n);
+                    self.enters(body, value, (*g, *n));
+                }
             }
             // A name that holds a function with a name is a function of that
             // function's type.

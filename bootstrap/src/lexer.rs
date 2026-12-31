@@ -607,6 +607,54 @@ fn digits(text: &str, valid: impl Fn(char) -> bool, base: &str) -> Result<(), St
     Ok(())
 }
 
+/// Splits a decimal number token into its numeric part and an optional trailing
+/// unit suffix (such as `"250ms"` -> `("250", Some("ms"))` or `"1.5e-3m"` ->
+/// `("1.5e-3", Some("m"))`). Hexadecimal (`0x`), binary (`0b`), and character
+/// literals never carry a unit suffix.
+pub fn split_number_suffix(text: &str) -> (&str, Option<&str>) {
+    if text.starts_with("0x") || text.starts_with("0b") || text.starts_with('\'') {
+        return (text, None);
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+            i += 1;
+        }
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let next = bytes.get(i + 1).copied();
+        // `e`/`E` begins an exponent unless followed by a letter or `_` (as in
+        // `12em` or `2eV`), so malformed `1e` / `1e+` remain exponent errors.
+        if next.is_none()
+            || matches!(next, Some(b'+' | b'-'))
+            || next.is_some_and(|b| b.is_ascii_digit())
+        {
+            i += 1;
+            if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+                i += 1;
+            }
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                i += 1;
+            }
+        }
+    }
+    let num = &text[..i];
+    let rest = &text[i..];
+    if !rest.is_empty()
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+        && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        (num, Some(rest))
+    } else {
+        (text, None)
+    }
+}
+
 /// Whether the text of a number, as the lexer reads it, is written as the
 /// lexical rules say, and why not if it is not.
 fn check_number(text: &str) -> Result<(), String> {
@@ -616,10 +664,11 @@ fn check_number(text: &str) -> Result<(), String> {
     if let Some(rest) = text.strip_prefix("0b") {
         return digits(rest, |c| c == '0' || c == '1', "binary");
     }
+    let (num, _) = split_number_suffix(text);
     let decimal = |c: char| c.is_ascii_digit();
-    let (mantissa, exponent) = match text.find(['e', 'E']) {
-        Some(at) => (&text[..at], Some(&text[at + 1..])),
-        None => (text, None),
+    let (mantissa, exponent) = match num.find(['e', 'E']) {
+        Some(at) => (&num[..at], Some(&num[at + 1..])),
+        None => (num, None),
     };
     let (whole, fraction) = match mantissa.split_once('.') {
         Some((whole, fraction)) => (whole, Some(fraction)),

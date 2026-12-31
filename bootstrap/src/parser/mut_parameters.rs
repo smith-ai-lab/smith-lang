@@ -101,6 +101,7 @@ fn given_type(changed: &[(String, Type)], own: Option<Type>) -> Type {
             statement: None,
             sizes: Vec::new(),
             param_names: Vec::new(),
+            unit: None,
         },
     }
 }
