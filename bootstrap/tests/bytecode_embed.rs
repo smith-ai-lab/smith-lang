@@ -46,6 +46,10 @@ pub const MACHINE: &[Test] = &[
         "bytecode_embed_component_staticlib_c_link",
         bytecode_embed_component_staticlib_c_link,
     ),
+    (
+        "bytecode_embed_multi_instance_trap_propagation",
+        bytecode_embed_multi_instance_trap_propagation,
+    ),
 ];
 
 fn memarg(offset: u32) -> MemArg {
@@ -1719,5 +1723,215 @@ int main(void) {
     assert_eq!(
         String::from_utf8_lossy(&run_out.stdout).trim(),
         "COMP_ALL_OK"
+    );
+}
+
+fn bytecode_embed_multi_instance_trap_propagation() {
+    let Some(host) = Target::host() else {
+        return;
+    };
+    if !host.supports_staticlib() {
+        return;
+    }
+
+    fn push_u32(out: &mut Vec<u8>, mut v: u32) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+    fn push_name(out: &mut Vec<u8>, s: &str) {
+        push_u32(out, s.len() as u32);
+        out.extend_from_slice(s.as_bytes());
+    }
+    fn push_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+        out.push(id);
+        push_u32(out, payload.len() as u32);
+        out.extend_from_slice(payload);
+    }
+
+    // Core module 0 (`callee`): exports `div_s(a: i32, b: i32) -> i32` (traps on b == 0).
+    let mut mod_a = b"\0asm\x01\0\0\0".to_vec();
+    push_section(&mut mod_a, 1, &[1, 0x60, 2, 0x7F, 0x7F, 1, 0x7F]);
+    push_section(&mut mod_a, 3, &[1, 0]);
+    let mut ea = vec![1];
+    push_name(&mut ea, "div_s");
+    ea.extend_from_slice(&[0x00, 0]);
+    push_section(&mut mod_a, 7, &ea);
+    // local.get 0; local.get 1; i32.div_s (0x6D); end
+    let ba = vec![0x00, 0x20, 0x00, 0x20, 0x01, 0x6D, 0x0B];
+    let mut ca = vec![1];
+    push_u32(&mut ca, ba.len() as u32);
+    ca.extend_from_slice(&ba);
+    push_section(&mut mod_a, 10, &ca);
+
+    // Core module 1 (`caller`): imports `("math", "div_s")` (wired via CanonLower(CanonLift)),
+    // exports `compute(a: i32, b: i32) -> i32` = `div_s(a, b) + 1`.
+    let mut mod_b = b"\0asm\x01\0\0\0".to_vec();
+    push_section(&mut mod_b, 1, &[1, 0x60, 2, 0x7F, 0x7F, 1, 0x7F]);
+    let mut ib = vec![1];
+    push_name(&mut ib, "math");
+    push_name(&mut ib, "div_s");
+    ib.extend_from_slice(&[0x00, 0]);
+    push_section(&mut mod_b, 2, &ib);
+    push_section(&mut mod_b, 3, &[1, 0]);
+    let mut eb = vec![1];
+    push_name(&mut eb, "compute");
+    eb.extend_from_slice(&[0x00, 1]);
+    push_section(&mut mod_b, 7, &eb);
+    // local.get 0; local.get 1; call 0; i32.const 1; i32.add; end
+    let bb = vec![0x00, 0x20, 0x00, 0x20, 0x01, 0x10, 0x00, 0x41, 0x01, 0x6A, 0x0B];
+    let mut cb = vec![1];
+    push_u32(&mut cb, bb.len() as u32);
+    cb.extend_from_slice(&bb);
+    push_section(&mut mod_b, 10, &cb);
+
+    let mut comp = vec![0x00, b'a', b's', b'm', 0x0d, 0x00, 0x01, 0x00];
+    push_section(&mut comp, 1, &mod_a); // core mod 0
+    push_section(&mut comp, 1, &mod_b); // core mod 1
+    // core inst 0 = instantiate mod 0
+    push_section(&mut comp, 2, &[1, 0x00, 0, 0]);
+    // alias "div_s" from core inst 0 -> core func 0
+    let mut al0 = vec![1, 0x00, 0x00, 0x01, 0];
+    push_name(&mut al0, "div_s");
+    push_section(&mut comp, 6, &al0);
+    // type 0: func(a: s32, b: s32) -> s32
+    let mut ft = vec![1, 0x40, 2];
+    push_name(&mut ft, "a");
+    ft.push(0x7A);
+    push_name(&mut ft, "b");
+    ft.extend_from_slice(&[0x7A, 0x00, 0x7A]);
+    push_section(&mut comp, 7, &ft);
+    // canon lift core func 0 -> comp func 0
+    push_section(&mut comp, 8, &[1, 0x00, 0x00, 0, 0, 0]);
+    // canon lower comp func 0 -> core func 1 (exercises CanonLower->CanonLift dep tracking!)
+    push_section(&mut comp, 8, &[1, 0x01, 0x00, 0, 0]);
+    // core inst 1 = inline export bag { "div_s" => core func 1 }
+    let mut bag = vec![1, 0x01, 1];
+    push_name(&mut bag, "div_s");
+    bag.extend_from_slice(&[0x00, 1]);
+    push_section(&mut comp, 2, &bag);
+    // core inst 2 = instantiate mod 1 with ("math", core inst 1)
+    let mut ci2 = vec![1, 0x00, 1, 1];
+    push_name(&mut ci2, "math");
+    ci2.extend_from_slice(&[0x12, 1]);
+    push_section(&mut comp, 2, &ci2);
+    // alias "compute" from core inst 2 -> core func 2
+    let mut al1 = vec![1, 0x00, 0x00, 0x01, 2];
+    push_name(&mut al1, "compute");
+    push_section(&mut comp, 6, &al1);
+    // canon lift core func 2 -> comp func 1
+    push_section(&mut comp, 8, &[1, 0x00, 0x00, 2, 0, 0]);
+    // export "compute" -> comp func 1
+    let mut exp = vec![1, 0x00];
+    push_name(&mut exp, "compute");
+    exp.extend_from_slice(&[0x01, 1, 0x00]);
+    push_section(&mut comp, 11, &exp);
+
+    let dir = std::env::temp_dir().join(format!(
+        "smith_bytecode_embed_multi_comp_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let comp_path = dir.join(format!("multi_comp.{}sm", "wa"));
+    fs::write(&comp_path, &comp).expect("write multi-instance component");
+
+    let smith_bin = env!("CARGO_BIN_EXE_smith");
+    let build_out = crate::clock::output_within(
+        Command::new(smith_bin)
+            .arg("build")
+            .arg(&comp_path)
+            .arg("--emit")
+            .arg("staticlib")
+            .arg("-o")
+            .arg(&dir),
+        true,
+    )
+    .expect("run smith build multi_comp --emit staticlib");
+    assert!(
+        build_out.status.success(),
+        "smith build multi_comp --emit staticlib failed: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+
+    let archive_path = dir.join("libmulti_comp.a");
+    let header_path = dir.join("multi_comp.h");
+    assert!(archive_path.is_file());
+    assert!(header_path.is_file());
+
+    let driver_c = r#"
+#include "multi_comp.h"
+#include <stdio.h>
+
+#define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return 1; } } while (0)
+
+int main(void) {
+    multi_comp_instance* inst = multi_comp_new();
+    CHECK(inst != NULL, "multi_comp_new failed");
+
+    int32_t out = 0;
+    CHECK(multi_comp_call_compute(inst, 20, 4, &out) == SMITH_AOT_OK && out == 6, "compute(20, 4)");
+
+    // Callee instance div-by-zero trap must propagate cleanly through cross-instance shim.
+    out = -1;
+    CHECK(multi_comp_call_compute(inst, 20, 0, &out) == SMITH_AOT_ERR_TRAP, "callee trap propagated");
+    CHECK(multi_comp_last_error(inst) == SMITH_AOT_ERR_TRAP, "last_error after callee trap");
+
+    // Clean recovery on the same multi-instance component after trap.
+    CHECK(multi_comp_call_compute(inst, 15, 3, &out) == SMITH_AOT_OK && out == 6, "recover after callee trap");
+    CHECK(multi_comp_last_error(inst) == SMITH_AOT_OK, "last_error cleared");
+
+    multi_comp_free(inst);
+    printf("MULTI_COMP_OK\n");
+    return 0;
+}
+"#;
+
+    let driver_path = dir.join("driver.c");
+    let exe_path = dir.join("driver");
+    fs::write(&driver_path, driver_c).expect("write multi_comp driver.c");
+
+    let cc_out = crate::clock::output_within(
+        Command::new("cc")
+            .arg("-std=c11")
+            .arg("-O2")
+            .arg("-I")
+            .arg(&dir)
+            .arg(&driver_path)
+            .arg(&archive_path)
+            .arg("-o")
+            .arg(&exe_path),
+        true,
+    )
+    .expect("compile C multi_comp driver with cc");
+    assert!(
+        cc_out.status.success(),
+        "cc link failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cc_out.stdout),
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+
+    let run_out = crate::clock::output_within(&mut Command::new(&exe_path), true)
+        .expect("run linked C multi_comp driver");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        run_out.status.success(),
+        "C multi_comp driver failed (exit {:?}):\nstdout: {}\nstderr: {}",
+        run_out.status.code(),
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_out.stdout).trim(),
+        "MULTI_COMP_OK"
     );
 }

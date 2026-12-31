@@ -1439,6 +1439,7 @@ pub fn lower_component_with_hosts(
                                     sentinel,
                                     target_takes_ctx,
                                     dep_slot_rel,
+                                    None,
                                 )
                             },
                         );
@@ -1551,6 +1552,7 @@ pub fn lower_component_with_hosts(
                                                     sentinel,
                                                     target_takes_ctx,
                                                     dep_slot_rel,
+                                                    None,
                                                 )
                                             },
                                         );
@@ -1581,7 +1583,14 @@ pub fn lower_component_with_hosts(
                     .position(|&d| d == t)
                     .map(|pos| res_table_bytes + (pos as u64) * 8);
                 core_hosts.register(imp.module.clone(), imp.name.clone(), move |hctx, ft| {
-                    build_cross_instance_shim(hctx, ft, sentinel, target_takes_ctx, dep_slot_rel)
+                    build_cross_instance_shim(
+                        hctx,
+                        ft,
+                        sentinel,
+                        target_takes_ctx,
+                        dep_slot_rel,
+                        None,
+                    )
                 });
             }
         }
@@ -1803,6 +1812,7 @@ fn build_cross_instance_shim(
     target_sentinel: usize,
     target_takes_ctx: bool,
     dep_slot_rel: Option<u64>,
+    target_trap_off: Option<u64>,
 ) -> Result<Function, LowerError> {
     let mut param_types = Vec::new();
     if hctx.needs_ctx {
@@ -1816,6 +1826,7 @@ fn build_cross_instance_shim(
     let mut b = Builder::new();
     let params = b.params(&param_types);
     let mut call_args = Vec::new();
+    let mut target_ctx_val = None;
     if target_takes_ctx {
         let ctx = params[0];
         let base_extra = hctx
@@ -1826,11 +1837,35 @@ fn build_cross_instance_shim(
         let off_v = b.int(Bits::B64, base_extra + rel);
         let slot_addr = b.binary(Binary::Add, ctx, off_v);
         let target_ctx = b.load(Type::Address, slot_addr);
+        if let (Some(_), Some(t_trap_off)) = (hctx.trap_code_off, target_trap_off) {
+            let zero64 = b.int(Bits::B64, 0);
+            let t_trap_addr = wasm_lower::helper_field_addr(&mut b, target_ctx, t_trap_off);
+            b.store(t_trap_addr, zero64);
+        }
+        target_ctx_val = Some(target_ctx);
         call_args.push(target_ctx);
     }
     let arg_start = usize::from(hctx.needs_ctx);
     call_args.extend_from_slice(&params[arg_start..]);
     let res = b.call(target_sentinel, call_args, &result_types);
+
+    if let (Some(caller_trap_off), Some(t_trap_off), Some(target_ctx)) =
+        (hctx.trap_code_off, target_trap_off, target_ctx_val)
+    {
+        let t_trap_addr = wasm_lower::helper_field_addr(&mut b, target_ctx, t_trap_off);
+        let code = b.load(Type::Int(Bits::B64), t_trap_addr);
+        let zero64 = b.int(Bits::B64, 0);
+        let is_ok = b.compare(Compare::Equal, code, zero64);
+        let (trap_bb, _) = b.block(&[]);
+        let (done_bb, _) = b.block(&[]);
+        b.switch(is_ok, vec![(trap_bb, Vec::new()), (done_bb, Vec::new())]);
+        b.at(trap_bb);
+        let c_trap_addr = wasm_lower::helper_field_addr(&mut b, params[0], caller_trap_off);
+        b.store(c_trap_addr, code);
+        b.jump(done_bb, Vec::new());
+        b.at(done_bb);
+    }
+
     b.ret(res);
     Ok(b.finish(&result_types).named("cross_instance_shim"))
 }
@@ -2206,7 +2241,28 @@ pub fn lower_component_embeddable(
                             dep_insts.push(t);
                         }
                     }
-                    CoreFuncSlot::CanonLower { .. } => {}
+                    CoreFuncSlot::CanonLower { comp_func_idx, .. } => {
+                        if let CompFuncSlot::CanonLift {
+                            core_func_idx: lifted_cf,
+                            ..
+                        } = &graph.comp_funcs[*comp_func_idx as usize]
+                        {
+                            let target_cf = graph.resolve_core_func(*lifted_cf);
+                            if let Some(CoreFuncSlot::CoreExport {
+                                core_inst_idx: target_inst,
+                                ..
+                            }) = graph.core_funcs.get(target_cf as usize)
+                            {
+                                let t = *target_inst as usize;
+                                if t != core_inst_idx
+                                    && merged_pos.contains_key(&t)
+                                    && !dep_insts.contains(&t)
+                                {
+                                    dep_insts.push(t);
+                                }
+                            }
+                        }
+                    }
                 }
             } else if let Some(target_inst) = graph.resolve_direct_inst_import(args, &imp.module) {
                 let t = target_inst as usize;
@@ -2278,6 +2334,7 @@ pub fn lower_component_embeddable(
                                     "core instance {t} does not export function `{target_export}`"
                                 ))
                             })?;
+                        let target_trap_off = Some(merged_list[target_pos].trap_code_off);
                         let dep_slot_rel = dep_insts
                             .iter()
                             .position(|&d| d == t)
@@ -2287,7 +2344,14 @@ pub fn lower_component_embeddable(
                             imp.module.clone(),
                             imp.name.clone(),
                             move |hctx, ft| {
-                                build_cross_instance_shim(hctx, ft, sentinel, true, dep_slot_rel)
+                                build_cross_instance_shim(
+                                    hctx,
+                                    ft,
+                                    sentinel,
+                                    true,
+                                    dep_slot_rel,
+                                    target_trap_off,
+                                )
                             },
                         );
                     }
@@ -2308,6 +2372,8 @@ pub fn lower_component_embeddable(
                                     && let Some(&(target_scalar_fn, _)) =
                                         merged_list[target_pos].exports.get(target_export)
                                 {
+                                    let target_trap_off =
+                                        Some(merged_list[target_pos].trap_code_off);
                                     let dep_slot_rel = dep_insts
                                         .iter()
                                         .position(|&d| d == t)
@@ -2323,6 +2389,7 @@ pub fn lower_component_embeddable(
                                                 sentinel,
                                                 true,
                                                 dep_slot_rel,
+                                                target_trap_off,
                                             )
                                         },
                                     );
@@ -2348,13 +2415,21 @@ pub fn lower_component_embeddable(
                             imp.name
                         ))
                     })?;
+                let target_trap_off = Some(merged_list[target_pos].trap_code_off);
                 let dep_slot_rel = dep_insts
                     .iter()
                     .position(|&d| d == t)
                     .map(|pos| res_table_bytes + (pos as u64) * 8);
                 let sentinel = usize::MAX - target_scalar_fn;
                 core_hosts.register(imp.module.clone(), imp.name.clone(), move |hctx, ft| {
-                    build_cross_instance_shim(hctx, ft, sentinel, true, dep_slot_rel)
+                    build_cross_instance_shim(
+                        hctx,
+                        ft,
+                        sentinel,
+                        true,
+                        dep_slot_rel,
+                        target_trap_off,
+                    )
                 });
             }
         }
@@ -2528,6 +2603,11 @@ pub fn lower_component_embeddable(
             b.store(cctx, zero64);
             let uctx_slot = wasm_lower::helper_field_addr(&mut b, cctx, 8);
             b.store(uctx_slot, user_ctx);
+            let init_null = b.null();
+            for i in 0..n {
+                let child_slot = wasm_lower::helper_field_addr(&mut b, cctx, 16 + (i as u64) * 8);
+                b.store(child_slot, init_null);
+            }
 
             let (fail_bb, _) = b.block(&[]);
             let mut child_vals: HashMap<usize, Value> = HashMap::new();
