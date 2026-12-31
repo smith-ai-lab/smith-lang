@@ -744,6 +744,7 @@ fn encode_system(w: &mut Encoder, s: System) {
             w.u8(33);
             w.u32(idx);
         }
+        System::CallIndirectC => w.u8(34),
     }
 }
 
@@ -786,6 +787,7 @@ fn decode_system(r: &mut Decoder<'_>) -> Option<System> {
             runner: r.usize()?,
         }),
         33 => Some(System::ComponentImport(r.u32()?)),
+        34 => Some(System::CallIndirectC),
         _ => None,
     }
 }

@@ -388,6 +388,18 @@ struct ModuleLayout {
     /// Offset of the 8-byte `trap_code` field in `ctx` when lowering in
     /// embeddable mode (`0 = OK`, `1 = TRAP`, `2 = OOM`).
     trap_code_off: Option<u64>,
+    /// Offset of the 8-byte opaque `user_ctx` pointer in `ctx` (embeddable mode).
+    user_ctx_off: Option<u64>,
+    /// Offset of the 8-byte top-level instance pointer passed to host callbacks
+    /// (equals `ctx` for single-module instances; may point to an outer
+    /// component instance for multi-module components).
+    inst_self_off: Option<u64>,
+    /// Offset of the inline host callback vtable slots (`N * 8` bytes) in `ctx`.
+    host_vtable_off: Option<u64>,
+    /// For each imported function in `imported_funcs`: `Some((local_slot, caller_slot))`
+    /// when lowered as a C host callback in embeddable mode, or `None` when handled
+    /// by an internal/custom `HostImports` shim.
+    vtable_import_slots: Vec<Option<(usize, usize)>>,
     num_defined_funcs: usize,
     imported_funcs: Vec<ImportedFunc>,
     memories: Vec<MemLayout>,
@@ -412,7 +424,13 @@ struct ModuleLayout {
 }
 
 impl ModuleLayout {
-    fn build(module: &WasmModule, extra_ctx_bytes: u64, embed: bool) -> Result<Self, LowerError> {
+    fn build(
+        module: &WasmModule,
+        extra_ctx_bytes: u64,
+        embed: bool,
+        hosts: &HostImports,
+        vtable_slot_override: Option<&HashMap<(String, String), usize>>,
+    ) -> Result<Self, LowerError> {
         let mut imported_funcs = Vec::new();
         for imp in &module.imports {
             match imp.desc {
@@ -564,13 +582,39 @@ impl ModuleLayout {
             None
         };
 
-        let trap_code_off = if embed {
+        let mut vtable_import_slots = Vec::with_capacity(imported_funcs.len());
+        let mut next_local_slot = 0usize;
+        for imp in &imported_funcs {
+            if embed && hosts.get(&imp.module, &imp.name).is_none() {
+                let local_slot = next_local_slot;
+                next_local_slot += 1;
+                let caller_slot = vtable_slot_override
+                    .and_then(|m| m.get(&(imp.module.clone(), imp.name.clone())).copied())
+                    .unwrap_or(local_slot);
+                vtable_import_slots.push(Some((local_slot, caller_slot)));
+            } else {
+                vtable_import_slots.push(None);
+            }
+        }
+
+        let (trap_code_off, user_ctx_off, inst_self_off, host_vtable_off) = if embed {
             off = off.next_multiple_of(8);
-            let start = off;
+            let trap_off = off;
             off += 8;
-            Some(start)
+            let user_off = off;
+            off += 8;
+            let self_off = off;
+            off += 8;
+            let vtable_off = if next_local_slot > 0 {
+                let v_off = off;
+                off += (next_local_slot as u64) * 8;
+                Some(v_off)
+            } else {
+                None
+            };
+            (Some(trap_off), Some(user_off), Some(self_off), vtable_off)
         } else {
-            None
+            (None, None, None, None)
         };
 
         // Ensure ctx_bytes is a non-zero multiple of 8 when needs_ctx is true.
@@ -585,6 +629,10 @@ impl ModuleLayout {
             ctx_bytes,
             extra_ctx_off,
             trap_code_off,
+            user_ctx_off,
+            inst_self_off,
+            host_vtable_off,
+            vtable_import_slots,
             num_defined_funcs,
             imported_funcs,
             memories,
@@ -896,7 +944,25 @@ pub struct EmbedExport {
     pub results: Vec<ValType>,
 }
 
-/// Result of lowering a WebAssembly module in embeddable mode.
+/// Metadata for a single imported WebAssembly function wired through the C
+/// host callback vtable (`<prefix>_hosts`) in an embeddable library.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmbedImport {
+    /// Original WebAssembly import module name (or component interface name).
+    pub wasm_module: String,
+    /// Original WebAssembly import field name (or component function name).
+    pub wasm_name: String,
+    /// C struct field name inside `typedef struct <prefix>_hosts`.
+    pub c_field: String,
+    /// Zero-based slot index inside `<prefix>_hosts` (byte offset `slot * 8`).
+    pub slot: usize,
+    /// WebAssembly parameter types.
+    pub params: Vec<ValType>,
+    /// WebAssembly result types (written through C out-pointers).
+    pub results: Vec<ValType>,
+}
+
+/// Result of lowering a WebAssembly module or component in embeddable mode.
 #[derive(Clone, Debug)]
 pub struct EmbeddableProgram {
     /// Scalar IR program containing all lowered Wasm functions, runtime
@@ -906,10 +972,22 @@ pub struct EmbeddableProgram {
     pub prefix: String,
     /// Index of `<prefix>_new` in `program.functions`.
     pub new_fn: usize,
+    /// Index of `<prefix>_new_with_hosts` in `program.functions`.
+    pub new_with_hosts_fn: usize,
     /// Index of `<prefix>_free` in `program.functions`.
     pub free_fn: usize,
     /// Index of `<prefix>_last_error` in `program.functions`.
     pub last_error_fn: usize,
+    /// Index of `<prefix>_set_user_ctx` in `program.functions`.
+    pub set_user_ctx_fn: usize,
+    /// Index of `<prefix>_get_user_ctx` in `program.functions`.
+    pub get_user_ctx_fn: usize,
+    /// Index of `<prefix>_memory_data` in `program.functions`.
+    pub memory_data_fn: usize,
+    /// Index of `<prefix>_memory_len` in `program.functions`.
+    pub memory_len_fn: usize,
+    /// C callback slots for every imported host function.
+    pub imports: Vec<EmbedImport>,
     /// C-ABI wrappers for every exported WebAssembly function.
     pub exports: Vec<EmbedExport>,
 }
@@ -917,10 +995,24 @@ pub struct EmbeddableProgram {
 impl EmbeddableProgram {
     /// All C-ABI exported symbols as `(c_symbol_name, function_index)`.
     pub fn exported_symbols(&self) -> Vec<(String, usize)> {
-        let mut syms = Vec::with_capacity(3 + self.exports.len());
+        let mut syms = Vec::with_capacity(8 + self.exports.len());
         syms.push((format!("{}_new", self.prefix), self.new_fn));
+        syms.push((
+            format!("{}_new_with_hosts", self.prefix),
+            self.new_with_hosts_fn,
+        ));
         syms.push((format!("{}_free", self.prefix), self.free_fn));
         syms.push((format!("{}_last_error", self.prefix), self.last_error_fn));
+        syms.push((
+            format!("{}_set_user_ctx", self.prefix),
+            self.set_user_ctx_fn,
+        ));
+        syms.push((
+            format!("{}_get_user_ctx", self.prefix),
+            self.get_user_ctx_fn,
+        ));
+        syms.push((format!("{}_memory_data", self.prefix), self.memory_data_fn));
+        syms.push((format!("{}_memory_len", self.prefix), self.memory_len_fn));
         for exp in &self.exports {
             syms.push((exp.c_name.clone(), exp.func_index));
         }
@@ -938,8 +1030,9 @@ impl EmbeddableProgram {
         crate::scalar::passes_preserving(&self.program, &keep)
     }
 
-    /// Generates a self-contained C99/C++ header declaring the instance
-    /// lifecycle functions and every exported WebAssembly function.
+    /// Generates a self-contained C99/C++ header declaring the host callback
+    /// vtable struct, instance lifecycle & memory accessors, and every exported
+    /// WebAssembly function.
     pub fn c_header(&self) -> String {
         let mut h = String::new();
         h.push_str("#pragma once\n");
@@ -955,10 +1048,46 @@ impl EmbeddableProgram {
         h.push_str("#endif\n\n");
         let p = &self.prefix;
         h.push_str(&format!("typedef struct {p}_instance {p}_instance;\n\n"));
+        h.push_str(&format!("typedef struct {p}_hosts {{\n"));
+        if self.imports.is_empty() {
+            h.push_str("    int _reserved;\n");
+        } else {
+            for imp in &self.imports {
+                h.push_str(&format!(
+                    "    /* \"{}\".\"{}\" */\n",
+                    imp.wasm_module, imp.wasm_name
+                ));
+                h.push_str(&format!(
+                    "    int32_t (*{})(void* user_ctx, {p}_instance* inst",
+                    imp.c_field
+                ));
+                for (i, ty) in imp.params.iter().enumerate() {
+                    h.push_str(&format!(", {} p{i}", c_type_name(*ty)));
+                }
+                for (i, ty) in imp.results.iter().enumerate() {
+                    h.push_str(&format!(", {}* out_{i}", c_type_name(*ty)));
+                }
+                h.push_str(");\n");
+            }
+        }
+        h.push_str(&format!("}} {p}_hosts;\n\n"));
         h.push_str(&format!("{p}_instance* {p}_new(void);\n"));
+        h.push_str(&format!(
+            "{p}_instance* {p}_new_with_hosts(const {p}_hosts* hosts, void* user_ctx);\n"
+        ));
         h.push_str(&format!("void {p}_free({p}_instance* inst);\n"));
         h.push_str(&format!(
             "int32_t {p}_last_error(const {p}_instance* inst);\n"
+        ));
+        h.push_str(&format!(
+            "void {p}_set_user_ctx({p}_instance* inst, void* user_ctx);\n"
+        ));
+        h.push_str(&format!(
+            "void* {p}_get_user_ctx(const {p}_instance* inst);\n"
+        ));
+        h.push_str(&format!("uint8_t* {p}_memory_data({p}_instance* inst);\n"));
+        h.push_str(&format!(
+            "size_t {p}_memory_len(const {p}_instance* inst);\n"
         ));
         if !self.exports.is_empty() {
             h.push('\n');
@@ -1021,13 +1150,104 @@ pub fn lower_module_with_hosts(
     module: &WasmModule,
     hosts: &HostImports,
 ) -> Result<LoweredModule, LowerError> {
-    let (lowered, _) = lower_module_internal(module, hosts, false)?;
+    let (lowered, _) = lower_module_internal(module, hosts, false, None)?;
     Ok(lowered)
 }
 
-/// Lowers `module` in embeddable mode with non-fatal in-process trap return and
-/// C-ABI instance lifecycle (`<prefix>_new`, `<prefix>_free`,
-/// `<prefix>_last_error`) plus `<prefix>_call_<export>` wrappers.
+/// Intermediate result of lowering one core WebAssembly module in embeddable
+/// mode, used by both [`lower_embeddable_with_hosts`] and the Component Model
+/// staticlib bridge (`wasm_component_aot`).
+pub(crate) struct EmbedCoreLowered {
+    pub lowered: LoweredModule,
+    pub free_fn: usize,
+    pub trap_code_off: u64,
+    pub user_ctx_off: u64,
+    pub inst_self_off: u64,
+    pub imports: Vec<EmbedImport>,
+}
+
+/// Lowers a single core WebAssembly module in embeddable mode.
+///
+/// Any imported function registered in `hosts` uses that custom scalar IR shim
+/// (used by Component Model lowering for resource intrinsics and intra-component
+/// cross-instance calls); all other imported functions are lowered as indirect
+/// C-ABI host callback calls reading from `ctx.host_vtable` at the slot given by
+/// `vtable_slot_override` (or sequential slots `0, 1, ...` if `None`).
+pub(crate) fn lower_core_module_embeddable(
+    module: &WasmModule,
+    hosts: &HostImports,
+    vtable_slot_override: Option<&HashMap<(String, String), usize>>,
+    prefix: &str,
+) -> Result<EmbedCoreLowered, LowerError> {
+    let (mut lowered, layout) = lower_module_internal(module, hosts, true, vtable_slot_override)?;
+    let trap_code_off = layout
+        .trap_code_off
+        .expect("embeddable lowering always allocates trap_code_off");
+    let user_ctx_off = layout
+        .user_ctx_off
+        .expect("embeddable lowering always allocates user_ctx_off");
+    let inst_self_off = layout
+        .inst_self_off
+        .expect("embeddable lowering always allocates inst_self_off");
+
+    let free_fn = lowered.functions.len();
+    lowered.functions.push(build_instance_free(&layout, prefix));
+
+    let mut used_fields: HashMap<String, usize> = HashMap::new();
+    let mut imports = Vec::new();
+    for (imp, slot_info) in layout
+        .imported_funcs
+        .iter()
+        .zip(layout.vtable_import_slots.iter())
+    {
+        let Some((_, caller_slot)) = *slot_info else {
+            continue;
+        };
+        let ft = module.types.get(imp.type_idx as usize).ok_or_else(|| {
+            LowerError::module(format!(
+                "imported function `{}.{}` type index {} out of bounds",
+                imp.module, imp.name, imp.type_idx
+            ))
+        })?;
+        let base_field = if imp.module.is_empty() {
+            sanitize_c_ident(&imp.name)
+        } else {
+            format!(
+                "{}_{}",
+                sanitize_c_ident(&imp.module),
+                sanitize_c_ident(&imp.name)
+            )
+        };
+        let count = used_fields.entry(base_field.clone()).or_insert(0);
+        *count += 1;
+        let c_field = if *count == 1 {
+            base_field
+        } else {
+            format!("{base_field}_{count}")
+        };
+        imports.push(EmbedImport {
+            wasm_module: imp.module.clone(),
+            wasm_name: imp.name.clone(),
+            c_field,
+            slot: caller_slot,
+            params: ft.params.clone(),
+            results: ft.results.clone(),
+        });
+    }
+
+    Ok(EmbedCoreLowered {
+        lowered,
+        free_fn,
+        trap_code_off,
+        user_ctx_off,
+        inst_self_off,
+        imports,
+    })
+}
+
+/// Lowers `module` in embeddable mode with non-fatal in-process trap return,
+/// host callback vtable (`<prefix>_hosts`), per-instance `void* user_ctx`,
+/// linear memory accessors, and C-ABI `<prefix>_call_<export>` wrappers.
 pub fn lower_embeddable(
     module: &WasmModule,
     opts: &EmbedOptions,
@@ -1042,33 +1262,56 @@ pub fn lower_embeddable_with_hosts(
     hosts: &HostImports,
 ) -> Result<EmbeddableProgram, LowerError> {
     let prefix = sanitize_c_ident(&opts.prefix);
-    let (mut lowered, layout) = lower_module_internal(module, hosts, true)?;
-    let init_fn = lowered
+    let mut core = lower_core_module_embeddable(module, hosts, None, &prefix)?;
+    let init_fn = core
+        .lowered
         .init_fn
         .expect("embeddable lowering always builds an instance initializer");
-    let trap_off = layout
-        .trap_code_off
-        .expect("embeddable lowering always allocates trap_code_off");
+    let free_fn = core.free_fn;
+    let trap_off = core.trap_code_off;
+    let user_ctx_off = core.user_ctx_off;
+    let memory0 = core.lowered.memory0;
 
-    // 1. `<prefix>_free(ctx)`
-    let free_fn = lowered.functions.len();
-    lowered
-        .functions
-        .push(build_instance_free(&layout, &prefix));
+    // 1. `<prefix>_new_with_hosts(const <prefix>_hosts* hosts, void* user_ctx) -> ctx`
+    let new_with_hosts_fn = core.lowered.functions.len();
+    core.lowered.functions.push(build_embed_new_with_hosts(
+        init_fn, free_fn, trap_off, &prefix,
+    ));
 
-    // 2. `<prefix>_new() -> ctx` (returns NULL on init/start trap, freeing ctx)
-    let new_fn = lowered.functions.len();
-    lowered
+    // 2. `<prefix>_new() -> ctx` (delegates to `<prefix>_new_with_hosts(NULL, NULL)`)
+    let new_fn = core.lowered.functions.len();
+    core.lowered
         .functions
-        .push(build_embed_new(init_fn, free_fn, trap_off, &prefix));
+        .push(build_embed_new(new_with_hosts_fn, &prefix));
 
     // 3. `<prefix>_last_error(ctx) -> i32`
-    let last_error_fn = lowered.functions.len();
-    lowered
+    let last_error_fn = core.lowered.functions.len();
+    core.lowered
         .functions
         .push(build_embed_last_error(trap_off, &prefix));
 
-    // 4. `<prefix>_call_<export>(ctx, ...params, ...out_ptrs) -> i32`
+    // 4. `<prefix>_set_user_ctx(ctx, void* user_ctx)` & `<prefix>_get_user_ctx(ctx) -> void*`
+    let set_user_ctx_fn = core.lowered.functions.len();
+    core.lowered
+        .functions
+        .push(build_embed_set_user_ctx(user_ctx_off, &prefix));
+    let get_user_ctx_fn = core.lowered.functions.len();
+    core.lowered
+        .functions
+        .push(build_embed_get_user_ctx(user_ctx_off, &prefix));
+
+    // 5. `<prefix>_memory_data(ctx) -> uint8_t*` & `<prefix>_memory_len(ctx) -> size_t`
+    let memory_data_fn = core.lowered.functions.len();
+    core.lowered
+        .functions
+        .push(build_embed_memory_data(memory0, &prefix));
+    let memory_len_fn = core.lowered.functions.len();
+    core.lowered
+        .functions
+        .push(build_embed_memory_len(memory0, &prefix));
+
+    // 6. `<prefix>_call_<export>(ctx, ...params, ...out_ptrs) -> i32`
+    let layout_for_exports = ModuleLayout::build(module, hosts.extra_ctx_bytes, true, hosts, None)?;
     let mut used_c_names: HashMap<String, usize> = HashMap::new();
     let mut embed_exports = Vec::new();
     for exp in &module.exports {
@@ -1076,12 +1319,14 @@ pub fn lower_embeddable_with_hosts(
             continue;
         }
         let fidx = exp.index as usize;
-        let Some(scalar_idx) = layout.wasm_func_to_scalar(fidx) else {
+        let Some(scalar_idx) = layout_for_exports.wasm_func_to_scalar(fidx) else {
             continue;
         };
-        let type_idx = layout.wasm_func_type_idx(module, fidx).ok_or_else(|| {
-            LowerError::module(format!("export `{}` function out of bounds", exp.name))
-        })? as usize;
+        let type_idx = layout_for_exports
+            .wasm_func_type_idx(module, fidx)
+            .ok_or_else(|| {
+                LowerError::module(format!("export `{}` function out of bounds", exp.name))
+            })? as usize;
         let ft = module.types.get(type_idx).ok_or_else(|| {
             LowerError::module(format!(
                 "export `{}` type index {type_idx} out of bounds",
@@ -1097,8 +1342,8 @@ pub fn lower_embeddable_with_hosts(
             format!("{base_c}_{count}")
         };
         let wrapper = build_embed_export_wrapper(scalar_idx, ft, trap_off, &c_name)?;
-        let wrapper_idx = lowered.functions.len();
-        lowered.functions.push(wrapper);
+        let wrapper_idx = core.lowered.functions.len();
+        core.lowered.functions.push(wrapper);
         embed_exports.push(EmbedExport {
             wasm_name: exp.name.clone(),
             c_name,
@@ -1110,16 +1355,16 @@ pub fn lower_embeddable_with_hosts(
 
     // Add a dummy void `main` so `scalar::Program` invariants hold for `scalar::check`
     // and `scalar::passes`.
-    let main_fn = lowered.functions.len();
+    let main_fn = core.lowered.functions.len();
     let mut mb = Builder::new();
     mb.ret(Vec::new());
-    lowered
+    core.lowered
         .functions
         .push(mb.finish(&[]).named("<embed_dummy_main>"));
 
     let program = Program {
-        data: lowered.data,
-        functions: lowered.functions,
+        data: core.lowered.data,
+        functions: core.lowered.functions,
         main: main_fn,
     };
 
@@ -1127,8 +1372,14 @@ pub fn lower_embeddable_with_hosts(
         program,
         prefix,
         new_fn,
+        new_with_hosts_fn,
         free_fn,
         last_error_fn,
+        set_user_ctx_fn,
+        get_user_ctx_fn,
+        memory_data_fn,
+        memory_len_fn,
+        imports: core.imports,
         exports: embed_exports,
     })
 }
@@ -1137,6 +1388,7 @@ fn lower_module_internal(
     module: &WasmModule,
     hosts: &HostImports,
     embed: bool,
+    vtable_slot_override: Option<&HashMap<(String, String), usize>>,
 ) -> Result<(LoweredModule, ModuleLayout), LowerError> {
     if module.functions.len() != module.codes.len() {
         return Err(LowerError::module(format!(
@@ -1146,7 +1398,13 @@ fn lower_module_internal(
         )));
     }
 
-    let layout = ModuleLayout::build(module, hosts.extra_ctx_bytes, embed)?;
+    let layout = ModuleLayout::build(
+        module,
+        hosts.extra_ctx_bytes,
+        embed,
+        hosts,
+        vtable_slot_override,
+    )?;
     let mut export_names: HashMap<usize, String> = HashMap::new();
     let mut exports = Vec::new();
     for exp in &module.exports {
@@ -1174,15 +1432,18 @@ fn lower_module_internal(
 
     // Synthesize host import shims at `module.functions.len()..module.functions.len() + imported_funcs.len()`.
     let host_ctx = layout.host_import_context();
-    for imp in &layout.imported_funcs {
+    for (imp_idx, imp) in layout.imported_funcs.iter().enumerate() {
         let ft = module.types.get(imp.type_idx as usize).ok_or_else(|| {
             LowerError::module(format!(
                 "imported function `{}.{}` type index {} out of bounds",
                 imp.module, imp.name, imp.type_idx
             ))
         })?;
-        let shim =
-            build_host_import_shim(&imp.module, &imp.name, ft, &host_ctx, &mut helpers, hosts)?;
+        let shim = if let Some((local_slot, _)) = layout.vtable_import_slots[imp_idx] {
+            build_embed_host_import_shim(&imp.module, &imp.name, ft, &layout, local_slot)?
+        } else {
+            build_host_import_shim(&imp.module, &imp.name, ft, &host_ctx, &mut helpers, hosts)?
+        };
         functions.push(shim);
     }
 
@@ -1271,7 +1532,8 @@ pub fn lower_to_program_with_hosts(
 /// Lowers a single defined function (`defined_idx` in `0..module.functions.len()`)
 /// into a `scalar::Function`.
 pub fn lower_function(module: &WasmModule, defined_idx: usize) -> Result<Function, LowerError> {
-    let layout = ModuleLayout::build(module, 0, false)?;
+    let hosts = HostImports::default();
+    let layout = ModuleLayout::build(module, 0, false, &hosts, None)?;
     let mut helpers = ModuleHelpers::new(module, &layout);
     lower_function_with(module, defined_idx, &layout, &mut helpers)
 }
@@ -3207,7 +3469,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
 
 // ---- Standalone runtime helper builders ----
 
-fn helper_field_addr(b: &mut Builder, base: Value, offset: u64) -> Value {
+pub(crate) fn helper_field_addr(b: &mut Builder, base: Value, offset: u64) -> Value {
     if offset == 0 {
         base
     } else {
@@ -3325,9 +3587,67 @@ fn build_instance_init(
     start_fn: Option<usize>,
 ) -> Result<Function, LowerError> {
     let mut b = Builder::new();
+    let embed_params = if layout.trap_code_off.is_some() {
+        let p = b.params(&[Type::Address, Type::Address]);
+        Some((p[0], p[1]))
+    } else {
+        None
+    };
     let results = [Type::Address];
     let ctx_sz = b.int(Bits::B64, layout.ctx_bytes);
     let ctx = b.allocate(ctx_sz);
+
+    // 0. Initialize embeddable context fields (trap_code, user_ctx, inst_self,
+    //    and inline host callback vtable slots) before active segments / start.
+    if let Some((hosts_ptr, user_ctx)) = embed_params {
+        let trap_off = layout.trap_code_off.unwrap();
+        let user_ctx_off = layout.user_ctx_off.unwrap();
+        let inst_self_off = layout.inst_self_off.unwrap();
+        let zero64 = b.int(Bits::B64, 0);
+        let trap_addr = helper_field_addr(&mut b, ctx, trap_off);
+        b.store(trap_addr, zero64);
+        let uctx_addr = helper_field_addr(&mut b, ctx, user_ctx_off);
+        b.store(uctx_addr, user_ctx);
+        let self_addr = helper_field_addr(&mut b, ctx, inst_self_off);
+        b.store(self_addr, ctx);
+
+        if let Some(vtable_off) = layout.host_vtable_off {
+            let slots: Vec<(usize, usize)> = layout
+                .vtable_import_slots
+                .iter()
+                .filter_map(|s| *s)
+                .collect();
+            if !slots.is_empty() {
+                let hosts_is_null = emit_addr_is_null(&mut b, hosts_ptr);
+                let (copy_bb, _) = b.block(&[]);
+                let (null_bb, _) = b.block(&[]);
+                let (after_bb, _) = b.block(&[]);
+                b.switch(
+                    hosts_is_null,
+                    vec![(copy_bb, Vec::new()), (null_bb, Vec::new())],
+                );
+
+                b.at(copy_bb);
+                for &(local_slot, caller_slot) in &slots {
+                    let src = helper_field_addr(&mut b, hosts_ptr, (caller_slot as u64) * 8);
+                    let fp = b.load(Type::Address, src);
+                    let dst = helper_field_addr(&mut b, ctx, vtable_off + (local_slot as u64) * 8);
+                    b.store(dst, fp);
+                }
+                b.jump(after_bb, Vec::new());
+
+                b.at(null_bb);
+                let null_fp = b.null();
+                for &(local_slot, _) in &slots {
+                    let dst = helper_field_addr(&mut b, ctx, vtable_off + (local_slot as u64) * 8);
+                    b.store(dst, null_fp);
+                }
+                b.jump(after_bb, Vec::new());
+
+                b.at(after_bb);
+            }
+        }
+    }
 
     // 1. Initialize linear memories.
     for (mem_idx, (limits, mem)) in module
@@ -3539,7 +3859,7 @@ fn emit_init_trap_if(b: &mut Builder, cond_trap: Value, ctx: Value, trap_code_of
 /// Tests whether a `Type::Address` value is null by round-tripping through an
 /// 8-byte stack slot into `Type::Int(Bits::B64)` (since `Op::Compare` operates
 /// on integer types).
-fn emit_addr_is_null(b: &mut Builder, addr: Value) -> Value {
+pub(crate) fn emit_addr_is_null(b: &mut Builder, addr: Value) -> Value {
     let slot = b.emit(Op::Frame { bytes: 8 }, &[Type::Address])[0];
     b.store(slot, addr);
     let bits = b.load(Type::Int(Bits::B64), slot);
@@ -3604,12 +3924,20 @@ fn build_instance_free(layout: &ModuleLayout, prefix: &str) -> Function {
     b.finish(&[]).named(format!("{prefix}_free"))
 }
 
-/// Builds `<prefix>_new() -> *mut u8`: runs `<instance_init>` and returns the
-/// instance pointer, or frees it and returns NULL if initialization or `start`
-/// trapped.
-fn build_embed_new(init_fn: usize, free_fn: usize, trap_off: u64, prefix: &str) -> Function {
+/// Builds `<prefix>_new_with_hosts(hosts, user_ctx) -> *mut u8`: runs
+/// `<instance_init>(hosts, user_ctx)` and returns the instance pointer, or frees
+/// it and returns NULL if initialization or `start` trapped.
+pub(crate) fn build_embed_new_with_hosts(
+    init_fn: usize,
+    free_fn: usize,
+    trap_off: u64,
+    prefix: &str,
+) -> Function {
     let mut b = Builder::new();
-    let ctx = b.call(init_fn, Vec::new(), &[Type::Address])[0];
+    let params = b.params(&[Type::Address, Type::Address]);
+    let hosts_ptr = params[0];
+    let user_ctx = params[1];
+    let ctx = b.call(init_fn, vec![hosts_ptr, user_ctx], &[Type::Address])[0];
     let addr = helper_field_addr(&mut b, ctx, trap_off);
     let code = b.load(Type::Int(Bits::B64), addr);
     let zero = b.int(Bits::B64, 0);
@@ -3625,11 +3953,27 @@ fn build_embed_new(init_fn: usize, free_fn: usize, trap_off: u64, prefix: &str) 
 
     b.at(ok_bb);
     b.ret(vec![ctx]);
+    b.finish(&[Type::Address])
+        .named(format!("{prefix}_new_with_hosts"))
+}
+
+/// Builds `<prefix>_new() -> *mut u8`: delegates to
+/// `<prefix>_new_with_hosts(NULL, NULL)`.
+pub(crate) fn build_embed_new(new_with_hosts_fn: usize, prefix: &str) -> Function {
+    let mut b = Builder::new();
+    let null_hosts = b.null();
+    let null_ctx = b.null();
+    let ctx = b.call(
+        new_with_hosts_fn,
+        vec![null_hosts, null_ctx],
+        &[Type::Address],
+    )[0];
+    b.ret(vec![ctx]);
     b.finish(&[Type::Address]).named(format!("{prefix}_new"))
 }
 
 /// Builds `<prefix>_last_error(ctx: *const u8) -> i32`.
-fn build_embed_last_error(trap_off: u64, prefix: &str) -> Function {
+pub(crate) fn build_embed_last_error(trap_off: u64, prefix: &str) -> Function {
     let mut b = Builder::new();
     let ctx = b.params(&[Type::Address])[0];
     let is_null = emit_addr_is_null(&mut b, ctx);
@@ -3650,8 +3994,214 @@ fn build_embed_last_error(trap_off: u64, prefix: &str) -> Function {
         .named(format!("{prefix}_last_error"))
 }
 
+/// Builds `<prefix>_set_user_ctx(ctx: *mut u8, user_ctx: *mut u8)`.
+pub(crate) fn build_embed_set_user_ctx(user_ctx_off: u64, prefix: &str) -> Function {
+    let mut b = Builder::new();
+    let params = b.params(&[Type::Address, Type::Address]);
+    let ctx = params[0];
+    let user_ctx = params[1];
+    let is_null = emit_addr_is_null(&mut b, ctx);
+    let (set_bb, _) = b.block(&[]);
+    let (done_bb, _) = b.block(&[]);
+    b.switch(is_null, vec![(set_bb, Vec::new()), (done_bb, Vec::new())]);
+
+    b.at(set_bb);
+    let addr = helper_field_addr(&mut b, ctx, user_ctx_off);
+    b.store(addr, user_ctx);
+    b.jump(done_bb, Vec::new());
+
+    b.at(done_bb);
+    b.ret(Vec::new());
+    b.finish(&[]).named(format!("{prefix}_set_user_ctx"))
+}
+
+/// Builds `<prefix>_get_user_ctx(ctx: *const u8) -> *mut u8`.
+pub(crate) fn build_embed_get_user_ctx(user_ctx_off: u64, prefix: &str) -> Function {
+    let mut b = Builder::new();
+    let ctx = b.params(&[Type::Address])[0];
+    let is_null = emit_addr_is_null(&mut b, ctx);
+    let (ok_bb, _) = b.block(&[]);
+    let (null_bb, _) = b.block(&[]);
+    b.switch(is_null, vec![(ok_bb, Vec::new()), (null_bb, Vec::new())]);
+
+    b.at(null_bb);
+    let null = b.null();
+    b.ret(vec![null]);
+
+    b.at(ok_bb);
+    let addr = helper_field_addr(&mut b, ctx, user_ctx_off);
+    let uctx = b.load(Type::Address, addr);
+    b.ret(vec![uctx]);
+    b.finish(&[Type::Address])
+        .named(format!("{prefix}_get_user_ctx"))
+}
+
+/// Builds `<prefix>_memory_data(ctx: *mut u8) -> *mut uint8_t`.
+pub(crate) fn build_embed_memory_data(memory0: Option<HostMemLayout>, prefix: &str) -> Function {
+    let mut b = Builder::new();
+    let ctx = b.params(&[Type::Address])[0];
+    let Some(mem) = memory0 else {
+        let null = b.null();
+        b.ret(vec![null]);
+        return b
+            .finish(&[Type::Address])
+            .named(format!("{prefix}_memory_data"));
+    };
+    let is_null = emit_addr_is_null(&mut b, ctx);
+    let (ok_bb, _) = b.block(&[]);
+    let (null_bb, _) = b.block(&[]);
+    b.switch(is_null, vec![(ok_bb, Vec::new()), (null_bb, Vec::new())]);
+
+    b.at(null_bb);
+    let null = b.null();
+    b.ret(vec![null]);
+
+    b.at(ok_bb);
+    let addr = helper_field_addr(&mut b, ctx, mem.base_off);
+    let base = b.load(Type::Address, addr);
+    b.ret(vec![base]);
+    b.finish(&[Type::Address])
+        .named(format!("{prefix}_memory_data"))
+}
+
+/// Builds `<prefix>_memory_len(ctx: *const u8) -> size_t`.
+pub(crate) fn build_embed_memory_len(memory0: Option<HostMemLayout>, prefix: &str) -> Function {
+    let mut b = Builder::new();
+    let ctx = b.params(&[Type::Address])[0];
+    let Some(mem) = memory0 else {
+        let zero = b.int(Bits::B64, 0);
+        b.ret(vec![zero]);
+        return b
+            .finish(&[Type::Int(Bits::B64)])
+            .named(format!("{prefix}_memory_len"));
+    };
+    let is_null = emit_addr_is_null(&mut b, ctx);
+    let (ok_bb, _) = b.block(&[]);
+    let (null_bb, _) = b.block(&[]);
+    b.switch(is_null, vec![(ok_bb, Vec::new()), (null_bb, Vec::new())]);
+
+    b.at(null_bb);
+    let zero = b.int(Bits::B64, 0);
+    b.ret(vec![zero]);
+
+    b.at(ok_bb);
+    let addr = helper_field_addr(&mut b, ctx, mem.bytes_off);
+    let len = b.load(Type::Int(Bits::B64), addr);
+    b.ret(vec![len]);
+    b.finish(&[Type::Int(Bits::B64)])
+        .named(format!("{prefix}_memory_len"))
+}
+
+/// Builds a host import shim in embeddable mode that loads the C callback
+/// function pointer from `ctx.host_vtable[local_slot]`, traps cleanly with
+/// `SMITH_AOT_ERR_TRAP` if NULL, invokes it via `System::CallIndirectC` with
+/// `(ctx.user_ctx, ctx.inst_self, ...wasm_params, ...out_result_ptrs)`,
+/// propagates any non-zero `int32_t` return status into `ctx.trap_code`, and
+/// loads Wasm results from the stack out-slots.
+fn build_embed_host_import_shim(
+    module: &str,
+    name: &str,
+    ft: &FuncType,
+    layout: &ModuleLayout,
+    local_slot: usize,
+) -> Result<Function, LowerError> {
+    let trap_off = layout
+        .trap_code_off
+        .expect("embeddable host shim requires trap_code_off");
+    let user_ctx_off = layout
+        .user_ctx_off
+        .expect("embeddable host shim requires user_ctx_off");
+    let inst_self_off = layout
+        .inst_self_off
+        .expect("embeddable host shim requires inst_self_off");
+    let vtable_off = layout
+        .host_vtable_off
+        .expect("embeddable host shim requires host_vtable_off");
+
+    let mut param_types = Vec::with_capacity(1 + ft.params.len());
+    param_types.push(Type::Address);
+    for &p in &ft.params {
+        param_types.push(lower_val_type(p, 0)?);
+    }
+    let mut result_types = Vec::with_capacity(ft.results.len());
+    for &r in &ft.results {
+        result_types.push(lower_val_type(r, 0)?);
+    }
+
+    let mut b = Builder::new();
+    let all_params = b.params(&param_types);
+    let ctx = all_params[0];
+    let wasm_args = &all_params[1..];
+
+    let fp_addr = helper_field_addr(&mut b, ctx, vtable_off + (local_slot as u64) * 8);
+    let fn_ptr = b.load(Type::Address, fp_addr);
+    let is_null = emit_addr_is_null(&mut b, fn_ptr);
+    let (call_bb, _) = b.block(&[]);
+    let (null_bb, _) = b.block(&[]);
+    b.switch(is_null, vec![(call_bb, Vec::new()), (null_bb, Vec::new())]);
+
+    b.at(null_bb);
+    let trap_addr = helper_field_addr(&mut b, ctx, trap_off);
+    let trap_code = b.int(Bits::B64, SMITH_AOT_ERR_TRAP as u64);
+    b.store(trap_addr, trap_code);
+    let null_zeros: Vec<Value> = result_types.iter().map(|&ty| zero_of(&mut b, ty)).collect();
+    b.ret(null_zeros);
+
+    b.at(call_bb);
+    let uctx_addr = helper_field_addr(&mut b, ctx, user_ctx_off);
+    let user_ctx = b.load(Type::Address, uctx_addr);
+    let self_addr = helper_field_addr(&mut b, ctx, inst_self_off);
+    let inst_self = b.load(Type::Address, self_addr);
+
+    let mut out_slots = Vec::with_capacity(result_types.len());
+    for &rty in &result_types {
+        let slot = b.emit(Op::Frame { bytes: 8 }, &[Type::Address])[0];
+        let z = zero_of(&mut b, rty);
+        b.store(slot, z);
+        out_slots.push(slot);
+    }
+
+    let mut c_args = Vec::with_capacity(3 + wasm_args.len() + out_slots.len());
+    c_args.push(fn_ptr);
+    c_args.push(user_ctx);
+    c_args.push(inst_self);
+    c_args.extend_from_slice(wasm_args);
+    c_args.extend_from_slice(&out_slots);
+
+    let status = b.emit(
+        Op::System {
+            call: System::CallIndirectC,
+            args: c_args,
+        },
+        &[Type::Int(Bits::B32)],
+    )[0];
+
+    let zero32 = b.int(Bits::B32, 0);
+    let is_ok = b.compare(Compare::Equal, status, zero32);
+    let (err_bb, _) = b.block(&[]);
+    let (ok_bb, _) = b.block(&[]);
+    b.switch(is_ok, vec![(err_bb, Vec::new()), (ok_bb, Vec::new())]);
+
+    b.at(err_bb);
+    let status64 = b.widen(true, status, Bits::B64);
+    let trap_addr2 = helper_field_addr(&mut b, ctx, trap_off);
+    b.store(trap_addr2, status64);
+    let err_zeros: Vec<Value> = result_types.iter().map(|&ty| zero_of(&mut b, ty)).collect();
+    b.ret(err_zeros);
+
+    b.at(ok_bb);
+    let mut loaded = Vec::with_capacity(result_types.len());
+    for (&rty, &slot) in result_types.iter().zip(&out_slots) {
+        loaded.push(b.load(rty, slot));
+    }
+    b.ret(loaded);
+
+    Ok(b.finish(&result_types)
+        .named(format!("<embed_import:{module}.{name}>")))
+}
+
 /// Builds `<prefix>_call_<export>(ctx, ...params, ...out_ptrs) -> i32`.
-fn build_embed_export_wrapper(
+pub(crate) fn build_embed_export_wrapper(
     callee_idx: usize,
     ft: &FuncType,
     trap_off: u64,

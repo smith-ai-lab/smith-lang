@@ -647,6 +647,25 @@ fn function_of(program: &Program, f: &Function) -> Result<(), Why> {
                     }
                 }
                 Op::System {
+                    call: System::CallIndirectC,
+                    args,
+                } => {
+                    let Some((fn_ptr, rest)) = args.split_first() else {
+                        return Err(Why::WrongCount);
+                    };
+                    let [ret] = &instruction.results[..] else {
+                        return Err(Why::WrongCount);
+                    };
+                    used(fn_ptr, i, Type::Address)?;
+                    for arg in rest {
+                        let ty = f.types.get(arg.0).copied().ok_or(Why::Missing)?;
+                        used(arg, i, ty)?;
+                    }
+                    if f.types[ret.0] != Type::Int(Bits::B32) {
+                        return Err(Why::WrongType(*ret));
+                    }
+                }
+                Op::System {
                     call: System::ParallelFor { worker, runner },
                     args,
                 } => {

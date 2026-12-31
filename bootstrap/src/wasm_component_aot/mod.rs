@@ -25,10 +25,11 @@ pub use decode::{
 pub use lower::{
     ComponentHostBuilder, ComponentHostContext, ComponentHostImports, ComponentLowerError,
     LoweredComponent, LoweredComponentExport, LoweredComponentImport, lower_component,
-    lower_component_with_hosts,
+    lower_component_embeddable, lower_component_with_hosts,
 };
 
 use crate::scalar::Program;
+use crate::wasm_lower::{EmbedOptions, EmbeddableProgram};
 
 /// Decodes and lowers a raw WebAssembly Component binary directly into a
 /// well-formed `scalar::Program` using built-in host imports.
@@ -45,6 +46,16 @@ pub fn lower_component_bytes_with_hosts(
 ) -> Result<LoweredComponent, String> {
     let comp = decode_component(bytes).map_err(|e| e.to_string())?;
     lower_component_with_hosts(&comp, hosts).map_err(|e| e.to_string())
+}
+
+/// Decodes and lowers a raw WebAssembly Component binary into an embeddable
+/// C-ABI static library (`EmbeddableProgram`).
+pub fn lower_component_bytes_embeddable(
+    bytes: &[u8],
+    opts: &EmbedOptions,
+) -> Result<EmbeddableProgram, String> {
+    let comp = decode_component(bytes).map_err(|e| e.to_string())?;
+    lower_component_embeddable(&comp, opts).map_err(|e| e.to_string())
 }
 
 /// Decodes and lowers a raw WebAssembly Component binary into its `scalar::Program`.

@@ -9,7 +9,9 @@ use crate::scalar::{
 };
 use crate::wasm_decode::{ElemItems, ElemMode, ExportKind, FuncType, ImportDesc, Instr, ValType};
 use crate::wasm_lower::{
-    self, HostImportContext, HostImports, HostMemLayout, LowerError, LoweredModule,
+    self, EmbedExport, EmbedImport, EmbedOptions, EmbeddableProgram, HostImportContext,
+    HostImports, HostMemLayout, LowerError, LoweredModule, SMITH_AOT_ERR_TRAP, SMITH_AOT_OK,
+    sanitize_c_ident,
 };
 
 use super::abi::{
@@ -2021,4 +2023,853 @@ fn emit_checked_resource_entry(
     emit_trap_if(b, wrong_ty, results);
 
     entry_addr
+}
+
+/// Lowers a decoded [`WasmComponent`] in embeddable mode for static library
+/// emission (`--emit staticlib`).
+///
+/// Component-level imports route through the C callback vtable
+/// (`<prefix>_hosts`) + per-call `void* user_ctx`, intra-component wires and
+/// resource intrinsics stay in-process, and every component export (plus
+/// `cabi_realloc` when exported by the primary core module) is exposed as a
+/// C-ABI `<prefix>_call_<export>` wrapper alongside `<prefix>_memory_data` /
+/// `<prefix>_memory_len`.
+pub fn lower_component_embeddable(
+    comp: &WasmComponent,
+    opts: &EmbedOptions,
+) -> Result<EmbeddableProgram, ComponentLowerError> {
+    let prefix = sanitize_c_ident(&opts.prefix);
+    let graph = ResolvedGraph::build(comp)?;
+
+    let active_core_insts: Vec<usize> = graph
+        .core_instances
+        .iter()
+        .enumerate()
+        .filter_map(|(i, slot)| {
+            if matches!(slot, CoreInstSlot::Instantiate { .. })
+                && !graph.trampoline_instances.contains(&(i as u32))
+            {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if active_core_insts.is_empty() {
+        return Err(ComponentLowerError::new(
+            "component contains no instantiated core modules",
+        ));
+    }
+
+    // 1. Pre-scan all active core instances to assign unified global vtable
+    //    slots for every external component/core host import.
+    let mut global_host_slots: HashMap<(String, String), usize> = HashMap::new();
+    let mut used_fields: HashMap<String, usize> = HashMap::new();
+    let mut embed_imports: Vec<EmbedImport> = Vec::new();
+    let mut per_inst_vtable_maps: HashMap<usize, HashMap<(String, String), usize>> = HashMap::new();
+
+    for &core_inst_idx in &active_core_insts {
+        let CoreInstSlot::Instantiate { module_idx, args } = &graph.core_instances[core_inst_idx]
+        else {
+            unreachable!()
+        };
+        let core_mod = &comp.core_modules[*module_idx as usize];
+        let mut inst_map: HashMap<(String, String), usize> = HashMap::new();
+
+        for imp in &core_mod.imports {
+            let ImportDesc::Func(type_idx) = imp.desc else {
+                continue;
+            };
+            let core_ft = core_mod.types.get(type_idx as usize).ok_or_else(|| {
+                ComponentLowerError::new(format!(
+                    "core import `{}.{}` type index {type_idx} out of bounds",
+                    imp.module, imp.name
+                ))
+            })?;
+
+            let host_key: Option<(String, String)> = if let Some(resolved_cf) =
+                graph.resolve_core_import_func(args, &imp.module, &imp.name)
+            {
+                match &graph.core_funcs[resolved_cf as usize] {
+                    CoreFuncSlot::CanonLower { comp_func_idx, .. } => {
+                        match &graph.comp_funcs[*comp_func_idx as usize] {
+                            CompFuncSlot::Imported {
+                                interface, name, ..
+                            } => Some((interface.clone().unwrap_or_default(), name.clone())),
+                            CompFuncSlot::CanonLift { .. } => None,
+                        }
+                    }
+                    CoreFuncSlot::ResourceNew { .. }
+                    | CoreFuncSlot::ResourceRep { .. }
+                    | CoreFuncSlot::ResourceDrop { .. }
+                    | CoreFuncSlot::CoreExport { .. } => None,
+                }
+            } else if graph
+                .resolve_direct_inst_import(args, &imp.module)
+                .is_some()
+            {
+                None
+            } else {
+                Some((imp.module.clone(), imp.name.clone()))
+            };
+
+            if let Some((disp_mod, disp_name)) = host_key {
+                let slot = if let Some(&existing) =
+                    global_host_slots.get(&(disp_mod.clone(), disp_name.clone()))
+                {
+                    existing
+                } else {
+                    let s = embed_imports.len();
+                    let base_field = if disp_mod.is_empty() {
+                        sanitize_c_ident(&disp_name)
+                    } else {
+                        format!(
+                            "{}_{}",
+                            sanitize_c_ident(&disp_mod),
+                            sanitize_c_ident(&disp_name)
+                        )
+                    };
+                    let count = used_fields.entry(base_field.clone()).or_insert(0);
+                    *count += 1;
+                    let c_field = if *count == 1 {
+                        base_field
+                    } else {
+                        format!("{base_field}_{count}")
+                    };
+                    global_host_slots.insert((disp_mod.clone(), disp_name.clone()), s);
+                    embed_imports.push(EmbedImport {
+                        wasm_module: disp_mod,
+                        wasm_name: disp_name,
+                        c_field,
+                        slot: s,
+                        params: core_ft.params.clone(),
+                        results: core_ft.results.clone(),
+                    });
+                    s
+                };
+                inst_map.insert((imp.module.clone(), imp.name.clone()), slot);
+            }
+        }
+        per_inst_vtable_maps.insert(core_inst_idx, inst_map);
+    }
+
+    // 2. Lower each active core instance in embeddable mode and merge into a
+    //    single combined scalar::Program.
+    struct MergedEmbedInst {
+        core_inst_idx: usize,
+        exports: HashMap<String, (usize, FuncType)>,
+        init_fn: usize,
+        free_fn: usize,
+        trap_code_off: u64,
+        user_ctx_off: u64,
+        inst_self_off: u64,
+        memory0: Option<HostMemLayout>,
+        dep_ctx_slots: Vec<(usize, u64)>,
+    }
+
+    let mut combined_functions: Vec<Function> = Vec::new();
+    let mut combined_data: Vec<Datum> = Vec::new();
+    let mut merged_list: Vec<MergedEmbedInst> = Vec::with_capacity(active_core_insts.len());
+    let mut merged_pos: HashMap<usize, usize> = HashMap::new();
+
+    for &core_inst_idx in &active_core_insts {
+        let CoreInstSlot::Instantiate { module_idx, args } = &graph.core_instances[core_inst_idx]
+        else {
+            unreachable!()
+        };
+        let core_mod = &comp.core_modules[*module_idx as usize];
+
+        let mut uses_resources = false;
+        let mut dep_insts: Vec<usize> = Vec::new();
+        for imp in &core_mod.imports {
+            if !matches!(imp.desc, ImportDesc::Func(_)) {
+                continue;
+            }
+            if let Some(resolved_cf) = graph.resolve_core_import_func(args, &imp.module, &imp.name)
+            {
+                match &graph.core_funcs[resolved_cf as usize] {
+                    CoreFuncSlot::ResourceNew { .. }
+                    | CoreFuncSlot::ResourceDrop { .. }
+                    | CoreFuncSlot::ResourceRep { .. } => {
+                        uses_resources = true;
+                    }
+                    CoreFuncSlot::CoreExport {
+                        core_inst_idx: target_inst,
+                        ..
+                    } => {
+                        let t = *target_inst as usize;
+                        if t != core_inst_idx
+                            && merged_pos.contains_key(&t)
+                            && !dep_insts.contains(&t)
+                        {
+                            dep_insts.push(t);
+                        }
+                    }
+                    CoreFuncSlot::CanonLower { .. } => {}
+                }
+            } else if let Some(target_inst) = graph.resolve_direct_inst_import(args, &imp.module) {
+                let t = target_inst as usize;
+                if t != core_inst_idx && merged_pos.contains_key(&t) && !dep_insts.contains(&t) {
+                    dep_insts.push(t);
+                }
+            }
+        }
+
+        let res_table_bytes: u64 = if uses_resources { 24 } else { 0 };
+        let dep_slots_bytes: u64 = (dep_insts.len() as u64) * 8;
+        let total_extra_bytes = res_table_bytes + dep_slots_bytes;
+
+        let mut core_hosts = HostImports::new();
+        if total_extra_bytes > 0 {
+            core_hosts.with_extra_ctx_bytes(total_extra_bytes);
+        }
+
+        // Wire internal component shims (resources & cross-instance calls);
+        // leave external host imports unregistered so `wasm_lower` lowers them
+        // to the C callback vtable!
+        for imp in &core_mod.imports {
+            if !matches!(imp.desc, ImportDesc::Func(_)) {
+                continue;
+            }
+            if let Some(resolved_cf) = graph.resolve_core_import_func(args, &imp.module, &imp.name)
+            {
+                match &graph.core_funcs[resolved_cf as usize] {
+                    CoreFuncSlot::ResourceNew { resource_id } => {
+                        let rid = *resource_id;
+                        core_hosts.register(
+                            imp.module.clone(),
+                            imp.name.clone(),
+                            move |hctx, ft| build_resource_new_shim(hctx, ft, rid),
+                        );
+                    }
+                    CoreFuncSlot::ResourceRep { resource_id } => {
+                        let rid = *resource_id;
+                        core_hosts.register(
+                            imp.module.clone(),
+                            imp.name.clone(),
+                            move |hctx, ft| build_resource_rep_shim(hctx, ft, rid),
+                        );
+                    }
+                    CoreFuncSlot::ResourceDrop { resource_id } => {
+                        let rid = *resource_id;
+                        core_hosts.register(
+                            imp.module.clone(),
+                            imp.name.clone(),
+                            move |hctx, ft| build_resource_drop_shim(hctx, ft, rid),
+                        );
+                    }
+                    CoreFuncSlot::CoreExport {
+                        core_inst_idx: target_inst,
+                        name: target_export,
+                    } => {
+                        let t = *target_inst as usize;
+                        let target_pos = *merged_pos.get(&t).ok_or_else(|| {
+                            ComponentLowerError::new(format!(
+                                "core instance {core_inst_idx} imports `{}.{}` from unlowered core instance {t}",
+                                imp.module, imp.name
+                            ))
+                        })?;
+                        let &(target_scalar_fn, _) = merged_list[target_pos]
+                            .exports
+                            .get(target_export)
+                            .ok_or_else(|| {
+                                ComponentLowerError::new(format!(
+                                    "core instance {t} does not export function `{target_export}`"
+                                ))
+                            })?;
+                        let dep_slot_rel = dep_insts
+                            .iter()
+                            .position(|&d| d == t)
+                            .map(|pos| res_table_bytes + (pos as u64) * 8);
+                        let sentinel = usize::MAX - target_scalar_fn;
+                        core_hosts.register(
+                            imp.module.clone(),
+                            imp.name.clone(),
+                            move |hctx, ft| {
+                                build_cross_instance_shim(hctx, ft, sentinel, true, dep_slot_rel)
+                            },
+                        );
+                    }
+                    CoreFuncSlot::CanonLower { comp_func_idx, .. } => {
+                        if let CompFuncSlot::CanonLift {
+                            core_func_idx: lifted_cf,
+                            ..
+                        } = &graph.comp_funcs[*comp_func_idx as usize]
+                        {
+                            let target_cf = graph.resolve_core_func(*lifted_cf);
+                            if let Some(CoreFuncSlot::CoreExport {
+                                core_inst_idx: target_inst,
+                                name: target_export,
+                            }) = graph.core_funcs.get(target_cf as usize)
+                            {
+                                let t = *target_inst as usize;
+                                if let Some(&target_pos) = merged_pos.get(&t)
+                                    && let Some(&(target_scalar_fn, _)) =
+                                        merged_list[target_pos].exports.get(target_export)
+                                {
+                                    let dep_slot_rel = dep_insts
+                                        .iter()
+                                        .position(|&d| d == t)
+                                        .map(|pos| res_table_bytes + (pos as u64) * 8);
+                                    let sentinel = usize::MAX - target_scalar_fn;
+                                    core_hosts.register(
+                                        imp.module.clone(),
+                                        imp.name.clone(),
+                                        move |hctx, ft| {
+                                            build_cross_instance_shim(
+                                                hctx,
+                                                ft,
+                                                sentinel,
+                                                true,
+                                                dep_slot_rel,
+                                            )
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some(target_inst) = graph.resolve_direct_inst_import(args, &imp.module) {
+                let t = target_inst as usize;
+                let target_pos = *merged_pos.get(&t).ok_or_else(|| {
+                    ComponentLowerError::new(format!(
+                        "core instance {core_inst_idx} imports `{}.{}` from unlowered core instance {t}",
+                        imp.module, imp.name
+                    ))
+                })?;
+                let &(target_scalar_fn, _) = merged_list[target_pos]
+                    .exports
+                    .get(&imp.name)
+                    .ok_or_else(|| {
+                        ComponentLowerError::new(format!(
+                            "core instance {t} does not export function `{}`",
+                            imp.name
+                        ))
+                    })?;
+                let dep_slot_rel = dep_insts
+                    .iter()
+                    .position(|&d| d == t)
+                    .map(|pos| res_table_bytes + (pos as u64) * 8);
+                let sentinel = usize::MAX - target_scalar_fn;
+                core_hosts.register(imp.module.clone(), imp.name.clone(), move |hctx, ft| {
+                    build_cross_instance_shim(hctx, ft, sentinel, true, dep_slot_rel)
+                });
+            }
+        }
+
+        let func_base = combined_functions.len();
+        let data_base = combined_data.len();
+        let inst_vtable = &per_inst_vtable_maps[&core_inst_idx];
+        let mut core = wasm_lower::lower_core_module_embeddable(
+            core_mod,
+            &core_hosts,
+            Some(inst_vtable),
+            &prefix,
+        )?;
+        for f in &mut core.lowered.functions {
+            remap_function(f, func_base, data_base);
+        }
+
+        // Map export names to (remapped_scalar_idx, core FuncType).
+        let num_imp_funcs = core_mod
+            .imports
+            .iter()
+            .filter(|i| matches!(i.desc, ImportDesc::Func(_)))
+            .count();
+        let imp_type_indices: Vec<u32> = core_mod
+            .imports
+            .iter()
+            .filter_map(|i| match i.desc {
+                ImportDesc::Func(ti) => Some(ti),
+                _ => None,
+            })
+            .collect();
+        let mut exports_map: HashMap<String, (usize, FuncType)> = HashMap::new();
+        for exp in &core_mod.exports {
+            if exp.kind != ExportKind::Func {
+                continue;
+            }
+            let fidx = exp.index as usize;
+            let (local_scalar, type_idx) = if fidx < num_imp_funcs {
+                (core_mod.functions.len() + fidx, imp_type_indices[fidx])
+            } else {
+                let def_idx = fidx - num_imp_funcs;
+                (def_idx, core_mod.functions[def_idx])
+            };
+            if let Some(ft) = core_mod.types.get(type_idx as usize) {
+                exports_map.insert(exp.name.clone(), (func_base + local_scalar, ft.clone()));
+            }
+        }
+
+        let init_fn = func_base
+            + core
+                .lowered
+                .init_fn
+                .expect("embeddable core module always has init_fn");
+        let free_fn = func_base + core.free_fn;
+        let dep_ctx_slots: Vec<(usize, u64)> = if let Some(extra_off) = core.lowered.extra_ctx_off {
+            dep_insts
+                .iter()
+                .enumerate()
+                .map(|(pos, &dep)| (dep, extra_off + res_table_bytes + (pos as u64) * 8))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        combined_functions.extend(core.lowered.functions);
+        combined_data.extend(core.lowered.data);
+        let pos = merged_list.len();
+        merged_pos.insert(core_inst_idx, pos);
+        merged_list.push(MergedEmbedInst {
+            core_inst_idx,
+            exports: exports_map,
+            init_fn,
+            free_fn,
+            trap_code_off: core.trap_code_off,
+            user_ctx_off: core.user_ctx_off,
+            inst_self_off: core.inst_self_off,
+            memory0: core.lowered.memory0,
+            dep_ctx_slots,
+        });
+    }
+
+    // 3. Emit C-ABI lifecycle, context, memory, and export wrappers.
+    let single_instance = merged_list.len() == 1;
+    let (
+        new_fn,
+        new_with_hosts_fn,
+        free_fn,
+        last_error_fn,
+        set_user_ctx_fn,
+        get_user_ctx_fn,
+        memory_data_fn,
+        memory_len_fn,
+    ) = if single_instance {
+        let m = &merged_list[0];
+        let new_with_hosts_fn = combined_functions.len();
+        combined_functions.push(wasm_lower::build_embed_new_with_hosts(
+            m.init_fn,
+            m.free_fn,
+            m.trap_code_off,
+            &prefix,
+        ));
+        let new_fn = combined_functions.len();
+        combined_functions.push(wasm_lower::build_embed_new(new_with_hosts_fn, &prefix));
+        let last_error_fn = combined_functions.len();
+        combined_functions.push(wasm_lower::build_embed_last_error(m.trap_code_off, &prefix));
+        let set_user_ctx_fn = combined_functions.len();
+        combined_functions.push(wasm_lower::build_embed_set_user_ctx(
+            m.user_ctx_off,
+            &prefix,
+        ));
+        let get_user_ctx_fn = combined_functions.len();
+        combined_functions.push(wasm_lower::build_embed_get_user_ctx(
+            m.user_ctx_off,
+            &prefix,
+        ));
+        let memory_data_fn = combined_functions.len();
+        combined_functions.push(wasm_lower::build_embed_memory_data(m.memory0, &prefix));
+        let memory_len_fn = combined_functions.len();
+        combined_functions.push(wasm_lower::build_embed_memory_len(m.memory0, &prefix));
+        (
+            new_fn,
+            new_with_hosts_fn,
+            m.free_fn,
+            last_error_fn,
+            set_user_ctx_fn,
+            get_user_ctx_fn,
+            memory_data_fn,
+            memory_len_fn,
+        )
+    } else {
+        // Multi-instance component context:
+        //   off 0:  last_trap_code: B64
+        //   off 8:  user_ctx: Address
+        //   off 16 + i*8: child_ctx[i]: Address
+        let n = merged_list.len();
+        let comp_ctx_bytes = 16 + (n as u64) * 8;
+
+        // `<prefix>_free(comp_ctx)`
+        let free_fn = combined_functions.len();
+        {
+            let mut b = Builder::new();
+            let cctx = b.params(&[Type::Address])[0];
+            let is_null = wasm_lower::emit_addr_is_null(&mut b, cctx);
+            let (work_bb, _) = b.block(&[]);
+            let (done_bb, _) = b.block(&[]);
+            b.switch(is_null, vec![(work_bb, Vec::new()), (done_bb, Vec::new())]);
+            b.at(work_bb);
+            for (i, m) in merged_list.iter().enumerate() {
+                let slot = wasm_lower::helper_field_addr(&mut b, cctx, 16 + (i as u64) * 8);
+                let child = b.load(Type::Address, slot);
+                let _ = b.call(m.free_fn, vec![child], &[]);
+            }
+            let sz = b.int(Bits::B64, comp_ctx_bytes);
+            b.deallocate(cctx, sz);
+            b.jump(done_bb, Vec::new());
+            b.at(done_bb);
+            b.ret(Vec::new());
+            combined_functions.push(b.finish(&[]).named(format!("{prefix}_free")));
+        }
+
+        // `<prefix>_new_with_hosts(hosts, user_ctx) -> comp_ctx`
+        let new_with_hosts_fn = combined_functions.len();
+        {
+            let mut b = Builder::new();
+            let params = b.params(&[Type::Address, Type::Address]);
+            let hosts_ptr = params[0];
+            let user_ctx = params[1];
+            let sz = b.int(Bits::B64, comp_ctx_bytes);
+            let cctx = b.allocate(sz);
+            let zero64 = b.int(Bits::B64, 0);
+            b.store(cctx, zero64);
+            let uctx_slot = wasm_lower::helper_field_addr(&mut b, cctx, 8);
+            b.store(uctx_slot, user_ctx);
+
+            let (fail_bb, _) = b.block(&[]);
+            let mut child_vals: HashMap<usize, Value> = HashMap::new();
+            for (i, m) in merged_list.iter().enumerate() {
+                let child = b.call(m.init_fn, vec![hosts_ptr, user_ctx], &[Type::Address])[0];
+                let child_slot = wasm_lower::helper_field_addr(&mut b, cctx, 16 + (i as u64) * 8);
+                b.store(child_slot, child);
+                // Point child's `inst_self` to the outer `comp_ctx`.
+                let self_addr = wasm_lower::helper_field_addr(&mut b, child, m.inst_self_off);
+                b.store(self_addr, cctx);
+                // Wire cross-instance dependency slots.
+                for &(dep_inst, dep_off) in &m.dep_ctx_slots {
+                    if let Some(&dep_val) = child_vals.get(&dep_inst) {
+                        let slot = wasm_lower::helper_field_addr(&mut b, child, dep_off);
+                        b.store(slot, dep_val);
+                    }
+                }
+                child_vals.insert(m.core_inst_idx, child);
+                // Check if child init/start trapped.
+                let trap_addr = wasm_lower::helper_field_addr(&mut b, child, m.trap_code_off);
+                let code = b.load(Type::Int(Bits::B64), trap_addr);
+                let ok = b.compare(Compare::Equal, code, zero64);
+                let (next_bb, _) = b.block(&[]);
+                b.switch(ok, vec![(fail_bb, Vec::new()), (next_bb, Vec::new())]);
+                b.at(next_bb);
+            }
+            b.ret(vec![cctx]);
+
+            b.at(fail_bb);
+            let _ = b.call(free_fn, vec![cctx], &[]);
+            let null = b.null();
+            b.ret(vec![null]);
+            combined_functions.push(
+                b.finish(&[Type::Address])
+                    .named(format!("{prefix}_new_with_hosts")),
+            );
+        }
+
+        let new_fn = combined_functions.len();
+        combined_functions.push(wasm_lower::build_embed_new(new_with_hosts_fn, &prefix));
+
+        let last_error_fn = combined_functions.len();
+        combined_functions.push(wasm_lower::build_embed_last_error(0, &prefix));
+
+        // `<prefix>_set_user_ctx(comp_ctx, user_ctx)` updates comp_ctx and every child.
+        let set_user_ctx_fn = combined_functions.len();
+        {
+            let mut b = Builder::new();
+            let params = b.params(&[Type::Address, Type::Address]);
+            let cctx = params[0];
+            let user_ctx = params[1];
+            let is_null = wasm_lower::emit_addr_is_null(&mut b, cctx);
+            let (set_bb, _) = b.block(&[]);
+            let (done_bb, _) = b.block(&[]);
+            b.switch(is_null, vec![(set_bb, Vec::new()), (done_bb, Vec::new())]);
+            b.at(set_bb);
+            let uctx_slot = wasm_lower::helper_field_addr(&mut b, cctx, 8);
+            b.store(uctx_slot, user_ctx);
+            for (i, m) in merged_list.iter().enumerate() {
+                let child_slot = wasm_lower::helper_field_addr(&mut b, cctx, 16 + (i as u64) * 8);
+                let child = b.load(Type::Address, child_slot);
+                let dst = wasm_lower::helper_field_addr(&mut b, child, m.user_ctx_off);
+                b.store(dst, user_ctx);
+            }
+            b.jump(done_bb, Vec::new());
+            b.at(done_bb);
+            b.ret(Vec::new());
+            combined_functions.push(b.finish(&[]).named(format!("{prefix}_set_user_ctx")));
+        }
+
+        let get_user_ctx_fn = combined_functions.len();
+        combined_functions.push(wasm_lower::build_embed_get_user_ctx(8, &prefix));
+
+        let primary_mem = merged_list
+            .iter()
+            .enumerate()
+            .find_map(|(i, m)| m.memory0.map(|mem| (i, mem)));
+        let memory_data_fn = combined_functions.len();
+        {
+            let mut b = Builder::new();
+            let cctx = b.params(&[Type::Address])[0];
+            if let Some((i, mem)) = primary_mem {
+                let is_null = wasm_lower::emit_addr_is_null(&mut b, cctx);
+                let (ok_bb, _) = b.block(&[]);
+                let (null_bb, _) = b.block(&[]);
+                b.switch(is_null, vec![(ok_bb, Vec::new()), (null_bb, Vec::new())]);
+                b.at(null_bb);
+                let null = b.null();
+                b.ret(vec![null]);
+                b.at(ok_bb);
+                let child_slot = wasm_lower::helper_field_addr(&mut b, cctx, 16 + (i as u64) * 8);
+                let child = b.load(Type::Address, child_slot);
+                let base_addr = wasm_lower::helper_field_addr(&mut b, child, mem.base_off);
+                let base = b.load(Type::Address, base_addr);
+                b.ret(vec![base]);
+            } else {
+                let null = b.null();
+                b.ret(vec![null]);
+            }
+            combined_functions.push(
+                b.finish(&[Type::Address])
+                    .named(format!("{prefix}_memory_data")),
+            );
+        }
+        let memory_len_fn = combined_functions.len();
+        {
+            let mut b = Builder::new();
+            let cctx = b.params(&[Type::Address])[0];
+            if let Some((i, mem)) = primary_mem {
+                let is_null = wasm_lower::emit_addr_is_null(&mut b, cctx);
+                let (ok_bb, _) = b.block(&[]);
+                let (null_bb, _) = b.block(&[]);
+                b.switch(is_null, vec![(ok_bb, Vec::new()), (null_bb, Vec::new())]);
+                b.at(null_bb);
+                let zero = b.int(Bits::B64, 0);
+                b.ret(vec![zero]);
+                b.at(ok_bb);
+                let child_slot = wasm_lower::helper_field_addr(&mut b, cctx, 16 + (i as u64) * 8);
+                let child = b.load(Type::Address, child_slot);
+                let bytes_addr = wasm_lower::helper_field_addr(&mut b, child, mem.bytes_off);
+                let len = b.load(Type::Int(Bits::B64), bytes_addr);
+                b.ret(vec![len]);
+            } else {
+                let zero = b.int(Bits::B64, 0);
+                b.ret(vec![zero]);
+            }
+            combined_functions.push(
+                b.finish(&[Type::Int(Bits::B64)])
+                    .named(format!("{prefix}_memory_len")),
+            );
+        }
+
+        (
+            new_fn,
+            new_with_hosts_fn,
+            free_fn,
+            last_error_fn,
+            set_user_ctx_fn,
+            get_user_ctx_fn,
+            memory_data_fn,
+            memory_len_fn,
+        )
+    };
+
+    // 4. Emit C-ABI export wrappers for every component export (plus
+    //    `cabi_realloc` from the primary core instance when present).
+    let mut used_c_names: HashMap<String, usize> = HashMap::new();
+    let mut embed_exports: Vec<EmbedExport> = Vec::new();
+    let mut has_cabi_realloc = false;
+
+    let mut add_export = |wasm_name: String,
+                          owner_pos: usize,
+                          scalar_fn_idx: usize,
+                          ft: &FuncType|
+     -> Result<(), ComponentLowerError> {
+        let base_c = format!("{prefix}_call_{}", sanitize_c_ident(&wasm_name));
+        let count = used_c_names.entry(base_c.clone()).or_insert(0);
+        *count += 1;
+        let c_name = if *count == 1 {
+            base_c
+        } else {
+            format!("{base_c}_{count}")
+        };
+        let wrapper = if single_instance {
+            wasm_lower::build_embed_export_wrapper(
+                scalar_fn_idx,
+                ft,
+                merged_list[0].trap_code_off,
+                &c_name,
+            )?
+        } else {
+            build_component_multi_export_wrapper(
+                scalar_fn_idx,
+                ft,
+                owner_pos,
+                merged_list[owner_pos].trap_code_off,
+                &c_name,
+            )?
+        };
+        let wrapper_idx = combined_functions.len();
+        combined_functions.push(wrapper);
+        embed_exports.push(EmbedExport {
+            wasm_name,
+            c_name,
+            func_index: wrapper_idx,
+            params: ft.params.clone(),
+            results: ft.results.clone(),
+        });
+        Ok(())
+    };
+
+    for exp in &comp.exports {
+        if exp.sort != Sort::Func {
+            continue;
+        }
+        let Some(CompFuncSlot::CanonLift { core_func_idx, .. }) =
+            graph.comp_funcs.get(exp.idx as usize)
+        else {
+            continue;
+        };
+        let cf = graph.resolve_core_func(*core_func_idx);
+        let Some(CoreFuncSlot::CoreExport {
+            core_inst_idx,
+            name,
+        }) = graph.core_funcs.get(cf as usize)
+        else {
+            return Err(ComponentLowerError::new(format!(
+                "component export `{}` references unresolved core function {core_func_idx}",
+                exp.name
+            )));
+        };
+        let inst = *core_inst_idx as usize;
+        let owner_pos = *merged_pos.get(&inst).ok_or_else(|| {
+            ComponentLowerError::new(format!(
+                "component export `{}` references unlowered core instance {inst}",
+                exp.name
+            ))
+        })?;
+        let (scalar_fn_idx, ft) = merged_list[owner_pos]
+            .exports
+            .get(name)
+            .cloned()
+            .ok_or_else(|| {
+                ComponentLowerError::new(format!(
+                    "core instance {inst} does not export `{name}` for component export `{}`",
+                    exp.name
+                ))
+            })?;
+        if exp.name == "cabi_realloc" {
+            has_cabi_realloc = true;
+        }
+        add_export(exp.name.clone(), owner_pos, scalar_fn_idx, &ft)?;
+    }
+
+    if !has_cabi_realloc {
+        for (pos, m) in merged_list.iter().enumerate() {
+            if let Some((scalar_fn_idx, ft)) = m.exports.get("cabi_realloc").cloned() {
+                add_export("cabi_realloc".to_string(), pos, scalar_fn_idx, &ft)?;
+                break;
+            }
+        }
+    }
+
+    // Add dummy void `main` for `scalar::Program` invariants.
+    let main_fn = combined_functions.len();
+    let mut mb = Builder::new();
+    mb.ret(Vec::new());
+    combined_functions.push(mb.finish(&[]).named("<embed_component_dummy_main>"));
+
+    Ok(EmbeddableProgram {
+        program: Program {
+            data: combined_data,
+            functions: combined_functions,
+            main: main_fn,
+        },
+        prefix,
+        new_fn,
+        new_with_hosts_fn,
+        free_fn,
+        last_error_fn,
+        set_user_ctx_fn,
+        get_user_ctx_fn,
+        memory_data_fn,
+        memory_len_fn,
+        imports: embed_imports,
+        exports: embed_exports,
+    })
+}
+
+fn build_component_multi_export_wrapper(
+    callee_idx: usize,
+    ft: &FuncType,
+    owner_pos: usize,
+    owner_trap_off: u64,
+    c_name: &str,
+) -> Result<Function, ComponentLowerError> {
+    let mut param_types = Vec::with_capacity(1 + ft.params.len() + ft.results.len());
+    param_types.push(Type::Address);
+    for &p in &ft.params {
+        param_types.push(valtype_to_scalar(p));
+    }
+    let mut result_types = Vec::with_capacity(ft.results.len());
+    for &r in &ft.results {
+        result_types.push(valtype_to_scalar(r));
+        param_types.push(Type::Address);
+    }
+
+    let mut b = Builder::new();
+    let all_params = b.params(&param_types);
+    let cctx = all_params[0];
+    let wasm_args = &all_params[1..1 + ft.params.len()];
+    let out_ptrs = &all_params[1 + ft.params.len()..];
+
+    let is_null = wasm_lower::emit_addr_is_null(&mut b, cctx);
+    let (run_bb, _) = b.block(&[]);
+    let (null_bb, _) = b.block(&[]);
+    b.switch(is_null, vec![(run_bb, Vec::new()), (null_bb, Vec::new())]);
+
+    b.at(null_bb);
+    let err_null = b.int(Bits::B32, SMITH_AOT_ERR_TRAP as u64);
+    b.ret(vec![err_null]);
+
+    b.at(run_bb);
+    let zero64 = b.int(Bits::B64, 0);
+    b.store(cctx, zero64);
+    let child_slot = wasm_lower::helper_field_addr(&mut b, cctx, 16 + (owner_pos as u64) * 8);
+    let owner_ctx = b.load(Type::Address, child_slot);
+    let owner_trap_addr = wasm_lower::helper_field_addr(&mut b, owner_ctx, owner_trap_off);
+    b.store(owner_trap_addr, zero64);
+
+    let mut call_args = Vec::with_capacity(1 + wasm_args.len());
+    call_args.push(owner_ctx);
+    call_args.extend_from_slice(wasm_args);
+    let call_results = b.call(callee_idx, call_args, &result_types);
+
+    let code64 = b.load(Type::Int(Bits::B64), owner_trap_addr);
+    b.store(cctx, code64);
+    let is_ok = b.compare(Compare::Equal, code64, zero64);
+    let (trapped_bb, _) = b.block(&[]);
+    let (ok_bb, _) = b.block(&[]);
+    b.switch(is_ok, vec![(trapped_bb, Vec::new()), (ok_bb, Vec::new())]);
+
+    b.at(trapped_bb);
+    let code32 = b.narrow(code64, Bits::B32);
+    b.ret(vec![code32]);
+
+    b.at(ok_bb);
+    for (&res_val, &out_ptr) in call_results.iter().zip(out_ptrs.iter()) {
+        let out_null = wasm_lower::emit_addr_is_null(&mut b, out_ptr);
+        let (store_bb, _) = b.block(&[]);
+        let (next_bb, _) = b.block(&[]);
+        b.switch(
+            out_null,
+            vec![(store_bb, Vec::new()), (next_bb, Vec::new())],
+        );
+        b.at(store_bb);
+        b.store(out_ptr, res_val);
+        b.jump(next_bb, Vec::new());
+        b.at(next_bb);
+    }
+    let ok32 = b.int(Bits::B32, SMITH_AOT_OK as u64);
+    b.ret(vec![ok32]);
+
+    Ok(b.finish(&[Type::Int(Bits::B32)]).named(c_name.to_string()))
 }
