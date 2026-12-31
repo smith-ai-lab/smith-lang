@@ -197,13 +197,20 @@ fn library() -> &'static [Module] {
                         ("pub trait ", false),
                         ("pub enum ", false),
                         ("pub effect ", false),
+                        ("pub unit ", false),
                     ] {
                         if let Some(rest) = line.strip_prefix(start) {
                             let written: String = rest
                                 .chars()
                                 .take_while(|c| c.is_alphanumeric() || *c == '_')
                                 .collect();
-                            names.push((written, is_fn));
+                            if let Some((_, existing_is_fn)) =
+                                names.iter_mut().find(|(n, _)| *n == written)
+                            {
+                                *existing_is_fn |= is_fn;
+                            } else {
+                                names.push((written, is_fn));
+                            }
                         }
                     }
                 }

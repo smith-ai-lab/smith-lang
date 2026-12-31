@@ -5,6 +5,7 @@ description: std.time, with the Time effect, Instant, Duration, range-typed civi
 status: partial
 built:
   - "`std.time`: `Instant` and `Duration`, each with a private field of `0..4611686018427387904` milliseconds; `ms`, `seconds`, `instant`, `milliseconds`, and `since_1970`; `after`, `between`, `until`, and `elapsed_ms`; and the comparison of two of one type"
+  - "`std.time` exports time units `ms`, `s` (`1000 ms`), `min` (`60 s`), and `hr` (`60 min`), and unit-typed duration helpers `duration`, `duration_s`, `duration_min`, `duration_hr`, and `as_ms`"
   - "`std.time` declares `Time`, with `now` and `sleep` as the page shows them"
   - "`std.time`: `CivilDate`, `CivilTime`, `Weekday`, `DateError`, `UnknownTimeZone`, `TimeZone`, `ZonedDateTime`, and `Resolve`; `is_leap_year`, `days_in_month`, `civil_date`, `civil_time`, `weekday_of`, `add_days`, `add_months`, `start_of_week`, `start_of_month`, `parse_date`, `format_date`, `format_rfc3339_utc`, `parse_rfc3339_utc`, `utc`, `zone`, `in_zone`, and `to_instant` — all pure (zero OS or effect dependencies) with embedded IANA rules"
   - "`now`, `sleep`, `x509.Certificate.not_before` and `not_after`, `wait_for_time`, `wait_to_read_by`, `wait_to_write_by`, `test_ready_by`, and `time_left` use `Instant` and `Duration`"
@@ -43,6 +44,11 @@ The field of `Instant` and `Duration` is private, as [Public and private](../lan
 | --- | --- |
 | `ms(n)` | The `Duration` of `n` milliseconds, for `n` in `0..2^62` |
 | `seconds(n)` | The `Duration` of `n` seconds, for `n` in `0..4611686018427387` |
+| `duration(span)` | The `Duration` of `span` in `0..2^62<ms>` |
+| `duration_s(span)` | The `Duration` of `span` in `0..4611686018427387<s>` |
+| `duration_min(span)` | The `Duration` of `span` in `0..76861433640456<min>` |
+| `duration_hr(span)` | The `Duration` of `span` in `0..1281023894007<hr>` |
+| `as_ms(d)` | The milliseconds of a `Duration` as `0..2^62<ms>` |
 | `instant(n)` | The `Instant` that is `n` milliseconds after the start of 1970, for `n` in `0..2^62` |
 | `milliseconds(d)` | The milliseconds of a `Duration`, for what writes one down or hands one to the system |
 | `since_1970(i)` | The milliseconds from the start of 1970 to an `Instant`, for the same |
@@ -70,6 +76,28 @@ A subtraction that has no answer is refused and not a zero, so a later point tak
 - A function that calls `sleep` lists `Time`, as one that calls `now` does, and a function that lists no effect never waits for a time.
 - A handler answers both operations, so a test gives the clock the readings it wants with `instant(n)` and a `sleep` that reads a span with `milliseconds(d)` and returns at once, with no wait.
 - The first of a child that sleeps and a child that works is how a program gives up on work that takes too long, as [Cancellation](../language/cancellation.md#a-deadline) shows.
+
+## Time units
+
+`std.time` exports [units of measure](../language/units.md) for time with exact rational scaling:
+
+```
+pub unit ms
+pub unit s = 1000 ms
+pub unit min = 60 s
+pub unit hr = 60 min
+```
+
+Units live in their own namespace, so `use std.time (ms)` brings both the `ms` unit (`250ms`, `0..1000<ms>`) and the `ms(n)` function into scope. `duration`, `duration_s`, `duration_min`, `duration_hr`, and `as_ms` bridge unit-typed spans and `Duration` with zero runtime overhead, and `Convert.convert` scales between `hr`, `min`, `s`, and `ms`:
+
+```
+use std.time (Time, duration, ms, s, sleep)
+
+fn pause() <Time> {
+  sleep(duration(250ms))
+  sleep(duration(Convert.convert(5s)))
+}
+```
 
 ## There are no operators
 

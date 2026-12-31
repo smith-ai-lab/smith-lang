@@ -32,6 +32,10 @@ pub const ONCE: &[Test] = &[
         "module_qualified_time_and_fs_work_and_std_instant_is_refused",
         module_qualified_time_and_fs_work_and_std_instant_is_refused,
     ),
+    (
+        "time_units_and_unit_typed_duration_helpers",
+        time_units_and_unit_typed_duration_helpers,
+    ),
 ];
 
 fn errors(source: &str) -> Vec<Error> {
@@ -163,3 +167,81 @@ fn main() <Console, Alloc> {
     let refused = errors("use std.instant (ms)\n\nfn main() {\n  _ = ms(1)\n}\n");
     assert!(refused.iter().any(|e| e.message.contains("std.instant")), "{refused:?}");
 }
+
+fn time_units_and_unit_typed_duration_helpers() {
+    let source = r#"use std.console (Console, print)
+use std.int (wrapping_add)
+use std.time (
+  Duration, Time, after, as_ms, between, duration, duration_hr, duration_min,
+  duration_s, hr, instant, milliseconds, min, ms, s, seconds, sleep
+)
+
+fn pause() <Time> {
+  sleep(duration(250ms))
+  sleep(duration(Convert.convert(5s)))
+  sleep(duration_min(1min))
+  sleep(duration_hr(1hr))
+}
+
+fn main() <Console, Alloc> {
+  // Exact rational scaling across ms, s, min, hr.
+  five_s_as_ms: Int<ms> = Convert.convert(5s)
+  one_min_as_ms: Int<ms> = Convert.convert(1min)
+  one_hr_as_ms: Int<ms> = Convert.convert(1hr)
+  one_hr_as_s: Int<s> = Convert.convert(1hr)
+  print("{five_s_as_ms} {one_min_as_ms} {one_hr_as_ms} {one_hr_as_s}")
+
+  // Both `ms(n)` function and `250ms` unit literal work together via `use std.time (ms)`.
+  d_fn = ms(250)
+  d_unit = duration(250ms)
+  d_s = duration_s(5s)
+  d_sec = seconds(5)
+  d_min = duration_min(1min)
+  d_hr = duration_hr(1hr)
+  same_250 = d_fn == d_unit
+  same_5s = d_s == d_sec
+  back_ms = as_ms(d_unit) == 250ms
+  raw_ms = milliseconds(d_min)
+  raw_hr = milliseconds(d_hr)
+  print("{same_250} {same_5s} {back_ms} {raw_ms} {raw_hr}")
+
+  // Interoperability with `after` and `between`.
+  t0 = instant(1000)
+  t1 = match after(t0, duration(250ms)) {
+    .some(p) { p }
+    .none { t0 }
+  }
+  gap = match between(t0, t1) {
+    .some(d) { milliseconds(d) }
+    .none { 0 }
+  }
+  print("{gap}")
+
+  // Interoperability with `sleep` under a `Time` handler.
+  mut slept: u64 = 0
+  Time(
+    now: { instant(0) },
+    sleep: fn(d: Duration) { slept = wrapping_add(slept, milliseconds(d)) },
+    body: { pause() },
+  )
+  print("{slept}")
+}
+"#;
+    let said = String::from_utf8(outcome(source).stdout).unwrap();
+    assert_eq!(
+        said,
+        "5000 60000 3600000 3600\ntrue true true 60000 3600000\n250\n3665250\n"
+    );
+
+    // Bare numbers and mismatched units are refused.
+    for bad in [
+        "use std.time (duration)\n\nfn main() {\n  _ = duration(250)\n}\n",
+        "use std.time (duration, s)\n\nfn main() {\n  _ = duration(5s)\n}\n",
+        "use std.time (duration_s, ms)\n\nfn main() {\n  _ = duration_s(250ms)\n}\n",
+        "use std.time (ms, s)\n\nfn wrong(t: Int<ms>) -> Int<s> {\n  Convert.convert(t)\n}\n\nfn main() {\n  _ = wrong(500ms)\n}\n",
+    ] {
+        let refused = errors(bad);
+        assert!(!refused.is_empty(), "expected error for:\n{bad}");
+    }
+}
+

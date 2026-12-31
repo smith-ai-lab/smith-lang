@@ -15,11 +15,31 @@ pub struct Duration {
   ms: 0..4611686018427387904
 }
 
+pub unit ms
+pub unit s = 1000 ms
+pub unit min = 60 s
+pub unit hr = 60 min
+
 // The span of `n` milliseconds.
 pub fn ms(n: 0..4611686018427387904) -> Duration { Duration(ms: n) }
 
 // The span of `n` seconds.
 pub fn seconds(n: 0..4611686018427387) -> Duration { Duration(ms: n * 1000) }
+
+// The span of `span` milliseconds, typed with unit `ms`.
+pub fn duration(span: 0..4611686018427387904<ms>) -> Duration { Duration(ms: span / 1ms) }
+
+// The span of `span` seconds, typed with unit `s`.
+pub fn duration_s(span: 0..4611686018427387<s>) -> Duration { duration(Convert.convert(span)) }
+
+// The span of `span` minutes, typed with unit `min`.
+pub fn duration_min(span: 0..76861433640456<min>) -> Duration { duration(Convert.convert(span)) }
+
+// The span of `span` hours, typed with unit `hr`.
+pub fn duration_hr(span: 0..1281023894007<hr>) -> Duration { duration(Convert.convert(span)) }
+
+// The milliseconds of a span, typed with unit `ms`.
+pub fn as_ms(d: Duration) -> 0..4611686018427387904<ms> { d.ms * 1ms }
 
 // The point `n` milliseconds after the start of 1970.
 pub fn instant(n: 0..4611686018427387904) -> Instant { Instant(ms: n) }
