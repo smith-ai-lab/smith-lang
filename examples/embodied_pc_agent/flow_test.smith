@@ -1,6 +1,7 @@
 use cortex (init_cortex, perceive_and_learn, pool_to_48x64, predict_observation)
 use flow (
   FlowDreamHead,
+  adaptive_ode_step_cap,
   advect_and_apply_residual,
   advect_frame,
   flow_train_and_sample,
@@ -13,6 +14,7 @@ use flow (
   sample_flow_dream,
   sample_flow_dream_fast,
   sample_flow_dream_gpu,
+  sample_flow_dream_into_buf,
   sample_flow_noise,
 )
 use policy (agent_step, init_policy)
@@ -849,5 +851,56 @@ fn test_fast_high_res_single_pass_flow_and_nan_guards() -> Result[(), Failed] {
     }
   }
   expect { guarded_ok }
+}
+
+fn test_adaptive_ode_step_cap_and_gpu_buffer_flow_parity() -> Result[(), Failed] {
+  // 1. Adaptive ODE step cap scales down monotonically as remaining frame budget
+  //    approaches 0 (16.6 ms deadline), while keeping deeper refinement on high surprise.
+  try expect { adaptive_ode_step_cap(12, 10, 0.2) == 12 }
+  try expect { adaptive_ode_step_cap(12, 5, 0.2) == 4 }
+  try expect { adaptive_ode_step_cap(12, 2, 0.2) == 2 }
+  try expect { adaptive_ode_step_cap(12, 0, 0.2) == 1 }
+  try expect { adaptive_ode_step_cap(12, 5, 1.0) == 6 }
+  try expect { adaptive_ode_step_cap(12, 2, 1.0) == 3 }
+  try expect { adaptive_ode_step_cap(12, 0, 1.0) == 2 }
+  try expect { adaptive_ode_step_cap(3, 10, 1.0) == 3 }
+  try expect { adaptive_ode_step_cap(0, 0, 0.0) == 1 }
+
+  // 2. Zero-copy GPU-resident sample_flow_dream_into_buf matches sample_flow_dream_fast
+  //    pixel-for-pixel at 160x120.
+  w0 = init_world(42)
+  mot: [2]f32 = [0.55, 0.35]
+  w1 = step_world_motor[2](w0, mot)
+  (obs0, obs1) = gpu.cpu { (observe_160x120(w0), observe_160x120(w1)) }
+  obs0_48 = make_obs(pool_to_48x64[120, 160](obs0.rgb), obs0.body)
+  obs1_48 = make_obs(pool_to_48x64[120, 160](obs1.rgb), obs1.body)
+  head = flow_train_step[48, 64, 2](init_flow_head(303), obs0_48, mot, obs0_48, obs1_48).head
+
+  z120: [120, 160, 3]f32 = zeros()
+  (fast_ref, buf_samp, buf_rgb) = Time(
+    now: { instant(0) },
+    sleep: fn(_d) {},
+    body: {
+      gpu.cpu {
+        ref_s = sample_flow_dream_fast[120, 160, 2](head, obs0, obs0_48, mot, obs1_48, 0.25, 10, 1, false)
+        obs_buf = gpu.upload(obs0.rgb)
+        mut dream_buf = gpu.upload(z120)
+        bs = sample_flow_dream_into_buf[120, 160, 2](mut dream_buf, obs_buf, head, obs0_48, mot, obs1_48, 0.25, 10, 1)
+        out_rgb = gpu.download(take dream_buf)
+        (ref_s, bs, out_rgb)
+      }
+    },
+  )
+  try expect { fast_ref.ode_steps == buf_samp.ode_steps }
+  mut max_diff: f32 = 0.0
+  loop r in 0..120 {
+    loop c in 0..160 {
+      loop ch in 0..3 {
+        d = abs(fast_ref.rgb[r, c, ch] - buf_rgb[r, c, ch])
+        if d > max_diff { max_diff = d }
+      }
+    }
+  }
+  expect { max_diff < 0.0001 }
 }
 

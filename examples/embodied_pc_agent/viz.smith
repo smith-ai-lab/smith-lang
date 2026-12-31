@@ -1,9 +1,11 @@
-use cortex (AgentFastState, Cortex, init_agent_fast_state, init_cortex, pool_to_48x64, upsample_from_48x64_gpu)
+use cortex (AgentFastState, Cortex, init_agent_fast_state, init_cortex, pool_to_48x64, upsample_from_48x64, upsample_from_48x64_gpu)
 use flow (
   FlowDreamHead,
+  adaptive_ode_step_cap,
   flow_train_step,
   init_flow_head,
   sample_flow_dream_fast,
+  sample_flow_dream_into_buf,
 )
 use policy (
   AgentPolicyTrace,
@@ -17,11 +19,11 @@ use policy (
   init_policy,
   multi_agent_step_framed_48,
 )
-use std.alloc (arena)
 use std.bits (bit_and, shift_right)
 use std.console (Console, print)
 use std.float (abs, clamp, cos, floor, is_finite, is_nan, sin, sqrt)
-use std.gpu as gpu (Mesh, Texture, Vec2, Vec3, Vec4, vec2, vec3, vec4)
+use std.gpu as gpu (Buffer, Mesh, Texture, Vec2, Vec3, Vec4, vec2, vec3, vec4)
+use std.int
 use std.int (wrapping_add, wrapping_mul)
 use std.list (push, with_capacity)
 use std.process (rss_bytes)
@@ -39,7 +41,9 @@ use world (
   multi_set_phase,
   observe,
   observe_agent,
+  observe_agent_into_buf,
   uniform_obs,
+  world_to_multi,
   zero_motor,
 )
 
@@ -1517,6 +1521,110 @@ pub fn render_viewports_offscreen[out_h: Pos, out_w: Pos, h: Pos, w: Pos](
   }
 }
 
+fn viz_clamp_idx(v: Nat, limit: Pos) -> 0..limit {
+  if v < limit { v } else { limit - 1 }
+}
+
+// Bilinearly upsamples `[48, 64, 3]f32` directly into a persistent GPU-resident
+// `Buffer[[h, w, 3]f32]` with zero host readback.
+fn upsample_from_48x64_into_buf[h: Pos, w: Pos](
+  dst_buf: mut Buffer[[h, w, 3]f32],
+  src: [48, 64, 3]f32,
+) <Gpu> {
+  h_f: f32 = float(h)
+  w_f: f32 = float(w)
+  _ = gpu.run(mut dst_buf) { _cur ->
+    next: [h, w, 3]f32 = for r, c, ch {
+      if h == 48 and w == 64 {
+        rr = viz_clamp_idx(r, 48)
+        cc = viz_clamp_idx(c, 64)
+        src[rr, cc, ch]
+      } else {
+        sr = clamp(((float(r) + 0.5) / h_f) * 48.0 - 0.5, 0.0, 47.0)
+        sc = clamp(((float(c) + 0.5) / w_f) * 64.0 - 0.5, 0.0, 63.0)
+        r0_f = floor(sr)
+        c0_f = floor(sc)
+        fr = sr - r0_f
+        fc = sc - c0_f
+        r0: 0..48 = int.clamp(r0_f)
+        c0: 0..64 = int.clamp(c0_f)
+        r1: 0..48 = if r0 < 47 { r0 + 1 } else { 47 }
+        c1: 0..64 = if c0 < 63 { c0 + 1 } else { 63 }
+        top = (1.0 - fc) * src[r0, c0, ch] + fc * src[r0, c1, ch]
+        bot = (1.0 - fc) * src[r1, c0, ch] + fc * src[r1, c1, ch]
+        clamp((1.0 - fr) * top + fr * bot, 0.0, 1.0)
+      }
+    }
+    (next, 0.0)
+  }
+}
+
+// Renders the left and right `gpu.Texture[h, w]` viewports into a deterministic
+// `gpu.offscreen` target via GPU-resident `Buffer[[h, w, 3]f32]` and zero-copy
+// `gpu.blit_buffer_to_texture` (matching `render_viewports_offscreen` pixel-for-pixel).
+pub fn render_viewports_offscreen_blit[out_h: Pos, out_w: Pos, h: Pos, w: Pos](
+  obs: Obs[h, w],
+  pred_obs: Obs[h, w],
+  prev_pred_obs: Obs[h, w],
+  has_prev: bool,
+  telem: VizTelemetry,
+) -> [out_h, out_w]Vec4 <Gpu> {
+  zero_rgb: [h, w, 3]f32 = zeros()
+  mut left_tex: Texture[h, w] = gpu.texture_rgb[h, w](zero_rgb)
+  mut right_tex: Texture[h, w] = gpu.texture_rgb[h, w](zero_rgb)
+  obs_buf: Buffer[[h, w, 3]f32] = gpu.upload(obs.rgb)
+  pred_buf: Buffer[[h, w, 3]f32] = gpu.upload(pred_obs.rgb)
+  prev_buf: Buffer[[h, w, 3]f32] = gpu.upload(prev_pred_obs.rgb)
+  mut overlay_buf: Buffer[[h, w, 3]f32] = gpu.upload(zero_rgb)
+
+  if telem.show_compute_heatmap {
+    patch_colors: [48, 3]f32 = for p, ch {
+      level = patch_compute_level(telem.patch_deq_iters[p], telem.patch_ode_steps[p], telem.use_flow_dream)
+      hc = compute_heat_color(level)
+      if ch == 0 { hc.x } else if ch == 1 { hc.y } else { hc.z }
+    }
+    _ = gpu.run(mut overlay_buf) { _cur ->
+      rgb = gpu.read(obs_buf)
+      next: [h, w, 3]f32 = for r, c, ch {
+        p = viz_patch_index(r, c, h, w)
+        clamp(0.45 * rgb[r, c, ch] + 0.55 * patch_colors[p, ch], 0.0, 1.0)
+      }
+      (next, 0.0)
+    }
+    gpu.blit_buffer_to_texture[h, w](mut left_tex, overlay_buf)
+  } else {
+    gpu.blit_buffer_to_texture[h, w](mut left_tex, obs_buf)
+  }
+
+  if telem.show_surprise {
+    _ = gpu.run(mut overlay_buf) { _cur ->
+      obs_rgb = gpu.read(obs_buf)
+      prev_rgb = gpu.read(prev_buf)
+      next: [h, w, 3]f32 = for r, c, ch {
+        if not has_prev {
+          0.0
+        } else {
+          dr = abs(obs_rgb[r, c, 0] - prev_rgb[r, c, 0])
+          dg = abs(obs_rgb[r, c, 1] - prev_rgb[r, c, 1])
+          db = abs(obs_rgb[r, c, 2] - prev_rgb[r, c, 2])
+          hc = heat_color(((dr + dg + db) / 3.0) * 2.5)
+          if ch == 0 { hc.x } else if ch == 1 { hc.y } else { hc.z }
+        }
+      }
+      (next, 0.0)
+    }
+    gpu.blit_buffer_to_texture[h, w](mut right_tex, overlay_buf)
+  } else {
+    gpu.blit_buffer_to_texture[h, w](mut right_tex, pred_buf)
+  }
+
+  gpu.offscreen[out_h, out_w] { frame: mut gpu.Frame ->
+    gpu.clear(mut frame, vec4(0.04, 0.05, 0.08, 1.0))
+    gpu.draw_texture[h, w](mut frame, left_tex, vec2(-0.962, -0.638), vec2(-0.028, 0.836))
+    gpu.draw_texture[h, w](mut frame, right_tex, vec2(0.028, -0.638), vec2(0.962, 0.836))
+  }
+}
+
 // Paces a frame conservatively for 60 FPS (16.67 ms VSync period): only sleeps
 // up to a 14 ms target when `elapsed < 12`, leaving headroom so Metal/Vulkan
 // VSync never misses a 16.67 ms boundary and drops to 30 FPS.
@@ -1566,6 +1674,7 @@ fn step_flow_fused[h: Pos, w: Pos](
   cur_pred_obs48: Obs[48, 64],
   surprise: f32,
   ode_budget_ms: Nat,
+  rem_frame_ms: Nat,
   sample_step: u64,
   use_gpu_device: bool,
 ) -> (FlowDreamHead[2], [h, w, 3]f32, Nat, [48]Nat) <Gpu, Time> {
@@ -1574,8 +1683,10 @@ fn step_flow_fused[h: Pos, w: Pos](
   } else {
     head
   }
+  eff_max_ode = adaptive_ode_step_cap(next_head.max_ode_steps, rem_frame_ms, surprise)
+  adapted_head = FlowDreamHead(..next_head, max_ode_steps: eff_max_ode)
   sampled = sample_flow_dream_fast[h, w, 2](
-    next_head,
+    adapted_head,
     cur_obs,
     cur_obs48,
     cur_motor,
@@ -1602,15 +1713,13 @@ fn build_chrome_mesh(
   match_pct: f32,
   cur_dream_err: f32,
   telem: VizTelemetry,
-) -> Mesh[VizVertex] <Gpu> {
-  with arena()
+) -> Mesh[VizVertex] <Gpu, Alloc> {
   verts = build_chrome_and_hud_vertices_core(w, h, world, match_pct, cur_dream_err, telem)
   packed: [10240]VizVertex = pack_viz_vertices[10240](verts)
   gpu.mesh[10240](packed)
 }
 
-fn build_minimap_mesh_multi(world: MultiWorldState, active_agent: 0..4) -> Mesh[VizVertex] <Gpu> {
-  with arena()
+fn build_minimap_mesh_multi(world: MultiWorldState, active_agent: 0..4) -> Mesh[VizVertex] <Gpu, Alloc> {
   verts = build_minimap_vertices_multi(world, active_agent)
   packed: [256]VizVertex = pack_viz_vertices[256](verts)
   gpu.mesh[256](packed)
@@ -1631,7 +1740,8 @@ pub struct ProfileReport {
 
 // Profiles `frames` iterations of the exact live-window per-frame pipeline at
 // resolution `[h, w]` (shared 10 ms AI budget across `render_obs`, `cortex_policy`,
-// `flow`, and `hud_upload`).
+// `flow`, and `hud_upload`), using zero-copy GPU buffers + `gpu.blit_buffer_to_texture`
+// on GPU devices and a clean CPU fallback when `use_gpu_device` is false.
 pub fn profile_frame_stages_res[h: Pos, w: Pos](
   _res: Res[h, w],
   frames: Nat,
@@ -1648,11 +1758,13 @@ pub fn profile_frame_stages_res[h: Pos, w: Pos](
   mut prev_motor: [2]f32 = zero_motor[2]()
   mut prev_mean_pred48: Obs[48, 64] = uniform_obs[48, 64](0.5)
   mut has_prev_obs = false
-  mut prev_flow_pred: Obs[h, w] = uniform_obs[h, w](0.5)
+  mut prev_flow_pred48: Obs[48, 64] = uniform_obs[48, 64](0.5)
   mut has_prev_flow = false
   init_rgb: [h, w, 3]f32 = zeros()
   mut left_tex: Texture[h, w] = gpu.texture_rgb[h, w](init_rgb)
-  mut right_tex: Texture[h, w] = gpu.texture_rgb[h, w](prev_flow_pred.rgb)
+  mut right_tex: Texture[h, w] = gpu.texture_rgb[h, w](init_rgb)
+  mut obs_buf: Buffer[[h, w, 3]f32] = gpu.upload(init_rgb)
+  mut dream_buf: Buffer[[h, w, 3]f32] = gpu.upload(init_rgb)
   zero_ring: [64]f32 = for _ { 0.0 }
   empty_prof = init_profiler_history()
 
@@ -1663,95 +1775,174 @@ pub fn profile_frame_stages_res[h: Pos, w: Pos](
   t_all = now()
 
   loop i in 0..n {
-    t_obs = now()
-    obs: Obs[h, w] = if use_gpu_device {
-      observe[h, w](cur_w)
+    if use_gpu_device {
+      t_obs = now()
+      cur_obs48: Obs[48, 64] = observe_agent_into_buf[h, w](mut obs_buf, world_to_multi(cur_w), 0)
+      render_obs_ms = wrapping_add(render_obs_ms, elapsed_ms(t_obs))
+
+      ai_start = now()
+      tick = agent_step_framed_with_obs[48, 64, 2](cur_w, cur_obs48, cur_cx, cur_pol, ai_start, ai_budget_ms, 5, 3)
+      cortex_policy_ms = wrapping_add(cortex_policy_ms, elapsed_ms(ai_start))
+
+      t1 = now()
+      cur_pred48: Obs[48, 64] = tick.predicted_next_obs
+      rem_3 = remaining_budget_ms(ai_start, ai_budget_ms, ai_budget_ms, 1)
+      frame_elapsed = elapsed_ms(t_obs)
+      rem_frame_ms: Nat = if frame_elapsed < 16 { 16 - frame_elapsed } else { 0 }
+      trained_head = if has_prev_obs {
+        flow_train_step[48, 64, 2](cur_flow, prev_obs48, prev_motor, prev_mean_pred48, cur_obs48).head
+      } else {
+        cur_flow
+      }
+      eff_max_ode = adaptive_ode_step_cap(trained_head.max_ode_steps, rem_frame_ms, tick.surprise)
+      adapted_head = FlowDreamHead(..trained_head, max_ode_steps: eff_max_ode)
+      sampled = sample_flow_dream_into_buf[h, w, 2](
+        mut dream_buf,
+        obs_buf,
+        adapted_head,
+        cur_obs48,
+        tick.motor,
+        cur_pred48,
+        tick.surprise,
+        rem_3,
+        i,
+      )
+      cur_flow = trained_head
+      f_ode_steps = sampled.ode_steps
+      f_patch_ode = sampled.patch_ode_steps
+      flow_pred48: Obs[48, 64] = Obs(rgb: sampled.rgb, body: cur_pred48.body)
+      flow_ms = wrapping_add(flow_ms, elapsed_ms(t1))
+      ai_elapsed = elapsed_ms(ai_start)
+
+      telem = VizTelemetry(
+        free_energy: tick.free_energy,
+        settle_ms: tick.settle_ms,
+        budget_ms: ai_budget_ms,
+        ai_ms: ai_elapsed,
+        ai_budget_ms: ai_budget_ms,
+        deq_iters: tick.deq_iters,
+        pc_steps: tick.settle_steps,
+        plan_depth: tick.plan_depth,
+        memory_gate: tick.memory_gate,
+        forage_rate_100: tick.forage_rate_100,
+        fps: 60.0,
+        err_ring: zero_ring,
+        forage_ring: zero_ring,
+        ring_head: 0,
+        ring_len: 0,
+        paused: false,
+        show_minimap: true,
+        show_surprise: false,
+        show_compute_heatmap: false,
+        use_flow_dream: true,
+        flow_ode_steps: f_ode_steps,
+        patch_deq_iters: tick.patch_deq_iters,
+        patch_ode_steps: f_patch_ode,
+        prof_hist: empty_prof,
+        mem_mb: live_rss_mb(),
+      )
+
+      t2 = now()
+      gpu.blit_buffer_to_texture[h, w](mut left_tex, obs_buf)
+      gpu.blit_buffer_to_texture[h, w](mut right_tex, dream_buf)
+      (m_pct, d_err) = dream_metrics[48, 64](cur_obs48, prev_flow_pred48, has_prev_flow)
+      _chrome = build_chrome_and_hud_vertices_core(w, h, tick.world, m_pct, d_err, telem)
+      _minimap = build_minimap_vertices(tick.world)
+      hud_upload_ms = wrapping_add(hud_upload_ms, elapsed_ms(t2))
+
+      prev_obs48 = cur_obs48
+      prev_motor = tick.motor
+      prev_mean_pred48 = cur_pred48
+      has_prev_obs = true
+      prev_flow_pred48 = flow_pred48
+      has_prev_flow = true
+      cur_w = tick.world
+      cur_cx = tick.cortex
+      cur_pol = tick.policy
     } else {
-      with gpu.cpu()
-      observe[h, w](cur_w)
+      t_obs = now()
+      obs: Obs[h, w] = gpu.cpu { observe[h, w](cur_w) }
+      cur_obs48: Obs[48, 64] = Obs(rgb: pool_to_48x64[h, w](obs.rgb), body: obs.body)
+      render_obs_ms = wrapping_add(render_obs_ms, elapsed_ms(t_obs))
+
+      ai_start = now()
+      tick = gpu.cpu {
+        agent_step_framed_with_obs[48, 64, 2](cur_w, cur_obs48, cur_cx, cur_pol, ai_start, ai_budget_ms, 5, 3)
+      }
+      cortex_policy_ms = wrapping_add(cortex_policy_ms, elapsed_ms(ai_start))
+
+      t1 = now()
+      cur_pred48: Obs[48, 64] = tick.predicted_next_obs
+      rem_3 = remaining_budget_ms(ai_start, ai_budget_ms, ai_budget_ms, 1)
+      frame_elapsed = elapsed_ms(t_obs)
+      rem_frame_ms: Nat = if frame_elapsed < 16 { 16 - frame_elapsed } else { 0 }
+      (f_head, f_rgb, f_ode_steps, f_patch_ode) = step_flow_fused[h, w](
+        cur_flow,
+        has_prev_obs,
+        prev_obs48,
+        prev_motor,
+        prev_mean_pred48,
+        obs,
+        cur_obs48,
+        tick.motor,
+        cur_pred48,
+        tick.surprise,
+        rem_3,
+        rem_frame_ms,
+        i,
+        false,
+      )
+      cur_flow = f_head
+      flow_pred48: Obs[48, 64] = Obs(rgb: pool_to_48x64[h, w](f_rgb), body: cur_pred48.body)
+      flow_ms = wrapping_add(flow_ms, elapsed_ms(t1))
+      ai_elapsed = elapsed_ms(ai_start)
+
+      telem = VizTelemetry(
+        free_energy: tick.free_energy,
+        settle_ms: tick.settle_ms,
+        budget_ms: ai_budget_ms,
+        ai_ms: ai_elapsed,
+        ai_budget_ms: ai_budget_ms,
+        deq_iters: tick.deq_iters,
+        pc_steps: tick.settle_steps,
+        plan_depth: tick.plan_depth,
+        memory_gate: tick.memory_gate,
+        forage_rate_100: tick.forage_rate_100,
+        fps: 60.0,
+        err_ring: zero_ring,
+        forage_ring: zero_ring,
+        ring_head: 0,
+        ring_len: 0,
+        paused: false,
+        show_minimap: true,
+        show_surprise: false,
+        show_compute_heatmap: false,
+        use_flow_dream: true,
+        flow_ode_steps: f_ode_steps,
+        patch_deq_iters: tick.patch_deq_iters,
+        patch_ode_steps: f_patch_ode,
+        prof_hist: empty_prof,
+        mem_mb: live_rss_mb(),
+      )
+
+      t2 = now()
+      gpu.update_texture_rgb[h, w](mut left_tex, obs.rgb)
+      gpu.update_texture_rgb[h, w](mut right_tex, f_rgb)
+      (m_pct, d_err) = dream_metrics[48, 64](cur_obs48, prev_flow_pred48, has_prev_flow)
+      _chrome = build_chrome_and_hud_vertices_core(w, h, tick.world, m_pct, d_err, telem)
+      _minimap = build_minimap_vertices(tick.world)
+      hud_upload_ms = wrapping_add(hud_upload_ms, elapsed_ms(t2))
+
+      prev_obs48 = cur_obs48
+      prev_motor = tick.motor
+      prev_mean_pred48 = cur_pred48
+      has_prev_obs = true
+      prev_flow_pred48 = flow_pred48
+      has_prev_flow = true
+      cur_w = tick.world
+      cur_cx = tick.cortex
+      cur_pol = tick.policy
     }
-    render_obs_ms = wrapping_add(render_obs_ms, elapsed_ms(t_obs))
-
-    // Start the AI budget after camera rendering so observation rendering does
-    // not steal the brain's 10 ms time slice.
-    ai_start = now()
-    tick = if use_gpu_device {
-      agent_step_framed_with_obs[h, w, 2](cur_w, obs, cur_cx, cur_pol, ai_start, ai_budget_ms, 5, 3)
-    } else {
-      with gpu.cpu()
-      agent_step_framed_with_obs[h, w, 2](cur_w, obs, cur_cx, cur_pol, ai_start, ai_budget_ms, 5, 3)
-    }
-    cortex_policy_ms = wrapping_add(cortex_policy_ms, elapsed_ms(ai_start))
-
-    t1 = now()
-    cur_obs48: Obs[48, 64] = Obs(rgb: pool_to_48x64[h, w](tick.obs.rgb), body: tick.obs.body)
-    cur_pred48: Obs[48, 64] = Obs(rgb: pool_to_48x64[h, w](tick.predicted_next_obs.rgb), body: tick.predicted_next_obs.body)
-    rem_3 = remaining_budget_ms(ai_start, ai_budget_ms, ai_budget_ms, 1)
-    (f_head, f_rgb, f_ode_steps, f_patch_ode) = step_flow_fused[h, w](
-      cur_flow,
-      has_prev_obs,
-      prev_obs48,
-      prev_motor,
-      prev_mean_pred48,
-      tick.obs,
-      cur_obs48,
-      tick.motor,
-      cur_pred48,
-      tick.surprise,
-      rem_3,
-      i,
-      use_gpu_device,
-    )
-    cur_flow = f_head
-    flow_pred: Obs[h, w] = Obs(rgb: f_rgb, body: tick.predicted_next_obs.body)
-    flow_ms = wrapping_add(flow_ms, elapsed_ms(t1))
-    ai_elapsed = elapsed_ms(ai_start)
-
-    telem = VizTelemetry(
-      free_energy: tick.free_energy,
-      settle_ms: tick.settle_ms,
-      budget_ms: ai_budget_ms,
-      ai_ms: ai_elapsed,
-      ai_budget_ms: ai_budget_ms,
-      deq_iters: tick.deq_iters,
-      pc_steps: tick.settle_steps,
-      plan_depth: tick.plan_depth,
-      memory_gate: tick.memory_gate,
-      forage_rate_100: tick.forage_rate_100,
-      fps: 60.0,
-      err_ring: zero_ring,
-      forage_ring: zero_ring,
-      ring_head: 0,
-      ring_len: 0,
-      paused: false,
-      show_minimap: true,
-      show_surprise: false,
-      show_compute_heatmap: false,
-      use_flow_dream: true,
-      flow_ode_steps: f_ode_steps,
-      patch_deq_iters: tick.patch_deq_iters,
-      patch_ode_steps: f_patch_ode,
-      prof_hist: empty_prof,
-      mem_mb: live_rss_mb(),
-    )
-
-    t2 = now()
-    gpu.update_texture_rgb[h, w](mut left_tex, tick.obs.rgb)
-    gpu.update_texture_rgb[h, w](mut right_tex, flow_pred.rgb)
-    (m_pct, d_err) = dream_metrics[h, w](tick.obs, prev_flow_pred, has_prev_flow)
-    _chrome = build_chrome_and_hud_vertices_core(w, h, tick.world, m_pct, d_err, telem)
-    _minimap = build_minimap_vertices(tick.world)
-    hud_upload_ms = wrapping_add(hud_upload_ms, elapsed_ms(t2))
-
-    prev_obs48 = cur_obs48
-    prev_motor = tick.motor
-    prev_mean_pred48 = cur_pred48
-    has_prev_obs = true
-    prev_flow_pred = flow_pred
-    has_prev_flow = true
-    cur_w = tick.world
-    cur_cx = tick.cortex
-    cur_pol = tick.policy
   }
 
   total_ms = elapsed_ms(t_all)
@@ -1874,6 +2065,7 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
   mut focal_switched = false
   mut prev_obs48: Obs[48, 64] = uniform_obs[48, 64](0.0)
   mut prev_mean_pred48: Obs[48, 64] = uniform_obs[48, 64](0.5)
+  mut prev_flow_pred48: Obs[48, 64] = uniform_obs[48, 64](0.5)
   mut prev_motor: [2]f32 = zero_motor[2]()
   mut has_prev_obs = false
   mut cur_obs: Obs[h, w] = uniform_obs[h, w](0.0)
@@ -1881,7 +2073,9 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
   mut cur_mean_pred: Obs[h, w] = uniform_obs[h, w](0.5)
   mut cur_mean_pred48: Obs[48, 64] = uniform_obs[48, 64](0.5)
   mut cur_flow_pred: Obs[h, w] = uniform_obs[h, w](0.5)
+  mut cur_flow_pred48: Obs[48, 64] = uniform_obs[48, 64](0.5)
   mut flow_pred_fresh = false
+  mut mean_pred_fresh = false
   mut prev_mean_pred: Obs[h, w] = uniform_obs[h, w](0.5)
   mut has_prev_mean = false
   mut prev_flow_pred: Obs[h, w] = uniform_obs[h, w](0.5)
@@ -1900,6 +2094,10 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
   mut cur_agent_deq_iters: [4]Nat = [0, 0, 0, 0]
   mut left_tex: Texture[h, w] = gpu.texture_rgb[h, w](cur_obs.rgb)
   mut right_tex: Texture[h, w] = gpu.texture_rgb[h, w](cur_flow_pred.rgb)
+  mut obs_buf: Buffer[[h, w, 3]f32] = gpu.upload(cur_obs.rgb)
+  mut dream_buf: Buffer[[h, w, 3]f32] = gpu.upload(cur_flow_pred.rgb)
+  mut prev_dream_buf: Buffer[[h, w, 3]f32] = gpu.upload(cur_flow_pred.rgb)
+  mut overlay_buf: Buffer[[h, w, 3]f32] = gpu.upload(cur_obs.rgb)
   mut cur_fe: f32 = 0.0
   mut cur_settle_ms: Nat = 0
   mut cur_gate: f32 = 0.0
@@ -1937,6 +2135,7 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
           has_prev_mean = false
           has_prev_flow = false
           flow_pred_fresh = false
+          mean_pred_fresh = false
           window.request_redraw(mut win)
         }
         .key_down(.space) {
@@ -1994,20 +2193,33 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
           has_prev_frame_time = true
 
           if not paused {
-            prev_mean_pred = cur_mean_pred
+            prev_mean_pred48 = cur_mean_pred48
             had_prev_mean = sim.policy_traces[focal_agent].has_prev and not focal_switched
-            prev_flow_pred = cur_flow_pred
+            prev_flow_pred48 = cur_flow_pred48
             had_prev_flow = flow_pred_fresh and not focal_switched
+            if use_gpu {
+              if show_surprise {
+                _ = gpu.run(mut prev_dream_buf) { _cur ->
+                  src = gpu.read(dream_buf)
+                  next: [h, w, 3]f32 = for r, c, ch { src[r, c, ch] }
+                  (next, 0.0)
+                }
+              }
+            } else {
+              prev_mean_pred = cur_mean_pred
+              prev_flow_pred = cur_flow_pred
+            }
             prev_foraged = sim.mw.agents[focal_agent].foraged_count
 
             t_obs = now()
-            focal_obs: Obs[h, w] = if use_gpu {
-              observe_agent[h, w](sim.mw, focal_agent)
+            focal_obs48: Obs[48, 64] = if use_gpu {
+              obs_g = observe_agent_into_buf[h, w](mut obs_buf, sim.mw, focal_agent)
+              obs_g
             } else {
-              with gpu.cpu()
-              observe_agent[h, w](sim.mw, focal_agent)
+              obs_cpu: Obs[h, w] = gpu.cpu { observe_agent[h, w](sim.mw, focal_agent) }
+              cur_obs = obs_cpu
+              Obs(rgb: pool_to_48x64[h, w](obs_cpu.rgb), body: obs_cpu.body)
             }
-            focal_obs48: Obs[48, 64] = Obs(rgb: pool_to_48x64[h, w](focal_obs.rgb), body: focal_obs.body)
             last_obs_ms = elapsed_ms(t_obs)
 
             // Start the AI frame budget after camera rendering so 640x480
@@ -2016,23 +2228,13 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
 
             (next_sim, tick) = step_multi_sim_48(sim, focal_obs48, focal_agent, ai_start, ai_budget_ms, use_gpu)
             sim = next_sim
-
-            focal_pred_rgb: [h, w, 3]f32 = if use_gpu {
-              upsample_from_48x64_gpu[h, w](tick.focal_pred48.rgb)
-            } else {
-              with gpu.cpu()
-              upsample_from_48x64_gpu[h, w](tick.focal_pred48.rgb)
-            }
             last_cortex_ms = elapsed_ms(ai_start)
 
-            focal_pred_obs: Obs[h, w] = Obs(rgb: focal_pred_rgb, body: tick.focal_pred48.body)
             focal_motor: [2]f32 = [
               safe_clamp(tick.motors[focal_agent, 0], -1.0, 1.0, 0.0),
               safe_clamp(tick.motors[focal_agent, 1], -1.0, 1.0, 0.0),
             ]
-            cur_obs = focal_obs
             cur_obs48 = focal_obs48
-            cur_mean_pred = focal_pred_obs
             cur_mean_pred48 = tick.focal_pred48
             cur_surprise = safe_clamp(tick.focal_surprise, 0.0, 10.0, 0.0)
             cur_deq_iters = tick.focal_deq_iters
@@ -2045,38 +2247,73 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
             cur_agent_deq_iters = tick.agent_deq_iters
 
             t_flow = now()
+            frame_elapsed = elapsed_ms(frame_start)
+            rem_frame_ms: Nat = if frame_elapsed < 16 { 16 - frame_elapsed } else { 0 }
             if use_flow_dream {
               rem_3 = remaining_budget_ms(ai_start, ai_budget_ms, ai_budget_ms, 1)
-              (f_head, f_rgb, f_ode_steps, f_patch_ode) = step_flow_fused[h, w](
-                cur_flow,
-                has_prev_obs,
-                prev_obs48,
-                prev_motor,
-                prev_mean_pred48,
-                focal_obs,
-                focal_obs48,
-                focal_motor,
-                tick.focal_pred48,
-                cur_surprise,
-                rem_3,
-                step_idx,
-                use_gpu,
-              )
-              cur_flow = f_head
-              cur_flow_pred = Obs(rgb: f_rgb, body: cur_mean_pred.body)
-              cur_ode_steps = f_ode_steps
-              cur_patch_ode_steps = f_patch_ode
+              if use_gpu {
+                trained_head = if has_prev_obs {
+                  flow_train_step[48, 64, 2](cur_flow, prev_obs48, prev_motor, prev_mean_pred48, focal_obs48).head
+                } else {
+                  cur_flow
+                }
+                eff_max_ode = adaptive_ode_step_cap(trained_head.max_ode_steps, rem_frame_ms, cur_surprise)
+                adapted_head = FlowDreamHead(..trained_head, max_ode_steps: eff_max_ode)
+                sampled = sample_flow_dream_into_buf[h, w, 2](
+                  mut dream_buf,
+                  obs_buf,
+                  adapted_head,
+                  focal_obs48,
+                  focal_motor,
+                  tick.focal_pred48,
+                  cur_surprise,
+                  rem_3,
+                  step_idx,
+                )
+                cur_flow = trained_head
+                cur_flow_pred48 = Obs(rgb: sampled.rgb, body: tick.focal_pred48.body)
+                cur_ode_steps = sampled.ode_steps
+                cur_patch_ode_steps = sampled.patch_ode_steps
+              } else {
+                (f_head, f_rgb, f_ode_steps, f_patch_ode) = step_flow_fused[h, w](
+                  cur_flow,
+                  has_prev_obs,
+                  prev_obs48,
+                  prev_motor,
+                  prev_mean_pred48,
+                  cur_obs,
+                  focal_obs48,
+                  focal_motor,
+                  tick.focal_pred48,
+                  cur_surprise,
+                  rem_3,
+                  rem_frame_ms,
+                  step_idx,
+                  false,
+                )
+                cur_flow = f_head
+                cur_flow_pred = Obs(rgb: f_rgb, body: tick.focal_pred48.body)
+                cur_flow_pred48 = Obs(rgb: pool_to_48x64[h, w](f_rgb), body: tick.focal_pred48.body)
+                cur_ode_steps = f_ode_steps
+                cur_patch_ode_steps = f_patch_ode
+              }
               flow_pred_fresh = true
+              mean_pred_fresh = false
             } else {
               if has_prev_obs {
                 cur_flow = flow_train_step[48, 64, 2](cur_flow, prev_obs48, prev_motor, prev_mean_pred48, focal_obs48).head
               }
+              if use_gpu {
+                upsample_from_48x64_into_buf[h, w](mut dream_buf, tick.focal_pred48.rgb)
+              } else {
+                cur_mean_pred = Obs(rgb: upsample_from_48x64[h, w](tick.focal_pred48.rgb), body: tick.focal_pred48.body)
+              }
               flow_pred_fresh = false
+              mean_pred_fresh = true
             }
             last_flow_ms = elapsed_ms(t_flow)
             cur_ai_ms = elapsed_ms(ai_start)
             prev_obs48 = focal_obs48
-            prev_mean_pred48 = tick.focal_pred48
             prev_motor = focal_motor
             has_prev_obs = true
             focal_switched = false
@@ -2089,9 +2326,9 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
             cur_forage_rate = safe_clamp(tick.focal_forage_rate_100, 0.0, 100.0, 0.0)
             step_idx = wrapping_add(step_idx, 1)
 
-            tick_prev_pred = if use_flow_dream { prev_flow_pred } else { prev_mean_pred }
+            tick_prev_pred48 = if use_flow_dream { prev_flow_pred48 } else { prev_mean_pred48 }
             tick_has_prev = if use_flow_dream { has_prev_flow } else { has_prev_mean }
-            (_tick_match, tick_err) = dream_metrics[h, w](cur_obs, tick_prev_pred, tick_has_prev)
+            (_tick_match, tick_err) = dream_metrics[48, 64](cur_obs48, tick_prev_pred48, tick_has_prev)
             err_ring[ring_head] = tick_err
             forage_ring[ring_head] = cur_forage_rate
             ring_head = (ring_head + 1) % 64
@@ -2111,45 +2348,70 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
           } else if focal_switched {
             // Live camera switch while paused: immediately render the newly
             // selected focal agent's TRUE retina and DREAM viewport.
-            cur_obs = if use_gpu {
-              observe_agent[h, w](sim.mw, focal_agent)
+            if use_gpu {
+              cur_obs48 = observe_agent_into_buf[h, w](mut obs_buf, sim.mw, focal_agent)
             } else {
-              with gpu.cpu()
-              observe_agent[h, w](sim.mw, focal_agent)
+              obs_cpu: Obs[h, w] = gpu.cpu { observe_agent[h, w](sim.mw, focal_agent) }
+              cur_obs = obs_cpu
+              cur_obs48 = Obs(rgb: pool_to_48x64[h, w](obs_cpu.rgb), body: obs_cpu.body)
             }
-            cur_obs48 = Obs(rgb: pool_to_48x64[h, w](cur_obs.rgb), body: cur_obs.body)
             dream48 = decode_agent_dream_48(sim.cx, sim.fast_states[focal_agent])
             cur_mean_pred48 = dream48
-            dream_rgb: [h, w, 3]f32 = if use_gpu {
-              upsample_from_48x64_gpu[h, w](dream48.rgb)
-            } else {
-              with gpu.cpu()
-              upsample_from_48x64_gpu[h, w](dream48.rgb)
-            }
-            cur_mean_pred = Obs(rgb: dream_rgb, body: dream48.body)
             prev_motor = sim.policy_traces[focal_agent].prev_motor
             ring = sim.policy_traces[focal_agent].forage_ring
             cur_forage_rate = safe_clamp(sum(for k { ring[k] }), 0.0, 100.0, 0.0)
             if use_flow_dream {
               sample_budget = remaining_budget_ms(frame_start, ai_budget_ms, 4, 1)
-              sample = sample_flow_dream_fast[h, w, 2](cur_flow, cur_obs, cur_obs48, prev_motor, cur_mean_pred48, cur_surprise, sample_budget, step_idx, use_gpu)
-              cur_flow_pred = Obs(rgb: sample.rgb, body: cur_mean_pred.body)
-              cur_ode_steps = sample.ode_steps
-              cur_patch_ode_steps = sample.patch_ode_steps
+              if use_gpu {
+                sample = sample_flow_dream_into_buf[h, w, 2](mut dream_buf, obs_buf, cur_flow, cur_obs48, prev_motor, cur_mean_pred48, cur_surprise, sample_budget, step_idx)
+                cur_flow_pred48 = Obs(rgb: sample.rgb, body: dream48.body)
+                cur_ode_steps = sample.ode_steps
+                cur_patch_ode_steps = sample.patch_ode_steps
+              } else {
+                sample = sample_flow_dream_fast[h, w, 2](cur_flow, cur_obs, cur_obs48, prev_motor, cur_mean_pred48, cur_surprise, sample_budget, step_idx, false)
+                cur_flow_pred = Obs(rgb: sample.rgb, body: dream48.body)
+                cur_flow_pred48 = Obs(rgb: pool_to_48x64[h, w](sample.rgb), body: dream48.body)
+                cur_ode_steps = sample.ode_steps
+                cur_patch_ode_steps = sample.patch_ode_steps
+              }
               flow_pred_fresh = true
+              mean_pred_fresh = false
+            } else {
+              if use_gpu {
+                upsample_from_48x64_into_buf[h, w](mut dream_buf, dream48.rgb)
+              } else {
+                cur_mean_pred = Obs(rgb: upsample_from_48x64[h, w](dream48.rgb), body: dream48.body)
+              }
+              mean_pred_fresh = true
+              flow_pred_fresh = false
             }
             focal_switched = false
           }
           if use_flow_dream and not flow_pred_fresh and has_prev_obs {
             sample_budget = remaining_budget_ms(frame_start, ai_budget_ms, 4, 1)
-            sample = sample_flow_dream_fast[h, w, 2](cur_flow, cur_obs, cur_obs48, prev_motor, cur_mean_pred48, cur_surprise, sample_budget, step_idx, use_gpu)
-            cur_flow_pred = Obs(rgb: sample.rgb, body: cur_mean_pred.body)
-            cur_ode_steps = sample.ode_steps
-            cur_patch_ode_steps = sample.patch_ode_steps
+            if use_gpu {
+              sample = sample_flow_dream_into_buf[h, w, 2](mut dream_buf, obs_buf, cur_flow, cur_obs48, prev_motor, cur_mean_pred48, cur_surprise, sample_budget, step_idx)
+              cur_flow_pred48 = Obs(rgb: sample.rgb, body: cur_mean_pred48.body)
+              cur_ode_steps = sample.ode_steps
+              cur_patch_ode_steps = sample.patch_ode_steps
+            } else {
+              sample = sample_flow_dream_fast[h, w, 2](cur_flow, cur_obs, cur_obs48, prev_motor, cur_mean_pred48, cur_surprise, sample_budget, step_idx, false)
+              cur_flow_pred = Obs(rgb: sample.rgb, body: cur_mean_pred48.body)
+              cur_flow_pred48 = Obs(rgb: pool_to_48x64[h, w](sample.rgb), body: cur_mean_pred48.body)
+              cur_ode_steps = sample.ode_steps
+              cur_patch_ode_steps = sample.patch_ode_steps
+            }
             flow_pred_fresh = true
+            mean_pred_fresh = false
+          } else if not use_flow_dream and not mean_pred_fresh and has_prev_obs {
+            if use_gpu {
+              upsample_from_48x64_into_buf[h, w](mut dream_buf, cur_mean_pred48.rgb)
+            } else {
+              cur_mean_pred = Obs(rgb: upsample_from_48x64[h, w](cur_mean_pred48.rgb), body: cur_mean_pred48.body)
+            }
+            mean_pred_fresh = true
           }
-          display_pred = if use_flow_dream { cur_flow_pred } else { cur_mean_pred }
-          active_prev_pred = if use_flow_dream { prev_flow_pred } else { prev_mean_pred }
+          active_prev_pred48 = if use_flow_dream { prev_flow_pred48 } else { prev_mean_pred48 }
           active_has_prev = if use_flow_dream { has_prev_flow } else { has_prev_mean }
           telem = VizTelemetry(
             free_energy: cur_fe,
@@ -2185,31 +2447,63 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
             mem_mb: live_rss_mb(),
           )
           t_upload = now()
-          left_rgb = if telem.show_compute_heatmap {
-            if use_gpu {
-              device(gpu) {
-                compose_compute_heatmap_rgb[h, w](cur_obs.rgb, telem.patch_deq_iters, telem.patch_ode_steps, telem.use_flow_dream)
+          if use_gpu {
+            if telem.show_compute_heatmap {
+              patch_colors: [48, 3]f32 = for p, ch {
+                level = patch_compute_level(telem.patch_deq_iters[p], telem.patch_ode_steps[p], telem.use_flow_dream)
+                hc = compute_heat_color(level)
+                if ch == 0 { hc.x } else if ch == 1 { hc.y } else { hc.z }
               }
+              _ = gpu.run(mut overlay_buf) { _cur ->
+                rgb = gpu.read(obs_buf)
+                next: [h, w, 3]f32 = for r, c, ch {
+                  p = viz_patch_index(r, c, h, w)
+                  clamp(0.45 * rgb[r, c, ch] + 0.55 * patch_colors[p, ch], 0.0, 1.0)
+                }
+                (next, 0.0)
+              }
+              gpu.blit_buffer_to_texture[h, w](mut left_tex, overlay_buf)
             } else {
+              gpu.blit_buffer_to_texture[h, w](mut left_tex, obs_buf)
+            }
+            if telem.show_surprise {
+              _ = gpu.run(mut overlay_buf) { _cur ->
+                obs_rgb = gpu.read(obs_buf)
+                prev_rgb = gpu.read(prev_dream_buf)
+                next: [h, w, 3]f32 = for r, c, ch {
+                  if not active_has_prev {
+                    0.0
+                  } else {
+                    dr = abs(obs_rgb[r, c, 0] - prev_rgb[r, c, 0])
+                    dg = abs(obs_rgb[r, c, 1] - prev_rgb[r, c, 1])
+                    db = abs(obs_rgb[r, c, 2] - prev_rgb[r, c, 2])
+                    hc = heat_color(((dr + dg + db) / 3.0) * 2.5)
+                    if ch == 0 { hc.x } else if ch == 1 { hc.y } else { hc.z }
+                  }
+                }
+                (next, 0.0)
+              }
+              gpu.blit_buffer_to_texture[h, w](mut right_tex, overlay_buf)
+            } else {
+              gpu.blit_buffer_to_texture[h, w](mut right_tex, dream_buf)
+            }
+          } else {
+            display_pred = if use_flow_dream { cur_flow_pred } else { cur_mean_pred }
+            active_prev_pred = if use_flow_dream { prev_flow_pred } else { prev_mean_pred }
+            left_rgb = if telem.show_compute_heatmap {
               compose_compute_heatmap_rgb[h, w](cur_obs.rgb, telem.patch_deq_iters, telem.patch_ode_steps, telem.use_flow_dream)
-            }
-          } else {
-            cur_obs.rgb
-          }
-          right_rgb = if telem.show_surprise {
-            if use_gpu {
-              device(gpu) {
-                compose_surprise_rgb[h, w](cur_obs.rgb, active_prev_pred.rgb, active_has_prev)
-              }
             } else {
-              compose_surprise_rgb[h, w](cur_obs.rgb, active_prev_pred.rgb, active_has_prev)
+              cur_obs.rgb
             }
-          } else {
-            display_pred.rgb
+            right_rgb = if telem.show_surprise {
+              compose_surprise_rgb[h, w](cur_obs.rgb, active_prev_pred.rgb, active_has_prev)
+            } else {
+              display_pred.rgb
+            }
+            gpu.update_texture_rgb[h, w](mut left_tex, left_rgb)
+            gpu.update_texture_rgb[h, w](mut right_tex, right_rgb)
           }
-          gpu.update_texture_rgb[h, w](mut left_tex, left_rgb)
-          gpu.update_texture_rgb[h, w](mut right_tex, right_rgb)
-          (match_pct, cur_dream_err) = dream_metrics[h, w](cur_obs, active_prev_pred, active_has_prev)
+          (match_pct, cur_dream_err) = dream_metrics[48, 64](cur_obs48, active_prev_pred48, active_has_prev)
           focal_w = multi_agent_world(sim.mw, focal_agent)
           chrome_mesh = build_chrome_mesh(w, h, focal_w, match_pct, cur_dream_err, telem)
           if telem.show_minimap {

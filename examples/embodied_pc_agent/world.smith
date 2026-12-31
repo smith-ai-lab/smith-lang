@@ -1,5 +1,6 @@
 use std.float (abs, clamp, cos, floor, is_finite, is_nan, sin, sqrt)
-use std.gpu as gpu (Mesh, Pipeline, Vec3, Vec4, vec3, vec4)
+use std.gpu as gpu (Buffer, Mesh, Pipeline, Vec3, Vec4, vec3, vec4)
+use std.int
 use std.int (wrapping_add, wrapping_mul)
 use std.random (seeded, uniform)
 
@@ -1118,7 +1119,7 @@ fn make_agent_body(x: f32, y: f32, heading: f32) -> AgentBody {
   )
 }
 
-fn world_to_multi(state: WorldState) -> MultiWorldState {
+pub fn world_to_multi(state: WorldState) -> MultiWorldState {
   a0 = AgentBody(
     x: state.x,
     y: state.y,
@@ -1821,7 +1822,6 @@ pub fn project_frame_multi[h: Pos = 48, w: Pos = 64](
             shade = clamp((0.70 + 0.30 * (1.0 - abs(du))) * (0.78 + 0.22 * dv_norm) * dist_fade, 0.30, 1.05)
             val = clamp(col_ch * shade, 0.0, 1.0)
           } else {
-            // Competing agent neutral capsule silhouette with dark neutral visor band.
             dome_w = if dv_norm > 0.75 {
               clamp(1.0 - (dv_norm - 0.75) * 2.4, 0.25, 1.0)
             } else {
@@ -1863,7 +1863,6 @@ pub fn multi_whisker_proximity(state: MultiWorldState, viewer: 0..4, angle_offse
   } else {
     100.0
   }
-
   mut hit_dist = if tx < ty { tx } else { ty }
   if hit_dist < 0.0 {
     hit_dist = 0.0
@@ -1910,20 +1909,188 @@ pub fn multi_whisker_proximity(state: MultiWorldState, viewer: 0..4, angle_offse
   clamp(1.0 - clearance / 2.5, 0.0, 1.0)
 }
 
+fn world_clamp_idx(v: Nat, limit: Pos) -> 0..limit {
+  if v < limit { v } else { limit - 1 }
+}
+
+fn world_map_index_256(i: 0..256, limit: Pos, den: Pos) -> 0..limit {
+  fi: f32 = float(i)
+  fl: f32 = float(limit)
+  fd: f32 = float(den)
+  idx_f: f32 = floor((fi * fl) / fd)
+  idx_u: u32 = int.clamp(idx_f)
+  world_clamp_idx(idx_u, limit)
+}
+
+pub fn observe_body_multi(state: MultiWorldState, viewer: 0..4) -> [8]f32 {
+  ag = state.agents[viewer]
+  [
+    multi_whisker_proximity(state, viewer, 0.55),
+    multi_whisker_proximity(state, viewer, 0.0),
+    multi_whisker_proximity(state, viewer, -0.55),
+    clamp(ag.energy, 0.0, 1.0),
+    clamp(ag.health, 0.0, 1.0),
+    clamp(ag.shock, 0.0, 1.0),
+    clamp((ag.last_turn + 1.0) * 0.5, 0.0, 1.0),
+    clamp((ag.last_thrust + 1.0) * 0.5, 0.0, 1.0),
+  ]
+}
+
+// Renders agent `viewer`'s `[h, w, 3]` first-person camera directly into the
+// persistent GPU-resident buffer `obs_buf` and pools a compact `[48, 64, 3]`
+// cortex observation on the GPU with zero full-frame host download.
+pub fn observe_agent_into_buf[h: Pos = 48, w: Pos = 64](
+  obs_buf: mut Buffer[[h, w, 3]f32],
+  state: MultiWorldState,
+  viewer: 0..4,
+) -> Obs[48, 64] <Gpu> {
+  cam = state.agents[viewer]
+  c = cos(cam.heading)
+  s = sin(cam.heading)
+  ah = if state.arena_half > 0.5 { state.arena_half } else { 4.0 }
+  cam_x = cam.x
+  cam_y = cam.y
+  w_f: f32 = float(w)
+  h_f: f32 = float(h)
+  ents = build_multi_entities(state, viewer)
+  body = observe_body_multi(state, viewer)
+
+  mut cols: [w, 8]f32 = zeros()
+  loop col in 0..w {
+    u: f32 = ((float(col) + 0.5) / w_f) * 2.0 - 1.0
+    u_f = u / 1.15
+    ray_x = c + u_f * s
+    ray_y = s - u_f * c
+    tx: f32 = if ray_x > 0.0001 {
+      (ah - cam_x) / ray_x
+    } else if ray_x < -0.0001 {
+      (-ah - cam_x) / ray_x
+    } else {
+      100.0
+    }
+    ty: f32 = if ray_y > 0.0001 {
+      (ah - cam_y) / ray_y
+    } else if ray_y < -0.0001 {
+      (-ah - cam_y) / ray_y
+    } else {
+      100.0
+    }
+    wall_fwd = clamp(if tx < ty { tx } else { ty }, 0.15, 100.0)
+    wall_v_bot = (-0.65 * 1.15) / wall_fwd
+    wall_v_top = (0.50 * 1.15) / wall_fwd
+    shade = clamp(1.15 / (0.65 + 0.18 * wall_fwd), 0.35, 1.0)
+    wall_base: f32 = if tx < ty { 0.30 } else { 0.24 }
+    wall_luma = wall_base * shade
+    cols[col, 0] = wall_fwd
+    cols[col, 1] = wall_v_bot
+    cols[col, 2] = wall_v_top
+    cols[col, 3] = wall_luma
+    cols[col, 4] = wall_luma
+    cols[col, 5] = wall_luma
+    cols[col, 6] = ray_x
+    cols[col, 7] = ray_y
+  }
+
+  rgb48: [48, 64, 3]f32 = gpu.run(mut obs_buf) { _cur ->
+    next: [h, w, 3]f32 = for row, col, ch {
+      u: f32 = ((float(col) + 0.5) / w_f) * 2.0 - 1.0
+      v: f32 = 1.0 - ((float(row) + 0.5) / h_f) * 2.0
+      wall_fwd = cols[col, 0]
+      wall_v_bot = cols[col, 1]
+      wall_v_top = cols[col, 2]
+
+      mut val: f32 = 0.0
+      if v > wall_v_top {
+        t = clamp((v - wall_v_top) / (1.0 - wall_v_top + 0.01), 0.0, 1.0)
+        val = 0.14 + (0.06 - 0.14) * t
+      } else if v >= wall_v_bot {
+        w_span = wall_v_top - wall_v_bot
+        wt = if w_span > 0.0001 { clamp((v - wall_v_bot) / w_span, 0.0, 1.0) } else { 0.5 }
+        vl = 0.85 + 0.22 * wt
+        val = clamp(cols[col, 3 + ch] * vl, 0.0, 1.0)
+      } else {
+        floor_fwd = clamp((-0.65 * 1.15) / v, 0.15, 25.0)
+        fx = cam_x + floor_fwd * cols[col, 6]
+        fy = cam_y + floor_fwd * cols[col, 7]
+        tx_i = floor(fx * 0.5)
+        ty_i = floor(fy * 0.5)
+        s_tile = tx_i + ty_i
+        even = abs(s_tile - 2.0 * floor(s_tile * 0.5)) < 0.5
+        f_shade = clamp(1.15 / (0.75 + 0.20 * floor_fwd), 0.42, 1.0)
+        f_base: f32 = if even { 0.19 } else { 0.25 }
+        val = f_base * f_shade
+      }
+
+      loop idx in 0..6 {
+        if ents[idx, 0] >= 0.5 and ents[idx, 2] < wall_fwd {
+          proj_u = ents[idx, 3]
+          half_w = ents[idx, 4]
+          v_bot = ents[idx, 5]
+          v_top = ents[idx, 6]
+          if abs(u - proj_u) <= half_w and v >= v_bot and v <= v_top {
+            du = (u - proj_u) / half_w
+            span = v_top - v_bot
+            dv_norm = if span > 0.0001 { (v - v_bot) / span } else { 0.5 }
+            dist_fade = clamp(1.15 / (0.75 + 0.10 * ents[idx, 2]), 0.55, 1.05)
+            col_ch = ents[idx, 7 + ch]
+            kind_f = ents[idx, 1]
+            if kind_f < 0.5 {
+              dv = dv_norm * 2.0 - 1.0
+              r2 = du * du + dv * dv
+              if r2 <= 1.0 {
+                shade = clamp((0.62 + 0.42 * (1.0 - r2) + 0.16 * (dv - 0.4 * du)) * dist_fade, 0.30, 1.15)
+                val = clamp(col_ch * shade, 0.0, 1.0)
+              }
+            } else if kind_f < 1.5 {
+              half_at_v = 1.0 - dv_norm
+              if abs(du) <= half_at_v {
+                facet: f32 = if du < 0.0 { 1.0 } else { 0.72 }
+                shade = clamp(facet * (0.68 + 0.32 * dv_norm) * dist_fade, 0.30, 1.10)
+                val = clamp(col_ch * shade, 0.0, 1.0)
+              }
+            } else if kind_f < 2.5 {
+              shade = clamp((0.70 + 0.30 * (1.0 - abs(du))) * (0.78 + 0.22 * dv_norm) * dist_fade, 0.30, 1.05)
+              val = clamp(col_ch * shade, 0.0, 1.0)
+            } else {
+              dome_w = if dv_norm > 0.75 {
+                clamp(1.0 - (dv_norm - 0.75) * 2.4, 0.25, 1.0)
+              } else {
+                1.0
+              }
+              if abs(du) <= dome_w {
+                visor = dv_norm >= 0.62 and dv_norm <= 0.76 and abs(du) <= 0.72
+                base_c: f32 = if visor { 0.22 } else { col_ch }
+                shade = clamp((0.72 + 0.28 * (1.0 - abs(du))) * (0.80 + 0.20 * dv_norm) * dist_fade, 0.25, 1.10)
+                val = clamp(base_c * shade, 0.0, 1.0)
+              }
+            }
+          }
+        }
+      }
+      val
+    }
+    pooled: [48, 64, 3]f32 = for pr, pc, pch {
+      if h == 48 and w == 64 {
+        rr = world_clamp_idx(pr, h)
+        cc = world_clamp_idx(pc, w)
+        next[rr, cc, pch]
+      } else {
+        r0 = world_map_index_256(pr * 4 + 1, h, 192)
+        r1 = world_map_index_256(pr * 4 + 3, h, 192)
+        c0 = world_map_index_256(pc * 4 + 1, w, 256)
+        c1 = world_map_index_256(pc * 4 + 3, w, 256)
+        0.25 * (next[r0, c0, pch] + next[r0, c1, pch] + next[r1, c0, pch] + next[r1, c1, pch])
+      }
+    }
+    (next, pooled)
+  }
+  Obs(rgb: rgb48, body: body)
+}
+
 pub fn observe_agent[h: Pos = 48, w: Pos = 64](state: MultiWorldState, viewer: 0..4) -> Obs[h, w] <Gpu> {
   device(gpu) {
-    ag = state.agents[viewer]
     rgb: [h, w, 3]f32 = project_frame_multi[h, w](state, viewer)
-    body: [8]f32 = [
-      multi_whisker_proximity(state, viewer, 0.55),
-      multi_whisker_proximity(state, viewer, 0.0),
-      multi_whisker_proximity(state, viewer, -0.55),
-      clamp(ag.energy, 0.0, 1.0),
-      clamp(ag.health, 0.0, 1.0),
-      clamp(ag.shock, 0.0, 1.0),
-      clamp((ag.last_turn + 1.0) * 0.5, 0.0, 1.0),
-      clamp((ag.last_thrust + 1.0) * 0.5, 0.0, 1.0),
-    ]
+    body = observe_body_multi(state, viewer)
     Obs(rgb: rgb, body: body)
   }
 }
