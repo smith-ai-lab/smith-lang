@@ -1,0 +1,24 @@
+use std.console (Console, print)
+use std.int (wrapping_add, wrapping_mul)
+
+fn fib(n: u64) -> u64 <Alloc> decreases n {
+  if n < 2 {
+    n
+  } else {
+    wrapping_add(fib(n - 1), fib(n - 2))
+  }
+}
+
+fn tight_loop(iters: u64) -> u64 {
+  mut acc: u64 = 1
+  loop i in 0..iters {
+    acc = wrapping_add(wrapping_mul(acc, 6364136223846793005), wrapping_add(i, 1442695040888963407))
+  }
+  acc
+}
+
+fn main() <Console, Alloc> {
+  f = fib(35)
+  s = tight_loop(20000000)
+  print("fib={f} sum={s}")
+}

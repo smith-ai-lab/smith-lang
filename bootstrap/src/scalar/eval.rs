@@ -1838,7 +1838,8 @@ impl Machine<'_> {
                                 | super::Raw::SqlTake
                                 | super::Raw::TelemetryEmit
                                 | super::Raw::TelemetrySpanEnter
-                                | super::Raw::TelemetrySpanExit,
+                                | super::Raw::TelemetrySpanExit
+                                | super::Raw::Now,
                             ),
                         ..
                     } => vec![Word::Int(-38i64 as u64)],

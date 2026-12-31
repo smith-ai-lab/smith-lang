@@ -4,21 +4,24 @@
 //! Covers core WebAssembly numeric operations (`i32`, `i64`, `f32`, `f64`),
 //! sign-extension and saturating/trapping float-to-int conversions, parametric
 //! operations (`drop`, `select`), SSA-versioned locals (`local.get`,
-//! `local.set`, `local.tee`), direct function `call` (including recursion and
-//! multi-value returns), `nop`, `unreachable`, structured control flow
-//! (`block`, `loop`, `if`/`else`, `br`, `br_if`, `br_table`, `return`),
-//! linear memory (`load`/`store` all widths & signs, `memory.size`,
+//! `local.set`, `local.tee`), direct function `call` (including recursion,
+//! multi-value returns, and host imports), `nop`, `unreachable`, structured
+//! control flow (`block`, `loop`, `if`/`else`, `br`, `br_if`, `br_table`,
+//! `return`), linear memory (`load`/`store` all widths & signs, `memory.size`,
 //! `memory.grow`, `memory.copy`, `memory.fill`, `memory.init`, `data.drop`),
 //! mutable & immutable globals (`global.get`, `global.set`), active/passive
 //! data segments, tables & active element segments (`call_indirect`,
-//! `table.size`), and `start` section initialization.
+//! `table.size`), `start` section initialization, and host imports (Smith
+//! Wasm backend imports, WASI preview 1, native GPU runtime, and custom host
+//! callbacks).
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
+use crate::scalar::runtime::{self, Runtime};
 use crate::scalar::{
     Binary, Bits, Builder, Compare, Constant, Datum, FloatBinary, FloatBits, FloatCompare,
-    Function, Op, Program, Rounding, Type, Value,
+    Function, Op, Program, Raw, Rounding, Stream, System, Type, Value,
 };
 use crate::wasm_decode::{
     BlockType, DataMode, ElemItems, ElemMode, ExportKind, FuncBody, FuncType, ImportDesc, Instr,
@@ -32,39 +35,161 @@ const WASM_MAX_PAGES: u64 = 65_536;
 
 /// Error returned when lowering a decoded WebAssembly module to scalar IR fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LowerError {
-    /// Defined function index where the error occurred, if applicable.
-    pub function: Option<usize>,
-    /// Human-readable description of the error.
-    pub message: String,
+pub enum LowerError {
+    /// Module imports a host function not present in the host import table.
+    UnsupportedImport {
+        /// Wasm import module name.
+        module: String,
+        /// Wasm import field name.
+        name: String,
+    },
+    /// Any other lowering error.
+    Error {
+        /// Defined function index where the error occurred, if applicable.
+        function: Option<usize>,
+        /// Human-readable description of the error.
+        message: String,
+    },
 }
 
 impl LowerError {
     fn module(message: impl Into<String>) -> Self {
-        Self {
+        Self::Error {
             function: None,
             message: message.into(),
         }
     }
 
     fn func(function: usize, message: impl Into<String>) -> Self {
-        Self {
+        Self::Error {
             function: Some(function),
             message: message.into(),
+        }
+    }
+
+    fn unsupported_import(module: impl Into<String>, name: impl Into<String>) -> Self {
+        Self::UnsupportedImport {
+            module: module.into(),
+            name: name.into(),
+        }
+    }
+
+    fn message_str(&self) -> String {
+        match self {
+            Self::UnsupportedImport { module, name } => {
+                format!("unsupported import `{module}.{name}`")
+            }
+            Self::Error { message, .. } => message.clone(),
         }
     }
 }
 
 impl fmt::Display for LowerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.function {
-            Some(idx) => write!(f, "wasm lower error in function {idx}: {}", self.message),
-            None => write!(f, "wasm lower error: {}", self.message),
+        match self {
+            Self::UnsupportedImport { module, name } => {
+                write!(f, "wasm lower error: unsupported import `{module}.{name}`")
+            }
+            Self::Error {
+                function: Some(idx),
+                message,
+            } => write!(f, "wasm lower error in function {idx}: {message}"),
+            Self::Error {
+                function: None,
+                message,
+            } => write!(f, "wasm lower error: {message}"),
         }
     }
 }
 
 impl std::error::Error for LowerError {}
+
+/// Offsets of linear memory 0 inside the instance context struct, exposed to
+/// custom host import builders.
+#[derive(Clone, Copy, Debug)]
+pub struct HostMemLayout {
+    pub base_off: u64,
+    pub bytes_off: u64,
+}
+
+/// Context passed to a custom [`HostImportBuilder`].
+#[derive(Clone, Copy, Debug)]
+pub struct HostImportContext {
+    /// Whether every lowered function in this module takes the instance
+    /// context (`Type::Address`) as its first parameter.
+    pub needs_ctx: bool,
+    /// Layout of memory 0 in the instance context, if the module defines one.
+    pub memory0: Option<HostMemLayout>,
+}
+
+impl HostImportContext {
+    /// Emits a bounds-checked linear-memory pointer calculation for `(ptr, len)`
+    /// in memory 0, trapping if `ptr + len > mem_bytes`. Returns `(host_ptr, len64)`.
+    pub fn checked_mem_slice(
+        &self,
+        b: &mut Builder,
+        ctx: Value,
+        ptr: Value,
+        len: Value,
+        results: &[Type],
+    ) -> Result<(Value, Value), LowerError> {
+        let mem = self.memory0.ok_or_else(|| {
+            LowerError::module("host import accesses linear memory, but module defines no memory 0")
+        })?;
+        let ptr64 = b.widen(false, ptr, Bits::B64);
+        let len64 = b.widen(false, len, Bits::B64);
+        let end = b.binary(Binary::Add, ptr64, len64);
+        let bytes_addr = helper_field_addr(b, ctx, mem.bytes_off);
+        let mem_bytes = b.load(Type::Int(Bits::B64), bytes_addr);
+        let oob = b.compare(Compare::LessU, mem_bytes, end);
+        emit_helper_trap_if(b, oob, results);
+        let base_addr = helper_field_addr(b, ctx, mem.base_off);
+        let mem_base = b.load(Type::Address, base_addr);
+        let host_ptr = b.binary(Binary::Add, mem_base, ptr64);
+        Ok((host_ptr, len64))
+    }
+}
+
+/// Custom host import lowering callback.
+///
+/// When `ctx.needs_ctx` is true, the returned `scalar::Function` must accept
+/// `Type::Address` (the instance context) as its first parameter, followed by
+/// the lowered Wasm parameter types.
+pub type HostImportBuilder =
+    Box<dyn Fn(&HostImportContext, &FuncType) -> Result<Function, LowerError>>;
+
+/// Extensible registry of custom host imports that augment or override the
+/// built-in host import table.
+#[derive(Default)]
+pub struct HostImports {
+    custom: HashMap<(String, String), HostImportBuilder>,
+}
+
+impl HostImports {
+    /// Creates an empty custom host import registry (built-in imports still apply).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a custom host import lowering for `(module, name)`.
+    pub fn register<F>(
+        &mut self,
+        module: impl Into<String>,
+        name: impl Into<String>,
+        builder: F,
+    ) -> &mut Self
+    where
+        F: Fn(&HostImportContext, &FuncType) -> Result<Function, LowerError> + 'static,
+    {
+        self.custom
+            .insert((module.into(), name.into()), Box::new(builder));
+        self
+    }
+
+    fn get(&self, module: &str, name: &str) -> Option<&HostImportBuilder> {
+        self.custom.get(&(module.to_string(), name.to_string()))
+    }
+}
 
 /// Result of lowering a decoded WebAssembly module's defined functions to
 /// scalar IR.
@@ -189,11 +314,21 @@ struct TableLayout {
     len_off: u64,
 }
 
+/// One imported Wasm function in declaration order.
+#[derive(Clone, Debug)]
+struct ImportedFunc {
+    module: String,
+    name: String,
+    type_idx: u32,
+}
+
 /// Module-wide state layout and canonical type mapping computed once before
 /// lowering functions.
 struct ModuleLayout {
     needs_ctx: bool,
     ctx_bytes: u64,
+    num_defined_funcs: usize,
+    imported_funcs: Vec<ImportedFunc>,
     memories: Vec<MemLayout>,
     global_offsets: Vec<u64>,
     global_types: Vec<Type>,
@@ -207,18 +342,26 @@ struct ModuleLayout {
     data: Vec<Datum>,
     /// Maps Wasm type index -> canonical structural type ID.
     canon_type_id: Vec<u32>,
-    /// For each canonical type ID, the list of defined function indices
-    /// (`0..module.functions.len()`) with that signature.
+    /// For each canonical type ID, the list of scalar function indices (both
+    /// imported shims and defined functions) with that signature.
     funcs_by_canon_type: Vec<Vec<usize>>,
-    /// For each defined function `def_idx`, its `(slot_in_type, canon_type_id)`.
+    /// Indexed by Wasm function index (`0..num_imported + num_defined`), gives
+    /// `(slot_in_type, canon_type_id)`.
     func_dispatch_slot: Vec<(u32, u32)>,
 }
 
 impl ModuleLayout {
     fn build(module: &WasmModule) -> Result<Self, LowerError> {
+        let mut imported_funcs = Vec::new();
         for imp in &module.imports {
             match imp.desc {
-                ImportDesc::Func(_) => {}
+                ImportDesc::Func(type_idx) => {
+                    imported_funcs.push(ImportedFunc {
+                        module: imp.module.clone(),
+                        name: imp.name.clone(),
+                        type_idx,
+                    });
+                }
                 ImportDesc::Memory(_) => {
                     return Err(LowerError::module(
                         "imported memories are not supported in core lowering",
@@ -257,8 +400,22 @@ impl ModuleLayout {
             }
         }
 
+        let num_defined_funcs = module.functions.len();
+        let total_wasm_funcs = imported_funcs.len() + num_defined_funcs;
         let mut funcs_by_canon_type: Vec<Vec<usize>> = vec![Vec::new(); unique_types.len()];
-        let mut func_dispatch_slot = Vec::with_capacity(module.functions.len());
+        let mut func_dispatch_slot = Vec::with_capacity(total_wasm_funcs);
+        for (imp_idx, imp) in imported_funcs.iter().enumerate() {
+            let cid = *canon_type_id.get(imp.type_idx as usize).ok_or_else(|| {
+                LowerError::module(format!(
+                    "imported function `{}.{}` type index {} out of bounds",
+                    imp.module, imp.name, imp.type_idx
+                ))
+            })?;
+            let slot = funcs_by_canon_type[cid as usize].len() as u32;
+            let scalar_idx = num_defined_funcs + imp_idx;
+            funcs_by_canon_type[cid as usize].push(scalar_idx);
+            func_dispatch_slot.push((slot, cid));
+        }
         for (def_idx, &type_idx) in module.functions.iter().enumerate() {
             let cid = *canon_type_id.get(type_idx as usize).ok_or_else(|| {
                 LowerError::func(def_idx, format!("type index {type_idx} out of bounds"))
@@ -290,7 +447,7 @@ impl ModuleLayout {
         let mut global_inits = Vec::with_capacity(module.globals.len());
         for (gidx, g) in module.globals.iter().enumerate() {
             let ty = lower_val_type(g.ty.val_type, 0)
-                .map_err(|e| LowerError::module(format!("global {gidx}: {}", e.message)))?;
+                .map_err(|e| LowerError::module(format!("global {gidx}: {}", e.message_str())))?;
             let init_val = eval_const_expr(&g.init, &global_inits)?;
             // Verify init value matches declared global type.
             match (g.ty.val_type, init_val) {
@@ -345,6 +502,8 @@ impl ModuleLayout {
         Ok(Self {
             needs_ctx,
             ctx_bytes,
+            num_defined_funcs,
+            imported_funcs,
             memories,
             global_offsets,
             global_types,
@@ -357,6 +516,35 @@ impl ModuleLayout {
             funcs_by_canon_type,
             func_dispatch_slot,
         })
+    }
+
+    fn wasm_func_to_scalar(&self, fidx: usize) -> Option<usize> {
+        let n_imp = self.imported_funcs.len();
+        if fidx < n_imp {
+            Some(self.num_defined_funcs + fidx)
+        } else {
+            let def_idx = fidx - n_imp;
+            (def_idx < self.num_defined_funcs).then_some(def_idx)
+        }
+    }
+
+    fn wasm_func_type_idx(&self, module: &WasmModule, fidx: usize) -> Option<u32> {
+        let n_imp = self.imported_funcs.len();
+        if fidx < n_imp {
+            Some(self.imported_funcs[fidx].type_idx)
+        } else {
+            module.functions.get(fidx - n_imp).copied()
+        }
+    }
+
+    fn host_import_context(&self) -> HostImportContext {
+        HostImportContext {
+            needs_ctx: self.needs_ctx,
+            memory0: self.memories.first().map(|m| HostMemLayout {
+                base_off: m.base_off,
+                bytes_off: m.bytes_off,
+            }),
+        }
     }
 }
 
@@ -397,7 +585,8 @@ fn eval_i32_offset(expr: &[Instr], globals: &[ConstVal]) -> Result<u64, LowerErr
 }
 
 /// Collects lazily synthesized runtime helper functions (memory grow/copy/fill/
-/// init and `call_indirect` dispatchers) appended after defined Wasm functions.
+/// init, `call_indirect` dispatchers, and `scalar::runtime::Runtime` helpers)
+/// appended after defined Wasm functions and imported function shims.
 struct ModuleHelpers<'a> {
     module: &'a WasmModule,
     layout: &'a ModuleLayout,
@@ -408,6 +597,7 @@ struct ModuleHelpers<'a> {
     fill_helpers: HashMap<u32, usize>,
     mem_init_helpers: HashMap<(u32, u32), usize>,
     indirect_helpers: HashMap<(u32, u32), usize>,
+    runtime_helpers: Vec<(Runtime, usize)>,
 }
 
 impl<'a> ModuleHelpers<'a> {
@@ -415,13 +605,14 @@ impl<'a> ModuleHelpers<'a> {
         Self {
             module,
             layout,
-            base_fn_idx: module.functions.len(),
+            base_fn_idx: module.functions.len() + layout.imported_funcs.len(),
             helpers: Vec::new(),
             grow_helpers: HashMap::new(),
             copy_helpers: HashMap::new(),
             fill_helpers: HashMap::new(),
             mem_init_helpers: HashMap::new(),
             indirect_helpers: HashMap::new(),
+            runtime_helpers: Vec::new(),
         }
     }
 
@@ -429,6 +620,46 @@ impl<'a> ModuleHelpers<'a> {
         let idx = self.base_fn_idx + self.helpers.len();
         self.helpers.push(f);
         idx
+    }
+
+    fn find_runtime(&self, kind: &Runtime) -> Option<usize> {
+        self.runtime_helpers
+            .iter()
+            .find(|(k, _)| k == kind)
+            .map(|(_, idx)| *idx)
+    }
+
+    fn reserve_runtime(&mut self, kind: Runtime, queue: &mut Vec<(Runtime, usize)>) -> usize {
+        if let Some(idx) = self.find_runtime(&kind) {
+            return idx;
+        }
+        let placeholder = Function {
+            types: Vec::new(),
+            results: Vec::new(),
+            blocks: Vec::new(),
+            cold: false,
+            name: String::new(),
+        };
+        let idx = self.push_helper(placeholder);
+        self.runtime_helpers.push((kind.clone(), idx));
+        queue.push((kind, idx));
+        idx
+    }
+
+    fn runtime_fn(&mut self, kind: Runtime) -> usize {
+        if let Some(idx) = self.find_runtime(&kind) {
+            return idx;
+        }
+        let mut queue = Vec::new();
+        let root_idx = self.reserve_runtime(kind, &mut queue);
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let (rk, slot_idx) = queue[cursor].clone();
+            cursor += 1;
+            let func = runtime::build(rk, &mut |dep| self.reserve_runtime(dep, &mut queue));
+            self.helpers[slot_idx - self.base_fn_idx] = func;
+        }
+        root_idx
     }
 
     fn memory_grow_fn(&mut self, mem_idx: u32) -> Result<usize, LowerError> {
@@ -549,8 +780,19 @@ impl<'a> ModuleHelpers<'a> {
     }
 }
 
-/// Lowers every defined function in `module` into a `LoweredModule`.
+/// Lowers every defined and imported function in `module` into a
+/// `LoweredModule` using the built-in host import table.
 pub fn lower_module(module: &WasmModule) -> Result<LoweredModule, LowerError> {
+    lower_module_with_hosts(module, &HostImports::default())
+}
+
+/// Lowers every defined and imported function in `module` into a
+/// `LoweredModule`, resolving imports against `hosts` first and falling back
+/// to the built-in host import table.
+pub fn lower_module_with_hosts(
+    module: &WasmModule,
+    hosts: &HostImports,
+) -> Result<LoweredModule, LowerError> {
     if module.functions.len() != module.codes.len() {
         return Err(LowerError::module(format!(
             "function section length ({}) does not match code section length ({})",
@@ -560,26 +802,21 @@ pub fn lower_module(module: &WasmModule) -> Result<LoweredModule, LowerError> {
     }
 
     let layout = ModuleLayout::build(module)?;
-    let num_imported_funcs = count_imported_funcs(module);
     let mut export_names: HashMap<usize, String> = HashMap::new();
     let mut exports = Vec::new();
     for exp in &module.exports {
-        if exp.kind == ExportKind::Func {
-            let idx = exp.index as usize;
-            if idx >= num_imported_funcs {
-                let def_idx = idx - num_imported_funcs;
-                if def_idx < module.functions.len() {
-                    export_names
-                        .entry(def_idx)
-                        .or_insert_with(|| exp.name.clone());
-                    exports.push((exp.name.clone(), def_idx));
-                }
-            }
+        if exp.kind == ExportKind::Func
+            && let Some(scalar_idx) = layout.wasm_func_to_scalar(exp.index as usize)
+        {
+            export_names
+                .entry(scalar_idx)
+                .or_insert_with(|| exp.name.clone());
+            exports.push((exp.name.clone(), scalar_idx));
         }
     }
 
     let mut helpers = ModuleHelpers::new(module, &layout);
-    let mut functions = Vec::with_capacity(module.functions.len());
+    let mut functions = Vec::with_capacity(module.functions.len() + layout.imported_funcs.len());
     for def_idx in 0..module.functions.len() {
         let mut func = lower_function_with(module, def_idx, &layout, &mut helpers)?;
         let name = export_names
@@ -590,34 +827,46 @@ pub fn lower_module(module: &WasmModule) -> Result<LoweredModule, LowerError> {
         functions.push(func);
     }
 
+    // Synthesize host import shims at `module.functions.len()..module.functions.len() + imported_funcs.len()`.
+    let host_ctx = layout.host_import_context();
+    for imp in &layout.imported_funcs {
+        let ft = module.types.get(imp.type_idx as usize).ok_or_else(|| {
+            LowerError::module(format!(
+                "imported function `{}.{}` type index {} out of bounds",
+                imp.module, imp.name, imp.type_idx
+            ))
+        })?;
+        let shim =
+            build_host_import_shim(&imp.module, &imp.name, ft, &host_ctx, &mut helpers, hosts)?;
+        functions.push(shim);
+    }
+
     // Append lazily synthesized runtime helpers.
     functions.extend(helpers.helpers);
 
-    // Resolve `start` function if present.
+    // Resolve `start` function if present (may be defined or imported).
     let mut start_fn = None;
     if let Some(start_idx) = module.start {
-        let idx = start_idx as usize;
-        if idx < num_imported_funcs {
-            return Err(LowerError::module(
-                "imported start function is not supported in core lowering",
-            ));
-        }
-        let def_idx = idx - num_imported_funcs;
+        let scalar_idx = layout
+            .wasm_func_to_scalar(start_idx as usize)
+            .ok_or_else(|| {
+                LowerError::module(format!("start function index {start_idx} out of bounds"))
+            })?;
         let expected_params = usize::from(layout.needs_ctx);
         let valid = functions
-            .get(def_idx)
+            .get(scalar_idx)
             .is_some_and(|f| f.results.is_empty() && f.blocks[0].params.len() == expected_params);
         if !valid {
             return Err(LowerError::module(format!(
                 "start function {start_idx} must have signature () -> ()"
             )));
         }
-        start_fn = Some(def_idx);
+        start_fn = Some(scalar_idx);
     }
 
     // Build instance initializer when the module has state.
     let init_fn = if layout.needs_ctx {
-        let init = build_instance_init(module, &layout, num_imported_funcs, start_fn)?;
+        let init = build_instance_init(module, &layout, start_fn)?;
         let idx = functions.len();
         functions.push(init);
         Some(idx)
@@ -626,18 +875,18 @@ pub fn lower_module(module: &WasmModule) -> Result<LoweredModule, LowerError> {
     };
 
     let expected_entry_params = usize::from(layout.needs_ctx);
-    let is_void_entry = |def_idx: usize, funcs: &[Function]| -> bool {
-        funcs.get(def_idx).is_some_and(|f| {
+    let is_void_entry = |scalar_idx: usize, funcs: &[Function]| -> bool {
+        funcs.get(scalar_idx).is_some_and(|f| {
             f.results.is_empty() && f.blocks[0].params.len() == expected_entry_params
         })
     };
 
     let mut entry = None;
     for candidate in ["main", "_start"] {
-        if let Some((_, def_idx)) = exports.iter().find(|(n, _)| n == candidate)
-            && is_void_entry(*def_idx, &functions)
+        if let Some((_, scalar_idx)) = exports.iter().find(|(n, _)| n == candidate)
+            && is_void_entry(*scalar_idx, &functions)
         {
-            entry = Some(*def_idx);
+            entry = Some(*scalar_idx);
             break;
         }
     }
@@ -660,6 +909,14 @@ pub fn lower_module(module: &WasmModule) -> Result<LoweredModule, LowerError> {
 /// Lowers `module` directly into a `scalar::Program`.
 pub fn lower_to_program(module: &WasmModule) -> Result<Program, LowerError> {
     Ok(lower_module(module)?.into_program())
+}
+
+/// Lowers `module` directly into a `scalar::Program` using custom `hosts`.
+pub fn lower_to_program_with_hosts(
+    module: &WasmModule,
+    hosts: &HostImports,
+) -> Result<Program, LowerError> {
+    Ok(lower_module_with_hosts(module, hosts)?.into_program())
 }
 
 /// Lowers a single defined function (`defined_idx` in `0..module.functions.len()`)
@@ -689,26 +946,9 @@ fn lower_function_with<'a>(
         .get(defined_idx)
         .ok_or_else(|| LowerError::func(defined_idx, "missing function body in code section"))?;
 
-    let num_imported_funcs = count_imported_funcs(module);
-    let mut lowerer = FnLowerer::new(
-        module,
-        layout,
-        helpers,
-        defined_idx,
-        num_imported_funcs,
-        func_type,
-        body,
-    )?;
+    let mut lowerer = FnLowerer::new(module, layout, helpers, defined_idx, func_type, body)?;
     lowerer.lower_body(body)?;
     Ok(lowerer.finish())
-}
-
-fn count_imported_funcs(module: &WasmModule) -> usize {
-    module
-        .imports
-        .iter()
-        .filter(|i| matches!(i.desc, ImportDesc::Func(_)))
-        .count()
 }
 
 fn lower_val_type(vt: ValType, fn_idx: usize) -> Result<Type, LowerError> {
@@ -821,7 +1061,6 @@ struct FnLowerer<'a, 'b> {
     helpers: &'b mut ModuleHelpers<'a>,
     ctx: Option<Value>,
     fn_idx: usize,
-    num_imported_funcs: usize,
     builder: Builder,
     current_bb: usize,
     return_block: Option<usize>,
@@ -840,7 +1079,6 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         layout: &'a ModuleLayout,
         helpers: &'b mut ModuleHelpers<'a>,
         fn_idx: usize,
-        num_imported_funcs: usize,
         func_type: &FuncType,
         body: &FuncBody,
     ) -> Result<Self, LowerError> {
@@ -892,7 +1130,6 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             helpers,
             ctx,
             fn_idx,
-            num_imported_funcs,
             builder,
             current_bb: 0,
             return_block: None,
@@ -1203,16 +1440,14 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             }
             Instr::Call(func_idx) => {
                 let fidx = *func_idx as usize;
-                if fidx < self.num_imported_funcs {
-                    return Err(self.err(format!(
-                        "call to imported function {fidx} is not supported in core lowering"
-                    )));
-                }
-                let def_idx = fidx - self.num_imported_funcs;
-                let type_idx =
-                    *self.module.functions.get(def_idx).ok_or_else(|| {
-                        self.err(format!("call target function {fidx} out of bounds"))
-                    })? as usize;
+                let scalar_idx = self.layout.wasm_func_to_scalar(fidx).ok_or_else(|| {
+                    self.err(format!("call target function {fidx} out of bounds"))
+                })?;
+                let type_idx = self
+                    .layout
+                    .wasm_func_type_idx(self.module, fidx)
+                    .ok_or_else(|| self.err(format!("call target function {fidx} out of bounds")))?
+                    as usize;
                 let callee_type = self.module.types.get(type_idx).ok_or_else(|| {
                     self.err(format!("callee type index {type_idx} out of bounds"))
                 })?;
@@ -1227,7 +1462,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     .iter()
                     .map(|&t| lower_val_type(t, self.fn_idx))
                     .collect::<Result<Vec<_>, _>>()?;
-                let results = self.builder.call(def_idx, args, &result_types);
+                let results = self.builder.call(scalar_idx, args, &result_types);
                 self.stack.extend(results);
                 Ok(())
             }
@@ -2690,7 +2925,6 @@ fn emit_copy_words(b: &mut Builder, dst: Value, src: Value, len: Value) {
 fn build_instance_init(
     module: &WasmModule,
     layout: &ModuleLayout,
-    num_imported_funcs: usize,
     start_fn: Option<usize>,
 ) -> Result<Function, LowerError> {
     let mut b = Builder::new();
@@ -2815,15 +3049,10 @@ fn build_instance_init(
             match &elem.items {
                 ElemItems::FuncIndices(indices) => {
                     for &fidx in indices {
-                        let fidx_u = fidx as usize;
-                        if fidx_u < num_imported_funcs {
-                            return Err(LowerError::module(format!(
-                                "element segment {eidx} references imported function {fidx}"
-                            )));
-                        }
-                        let def_idx = fidx_u - num_imported_funcs;
-                        let &(slot, cid) =
-                            layout.func_dispatch_slot.get(def_idx).ok_or_else(|| {
+                        let &(slot, cid) = layout
+                            .func_dispatch_slot
+                            .get(fidx as usize)
+                            .ok_or_else(|| {
                                 LowerError::module(format!(
                                     "element segment {eidx} function index {fidx} out of bounds"
                                 ))
@@ -2835,19 +3064,14 @@ fn build_instance_init(
                     for expr in exprs {
                         match eval_const_expr(expr, &layout.global_inits)? {
                             ConstVal::FuncRef(Some(fidx)) => {
-                                let fidx_u = fidx as usize;
-                                if fidx_u < num_imported_funcs {
-                                    return Err(LowerError::module(format!(
-                                        "element segment {eidx} references imported function {fidx}"
-                                    )));
-                                }
-                                let def_idx = fidx_u - num_imported_funcs;
                                 let &(slot, cid) =
-                                    layout.func_dispatch_slot.get(def_idx).ok_or_else(|| {
-                                        LowerError::module(format!(
-                                            "element segment {eidx} function index {fidx} out of bounds"
-                                        ))
-                                    })?;
+                                    layout.func_dispatch_slot.get(fidx as usize).ok_or_else(
+                                        || {
+                                            LowerError::module(format!(
+                                                "element segment {eidx} function index {fidx} out of bounds"
+                                            ))
+                                        },
+                                    )?;
                                 resolved.push(Some((slot + 1, cid)));
                             }
                             ConstVal::FuncRef(None) => resolved.push(None),
@@ -3263,4 +3487,1239 @@ fn zero_of(builder: &mut Builder, ty: Type) -> Value {
         Type::Address => builder.null(),
         Type::Vector(lane) => builder.vector(lane, 0),
     }
+}
+
+// ---- Host import lowering ----
+
+const WASI_ERRNO_SUCCESS: u64 = 0;
+const WASI_ERRNO_BADF: u64 = 8;
+const WASI_ERRNO_IO: u64 = 29;
+const WASI_ERRNO_NOSYS: u64 = 52;
+
+fn check_import_sig(
+    module: &str,
+    name: &str,
+    ft: &FuncType,
+    expected_params: &[ValType],
+    expected_results: &[ValType],
+) -> Result<(), LowerError> {
+    if ft.params != expected_params || ft.results != expected_results {
+        return Err(LowerError::module(format!(
+            "host import `{module}.{name}` has signature ({:?}) -> ({:?}), expected ({expected_params:?}) -> ({expected_results:?})",
+            ft.params, ft.results
+        )));
+    }
+    Ok(())
+}
+
+fn host_shim_params(
+    b: &mut Builder,
+    host_ctx: &HostImportContext,
+    user_types: &[Type],
+) -> (Option<Value>, Vec<Value>) {
+    let ctx = if host_ctx.needs_ctx {
+        Some(b.params(&[Type::Address])[0])
+    } else {
+        None
+    };
+    let user = b.params(user_types);
+    (ctx, user)
+}
+
+fn require_host_mem0(
+    host_ctx: &HostImportContext,
+    ctx: Option<Value>,
+    module: &str,
+    name: &str,
+) -> Result<(Value, HostMemLayout), LowerError> {
+    let ctx = ctx.ok_or_else(|| {
+        LowerError::module(format!(
+            "host import `{module}.{name}` accesses linear memory, but module defines no memory 0"
+        ))
+    })?;
+    let mem = host_ctx.memory0.ok_or_else(|| {
+        LowerError::module(format!(
+            "host import `{module}.{name}` accesses linear memory, but module defines no memory 0"
+        ))
+    })?;
+    Ok((ctx, mem))
+}
+
+fn checked_mem_const_len(
+    b: &mut Builder,
+    ctx: Value,
+    mem: HostMemLayout,
+    ptr: Value,
+    const_len: u64,
+    results: &[Type],
+) -> Value {
+    let ptr64 = b.widen(false, ptr, Bits::B64);
+    let len64 = b.int(Bits::B64, const_len);
+    let end = b.binary(Binary::Add, ptr64, len64);
+    let bytes_addr = helper_field_addr(b, ctx, mem.bytes_off);
+    let mem_bytes = b.load(Type::Int(Bits::B64), bytes_addr);
+    let oob = b.compare(Compare::LessU, mem_bytes, end);
+    emit_helper_trap_if(b, oob, results);
+    let base_addr = helper_field_addr(b, ctx, mem.base_off);
+    let mem_base = b.load(Type::Address, base_addr);
+    b.binary(Binary::Add, mem_base, ptr64)
+}
+
+/// Emits a `Raw::Now` clock read into a 16-byte stack timespec, returning
+/// `(ok_b8, nanoseconds_b64)`.
+fn emit_clock_ns(b: &mut Builder, wasi_clock_id: Value) -> (Value, Value) {
+    let ts = b.emit(Op::Frame { bytes: 16 }, &[Type::Address])[0];
+    let zero64 = b.int(Bits::B64, 0);
+    b.store(ts, zero64);
+    let ts_nsec = helper_field_addr(b, ts, 8);
+    b.store(ts_nsec, zero64);
+
+    let kind = b.emit(
+        Op::System {
+            call: System::Raw(Raw::Kind),
+            args: Vec::new(),
+        },
+        &[Type::Int(Bits::B64)],
+    )[0];
+    let one64 = b.int(Bits::B64, 1);
+    let is_macos = b.compare(Compare::Equal, kind, one64);
+    let six64 = b.int(Bits::B64, 6);
+    let mono_id = b.choose(is_macos, six64, one64);
+    let zero32 = b.int(Bits::B32, 0);
+    let is_realtime = b.compare(Compare::Equal, wasi_clock_id, zero32);
+    let sys_clock = b.choose(is_realtime, zero64, mono_id);
+
+    let rc = b.emit(
+        Op::System {
+            call: System::Raw(Raw::Now),
+            args: vec![sys_clock, ts],
+        },
+        &[Type::Int(Bits::B64)],
+    )[0];
+    let ok = b.compare(Compare::Equal, rc, zero64);
+    let sec = b.load(Type::Int(Bits::B64), ts);
+    let nsec = b.load(Type::Int(Bits::B64), ts_nsec);
+    let billion = b.int(Bits::B64, 1_000_000_000);
+    let sec_ns = b.binary(Binary::Mul, sec, billion);
+    let total_ns = b.binary(Binary::Add, sec_ns, nsec);
+    (ok, total_ns)
+}
+
+fn build_host_import_shim(
+    module: &str,
+    name: &str,
+    ft: &FuncType,
+    host_ctx: &HostImportContext,
+    helpers: &mut ModuleHelpers<'_>,
+    hosts: &HostImports,
+) -> Result<Function, LowerError> {
+    if let Some(custom) = hosts.get(module, name) {
+        return custom(host_ctx, ft);
+    }
+
+    let shim_name = format!("<import:{module}.{name}>");
+    let func = match (module, name) {
+        // ---- Smith's own Wasm backend imports ----
+        ("console", "print") => {
+            check_import_sig(
+                module,
+                name,
+                ft,
+                &[ValType::I32, ValType::I32, ValType::I32],
+                &[],
+            )?;
+            build_console_print_shim(host_ctx)?
+        }
+        ("console", "read") => {
+            check_import_sig(
+                module,
+                name,
+                ft,
+                &[ValType::I32, ValType::I32],
+                &[ValType::I32],
+            )?;
+            build_console_read_shim(host_ctx)?
+        }
+        ("entropy", "fill") => {
+            check_import_sig(
+                module,
+                name,
+                ft,
+                &[ValType::I32, ValType::I32],
+                &[ValType::I32],
+            )?;
+            build_entropy_fill_shim(host_ctx, false)?
+        }
+        ("fetch", "send") => {
+            check_import_sig(
+                module,
+                name,
+                ft,
+                &[ValType::I32, ValType::I32],
+                &[ValType::I32],
+            )?;
+            build_raw_slice_i32_shim(host_ctx, Raw::FetchSend, module, name)?
+        }
+        ("fetch", "take") => {
+            check_import_sig(module, name, ft, &[ValType::I32], &[])?;
+            build_raw_ptr_void_shim(host_ctx, Raw::FetchTake, module, name)?
+        }
+        ("sql", "send") => {
+            check_import_sig(
+                module,
+                name,
+                ft,
+                &[ValType::I32, ValType::I32],
+                &[ValType::I32],
+            )?;
+            build_raw_slice_i32_shim(host_ctx, Raw::SqlSend, module, name)?
+        }
+        ("sql", "take") => {
+            check_import_sig(module, name, ft, &[ValType::I32, ValType::I32], &[])?;
+            build_raw_slice_void_shim(host_ctx, Raw::SqlTake, module, name)?
+        }
+        ("telemetry", "emit") => {
+            check_import_sig(module, name, ft, &[ValType::I32, ValType::I32], &[])?;
+            build_raw_slice_void_shim(host_ctx, Raw::TelemetryEmit, module, name)?
+        }
+        ("telemetry", "span_enter") => {
+            check_import_sig(
+                module,
+                name,
+                ft,
+                &[ValType::I32, ValType::I32],
+                &[ValType::I32],
+            )?;
+            build_raw_slice_i32_shim(host_ctx, Raw::TelemetrySpanEnter, module, name)?
+        }
+        ("telemetry", "span_exit") => {
+            check_import_sig(module, name, ft, &[ValType::I32], &[])?;
+            build_telemetry_span_exit_shim(host_ctx)
+        }
+
+        // ---- WASI Snapshot Preview 1 ----
+        ("wasi_snapshot_preview1", "fd_write") => {
+            check_import_sig(
+                module,
+                name,
+                ft,
+                &[ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+                &[ValType::I32],
+            )?;
+            build_wasi_fd_write_shim(host_ctx)?
+        }
+        ("wasi_snapshot_preview1", "fd_read") => {
+            check_import_sig(
+                module,
+                name,
+                ft,
+                &[ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+                &[ValType::I32],
+            )?;
+            build_wasi_fd_read_shim(host_ctx)?
+        }
+        ("wasi_snapshot_preview1", "proc_exit") => {
+            check_import_sig(module, name, ft, &[ValType::I32], &[])?;
+            build_wasi_proc_exit_shim(host_ctx)
+        }
+        ("wasi_snapshot_preview1", "clock_time_get") => {
+            check_import_sig(
+                module,
+                name,
+                ft,
+                &[ValType::I32, ValType::I64, ValType::I32],
+                &[ValType::I32],
+            )?;
+            build_wasi_clock_time_get_shim(host_ctx)?
+        }
+        ("wasi_snapshot_preview1", "random_get") => {
+            check_import_sig(
+                module,
+                name,
+                ft,
+                &[ValType::I32, ValType::I32],
+                &[ValType::I32],
+            )?;
+            build_entropy_fill_shim(host_ctx, true)?
+        }
+        ("wasi_snapshot_preview1", "args_sizes_get" | "environ_sizes_get") => {
+            check_import_sig(
+                module,
+                name,
+                ft,
+                &[ValType::I32, ValType::I32],
+                &[ValType::I32],
+            )?;
+            build_wasi_two_u32_zero_shim(host_ctx, module, name)?
+        }
+        ("wasi_snapshot_preview1", "args_get" | "environ_get") => {
+            check_import_sig(
+                module,
+                name,
+                ft,
+                &[ValType::I32, ValType::I32],
+                &[ValType::I32],
+            )?;
+            build_wasi_noop_two_ptrs_shim(host_ctx, module, name)?
+        }
+        ("wasi_snapshot_preview1", "poll_oneoff") => {
+            check_import_sig(
+                module,
+                name,
+                ft,
+                &[ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+                &[ValType::I32],
+            )?;
+            build_wasi_poll_oneoff_shim(host_ctx)?
+        }
+
+        // ---- Convenience env / smith console & clock imports ----
+        ("env", "write_stdout") | ("smith", "print") => {
+            check_import_sig(module, name, ft, &[ValType::I32, ValType::I32], &[])?;
+            build_stdout_slice_shim(host_ctx, module, name)?
+        }
+        ("env", "clock_ms") | ("smith", "now_ms") => {
+            check_import_sig(module, name, ft, &[], &[ValType::I64])?;
+            build_clock_ms_shim(host_ctx)
+        }
+
+        // ---- Native GPU + Unified Memory host imports ----
+        ("gpu" | "smith:gpu", "available") => {
+            check_import_sig(module, name, ft, &[], &[ValType::I32])?;
+            let avail_fn = helpers.runtime_fn(Runtime::GpuAvailable);
+            build_gpu_available_shim(host_ctx, avail_fn)
+        }
+        ("gpu" | "smith:gpu", "alloc") => {
+            let is_i64 = ft.params == [ValType::I64] && ft.results == [ValType::I64];
+            if !is_i64 {
+                check_import_sig(module, name, ft, &[ValType::I32], &[ValType::I64])?;
+            }
+            let avail_fn = helpers.runtime_fn(Runtime::GpuAvailable);
+            let upload_fn = helpers.runtime_fn(Runtime::GpuUpload);
+            build_gpu_alloc_shim(host_ctx, avail_fn, upload_fn, is_i64)
+        }
+        ("gpu" | "smith:gpu", "upload") => {
+            check_import_sig(
+                module,
+                name,
+                ft,
+                &[ValType::I32, ValType::I32],
+                &[ValType::I64],
+            )?;
+            let avail_fn = helpers.runtime_fn(Runtime::GpuAvailable);
+            let upload_fn = helpers.runtime_fn(Runtime::GpuUpload);
+            build_gpu_upload_shim(host_ctx, avail_fn, upload_fn, module, name)?
+        }
+        ("gpu" | "smith:gpu", "download") => {
+            check_import_sig(
+                module,
+                name,
+                ft,
+                &[ValType::I64, ValType::I32, ValType::I32],
+                &[ValType::I32],
+            )?;
+            let download_fn = helpers.runtime_fn(Runtime::GpuDownload);
+            build_gpu_download_shim(host_ctx, download_fn, module, name)?
+        }
+        ("gpu" | "smith:gpu", "free") => {
+            check_import_sig(module, name, ft, &[ValType::I64], &[])?;
+            let free_fn = helpers.runtime_fn(Runtime::GpuFree);
+            build_gpu_free_shim(host_ctx, free_fn)
+        }
+        ("gpu" | "smith:gpu", "dispatch") => {
+            check_import_sig(
+                module,
+                name,
+                ft,
+                &[
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                ],
+                &[ValType::I32],
+            )?;
+            let avail_fn = helpers.runtime_fn(Runtime::GpuAvailable);
+            let dispatch_fn = helpers.runtime_fn(Runtime::GpuDispatch);
+            build_gpu_dispatch_shim(host_ctx, avail_fn, dispatch_fn, module, name)?
+        }
+
+        _ => return Err(LowerError::unsupported_import(module, name)),
+    };
+
+    Ok(func.named(shim_name))
+}
+
+fn build_console_print_shim(host_ctx: &HostImportContext) -> Result<Function, LowerError> {
+    let mut b = Builder::new();
+    let (ctx, params) = host_shim_params(
+        &mut b,
+        host_ctx,
+        &[
+            Type::Int(Bits::B32),
+            Type::Int(Bits::B32),
+            Type::Int(Bits::B32),
+        ],
+    );
+    let (ctx, _) = require_host_mem0(host_ctx, ctx, "console", "print")?;
+    let [stream, ptr, len] = params[..] else {
+        unreachable!()
+    };
+    let (host_ptr, len64) = host_ctx.checked_mem_slice(&mut b, ctx, ptr, len, &[])?;
+
+    let zero64 = b.int(Bits::B64, 0);
+    let is_zero = b.compare(Compare::Equal, len64, zero64);
+    let (write_bb, _) = b.block(&[]);
+    let (done_bb, _) = b.block(&[]);
+    b.switch(is_zero, vec![(write_bb, Vec::new()), (done_bb, Vec::new())]);
+
+    b.at(write_bb);
+    let two32 = b.int(Bits::B32, 2);
+    let is_stderr = b.compare(Compare::Equal, stream, two32);
+    let (out_bb, _) = b.block(&[]);
+    let (err_bb, _) = b.block(&[]);
+    b.switch(is_stderr, vec![(out_bb, Vec::new()), (err_bb, Vec::new())]);
+
+    b.at(out_bb);
+    let _ = b.emit(
+        Op::System {
+            call: System::Write(Stream::Stdout),
+            args: vec![host_ptr, len64],
+        },
+        &[],
+    );
+    b.jump(done_bb, Vec::new());
+
+    b.at(err_bb);
+    let _ = b.emit(
+        Op::System {
+            call: System::Write(Stream::Stderr),
+            args: vec![host_ptr, len64],
+        },
+        &[],
+    );
+    b.jump(done_bb, Vec::new());
+
+    b.at(done_bb);
+    b.ret(Vec::new());
+    Ok(b.finish(&[]))
+}
+
+fn build_stdout_slice_shim(
+    host_ctx: &HostImportContext,
+    module: &str,
+    name: &str,
+) -> Result<Function, LowerError> {
+    let mut b = Builder::new();
+    let (ctx, params) = host_shim_params(
+        &mut b,
+        host_ctx,
+        &[Type::Int(Bits::B32), Type::Int(Bits::B32)],
+    );
+    let (ctx, _) = require_host_mem0(host_ctx, ctx, module, name)?;
+    let [ptr, len] = params[..] else {
+        unreachable!()
+    };
+    let (host_ptr, len64) = host_ctx.checked_mem_slice(&mut b, ctx, ptr, len, &[])?;
+    let zero64 = b.int(Bits::B64, 0);
+    let is_zero = b.compare(Compare::Equal, len64, zero64);
+    let (write_bb, _) = b.block(&[]);
+    let (done_bb, _) = b.block(&[]);
+    b.switch(is_zero, vec![(write_bb, Vec::new()), (done_bb, Vec::new())]);
+
+    b.at(write_bb);
+    let _ = b.emit(
+        Op::System {
+            call: System::Write(Stream::Stdout),
+            args: vec![host_ptr, len64],
+        },
+        &[],
+    );
+    b.jump(done_bb, Vec::new());
+
+    b.at(done_bb);
+    b.ret(Vec::new());
+    Ok(b.finish(&[]))
+}
+
+fn build_console_read_shim(host_ctx: &HostImportContext) -> Result<Function, LowerError> {
+    let mut b = Builder::new();
+    let results = [Type::Int(Bits::B32)];
+    let (ctx, params) = host_shim_params(
+        &mut b,
+        host_ctx,
+        &[Type::Int(Bits::B32), Type::Int(Bits::B32)],
+    );
+    let (ctx, _) = require_host_mem0(host_ctx, ctx, "console", "read")?;
+    let [ptr, len] = params[..] else {
+        unreachable!()
+    };
+    let (host_ptr, len64) = host_ctx.checked_mem_slice(&mut b, ctx, ptr, len, &results)?;
+    let zero64 = b.int(Bits::B64, 0);
+    let is_zero = b.compare(Compare::Equal, len64, zero64);
+    let (read_bb, _) = b.block(&[]);
+    let (zero_bb, _) = b.block(&[]);
+    b.switch(is_zero, vec![(read_bb, Vec::new()), (zero_bb, Vec::new())]);
+
+    b.at(zero_bb);
+    let zero32 = b.int(Bits::B32, 0);
+    b.ret(vec![zero32]);
+
+    b.at(read_bb);
+    let n64 = b.emit(
+        Op::System {
+            call: System::Read,
+            args: vec![host_ptr, len64],
+        },
+        &[Type::Int(Bits::B64)],
+    )[0];
+    let n32 = b.narrow(n64, Bits::B32);
+    b.ret(vec![n32]);
+    Ok(b.finish(&results))
+}
+
+fn build_entropy_fill_shim(
+    host_ctx: &HostImportContext,
+    wasi_errno: bool,
+) -> Result<Function, LowerError> {
+    let mut b = Builder::new();
+    let results = [Type::Int(Bits::B32)];
+    let (ctx, params) = host_shim_params(
+        &mut b,
+        host_ctx,
+        &[Type::Int(Bits::B32), Type::Int(Bits::B32)],
+    );
+    let (ctx, _) = require_host_mem0(
+        host_ctx,
+        ctx,
+        if wasi_errno {
+            "wasi_snapshot_preview1"
+        } else {
+            "entropy"
+        },
+        if wasi_errno { "random_get" } else { "fill" },
+    )?;
+    let [ptr, len] = params[..] else {
+        unreachable!()
+    };
+    let (host_ptr, len64) = host_ctx.checked_mem_slice(&mut b, ctx, ptr, len, &results)?;
+    let zero64 = b.int(Bits::B64, 0);
+    let is_zero = b.compare(Compare::Equal, len64, zero64);
+    let (fill_bb, _) = b.block(&[]);
+    let (ok_bb, _) = b.block(&[]);
+    b.switch(is_zero, vec![(fill_bb, Vec::new()), (ok_bb, Vec::new())]);
+
+    b.at(ok_bb);
+    let zero32 = b.int(Bits::B32, 0);
+    b.ret(vec![zero32]);
+
+    b.at(fill_bb);
+    let status8 = b.emit(
+        Op::System {
+            call: System::Entropy,
+            args: vec![host_ptr, len64],
+        },
+        &[Type::Int(Bits::B8)],
+    )[0];
+    let res = if wasi_errno {
+        let zero8 = b.int(Bits::B8, 0);
+        let ok = b.compare(Compare::Equal, status8, zero8);
+        let succ = b.int(Bits::B32, WASI_ERRNO_SUCCESS);
+        let io_err = b.int(Bits::B32, WASI_ERRNO_IO);
+        b.choose(ok, succ, io_err)
+    } else {
+        b.widen(false, status8, Bits::B32)
+    };
+    b.ret(vec![res]);
+    Ok(b.finish(&results))
+}
+
+fn build_raw_slice_i32_shim(
+    host_ctx: &HostImportContext,
+    raw_call: Raw,
+    module: &str,
+    name: &str,
+) -> Result<Function, LowerError> {
+    let mut b = Builder::new();
+    let results = [Type::Int(Bits::B32)];
+    let (ctx, params) = host_shim_params(
+        &mut b,
+        host_ctx,
+        &[Type::Int(Bits::B32), Type::Int(Bits::B32)],
+    );
+    let (ctx, _) = require_host_mem0(host_ctx, ctx, module, name)?;
+    let [ptr, len] = params[..] else {
+        unreachable!()
+    };
+    let (host_ptr, len64) = host_ctx.checked_mem_slice(&mut b, ctx, ptr, len, &results)?;
+    let res64 = b.emit(
+        Op::System {
+            call: System::Raw(raw_call),
+            args: vec![host_ptr, len64],
+        },
+        &[Type::Int(Bits::B64)],
+    )[0];
+    let res32 = b.narrow(res64, Bits::B32);
+    b.ret(vec![res32]);
+    Ok(b.finish(&results))
+}
+
+fn build_raw_slice_void_shim(
+    host_ctx: &HostImportContext,
+    raw_call: Raw,
+    module: &str,
+    name: &str,
+) -> Result<Function, LowerError> {
+    let mut b = Builder::new();
+    let (ctx, params) = host_shim_params(
+        &mut b,
+        host_ctx,
+        &[Type::Int(Bits::B32), Type::Int(Bits::B32)],
+    );
+    let (ctx, _) = require_host_mem0(host_ctx, ctx, module, name)?;
+    let [ptr, len] = params[..] else {
+        unreachable!()
+    };
+    let (host_ptr, len64) = host_ctx.checked_mem_slice(&mut b, ctx, ptr, len, &[])?;
+    let _ = b.emit(
+        Op::System {
+            call: System::Raw(raw_call),
+            args: vec![host_ptr, len64],
+        },
+        &[Type::Int(Bits::B64)],
+    );
+    b.ret(Vec::new());
+    Ok(b.finish(&[]))
+}
+
+fn build_raw_ptr_void_shim(
+    host_ctx: &HostImportContext,
+    raw_call: Raw,
+    module: &str,
+    name: &str,
+) -> Result<Function, LowerError> {
+    let mut b = Builder::new();
+    let (ctx, params) = host_shim_params(&mut b, host_ctx, &[Type::Int(Bits::B32)]);
+    let (ctx, mem) = require_host_mem0(host_ctx, ctx, module, name)?;
+    let ptr = params[0];
+    let host_ptr = checked_mem_const_len(&mut b, ctx, mem, ptr, 0, &[]);
+    let _ = b.emit(
+        Op::System {
+            call: System::Raw(raw_call),
+            args: vec![host_ptr],
+        },
+        &[Type::Int(Bits::B64)],
+    );
+    b.ret(Vec::new());
+    Ok(b.finish(&[]))
+}
+
+fn build_telemetry_span_exit_shim(host_ctx: &HostImportContext) -> Function {
+    let mut b = Builder::new();
+    let (_, params) = host_shim_params(&mut b, host_ctx, &[Type::Int(Bits::B32)]);
+    let id64 = b.widen(true, params[0], Bits::B64);
+    let _ = b.emit(
+        Op::System {
+            call: System::Raw(Raw::TelemetrySpanExit),
+            args: vec![id64],
+        },
+        &[Type::Int(Bits::B64)],
+    );
+    b.ret(Vec::new());
+    b.finish(&[])
+}
+
+fn build_wasi_fd_write_shim(host_ctx: &HostImportContext) -> Result<Function, LowerError> {
+    let mut b = Builder::new();
+    let results = [Type::Int(Bits::B32)];
+    let (ctx, params) = host_shim_params(
+        &mut b,
+        host_ctx,
+        &[
+            Type::Int(Bits::B32),
+            Type::Int(Bits::B32),
+            Type::Int(Bits::B32),
+            Type::Int(Bits::B32),
+        ],
+    );
+    let (ctx, mem) = require_host_mem0(host_ctx, ctx, "wasi_snapshot_preview1", "fd_write")?;
+    let [fd, iovs_ptr, iovs_len, nwritten_ptr] = params[..] else {
+        unreachable!()
+    };
+
+    // Bounds-check nwritten_ptr (4 bytes) and iovs array (iovs_len * 8 bytes).
+    let nwritten_host = checked_mem_const_len(&mut b, ctx, mem, nwritten_ptr, 4, &results);
+    let iovs_ptr64 = b.widen(false, iovs_ptr, Bits::B64);
+    let iovs_len64 = b.widen(false, iovs_len, Bits::B64);
+    let three64 = b.int(Bits::B64, 3);
+    let iovs_bytes = b.binary(Binary::ShiftLeft, iovs_len64, three64);
+    let iovs_end = b.binary(Binary::Add, iovs_ptr64, iovs_bytes);
+    let bytes_addr = helper_field_addr(&mut b, ctx, mem.bytes_off);
+    let mem_bytes = b.load(Type::Int(Bits::B64), bytes_addr);
+    let iovs_oob = b.compare(Compare::LessU, mem_bytes, iovs_end);
+    emit_helper_trap_if(&mut b, iovs_oob, &results);
+
+    // Only stdout (1) and stderr (2) are writable streams.
+    let one32 = b.int(Bits::B32, 1);
+    let two32 = b.int(Bits::B32, 2);
+    let is_stdout = b.compare(Compare::Equal, fd, one32);
+    let is_stderr = b.compare(Compare::Equal, fd, two32);
+    let valid_fd = b.binary(Binary::Or, is_stdout, is_stderr);
+    let zero32 = b.int(Bits::B32, 0);
+    let (badf_bb, _) = b.block(&[]);
+    let (ok_fd_bb, _) = b.block(&[]);
+    b.switch(
+        valid_fd,
+        vec![(badf_bb, Vec::new()), (ok_fd_bb, Vec::new())],
+    );
+
+    b.at(badf_bb);
+    b.store(nwritten_host, zero32);
+    let badf = b.int(Bits::B32, WASI_ERRNO_BADF);
+    b.ret(vec![badf]);
+
+    b.at(ok_fd_bb);
+    let base_addr = helper_field_addr(&mut b, ctx, mem.base_off);
+    let mem_base = b.load(Type::Address, base_addr);
+    let iovs_base = b.binary(Binary::Add, mem_base, iovs_ptr64);
+
+    let zero64 = b.int(Bits::B64, 0);
+    let (hdr, hdr_params) = b.block(&[Type::Int(Bits::B64), Type::Int(Bits::B32)]);
+    let (body, _) = b.block(&[]);
+    let (write_bb, _) = b.block(&[]);
+    let (out_bb, _) = b.block(&[]);
+    let (err_bb, _) = b.block(&[]);
+    let (next_bb, _) = b.block(&[]);
+    let (done_bb, _) = b.block(&[]);
+    b.jump(hdr, vec![zero64, zero32]);
+
+    b.at(hdr);
+    let i = hdr_params[0];
+    let total = hdr_params[1];
+    let cont = b.compare(Compare::LessU, i, iovs_len64);
+    b.switch(cont, vec![(done_bb, Vec::new()), (body, Vec::new())]);
+
+    b.at(body);
+    let iov_off = b.binary(Binary::ShiftLeft, i, three64);
+    let iov_addr = b.binary(Binary::Add, iovs_base, iov_off);
+    let buf_ptr = b.load(Type::Int(Bits::B32), iov_addr);
+    let buf_len_addr = helper_field_addr(&mut b, iov_addr, 4);
+    let buf_len = b.load(Type::Int(Bits::B32), buf_len_addr);
+
+    let buf_ptr64 = b.widen(false, buf_ptr, Bits::B64);
+    let buf_len64 = b.widen(false, buf_len, Bits::B64);
+    let buf_end = b.binary(Binary::Add, buf_ptr64, buf_len64);
+    let buf_oob = b.compare(Compare::LessU, mem_bytes, buf_end);
+    emit_helper_trap_if(&mut b, buf_oob, &results);
+
+    let is_empty = b.compare(Compare::Equal, buf_len64, zero64);
+    b.switch(
+        is_empty,
+        vec![(write_bb, Vec::new()), (next_bb, Vec::new())],
+    );
+
+    b.at(write_bb);
+    let buf_host = b.binary(Binary::Add, mem_base, buf_ptr64);
+    b.switch(is_stderr, vec![(out_bb, Vec::new()), (err_bb, Vec::new())]);
+
+    b.at(out_bb);
+    let _ = b.emit(
+        Op::System {
+            call: System::Write(Stream::Stdout),
+            args: vec![buf_host, buf_len64],
+        },
+        &[],
+    );
+    b.jump(next_bb, Vec::new());
+
+    b.at(err_bb);
+    let _ = b.emit(
+        Op::System {
+            call: System::Write(Stream::Stderr),
+            args: vec![buf_host, buf_len64],
+        },
+        &[],
+    );
+    b.jump(next_bb, Vec::new());
+
+    b.at(next_bb);
+    let one64 = b.int(Bits::B64, 1);
+    let next_i = b.binary(Binary::Add, i, one64);
+    let next_total = b.binary(Binary::Add, total, buf_len);
+    b.jump(hdr, vec![next_i, next_total]);
+
+    b.at(done_bb);
+    b.store(nwritten_host, total);
+    let succ = b.int(Bits::B32, WASI_ERRNO_SUCCESS);
+    b.ret(vec![succ]);
+    Ok(b.finish(&results))
+}
+
+fn build_wasi_fd_read_shim(host_ctx: &HostImportContext) -> Result<Function, LowerError> {
+    let mut b = Builder::new();
+    let results = [Type::Int(Bits::B32)];
+    let (ctx, params) = host_shim_params(
+        &mut b,
+        host_ctx,
+        &[
+            Type::Int(Bits::B32),
+            Type::Int(Bits::B32),
+            Type::Int(Bits::B32),
+            Type::Int(Bits::B32),
+        ],
+    );
+    let (ctx, mem) = require_host_mem0(host_ctx, ctx, "wasi_snapshot_preview1", "fd_read")?;
+    let [fd, iovs_ptr, iovs_len, nread_ptr] = params[..] else {
+        unreachable!()
+    };
+
+    let nread_host = checked_mem_const_len(&mut b, ctx, mem, nread_ptr, 4, &results);
+    let iovs_ptr64 = b.widen(false, iovs_ptr, Bits::B64);
+    let iovs_len64 = b.widen(false, iovs_len, Bits::B64);
+    let three64 = b.int(Bits::B64, 3);
+    let iovs_bytes = b.binary(Binary::ShiftLeft, iovs_len64, three64);
+    let iovs_end = b.binary(Binary::Add, iovs_ptr64, iovs_bytes);
+    let bytes_addr = helper_field_addr(&mut b, ctx, mem.bytes_off);
+    let mem_bytes = b.load(Type::Int(Bits::B64), bytes_addr);
+    let iovs_oob = b.compare(Compare::LessU, mem_bytes, iovs_end);
+    emit_helper_trap_if(&mut b, iovs_oob, &results);
+
+    let zero32 = b.int(Bits::B32, 0);
+    let is_stdin = b.compare(Compare::Equal, fd, zero32);
+    let (badf_bb, _) = b.block(&[]);
+    let (ok_fd_bb, _) = b.block(&[]);
+    b.switch(
+        is_stdin,
+        vec![(badf_bb, Vec::new()), (ok_fd_bb, Vec::new())],
+    );
+
+    b.at(badf_bb);
+    b.store(nread_host, zero32);
+    let badf = b.int(Bits::B32, WASI_ERRNO_BADF);
+    b.ret(vec![badf]);
+
+    b.at(ok_fd_bb);
+    let base_addr = helper_field_addr(&mut b, ctx, mem.base_off);
+    let mem_base = b.load(Type::Address, base_addr);
+    let iovs_base = b.binary(Binary::Add, mem_base, iovs_ptr64);
+
+    let zero64 = b.int(Bits::B64, 0);
+    let (hdr, hdr_params) = b.block(&[Type::Int(Bits::B64), Type::Int(Bits::B32)]);
+    let (body, _) = b.block(&[]);
+    let (read_bb, _) = b.block(&[]);
+    let (next_bb, next_params) = b.block(&[Type::Int(Bits::B32)]);
+    let (done_bb, done_params) = b.block(&[Type::Int(Bits::B32)]);
+    b.jump(hdr, vec![zero64, zero32]);
+
+    b.at(hdr);
+    let i = hdr_params[0];
+    let total = hdr_params[1];
+    let cont = b.compare(Compare::LessU, i, iovs_len64);
+    b.switch(cont, vec![(done_bb, vec![total]), (body, Vec::new())]);
+
+    b.at(body);
+    let iov_off = b.binary(Binary::ShiftLeft, i, three64);
+    let iov_addr = b.binary(Binary::Add, iovs_base, iov_off);
+    let buf_ptr = b.load(Type::Int(Bits::B32), iov_addr);
+    let buf_len_addr = helper_field_addr(&mut b, iov_addr, 4);
+    let buf_len = b.load(Type::Int(Bits::B32), buf_len_addr);
+
+    let buf_ptr64 = b.widen(false, buf_ptr, Bits::B64);
+    let buf_len64 = b.widen(false, buf_len, Bits::B64);
+    let buf_end = b.binary(Binary::Add, buf_ptr64, buf_len64);
+    let buf_oob = b.compare(Compare::LessU, mem_bytes, buf_end);
+    emit_helper_trap_if(&mut b, buf_oob, &results);
+
+    let is_empty = b.compare(Compare::Equal, buf_len64, zero64);
+    b.switch(
+        is_empty,
+        vec![(read_bb, Vec::new()), (next_bb, vec![total])],
+    );
+
+    b.at(read_bb);
+    let buf_host = b.binary(Binary::Add, mem_base, buf_ptr64);
+    let n64 = b.emit(
+        Op::System {
+            call: System::Read,
+            args: vec![buf_host, buf_len64],
+        },
+        &[Type::Int(Bits::B64)],
+    )[0];
+    let n32 = b.narrow(n64, Bits::B32);
+    let new_total = b.binary(Binary::Add, total, n32);
+    let short_read = b.compare(Compare::LessU, n64, buf_len64);
+    b.switch(
+        short_read,
+        vec![(next_bb, vec![new_total]), (done_bb, vec![new_total])],
+    );
+
+    b.at(next_bb);
+    let one64 = b.int(Bits::B64, 1);
+    let next_i = b.binary(Binary::Add, i, one64);
+    b.jump(hdr, vec![next_i, next_params[0]]);
+
+    b.at(done_bb);
+    b.store(nread_host, done_params[0]);
+    let succ = b.int(Bits::B32, WASI_ERRNO_SUCCESS);
+    b.ret(vec![succ]);
+    Ok(b.finish(&results))
+}
+
+fn build_wasi_proc_exit_shim(host_ctx: &HostImportContext) -> Function {
+    let mut b = Builder::new();
+    let (_, params) = host_shim_params(&mut b, host_ctx, &[Type::Int(Bits::B32)]);
+    let code8 = b.narrow(params[0], Bits::B8);
+    let _ = b.emit(
+        Op::System {
+            call: System::Exit,
+            args: vec![code8],
+        },
+        &[],
+    );
+    b.ret(Vec::new());
+    b.finish(&[])
+}
+
+fn build_wasi_clock_time_get_shim(host_ctx: &HostImportContext) -> Result<Function, LowerError> {
+    let mut b = Builder::new();
+    let results = [Type::Int(Bits::B32)];
+    let (ctx, params) = host_shim_params(
+        &mut b,
+        host_ctx,
+        &[
+            Type::Int(Bits::B32),
+            Type::Int(Bits::B64),
+            Type::Int(Bits::B32),
+        ],
+    );
+    let (ctx, mem) = require_host_mem0(host_ctx, ctx, "wasi_snapshot_preview1", "clock_time_get")?;
+    let [clock_id, _precision, time_ptr] = params[..] else {
+        unreachable!()
+    };
+    let time_host = checked_mem_const_len(&mut b, ctx, mem, time_ptr, 8, &results);
+    let (ok, total_ns) = emit_clock_ns(&mut b, clock_id);
+    let zero64 = b.int(Bits::B64, 0);
+    let written = b.choose(ok, total_ns, zero64);
+    b.store(time_host, written);
+    let succ = b.int(Bits::B32, WASI_ERRNO_SUCCESS);
+    let nosys = b.int(Bits::B32, WASI_ERRNO_NOSYS);
+    let err = b.choose(ok, succ, nosys);
+    b.ret(vec![err]);
+    Ok(b.finish(&results))
+}
+
+fn build_clock_ms_shim(host_ctx: &HostImportContext) -> Function {
+    let mut b = Builder::new();
+    let results = [Type::Int(Bits::B64)];
+    let (_, _) = host_shim_params(&mut b, host_ctx, &[]);
+    let realtime = b.int(Bits::B32, 0);
+    let (ok, total_ns) = emit_clock_ns(&mut b, realtime);
+    let million = b.int(Bits::B64, 1_000_000);
+    let ms = b.binary(Binary::DivU, total_ns, million);
+    let zero64 = b.int(Bits::B64, 0);
+    let res = b.choose(ok, ms, zero64);
+    b.ret(vec![res]);
+    b.finish(&results)
+}
+
+fn build_wasi_two_u32_zero_shim(
+    host_ctx: &HostImportContext,
+    module: &str,
+    name: &str,
+) -> Result<Function, LowerError> {
+    let mut b = Builder::new();
+    let results = [Type::Int(Bits::B32)];
+    let (ctx, params) = host_shim_params(
+        &mut b,
+        host_ctx,
+        &[Type::Int(Bits::B32), Type::Int(Bits::B32)],
+    );
+    let (ctx, mem) = require_host_mem0(host_ctx, ctx, module, name)?;
+    let a_host = checked_mem_const_len(&mut b, ctx, mem, params[0], 4, &results);
+    let b_host = checked_mem_const_len(&mut b, ctx, mem, params[1], 4, &results);
+    let zero32 = b.int(Bits::B32, 0);
+    b.store(a_host, zero32);
+    b.store(b_host, zero32);
+    b.ret(vec![zero32]);
+    Ok(b.finish(&results))
+}
+
+fn build_wasi_noop_two_ptrs_shim(
+    host_ctx: &HostImportContext,
+    module: &str,
+    name: &str,
+) -> Result<Function, LowerError> {
+    let mut b = Builder::new();
+    let results = [Type::Int(Bits::B32)];
+    let (ctx, params) = host_shim_params(
+        &mut b,
+        host_ctx,
+        &[Type::Int(Bits::B32), Type::Int(Bits::B32)],
+    );
+    let (ctx, mem) = require_host_mem0(host_ctx, ctx, module, name)?;
+    let _ = checked_mem_const_len(&mut b, ctx, mem, params[0], 0, &results);
+    let _ = checked_mem_const_len(&mut b, ctx, mem, params[1], 0, &results);
+    let zero32 = b.int(Bits::B32, 0);
+    b.ret(vec![zero32]);
+    Ok(b.finish(&results))
+}
+
+fn build_wasi_poll_oneoff_shim(host_ctx: &HostImportContext) -> Result<Function, LowerError> {
+    let mut b = Builder::new();
+    let results = [Type::Int(Bits::B32)];
+    let (ctx, params) = host_shim_params(
+        &mut b,
+        host_ctx,
+        &[
+            Type::Int(Bits::B32),
+            Type::Int(Bits::B32),
+            Type::Int(Bits::B32),
+            Type::Int(Bits::B32),
+        ],
+    );
+    let (ctx, mem) = require_host_mem0(host_ctx, ctx, "wasi_snapshot_preview1", "poll_oneoff")?;
+    let nevents_host = checked_mem_const_len(&mut b, ctx, mem, params[3], 4, &results);
+    let zero32 = b.int(Bits::B32, 0);
+    b.store(nevents_host, zero32);
+    let nosys = b.int(Bits::B32, WASI_ERRNO_NOSYS);
+    b.ret(vec![nosys]);
+    Ok(b.finish(&results))
+}
+
+fn build_gpu_available_shim(host_ctx: &HostImportContext, avail_fn: usize) -> Function {
+    let mut b = Builder::new();
+    let results = [Type::Int(Bits::B32)];
+    let (_, _) = host_shim_params(&mut b, host_ctx, &[]);
+    let avail8 = b.call(avail_fn, Vec::new(), &[Type::Int(Bits::B8)])[0];
+    let avail32 = b.widen(false, avail8, Bits::B32);
+    b.ret(vec![avail32]);
+    b.finish(&results)
+}
+
+fn build_gpu_alloc_shim(
+    host_ctx: &HostImportContext,
+    avail_fn: usize,
+    upload_fn: usize,
+    is_i64: bool,
+) -> Function {
+    let mut b = Builder::new();
+    let results = [Type::Int(Bits::B64)];
+    let size_ty = if is_i64 {
+        Type::Int(Bits::B64)
+    } else {
+        Type::Int(Bits::B32)
+    };
+    let (_, params) = host_shim_params(&mut b, host_ctx, &[size_ty]);
+    let byte_len = if is_i64 {
+        params[0]
+    } else {
+        b.widen(false, params[0], Bits::B64)
+    };
+
+    let avail = b.call(avail_fn, Vec::new(), &[Type::Int(Bits::B8)])[0];
+    let (no_gpu_bb, _) = b.block(&[]);
+    let (alloc_bb, _) = b.block(&[]);
+    b.switch(avail, vec![(no_gpu_bb, Vec::new()), (alloc_bb, Vec::new())]);
+
+    b.at(no_gpu_bb);
+    let zero64 = b.int(Bits::B64, 0);
+    b.ret(vec![zero64]);
+
+    b.at(alloc_bb);
+    let null = b.null();
+    let handle = b.call(upload_fn, vec![null, byte_len], &[Type::Int(Bits::B64)])[0];
+    b.ret(vec![handle]);
+    b.finish(&results)
+}
+
+fn build_gpu_upload_shim(
+    host_ctx: &HostImportContext,
+    avail_fn: usize,
+    upload_fn: usize,
+    module: &str,
+    name: &str,
+) -> Result<Function, LowerError> {
+    let mut b = Builder::new();
+    let results = [Type::Int(Bits::B64)];
+    let (ctx, params) = host_shim_params(
+        &mut b,
+        host_ctx,
+        &[Type::Int(Bits::B32), Type::Int(Bits::B32)],
+    );
+    let (ctx, _) = require_host_mem0(host_ctx, ctx, module, name)?;
+    let [ptr, byte_len] = params[..] else {
+        unreachable!()
+    };
+    // Always bounds-check linear memory first, even when no GPU is present.
+    let (host_ptr, len64) = host_ctx.checked_mem_slice(&mut b, ctx, ptr, byte_len, &results)?;
+
+    let avail = b.call(avail_fn, Vec::new(), &[Type::Int(Bits::B8)])[0];
+    let (no_gpu_bb, _) = b.block(&[]);
+    let (upload_bb, _) = b.block(&[]);
+    b.switch(
+        avail,
+        vec![(no_gpu_bb, Vec::new()), (upload_bb, Vec::new())],
+    );
+
+    b.at(no_gpu_bb);
+    let zero64 = b.int(Bits::B64, 0);
+    b.ret(vec![zero64]);
+
+    b.at(upload_bb);
+    let handle = b.call(upload_fn, vec![host_ptr, len64], &[Type::Int(Bits::B64)])[0];
+    b.ret(vec![handle]);
+    Ok(b.finish(&results))
+}
+
+fn build_gpu_download_shim(
+    host_ctx: &HostImportContext,
+    download_fn: usize,
+    module: &str,
+    name: &str,
+) -> Result<Function, LowerError> {
+    let mut b = Builder::new();
+    let results = [Type::Int(Bits::B32)];
+    let (ctx, params) = host_shim_params(
+        &mut b,
+        host_ctx,
+        &[
+            Type::Int(Bits::B64),
+            Type::Int(Bits::B32),
+            Type::Int(Bits::B32),
+        ],
+    );
+    let (ctx, _) = require_host_mem0(host_ctx, ctx, module, name)?;
+    let [handle, dst_ptr, byte_len] = params[..] else {
+        unreachable!()
+    };
+    let (host_ptr, len64) = host_ctx.checked_mem_slice(&mut b, ctx, dst_ptr, byte_len, &results)?;
+
+    let zero64 = b.int(Bits::B64, 0);
+    let is_null = b.compare(Compare::Equal, handle, zero64);
+    let (dl_bb, _) = b.block(&[]);
+    let (null_bb, _) = b.block(&[]);
+    b.switch(is_null, vec![(dl_bb, Vec::new()), (null_bb, Vec::new())]);
+
+    b.at(null_bb);
+    let zero32 = b.int(Bits::B32, 0);
+    b.ret(vec![zero32]);
+
+    b.at(dl_bb);
+    let free_after = b.int(Bits::B8, 0);
+    let ok8 = b.call(
+        download_fn,
+        vec![handle, host_ptr, len64, free_after],
+        &[Type::Int(Bits::B8)],
+    )[0];
+    let ok32 = b.widen(false, ok8, Bits::B32);
+    b.ret(vec![ok32]);
+    Ok(b.finish(&results))
+}
+
+fn build_gpu_free_shim(host_ctx: &HostImportContext, free_fn: usize) -> Function {
+    let mut b = Builder::new();
+    let (_, params) = host_shim_params(&mut b, host_ctx, &[Type::Int(Bits::B64)]);
+    let handle = params[0];
+    let zero64 = b.int(Bits::B64, 0);
+    let is_null = b.compare(Compare::Equal, handle, zero64);
+    let (free_bb, _) = b.block(&[]);
+    let (done_bb, _) = b.block(&[]);
+    b.switch(is_null, vec![(free_bb, Vec::new()), (done_bb, Vec::new())]);
+
+    b.at(free_bb);
+    let _ = b.call(free_fn, vec![handle], &[]);
+    b.jump(done_bb, Vec::new());
+
+    b.at(done_bb);
+    b.ret(Vec::new());
+    b.finish(&[])
+}
+
+fn build_gpu_dispatch_shim(
+    host_ctx: &HostImportContext,
+    avail_fn: usize,
+    dispatch_fn: usize,
+    module: &str,
+    name: &str,
+) -> Result<Function, LowerError> {
+    let mut b = Builder::new();
+    let results = [Type::Int(Bits::B32)];
+    let (ctx, params) = host_shim_params(
+        &mut b,
+        host_ctx,
+        &[
+            Type::Int(Bits::B32),
+            Type::Int(Bits::B32),
+            Type::Int(Bits::B32),
+            Type::Int(Bits::B32),
+            Type::Int(Bits::B32),
+            Type::Int(Bits::B32),
+            Type::Int(Bits::B32),
+            Type::Int(Bits::B32),
+        ],
+    );
+    let (ctx, mem) = require_host_mem0(host_ctx, ctx, module, name)?;
+    let [
+        kernel_id,
+        blob_ptr,
+        blob_len,
+        bindings_ptr,
+        binding_count,
+        grid_x,
+        out_ptr,
+        out_bytes,
+    ] = params[..]
+    else {
+        unreachable!()
+    };
+
+    // Bounds-check shader blob, binding descriptor array (24 bytes/binding), and output buffer.
+    let (blob_host, _) = host_ctx.checked_mem_slice(&mut b, ctx, blob_ptr, blob_len, &results)?;
+    let bind_ptr64 = b.widen(false, bindings_ptr, Bits::B64);
+    let bind_cnt64 = b.widen(false, binding_count, Bits::B64);
+    let stride24 = b.int(Bits::B64, 24);
+    let bind_bytes = b.binary(Binary::Mul, bind_cnt64, stride24);
+    let bind_end = b.binary(Binary::Add, bind_ptr64, bind_bytes);
+    let bytes_addr = helper_field_addr(&mut b, ctx, mem.bytes_off);
+    let mem_bytes = b.load(Type::Int(Bits::B64), bytes_addr);
+    let bind_oob = b.compare(Compare::LessU, mem_bytes, bind_end);
+    emit_helper_trap_if(&mut b, bind_oob, &results);
+    let base_addr = helper_field_addr(&mut b, ctx, mem.base_off);
+    let mem_base = b.load(Type::Address, base_addr);
+    let bindings_host = b.binary(Binary::Add, mem_base, bind_ptr64);
+    let (out_host, out_bytes64) =
+        host_ctx.checked_mem_slice(&mut b, ctx, out_ptr, out_bytes, &results)?;
+
+    let avail = b.call(avail_fn, Vec::new(), &[Type::Int(Bits::B8)])[0];
+    let (no_gpu_bb, _) = b.block(&[]);
+    let (run_bb, _) = b.block(&[]);
+    b.switch(avail, vec![(no_gpu_bb, Vec::new()), (run_bb, Vec::new())]);
+
+    b.at(no_gpu_bb);
+    let zero32 = b.int(Bits::B32, 0);
+    b.ret(vec![zero32]);
+
+    b.at(run_bb);
+    let out_mode_inline = b.int(Bits::B32, 0);
+    let res = b.call(
+        dispatch_fn,
+        vec![
+            kernel_id,
+            blob_host,
+            bindings_host,
+            bind_cnt64,
+            grid_x,
+            out_mode_inline,
+            out_host,
+            out_bytes64,
+        ],
+        &[Type::Int(Bits::B8), Type::Int(Bits::B64)],
+    );
+    let ok32 = b.widen(false, res[0], Bits::B32);
+    b.ret(vec![ok32]);
+    Ok(b.finish(&results))
 }
