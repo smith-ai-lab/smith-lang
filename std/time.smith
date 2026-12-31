@@ -44,6 +44,19 @@ pub fn as_ms(d: Duration) -> 0..4611686018427387904<ms> { d.ms * 1ms }
 // The point `n` milliseconds after the start of 1970.
 pub fn instant(n: 0..4611686018427387904) -> Instant { Instant(ms: n) }
 
+// The point `ms` milliseconds after the start of 1970, or `.none` when `ms` is
+// outside `0..4611686018427387904`.
+pub fn instant_from_ms(ms: Int) -> Option[Instant] {
+  if ms >= 0 and ms < 4611686018427387904 { .some(instant(ms)) } else { .none }
+}
+
+// The point `ms` milliseconds after the start of 1970, clamped to
+// `0..4611686018427387904`.
+pub fn instant_clamped(ms: Int) -> Instant {
+  clamped: 0..4611686018427387904 = clamp(ms)
+  instant(clamped)
+}
+
 // The milliseconds of a span, for what writes one down or hands one to the system.
 pub fn milliseconds(d: Duration) -> 0..4611686018427387904 { d.ms }
 
