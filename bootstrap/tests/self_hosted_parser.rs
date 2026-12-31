@@ -316,6 +316,9 @@ fn test_parser_smoke() -> Result[(), str] {
         "fn a() { 1 }\nuse std.list (push)\n",
         "unit Hz =\n",
         "123 = 456\n",
+        "fn main() {\n  x = 1 < 2 < 3\n}\n",
+        "fn main() {\n  x = 0..1..2\n}\n",
+        "fn main() {\n  s = \"{1 2}\"\n}\n",
     ];
 
     let mut all_inputs: Vec<&str> = Vec::new();
@@ -420,9 +423,10 @@ fn test_parser_smoke() -> Result[(), str] {
     // 3. Invalid cases: both bootstrap parser and self-hosted parser report errors.
     for (offset, src) in invalid_cases.iter().enumerate() {
         let idx = invalid_base + offset;
-        let rust_res = smith::item_comments(src.as_bytes());
+        let rust_rejected = smith::item_comments(src.as_bytes()).is_err()
+            || smith::check(src.as_bytes()).is_err();
         assert!(
-            rust_res.is_err(),
+            rust_rejected,
             "bootstrap parser unexpectedly accepted invalid case {offset}:\n{src}"
         );
         let lines = &results[idx];
