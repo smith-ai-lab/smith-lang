@@ -222,6 +222,10 @@ pub const ONCE: &[Test] = &[
         folding_leaves_no_instruction_whose_inputs_are_all_constants,
     ),
     (
+        "copied_choose_with_constant_condition_is_folded",
+        copied_choose_with_constant_condition_is_folded,
+    ),
+    (
         "removal_leaves_nothing_that_nothing_uses",
         removal_leaves_nothing_that_nothing_uses,
     ),
@@ -1946,6 +1950,82 @@ fn folding_leaves_no_instruction_whose_inputs_are_all_constants() {
         let after = scalar::passes(s);
         assert_eq!(left_to_fold(&after), Vec::<String>::new(), "{after:?}");
     }
+}
+
+/// A small join block holding a single `Op::Choose` on its parameter is copied
+/// into its two predecessors by `remove`: one predecessor passes a constant
+/// condition and the other passes a runtime byte, so the copied `Op::Choose`
+/// with a constant condition must still be folded away.
+fn copied_choose_with_constant_condition_is_folded() {
+    let byte = Type::Int(Bits::B8);
+    let mut m = Builder::new();
+    let (arm_const, _) = m.block(&[]);
+    let (arm_dyn, _) = m.block(&[]);
+    let (choose_block, choose_params) = m.block(&[byte]);
+    let (out_block, out_params) = m.block(&[Type::Address]);
+
+    let eight = m.int(Bits::B64, 8);
+    let one_len = m.int(Bits::B64, 1);
+    let buf = m.allocate(eight);
+    let cond1 = m.load(byte, buf);
+    let cond2 = m.load(byte, buf);
+    let one = m.int(Bits::B8, 1);
+    let data_a = m.emit(Op::Constant(Constant::Data(0)), &[Type::Address])[0];
+    let data_b = m.emit(Op::Constant(Constant::Data(1)), &[Type::Address])[0];
+    let data_c = m.emit(Op::Constant(Constant::Data(2)), &[Type::Address])[0];
+    m.switch(cond1, vec![(arm_const, Vec::new()), (arm_dyn, Vec::new())]);
+
+    m.at(arm_const);
+    m.emit(
+        Op::System {
+            call: System::Write(Stream::Stdout),
+            args: vec![data_c, one_len],
+        },
+        &[],
+    );
+    m.jump(choose_block, vec![one]);
+
+    m.at(arm_dyn);
+    m.jump(choose_block, vec![cond2]);
+
+    m.at(choose_block);
+    let chosen = m.emit(
+        Op::Choose {
+            on: choose_params[0],
+            then: data_a,
+            otherwise: data_b,
+            secret: false,
+        },
+        &[Type::Address],
+    )[0];
+    m.jump(out_block, vec![chosen]);
+
+    m.at(out_block);
+    m.emit(
+        Op::System {
+            call: System::Write(Stream::Stdout),
+            args: vec![out_params[0], one_len],
+        },
+        &[],
+    );
+    m.ret(Vec::new());
+
+    let before = scalar::Program {
+        data: vec![
+            b"a".to_vec().into(),
+            b"b".to_vec().into(),
+            b"c".to_vec().into(),
+        ],
+        functions: vec![m.finish(&[])],
+        main: 0,
+    };
+    scalar::check(&before).unwrap();
+    let after = scalar::passes(&before);
+    scalar::check(&after).unwrap();
+    assert_eq!(left_to_fold(&after), Vec::<String>::new(), "{after:?}");
+    assert_eq!(left_to_remove(&after), Vec::<String>::new(), "{after:?}");
+    assert_eq!(scalar::run(&after), scalar::run(&before));
+    assert_eq!(scalar::remove(after.clone()), after);
 }
 
 /// What is left in the program that removal takes away, as a message for
