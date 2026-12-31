@@ -202,15 +202,45 @@ fn range_bare() -> 0..60 <Console> {
   10
 }
 
+fn spaceless_str_effect() -> str< Console > {
+  print(\"ss\")
+  \"ok\"
+}
+
+fn tight_str_effect() -> str<Console> {
+  print(\"ts\")
+  \"ok\"
+}
+
+fn spaceless_int_effect() -> Int< Console > {
+  print(\"si\")
+  7
+}
+
 fn main() <Console, Alloc> {
   u = with_unit()
   b = bare_float()
   r = range_with_unit()
   rb = range_bare()
-  print(\"{u} {b} {r} {rb}\")
+  s1 = spaceless_str_effect()
+  s2 = tight_str_effect()
+  si = spaceless_int_effect()
+  print(\"{u} {b} {r} {rb} {s1} {s2} {si}\")
 }
 ";
-    assert_eq!(printed(source), ["u", "b", "r", "rb", "1.5 2.5 15 10"]);
+    assert_eq!(
+        printed(source),
+        [
+            "u",
+            "b",
+            "r",
+            "rb",
+            "ss",
+            "ts",
+            "si",
+            "1.5 2.5 15 10 ok ok 7"
+        ]
+    );
 }
 
 fn exported_and_imported_units_across_user_modules() {

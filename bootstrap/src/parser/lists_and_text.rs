@@ -25,6 +25,7 @@ fn interpolated(
         bound_names_allowed: false,
         no_names: None,
         name_bound_ok: false,
+        in_return_type: false,
         tokens,
         at: 0,
         errors: Vec::new(),
