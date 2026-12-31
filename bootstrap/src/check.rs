@@ -8212,6 +8212,7 @@ fn scan_export_homes<'b, 'a, K>(
                 "pub enum ",
                 "pub trait ",
                 "pub effect ",
+                "pub unit ",
             ]
             .into_iter()
             .find_map(|start| line.strip_prefix(start))?;
