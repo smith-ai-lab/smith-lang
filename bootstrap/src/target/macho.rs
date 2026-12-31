@@ -899,3 +899,190 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     }
     out
 }
+
+/// Writes a 64-bit Mach-O relocatable object file (`MH_OBJECT`, `.o`)
+/// containing `code` in `__TEXT,__text`, defined external C symbols `symbols`
+/// (with leading `_` automatically prepended), and relocations `relocs`.
+pub fn relocatable_object(
+    machine: &Machine,
+    code: &[u8],
+    symbols: &[super::archive::ObjectSymbol],
+    relocs: &[super::archive::ObjectReloc],
+) -> Vec<u8> {
+    use super::archive::ObjectReloc;
+
+    // Collect unique local targets (for arm64 PAGE21/PAGEOFF12) and external symbols.
+    let mut local_targets: Vec<usize> = Vec::new();
+    let mut externs: Vec<String> = Vec::new();
+    for r in relocs {
+        match r {
+            ObjectReloc::Aarch64PageAndOff { target_offset, .. } => {
+                if !local_targets.contains(target_offset) {
+                    local_targets.push(*target_offset);
+                }
+            }
+            ObjectReloc::ExternCall { symbol, .. } => {
+                if !externs.contains(symbol) {
+                    externs.push(symbol.clone());
+                }
+            }
+        }
+    }
+
+    // String table starts with "\0" so index 0 is the empty string.
+    let mut strtab = vec![0u8];
+    let mut push_str = |s: &str| -> u32 {
+        let off = strtab.len() as u32;
+        strtab.extend_from_slice(s.as_bytes());
+        strtab.push(0);
+        off
+    };
+
+    // Build nlist_64 table:
+    //   [0..local_targets.len()]                   local N_SECT symbols
+    //   [local_targets.len()..+symbols.len()]      defined external N_SECT|N_EXT symbols (`_<name>`)
+    //   [..+externs.len()]                         undefined external N_UNDF|N_EXT symbols
+    let mut nlists = Vec::new();
+    for (i, &target_off) in local_targets.iter().enumerate() {
+        let strx = push_str(&format!("l_text_{i}"));
+        put32(&mut nlists, strx);
+        nlists.push(0x0e); // N_SECT (local)
+        nlists.push(1); // section 1 (__text)
+        nlists.extend_from_slice(&0u16.to_le_bytes()); // n_desc
+        nlists.extend_from_slice(&(target_off as u64).to_le_bytes());
+    }
+    for s in symbols {
+        let strx = push_str(&format!("_{}", s.name));
+        put32(&mut nlists, strx);
+        nlists.push(0x0f); // N_SECT | N_EXT
+        nlists.push(1); // section 1 (__text)
+        nlists.extend_from_slice(&0u16.to_le_bytes());
+        nlists.extend_from_slice(&(s.offset as u64).to_le_bytes());
+    }
+    let ext_base_idx = local_targets.len() + symbols.len();
+    for name in &externs {
+        let strx = push_str(name);
+        put32(&mut nlists, strx);
+        nlists.push(0x01); // N_UNDF | N_EXT
+        nlists.push(0); // NO_SECT
+        nlists.extend_from_slice(&0u16.to_le_bytes());
+        nlists.extend_from_slice(&0u64.to_le_bytes());
+    }
+    let nsyms = (local_targets.len() + symbols.len() + externs.len()) as u32;
+    strtab.resize(strtab.len().next_multiple_of(8), 0);
+
+    // Build Mach-O relocation_info entries (8 bytes each).
+    let mut reloc_bytes = Vec::new();
+    let push_reloc =
+        |buf: &mut Vec<u8>, addr: usize, sym_idx: usize, pcrel: u32, len: u32, rtype: u32| {
+            put32(buf, addr as u32);
+            let packed = (sym_idx as u32 & 0x00ff_ffff)
+                | (pcrel << 24)
+                | (len << 25)
+                | (1u32 << 27) // r_extern = 1
+                | (rtype << 28);
+            put32(buf, packed);
+        };
+    let mut nreloc: u32 = 0;
+    for r in relocs {
+        match r {
+            ObjectReloc::ExternCall { at, symbol } => {
+                let ext_i = externs.iter().position(|e| e == symbol).unwrap();
+                // Both X86_64_RELOC_BRANCH and ARM64_RELOC_BRANCH26 have r_type = 2, pcrel = 1, length = 2.
+                push_reloc(&mut reloc_bytes, *at, ext_base_idx + ext_i, 1, 2, 2);
+                nreloc += 1;
+            }
+            ObjectReloc::Aarch64PageAndOff { at, target_offset } => {
+                let loc_i = local_targets
+                    .iter()
+                    .position(|o| o == target_offset)
+                    .unwrap();
+                // ARM64_RELOC_PAGE21 (3): pcrel = 1, length = 2, extern = 1
+                push_reloc(&mut reloc_bytes, *at, loc_i, 1, 2, 3);
+                // ARM64_RELOC_PAGEOFF12 (4): pcrel = 0, length = 2, extern = 1
+                push_reloc(&mut reloc_bytes, *at + 4, loc_i, 0, 2, 4);
+                nreloc += 2;
+            }
+        }
+    }
+
+    const OBJ_CMDS: u32 = 3;
+    const OBJ_CMDS_SIZE: u32 = (SEGMENT_SIZE + SECTION_SIZE) + 24 + 24;
+    let text_off = ((MACH_HEADER_SIZE as usize) + OBJ_CMDS_SIZE as usize).next_multiple_of(16);
+    let reloff = if nreloc > 0 {
+        (text_off + code.len()).next_multiple_of(8)
+    } else {
+        0
+    };
+    let after_relocs = if nreloc > 0 {
+        reloff + reloc_bytes.len()
+    } else {
+        text_off + code.len()
+    };
+    let symoff = after_relocs.next_multiple_of(8);
+    let stroff = symoff + nlists.len();
+
+    let mut out = Vec::with_capacity(stroff + strtab.len());
+
+    // Mach-O 64-bit Header (MH_OBJECT = 1)
+    put32(&mut out, 0xfeed_facf);
+    put32(&mut out, machine.cpu_type);
+    put32(&mut out, machine.cpu_subtype);
+    put32(&mut out, 1); // MH_OBJECT
+    put32(&mut out, OBJ_CMDS);
+    put32(&mut out, OBJ_CMDS_SIZE);
+    put32(&mut out, 0); // flags
+    put32(&mut out, 0); // reserved
+
+    // 1. LC_SEGMENT_64 (unnamed segment holding __TEXT,__text)
+    segment(
+        &mut out,
+        b"",
+        1,
+        0,
+        code.len() as u64,
+        text_off as u64,
+        code.len() as u64,
+        7,
+    );
+    name16(&mut out, b"__text");
+    name16(&mut out, b"__TEXT");
+    out.extend_from_slice(&0u64.to_le_bytes()); // addr
+    out.extend_from_slice(&(code.len() as u64).to_le_bytes()); // size
+    put32(&mut out, text_off as u32); // offset
+    put32(&mut out, 4); // align = 2^4 = 16 bytes
+    put32(&mut out, reloff as u32);
+    put32(&mut out, nreloc);
+    put32(&mut out, 0x8000_0400); // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+    put32(&mut out, 0);
+    put32(&mut out, 0);
+    put32(&mut out, 0);
+
+    // 2. LC_BUILD_VERSION
+    put32(&mut out, LC_BUILD_VERSION);
+    put32(&mut out, 24);
+    put32(&mut out, 1); // PLATFORM_MACOS
+    put32(&mut out, machine.min_os);
+    put32(&mut out, machine.min_os);
+    put32(&mut out, 0);
+
+    // 3. LC_SYMTAB
+    put32(&mut out, LC_SYMTAB);
+    put32(&mut out, 24);
+    put32(&mut out, symoff as u32);
+    put32(&mut out, nsyms);
+    put32(&mut out, stroff as u32);
+    put32(&mut out, strtab.len() as u32);
+
+    out.resize(text_off, 0);
+    out.extend_from_slice(code);
+    if nreloc > 0 {
+        out.resize(reloff, 0);
+        out.extend_from_slice(&reloc_bytes);
+    }
+    out.resize(symoff, 0);
+    out.extend_from_slice(&nlists);
+    assert_eq!(out.len(), stroff);
+    out.extend_from_slice(&strtab);
+    out
+}

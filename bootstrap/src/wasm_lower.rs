@@ -112,6 +112,13 @@ pub struct HostMemLayout {
     pub bytes_off: u64,
 }
 
+/// Success status code returned by embeddable C-ABI entrypoints.
+pub const SMITH_AOT_OK: i32 = 0;
+/// Trap error status code returned when WebAssembly execution traps in-process.
+pub const SMITH_AOT_ERR_TRAP: i32 = 1;
+/// Out-of-memory error status code.
+pub const SMITH_AOT_ERR_OOM: i32 = 2;
+
 /// Context passed to a custom [`HostImportBuilder`].
 #[derive(Clone, Copy, Debug)]
 pub struct HostImportContext {
@@ -124,6 +131,9 @@ pub struct HostImportContext {
     /// (zero-initialized by `init_fn`), when `HostImports::with_extra_ctx_bytes`
     /// requested non-zero bytes.
     pub extra_ctx_off: Option<u64>,
+    /// Byte offset of the 8-byte `trap_code` field in `ctx` when lowering in
+    /// embeddable (non-fatal trap) mode.
+    pub trap_code_off: Option<u64>,
 }
 
 /// Computes the exact [`HostImportContext`] that [`lower_module_with_hosts`]
@@ -152,6 +162,7 @@ pub fn preview_host_context(module: &WasmModule, extra_ctx_bytes: u64) -> HostIm
         needs_ctx,
         memory0,
         extra_ctx_off,
+        trap_code_off: None,
     }
 }
 
@@ -175,7 +186,7 @@ impl HostImportContext {
         let bytes_addr = helper_field_addr(b, ctx, mem.bytes_off);
         let mem_bytes = b.load(Type::Int(Bits::B64), bytes_addr);
         let oob = b.compare(Compare::LessU, mem_bytes, end);
-        emit_helper_trap_if(b, oob, results);
+        emit_helper_trap_if(b, oob, results, self.trap_code_off.map(|off| (ctx, off)));
         let base_addr = helper_field_addr(b, ctx, mem.base_off);
         let mem_base = b.load(Type::Address, base_addr);
         let host_ptr = b.binary(Binary::Add, mem_base, ptr64);
@@ -374,6 +385,9 @@ struct ModuleLayout {
     needs_ctx: bool,
     ctx_bytes: u64,
     extra_ctx_off: Option<u64>,
+    /// Offset of the 8-byte `trap_code` field in `ctx` when lowering in
+    /// embeddable mode (`0 = OK`, `1 = TRAP`, `2 = OOM`).
+    trap_code_off: Option<u64>,
     num_defined_funcs: usize,
     imported_funcs: Vec<ImportedFunc>,
     memories: Vec<MemLayout>,
@@ -398,7 +412,7 @@ struct ModuleLayout {
 }
 
 impl ModuleLayout {
-    fn build(module: &WasmModule, extra_ctx_bytes: u64) -> Result<Self, LowerError> {
+    fn build(module: &WasmModule, extra_ctx_bytes: u64, embed: bool) -> Result<Self, LowerError> {
         let mut imported_funcs = Vec::new();
         for imp in &module.imports {
             match imp.desc {
@@ -427,7 +441,8 @@ impl ModuleLayout {
             }
         }
 
-        let needs_ctx = !module.memories.is_empty()
+        let needs_ctx = embed
+            || !module.memories.is_empty()
             || !module.globals.is_empty()
             || !module.tables.is_empty()
             || !module.data.is_empty()
@@ -549,6 +564,15 @@ impl ModuleLayout {
             None
         };
 
+        let trap_code_off = if embed {
+            off = off.next_multiple_of(8);
+            let start = off;
+            off += 8;
+            Some(start)
+        } else {
+            None
+        };
+
         // Ensure ctx_bytes is a non-zero multiple of 8 when needs_ctx is true.
         let ctx_bytes = if needs_ctx {
             off.next_multiple_of(8).max(8)
@@ -560,6 +584,7 @@ impl ModuleLayout {
             needs_ctx,
             ctx_bytes,
             extra_ctx_off,
+            trap_code_off,
             num_defined_funcs,
             imported_funcs,
             memories,
@@ -603,6 +628,7 @@ impl ModuleLayout {
                 bytes_off: m.bytes_off,
             }),
             extra_ctx_off: self.extra_ctx_off,
+            trap_code_off: self.trap_code_off,
         }
     }
 }
@@ -747,7 +773,14 @@ impl<'a> ModuleHelpers<'a> {
             *self.layout.memories.get(src_mem as usize).ok_or_else(|| {
                 LowerError::module(format!("memory index {src_mem} out of bounds"))
             })?;
-        let f = build_memory_copy_helper(dst, src, dst_mem == src_mem, dst_mem, src_mem);
+        let f = build_memory_copy_helper(
+            dst,
+            src,
+            dst_mem == src_mem,
+            dst_mem,
+            src_mem,
+            self.layout.trap_code_off,
+        );
         let idx = self.push_helper(f);
         self.copy_helpers.insert((dst_mem, src_mem), idx);
         Ok(idx)
@@ -761,7 +794,7 @@ impl<'a> ModuleHelpers<'a> {
             *self.layout.memories.get(mem_idx as usize).ok_or_else(|| {
                 LowerError::module(format!("memory index {mem_idx} out of bounds"))
             })?;
-        let f = build_memory_fill_helper(mem, mem_idx);
+        let f = build_memory_fill_helper(mem, mem_idx, self.layout.trap_code_off);
         let idx = self.push_helper(f);
         self.fill_helpers.insert(mem_idx, idx);
         Ok(idx)
@@ -788,6 +821,7 @@ impl<'a> ModuleHelpers<'a> {
             seg.bytes.len() as u64,
             data_idx,
             mem_idx,
+            self.layout.trap_code_off,
         );
         let idx = self.push_helper(f);
         self.mem_init_helpers.insert((data_idx, mem_idx), idx);
@@ -832,11 +866,146 @@ impl<'a> ModuleHelpers<'a> {
             &param_types,
             &result_types,
             candidates,
+            self.layout.trap_code_off,
         );
         let idx = self.push_helper(f);
         self.indirect_helpers.insert((table_idx, canon_id), idx);
         Ok(idx)
     }
+}
+
+/// Options for lowering a WebAssembly module into an embeddable C-ABI library.
+#[derive(Clone, Debug)]
+pub struct EmbedOptions {
+    /// C symbol prefix (sanitized to a valid C identifier).
+    pub prefix: String,
+}
+
+/// Metadata for a single exported WebAssembly function in an embeddable library.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmbedExport {
+    /// Original WebAssembly export name.
+    pub wasm_name: String,
+    /// Full C symbol name (`<prefix>_call_<sanitized>`).
+    pub c_name: String,
+    /// Index of the C-ABI wrapper function in [`EmbeddableProgram::program`].
+    pub func_index: usize,
+    /// WebAssembly parameter types.
+    pub params: Vec<ValType>,
+    /// WebAssembly result types (written through C out-pointers).
+    pub results: Vec<ValType>,
+}
+
+/// Result of lowering a WebAssembly module in embeddable mode.
+#[derive(Clone, Debug)]
+pub struct EmbeddableProgram {
+    /// Scalar IR program containing all lowered Wasm functions, runtime
+    /// helpers, instance lifecycle functions, and C-ABI export wrappers.
+    pub program: Program,
+    /// Sanitized C identifier prefix.
+    pub prefix: String,
+    /// Index of `<prefix>_new` in `program.functions`.
+    pub new_fn: usize,
+    /// Index of `<prefix>_free` in `program.functions`.
+    pub free_fn: usize,
+    /// Index of `<prefix>_last_error` in `program.functions`.
+    pub last_error_fn: usize,
+    /// C-ABI wrappers for every exported WebAssembly function.
+    pub exports: Vec<EmbedExport>,
+}
+
+impl EmbeddableProgram {
+    /// All C-ABI exported symbols as `(c_symbol_name, function_index)`.
+    pub fn exported_symbols(&self) -> Vec<(String, usize)> {
+        let mut syms = Vec::with_capacity(3 + self.exports.len());
+        syms.push((format!("{}_new", self.prefix), self.new_fn));
+        syms.push((format!("{}_free", self.prefix), self.free_fn));
+        syms.push((format!("{}_last_error", self.prefix), self.last_error_fn));
+        for exp in &self.exports {
+            syms.push((exp.c_name.clone(), exp.func_index));
+        }
+        syms
+    }
+
+    /// Runs Smith's scalar optimization passes while preserving the exact
+    /// signatures of all C-ABI exported entrypoints.
+    pub fn optimize(&self) -> Program {
+        let keep: Vec<usize> = self
+            .exported_symbols()
+            .into_iter()
+            .map(|(_, idx)| idx)
+            .collect();
+        crate::scalar::passes_preserving(&self.program, &keep)
+    }
+
+    /// Generates a self-contained C99/C++ header declaring the instance
+    /// lifecycle functions and every exported WebAssembly function.
+    pub fn c_header(&self) -> String {
+        let mut h = String::new();
+        h.push_str("#pragma once\n");
+        h.push_str("#include <stddef.h>\n");
+        h.push_str("#include <stdint.h>\n\n");
+        h.push_str("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
+        h.push_str("#ifndef SMITH_AOT_OK\n");
+        h.push_str(&format!("#define SMITH_AOT_OK {SMITH_AOT_OK}\n"));
+        h.push_str(&format!(
+            "#define SMITH_AOT_ERR_TRAP {SMITH_AOT_ERR_TRAP}\n"
+        ));
+        h.push_str(&format!("#define SMITH_AOT_ERR_OOM {SMITH_AOT_ERR_OOM}\n"));
+        h.push_str("#endif\n\n");
+        let p = &self.prefix;
+        h.push_str(&format!("typedef struct {p}_instance {p}_instance;\n\n"));
+        h.push_str(&format!("{p}_instance* {p}_new(void);\n"));
+        h.push_str(&format!("void {p}_free({p}_instance* inst);\n"));
+        h.push_str(&format!(
+            "int32_t {p}_last_error(const {p}_instance* inst);\n"
+        ));
+        if !self.exports.is_empty() {
+            h.push('\n');
+        }
+        for exp in &self.exports {
+            h.push_str(&format!("int32_t {}({p}_instance* inst", exp.c_name));
+            for (i, ty) in exp.params.iter().enumerate() {
+                h.push_str(&format!(", {} p{i}", c_type_name(*ty)));
+            }
+            for (i, ty) in exp.results.iter().enumerate() {
+                h.push_str(&format!(", {}* out_{i}", c_type_name(*ty)));
+            }
+            h.push_str(");\n");
+        }
+        h.push_str("\n#ifdef __cplusplus\n}\n#endif\n");
+        h
+    }
+}
+
+fn c_type_name(ty: ValType) -> &'static str {
+    match ty {
+        ValType::I32 => "int32_t",
+        ValType::I64 => "int64_t",
+        ValType::F32 => "float",
+        ValType::F64 => "double",
+        ValType::FuncRef | ValType::ExternRef => "void*",
+    }
+}
+
+/// Sanitizes an arbitrary string (such as a file stem or Wasm export name) into
+/// a valid C identifier.
+pub fn sanitize_c_ident(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().max(1));
+    for (i, ch) in raw.chars().enumerate() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            if i == 0 && ch.is_ascii_digit() {
+                out.push('_');
+            }
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out.push_str("module");
+    }
+    out
 }
 
 /// Lowers every defined and imported function in `module` into a
@@ -852,6 +1021,123 @@ pub fn lower_module_with_hosts(
     module: &WasmModule,
     hosts: &HostImports,
 ) -> Result<LoweredModule, LowerError> {
+    let (lowered, _) = lower_module_internal(module, hosts, false)?;
+    Ok(lowered)
+}
+
+/// Lowers `module` in embeddable mode with non-fatal in-process trap return and
+/// C-ABI instance lifecycle (`<prefix>_new`, `<prefix>_free`,
+/// `<prefix>_last_error`) plus `<prefix>_call_<export>` wrappers.
+pub fn lower_embeddable(
+    module: &WasmModule,
+    opts: &EmbedOptions,
+) -> Result<EmbeddableProgram, LowerError> {
+    lower_embeddable_with_hosts(module, opts, &HostImports::default())
+}
+
+/// Lowers `module` in embeddable mode with custom host imports.
+pub fn lower_embeddable_with_hosts(
+    module: &WasmModule,
+    opts: &EmbedOptions,
+    hosts: &HostImports,
+) -> Result<EmbeddableProgram, LowerError> {
+    let prefix = sanitize_c_ident(&opts.prefix);
+    let (mut lowered, layout) = lower_module_internal(module, hosts, true)?;
+    let init_fn = lowered
+        .init_fn
+        .expect("embeddable lowering always builds an instance initializer");
+    let trap_off = layout
+        .trap_code_off
+        .expect("embeddable lowering always allocates trap_code_off");
+
+    // 1. `<prefix>_free(ctx)`
+    let free_fn = lowered.functions.len();
+    lowered
+        .functions
+        .push(build_instance_free(&layout, &prefix));
+
+    // 2. `<prefix>_new() -> ctx` (returns NULL on init/start trap, freeing ctx)
+    let new_fn = lowered.functions.len();
+    lowered
+        .functions
+        .push(build_embed_new(init_fn, free_fn, trap_off, &prefix));
+
+    // 3. `<prefix>_last_error(ctx) -> i32`
+    let last_error_fn = lowered.functions.len();
+    lowered
+        .functions
+        .push(build_embed_last_error(trap_off, &prefix));
+
+    // 4. `<prefix>_call_<export>(ctx, ...params, ...out_ptrs) -> i32`
+    let mut used_c_names: HashMap<String, usize> = HashMap::new();
+    let mut embed_exports = Vec::new();
+    for exp in &module.exports {
+        if exp.kind != ExportKind::Func {
+            continue;
+        }
+        let fidx = exp.index as usize;
+        let Some(scalar_idx) = layout.wasm_func_to_scalar(fidx) else {
+            continue;
+        };
+        let type_idx = layout.wasm_func_type_idx(module, fidx).ok_or_else(|| {
+            LowerError::module(format!("export `{}` function out of bounds", exp.name))
+        })? as usize;
+        let ft = module.types.get(type_idx).ok_or_else(|| {
+            LowerError::module(format!(
+                "export `{}` type index {type_idx} out of bounds",
+                exp.name
+            ))
+        })?;
+        let base_c = format!("{prefix}_call_{}", sanitize_c_ident(&exp.name));
+        let count = used_c_names.entry(base_c.clone()).or_insert(0);
+        *count += 1;
+        let c_name = if *count == 1 {
+            base_c
+        } else {
+            format!("{base_c}_{count}")
+        };
+        let wrapper = build_embed_export_wrapper(scalar_idx, ft, trap_off, &c_name)?;
+        let wrapper_idx = lowered.functions.len();
+        lowered.functions.push(wrapper);
+        embed_exports.push(EmbedExport {
+            wasm_name: exp.name.clone(),
+            c_name,
+            func_index: wrapper_idx,
+            params: ft.params.clone(),
+            results: ft.results.clone(),
+        });
+    }
+
+    // Add a dummy void `main` so `scalar::Program` invariants hold for `scalar::check`
+    // and `scalar::passes`.
+    let main_fn = lowered.functions.len();
+    let mut mb = Builder::new();
+    mb.ret(Vec::new());
+    lowered
+        .functions
+        .push(mb.finish(&[]).named("<embed_dummy_main>"));
+
+    let program = Program {
+        data: lowered.data,
+        functions: lowered.functions,
+        main: main_fn,
+    };
+
+    Ok(EmbeddableProgram {
+        program,
+        prefix,
+        new_fn,
+        free_fn,
+        last_error_fn,
+        exports: embed_exports,
+    })
+}
+
+fn lower_module_internal(
+    module: &WasmModule,
+    hosts: &HostImports,
+    embed: bool,
+) -> Result<(LoweredModule, ModuleLayout), LowerError> {
     if module.functions.len() != module.codes.len() {
         return Err(LowerError::module(format!(
             "function section length ({}) does not match code section length ({})",
@@ -860,7 +1146,7 @@ pub fn lower_module_with_hosts(
         )));
     }
 
-    let layout = ModuleLayout::build(module, hosts.extra_ctx_bytes)?;
+    let layout = ModuleLayout::build(module, hosts.extra_ctx_bytes, embed)?;
     let mut export_names: HashMap<usize, String> = HashMap::new();
     let mut exports = Vec::new();
     for exp in &module.exports {
@@ -955,16 +1241,18 @@ pub fn lower_module_with_hosts(
         entry = Some(s);
     }
 
-    Ok(LoweredModule {
+    let data = layout.data.clone();
+    let lowered = LoweredModule {
         functions,
-        data: layout.data,
+        data,
         exports,
         entry,
         init_fn,
         start_fn,
         memory0: host_ctx.memory0,
         extra_ctx_off: host_ctx.extra_ctx_off,
-    })
+    };
+    Ok((lowered, layout))
 }
 
 /// Lowers `module` directly into a `scalar::Program`.
@@ -983,7 +1271,7 @@ pub fn lower_to_program_with_hosts(
 /// Lowers a single defined function (`defined_idx` in `0..module.functions.len()`)
 /// into a `scalar::Function`.
 pub fn lower_function(module: &WasmModule, defined_idx: usize) -> Result<Function, LowerError> {
-    let layout = ModuleLayout::build(module, 0)?;
+    let layout = ModuleLayout::build(module, 0, false)?;
     let mut helpers = ModuleHelpers::new(module, &layout);
     lower_function_with(module, defined_idx, &layout, &mut helpers)
 }
@@ -1263,14 +1551,46 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
     }
 
     fn emit_trap(&mut self) {
-        let code = self.builder.int(Bits::B64, 1);
-        self.builder.fail(code);
+        if let Some(trap_off) = self.layout.trap_code_off {
+            let ctx = self.ctx.expect("embeddable mode always has ctx");
+            let addr = self.ctx_field_addr(ctx, trap_off);
+            let code = self.builder.int(Bits::B64, SMITH_AOT_ERR_TRAP as u64);
+            self.builder.store(addr, code);
+        } else {
+            let code = self.builder.int(Bits::B64, 1);
+            self.builder.fail(code);
+        }
         let dummy: Vec<Value> = self
             .func_results
             .iter()
             .map(|&ty| zero_of(&mut self.builder, ty))
             .collect();
         self.builder.ret(dummy);
+    }
+
+    /// In embeddable mode, checks `ctx.trap_code != 0` after a callee returns
+    /// and immediately returns zeroed results to propagate the trap upward.
+    fn emit_trap_propagate(&mut self) {
+        let Some(trap_off) = self.layout.trap_code_off else {
+            return;
+        };
+        let ctx = self.ctx.expect("embeddable mode always has ctx");
+        let addr = self.ctx_field_addr(ctx, trap_off);
+        let code = self.builder.load(Type::Int(Bits::B64), addr);
+        let zero = self.builder.int(Bits::B64, 0);
+        let is_ok = self.builder.compare(Compare::Equal, code, zero);
+        let (trap_bb, _) = self.builder.block(&[]);
+        let (ok_bb, _) = self.builder.block(&[]);
+        self.builder
+            .switch(is_ok, vec![(trap_bb, Vec::new()), (ok_bb, Vec::new())]);
+        self.set_block(trap_bb);
+        let dummy: Vec<Value> = self
+            .func_results
+            .iter()
+            .map(|&ty| zero_of(&mut self.builder, ty))
+            .collect();
+        self.builder.ret(dummy);
+        self.set_block(ok_bb);
     }
 
     /// Emits a guarded trap: if `cond_trap` (a `B8` 0/1 value) is non-zero (1),
@@ -1524,6 +1844,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     .map(|&t| lower_val_type(t, self.fn_idx))
                     .collect::<Result<Vec<_>, _>>()?;
                 let results = self.builder.call(scalar_idx, args, &result_types);
+                self.emit_trap_propagate();
                 self.stack.extend(results);
                 Ok(())
             }
@@ -1550,6 +1871,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 args.push(elem_idx);
                 args.extend(popped);
                 let results = self.builder.call(helper_fn, args, &result_types);
+                self.emit_trap_propagate();
                 self.stack.extend(results);
                 Ok(())
             }
@@ -2012,6 +2334,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 let dst = self.pop_typed(Type::Int(Bits::B32))?;
                 let helper = self.helpers.memory_copy_fn(*dst_mem, *src_mem)?;
                 let _ = self.builder.call(helper, vec![ctx, dst, src, len], &[]);
+                self.emit_trap_propagate();
                 Ok(())
             }
             Instr::MemoryFill(mem_idx) => {
@@ -2021,6 +2344,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 let dst = self.pop_typed(Type::Int(Bits::B32))?;
                 let helper = self.helpers.memory_fill_fn(*mem_idx)?;
                 let _ = self.builder.call(helper, vec![ctx, dst, val, len], &[]);
+                self.emit_trap_propagate();
                 Ok(())
             }
             Instr::MemoryInit { data_idx, mem_idx } => {
@@ -2030,6 +2354,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 let dst = self.pop_typed(Type::Int(Bits::B32))?;
                 let helper = self.helpers.memory_init_fn(*data_idx, *mem_idx)?;
                 let _ = self.builder.call(helper, vec![ctx, dst, src, len], &[]);
+                self.emit_trap_propagate();
                 Ok(())
             }
             Instr::DataDrop(data_idx) => {
@@ -2891,19 +3216,30 @@ fn helper_field_addr(b: &mut Builder, base: Value, offset: u64) -> Value {
     }
 }
 
-fn emit_helper_trap(b: &mut Builder, results: &[Type]) {
-    let code = b.int(Bits::B64, 1);
-    b.fail(code);
+fn emit_helper_trap(b: &mut Builder, results: &[Type], ctx_trap: Option<(Value, u64)>) {
+    if let Some((ctx, trap_off)) = ctx_trap {
+        let addr = helper_field_addr(b, ctx, trap_off);
+        let code = b.int(Bits::B64, SMITH_AOT_ERR_TRAP as u64);
+        b.store(addr, code);
+    } else {
+        let code = b.int(Bits::B64, 1);
+        b.fail(code);
+    }
     let dummy: Vec<Value> = results.iter().map(|&ty| zero_of(b, ty)).collect();
     b.ret(dummy);
 }
 
-fn emit_helper_trap_if(b: &mut Builder, cond_trap: Value, results: &[Type]) {
+fn emit_helper_trap_if(
+    b: &mut Builder,
+    cond_trap: Value,
+    results: &[Type],
+    ctx_trap: Option<(Value, u64)>,
+) {
     let (ok_bb, _) = b.block(&[]);
     let (trap_bb, _) = b.block(&[]);
     b.switch(cond_trap, vec![(ok_bb, Vec::new()), (trap_bb, Vec::new())]);
     b.at(trap_bb);
-    emit_helper_trap(b, results);
+    emit_helper_trap(b, results, ctx_trap);
     b.at(ok_bb);
 }
 
@@ -3078,7 +3414,7 @@ fn build_instance_init(
             let mem_bytes = b.load(Type::Int(Bits::B64), bytes_addr);
             let end_v = b.int(Bits::B64, end);
             let oob = b.compare(Compare::LessU, mem_bytes, end_v);
-            emit_helper_trap_if(&mut b, oob, &results);
+            emit_init_trap_if(&mut b, oob, ctx, layout.trap_code_off);
 
             if let Some(datum_idx) = layout.data_datum_indices[didx] {
                 let base_addr = helper_field_addr(&mut b, ctx, mem.base_off);
@@ -3153,7 +3489,7 @@ fn build_instance_init(
             let table_len = b.load(Type::Int(Bits::B64), len_addr);
             let end_v = b.int(Bits::B64, end);
             let oob = b.compare(Compare::LessU, table_len, end_v);
-            emit_helper_trap_if(&mut b, oob, &results);
+            emit_init_trap_if(&mut b, oob, ctx, layout.trap_code_off);
 
             if !resolved.is_empty() {
                 let ptr_addr = helper_field_addr(&mut b, ctx, tbl.ptr_off);
@@ -3179,6 +3515,214 @@ fn build_instance_init(
 
     b.ret(vec![ctx]);
     Ok(b.finish(&results).named("<instance_init>"))
+}
+
+fn emit_init_trap_if(b: &mut Builder, cond_trap: Value, ctx: Value, trap_code_off: Option<u64>) {
+    let (ok_bb, _) = b.block(&[]);
+    let (trap_bb, _) = b.block(&[]);
+    b.switch(cond_trap, vec![(ok_bb, Vec::new()), (trap_bb, Vec::new())]);
+    b.at(trap_bb);
+    if let Some(trap_off) = trap_code_off {
+        let addr = helper_field_addr(b, ctx, trap_off);
+        let code = b.int(Bits::B64, SMITH_AOT_ERR_TRAP as u64);
+        b.store(addr, code);
+        b.ret(vec![ctx]);
+    } else {
+        let code = b.int(Bits::B64, 1);
+        b.fail(code);
+        let null = b.null();
+        b.ret(vec![null]);
+    }
+    b.at(ok_bb);
+}
+
+/// Tests whether a `Type::Address` value is null by round-tripping through an
+/// 8-byte stack slot into `Type::Int(Bits::B64)` (since `Op::Compare` operates
+/// on integer types).
+fn emit_addr_is_null(b: &mut Builder, addr: Value) -> Value {
+    let slot = b.emit(Op::Frame { bytes: 8 }, &[Type::Address])[0];
+    b.store(slot, addr);
+    let bits = b.load(Type::Int(Bits::B64), slot);
+    let zero = b.int(Bits::B64, 0);
+    b.compare(Compare::Equal, bits, zero)
+}
+
+/// Builds `<prefix>_free(ctx: *mut u8)` releasing all linear memories, tables,
+/// and the instance context struct itself via `System::Deallocate`.
+fn build_instance_free(layout: &ModuleLayout, prefix: &str) -> Function {
+    let mut b = Builder::new();
+    let ctx = b.params(&[Type::Address])[0];
+    let is_null = emit_addr_is_null(&mut b, ctx);
+    let (work_bb, _) = b.block(&[]);
+    let (done_bb, _) = b.block(&[]);
+    b.switch(is_null, vec![(work_bb, Vec::new()), (done_bb, Vec::new())]);
+
+    b.at(work_bb);
+    let zero64 = b.int(Bits::B64, 0);
+    for mem in &layout.memories {
+        let base_addr = helper_field_addr(&mut b, ctx, mem.base_off);
+        let base = b.load(Type::Address, base_addr);
+        let bytes_addr = helper_field_addr(&mut b, ctx, mem.bytes_off);
+        let bytes = b.load(Type::Int(Bits::B64), bytes_addr);
+        let has_mem = b.compare(Compare::LessU, zero64, bytes);
+        let (free_mem_bb, _) = b.block(&[]);
+        let (next_bb, _) = b.block(&[]);
+        b.switch(
+            has_mem,
+            vec![(next_bb, Vec::new()), (free_mem_bb, Vec::new())],
+        );
+        b.at(free_mem_bb);
+        b.deallocate(base, bytes);
+        b.jump(next_bb, Vec::new());
+        b.at(next_bb);
+    }
+    for tbl in &layout.tables {
+        let ptr_addr = helper_field_addr(&mut b, ctx, tbl.ptr_off);
+        let ptr = b.load(Type::Address, ptr_addr);
+        let len_addr = helper_field_addr(&mut b, ctx, tbl.len_off);
+        let len = b.load(Type::Int(Bits::B64), len_addr);
+        let has_tbl = b.compare(Compare::LessU, zero64, len);
+        let (free_tbl_bb, _) = b.block(&[]);
+        let (next_bb, _) = b.block(&[]);
+        b.switch(
+            has_tbl,
+            vec![(next_bb, Vec::new()), (free_tbl_bb, Vec::new())],
+        );
+        b.at(free_tbl_bb);
+        let three = b.int(Bits::B64, 3);
+        let tbl_bytes = b.binary(Binary::ShiftLeft, len, three);
+        b.deallocate(ptr, tbl_bytes);
+        b.jump(next_bb, Vec::new());
+        b.at(next_bb);
+    }
+    let ctx_sz = b.int(Bits::B64, layout.ctx_bytes);
+    b.deallocate(ctx, ctx_sz);
+    b.jump(done_bb, Vec::new());
+
+    b.at(done_bb);
+    b.ret(Vec::new());
+    b.finish(&[]).named(format!("{prefix}_free"))
+}
+
+/// Builds `<prefix>_new() -> *mut u8`: runs `<instance_init>` and returns the
+/// instance pointer, or frees it and returns NULL if initialization or `start`
+/// trapped.
+fn build_embed_new(init_fn: usize, free_fn: usize, trap_off: u64, prefix: &str) -> Function {
+    let mut b = Builder::new();
+    let ctx = b.call(init_fn, Vec::new(), &[Type::Address])[0];
+    let addr = helper_field_addr(&mut b, ctx, trap_off);
+    let code = b.load(Type::Int(Bits::B64), addr);
+    let zero = b.int(Bits::B64, 0);
+    let ok = b.compare(Compare::Equal, code, zero);
+    let (err_bb, _) = b.block(&[]);
+    let (ok_bb, _) = b.block(&[]);
+    b.switch(ok, vec![(err_bb, Vec::new()), (ok_bb, Vec::new())]);
+
+    b.at(err_bb);
+    let _ = b.call(free_fn, vec![ctx], &[]);
+    let null = b.null();
+    b.ret(vec![null]);
+
+    b.at(ok_bb);
+    b.ret(vec![ctx]);
+    b.finish(&[Type::Address]).named(format!("{prefix}_new"))
+}
+
+/// Builds `<prefix>_last_error(ctx: *const u8) -> i32`.
+fn build_embed_last_error(trap_off: u64, prefix: &str) -> Function {
+    let mut b = Builder::new();
+    let ctx = b.params(&[Type::Address])[0];
+    let is_null = emit_addr_is_null(&mut b, ctx);
+    let (ok_bb, _) = b.block(&[]);
+    let (null_bb, _) = b.block(&[]);
+    b.switch(is_null, vec![(ok_bb, Vec::new()), (null_bb, Vec::new())]);
+
+    b.at(null_bb);
+    let err = b.int(Bits::B32, SMITH_AOT_ERR_TRAP as u64);
+    b.ret(vec![err]);
+
+    b.at(ok_bb);
+    let addr = helper_field_addr(&mut b, ctx, trap_off);
+    let code64 = b.load(Type::Int(Bits::B64), addr);
+    let code32 = b.narrow(code64, Bits::B32);
+    b.ret(vec![code32]);
+    b.finish(&[Type::Int(Bits::B32)])
+        .named(format!("{prefix}_last_error"))
+}
+
+/// Builds `<prefix>_call_<export>(ctx, ...params, ...out_ptrs) -> i32`.
+fn build_embed_export_wrapper(
+    callee_idx: usize,
+    ft: &FuncType,
+    trap_off: u64,
+    c_name: &str,
+) -> Result<Function, LowerError> {
+    let mut param_types = Vec::with_capacity(1 + ft.params.len() + ft.results.len());
+    param_types.push(Type::Address);
+    for &p in &ft.params {
+        param_types.push(lower_val_type(p, callee_idx)?);
+    }
+    let mut result_types = Vec::with_capacity(ft.results.len());
+    for &r in &ft.results {
+        result_types.push(lower_val_type(r, callee_idx)?);
+        param_types.push(Type::Address);
+    }
+
+    let mut b = Builder::new();
+    let all_params = b.params(&param_types);
+    let ctx = all_params[0];
+    let wasm_args = &all_params[1..1 + ft.params.len()];
+    let out_ptrs = &all_params[1 + ft.params.len()..];
+
+    // Guard against NULL instance pointer.
+    let is_null = emit_addr_is_null(&mut b, ctx);
+    let (run_bb, _) = b.block(&[]);
+    let (null_bb, _) = b.block(&[]);
+    b.switch(is_null, vec![(run_bb, Vec::new()), (null_bb, Vec::new())]);
+
+    b.at(null_bb);
+    let err_null = b.int(Bits::B32, SMITH_AOT_ERR_TRAP as u64);
+    b.ret(vec![err_null]);
+
+    b.at(run_bb);
+    // Clear trap_code before invocation so an instance can be reused cleanly after a trap.
+    let trap_addr = helper_field_addr(&mut b, ctx, trap_off);
+    let zero64 = b.int(Bits::B64, 0);
+    b.store(trap_addr, zero64);
+
+    let mut call_args = Vec::with_capacity(1 + wasm_args.len());
+    call_args.push(ctx);
+    call_args.extend_from_slice(wasm_args);
+    let call_results = b.call(callee_idx, call_args, &result_types);
+
+    let code64 = b.load(Type::Int(Bits::B64), trap_addr);
+    let is_ok = b.compare(Compare::Equal, code64, zero64);
+    let (trapped_bb, _) = b.block(&[]);
+    let (ok_bb, _) = b.block(&[]);
+    b.switch(is_ok, vec![(trapped_bb, Vec::new()), (ok_bb, Vec::new())]);
+
+    b.at(trapped_bb);
+    let code32 = b.narrow(code64, Bits::B32);
+    b.ret(vec![code32]);
+
+    b.at(ok_bb);
+    for (&res_val, &out_ptr) in call_results.iter().zip(out_ptrs.iter()) {
+        let out_null = emit_addr_is_null(&mut b, out_ptr);
+        let (store_bb, _) = b.block(&[]);
+        let (next_bb, _) = b.block(&[]);
+        b.switch(
+            out_null,
+            vec![(store_bb, Vec::new()), (next_bb, Vec::new())],
+        );
+        b.at(store_bb);
+        b.store(out_ptr, res_val);
+        b.jump(next_bb, Vec::new());
+        b.at(next_bb);
+    }
+    let ok32 = b.int(Bits::B32, SMITH_AOT_OK as u64);
+    b.ret(vec![ok32]);
+
+    Ok(b.finish(&[Type::Int(Bits::B32)]).named(c_name.to_string()))
 }
 
 fn build_memory_grow_helper(mem: MemLayout, mem_idx: u32) -> Function {
@@ -3256,6 +3800,7 @@ fn build_memory_copy_helper(
     same_mem: bool,
     dst_idx: u32,
     src_idx: u32,
+    trap_code_off: Option<u64>,
 ) -> Function {
     let mut b = Builder::new();
     let params = b.params(&[
@@ -3287,7 +3832,7 @@ fn build_memory_copy_helper(
     let dst_oob = b.compare(Compare::LessU, dst_bytes, dst_end);
     let src_oob = b.compare(Compare::LessU, src_bytes, src_end);
     let oob = b.binary(Binary::Or, dst_oob, src_oob);
-    emit_helper_trap_if(&mut b, oob, &[]);
+    emit_helper_trap_if(&mut b, oob, &[], trap_code_off.map(|off| (ctx, off)));
 
     let zero64 = b.int(Bits::B64, 0);
     let is_zero = b.compare(Compare::Equal, len64, zero64);
@@ -3332,7 +3877,7 @@ fn build_memory_copy_helper(
         .named(format!("<memory_copy_{dst_idx}_{src_idx}>"))
 }
 
-fn build_memory_fill_helper(mem: MemLayout, mem_idx: u32) -> Function {
+fn build_memory_fill_helper(mem: MemLayout, mem_idx: u32, trap_code_off: Option<u64>) -> Function {
     let mut b = Builder::new();
     let params = b.params(&[
         Type::Address,
@@ -3352,7 +3897,7 @@ fn build_memory_fill_helper(mem: MemLayout, mem_idx: u32) -> Function {
     let bytes_addr = helper_field_addr(&mut b, ctx, mem.bytes_off);
     let mem_bytes = b.load(Type::Int(Bits::B64), bytes_addr);
     let oob = b.compare(Compare::LessU, mem_bytes, dst_end);
-    emit_helper_trap_if(&mut b, oob, &[]);
+    emit_helper_trap_if(&mut b, oob, &[], trap_code_off.map(|off| (ctx, off)));
 
     let base_addr = helper_field_addr(&mut b, ctx, mem.base_off);
     let mem_base = b.load(Type::Address, base_addr);
@@ -3389,6 +3934,7 @@ fn build_memory_init_helper(
     seg_len: u64,
     data_idx: u32,
     mem_idx: u32,
+    trap_code_off: Option<u64>,
 ) -> Function {
     let mut b = Builder::new();
     let params = b.params(&[
@@ -3420,7 +3966,7 @@ fn build_memory_init_helper(
     let dst_oob = b.compare(Compare::LessU, mem_bytes, dst_end);
     let src_oob = b.compare(Compare::LessU, eff_len, src_end);
     let oob = b.binary(Binary::Or, dst_oob, src_oob);
-    emit_helper_trap_if(&mut b, oob, &[]);
+    emit_helper_trap_if(&mut b, oob, &[], trap_code_off.map(|off| (ctx, off)));
 
     if let Some(didx) = datum_idx {
         let is_zero = b.compare(Compare::Equal, len64, zero64);
@@ -3452,6 +3998,7 @@ fn build_call_indirect_helper(
     param_types: &[Type],
     result_types: &[Type],
     candidates: &[usize],
+    trap_code_off: Option<u64>,
 ) -> Function {
     let mut b = Builder::new();
     let mut all_params = Vec::with_capacity(param_types.len() + 2);
@@ -3462,6 +4009,7 @@ fn build_call_indirect_helper(
     let ctx = param_vals[0];
     let elem_idx = param_vals[1];
     let user_args = &param_vals[2..];
+    let ctx_trap = trap_code_off.map(|off| (ctx, off));
 
     // 1. Bounds check table index.
     let idx64 = b.widen(false, elem_idx, Bits::B64);
@@ -3470,7 +4018,7 @@ fn build_call_indirect_helper(
     let in_bounds = b.compare(Compare::LessU, idx64, table_len);
     let one8 = b.int(Bits::B8, 1);
     let oob = b.binary(Binary::Xor, in_bounds, one8);
-    emit_helper_trap_if(&mut b, oob, result_types);
+    emit_helper_trap_if(&mut b, oob, result_types, ctx_trap);
 
     // 2. Load (slot_plus_1, canon_type_id) from table[elem_idx].
     let ptr_addr = helper_field_addr(&mut b, ctx, table.ptr_off);
@@ -3485,17 +4033,17 @@ fn build_call_indirect_helper(
     // 3. Trap on uninitialized (null) slot.
     let zero32 = b.int(Bits::B32, 0);
     let is_null = b.compare(Compare::Equal, slot_plus_1, zero32);
-    emit_helper_trap_if(&mut b, is_null, result_types);
+    emit_helper_trap_if(&mut b, is_null, result_types, ctx_trap);
 
     // 4. Trap on signature/type mismatch (structural equivalence via canon_id).
     let expected_cid = b.int(Bits::B32, u64::from(canon_id));
     let type_ok = b.compare(Compare::Equal, actual_cid, expected_cid);
     let mismatch = b.binary(Binary::Xor, type_ok, one8);
-    emit_helper_trap_if(&mut b, mismatch, result_types);
+    emit_helper_trap_if(&mut b, mismatch, result_types, ctx_trap);
 
     // 5. Dispatch to target function.
     if candidates.is_empty() {
-        emit_helper_trap(&mut b, result_types);
+        emit_helper_trap(&mut b, result_types, ctx_trap);
     } else if candidates.len() == 1 {
         let mut call_args = Vec::with_capacity(user_args.len() + 1);
         call_args.push(ctx);
@@ -3613,6 +4161,7 @@ fn checked_mem_const_len(
     ptr: Value,
     const_len: u64,
     results: &[Type],
+    trap_code_off: Option<u64>,
 ) -> Value {
     let ptr64 = b.widen(false, ptr, Bits::B64);
     let len64 = b.int(Bits::B64, const_len);
@@ -3620,7 +4169,7 @@ fn checked_mem_const_len(
     let bytes_addr = helper_field_addr(b, ctx, mem.bytes_off);
     let mem_bytes = b.load(Type::Int(Bits::B64), bytes_addr);
     let oob = b.compare(Compare::LessU, mem_bytes, end);
-    emit_helper_trap_if(b, oob, results);
+    emit_helper_trap_if(b, oob, results, trap_code_off.map(|off| (ctx, off)));
     let base_addr = helper_field_addr(b, ctx, mem.base_off);
     let mem_base = b.load(Type::Address, base_addr);
     b.binary(Binary::Add, mem_base, ptr64)
@@ -4167,7 +4716,7 @@ fn build_raw_ptr_void_shim(
     let (ctx, params) = host_shim_params(&mut b, host_ctx, &[Type::Int(Bits::B32)]);
     let (ctx, mem) = require_host_mem0(host_ctx, ctx, module, name)?;
     let ptr = params[0];
-    let host_ptr = checked_mem_const_len(&mut b, ctx, mem, ptr, 0, &[]);
+    let host_ptr = checked_mem_const_len(&mut b, ctx, mem, ptr, 0, &[], host_ctx.trap_code_off);
     let _ = b.emit(
         Op::System {
             call: System::Raw(raw_call),
@@ -4213,7 +4762,16 @@ fn build_wasi_fd_write_shim(host_ctx: &HostImportContext) -> Result<Function, Lo
     };
 
     // Bounds-check nwritten_ptr (4 bytes) and iovs array (iovs_len * 8 bytes).
-    let nwritten_host = checked_mem_const_len(&mut b, ctx, mem, nwritten_ptr, 4, &results);
+    let ctx_trap = host_ctx.trap_code_off.map(|off| (ctx, off));
+    let nwritten_host = checked_mem_const_len(
+        &mut b,
+        ctx,
+        mem,
+        nwritten_ptr,
+        4,
+        &results,
+        host_ctx.trap_code_off,
+    );
     let iovs_ptr64 = b.widen(false, iovs_ptr, Bits::B64);
     let iovs_len64 = b.widen(false, iovs_len, Bits::B64);
     let three64 = b.int(Bits::B64, 3);
@@ -4222,7 +4780,7 @@ fn build_wasi_fd_write_shim(host_ctx: &HostImportContext) -> Result<Function, Lo
     let bytes_addr = helper_field_addr(&mut b, ctx, mem.bytes_off);
     let mem_bytes = b.load(Type::Int(Bits::B64), bytes_addr);
     let iovs_oob = b.compare(Compare::LessU, mem_bytes, iovs_end);
-    emit_helper_trap_if(&mut b, iovs_oob, &results);
+    emit_helper_trap_if(&mut b, iovs_oob, &results, ctx_trap);
 
     // Only stdout (1) and stderr (2) are writable streams.
     let one32 = b.int(Bits::B32, 1);
@@ -4275,7 +4833,7 @@ fn build_wasi_fd_write_shim(host_ctx: &HostImportContext) -> Result<Function, Lo
     let buf_len64 = b.widen(false, buf_len, Bits::B64);
     let buf_end = b.binary(Binary::Add, buf_ptr64, buf_len64);
     let buf_oob = b.compare(Compare::LessU, mem_bytes, buf_end);
-    emit_helper_trap_if(&mut b, buf_oob, &results);
+    emit_helper_trap_if(&mut b, buf_oob, &results, ctx_trap);
 
     let is_empty = b.compare(Compare::Equal, buf_len64, zero64);
     b.switch(
@@ -4338,7 +4896,16 @@ fn build_wasi_fd_read_shim(host_ctx: &HostImportContext) -> Result<Function, Low
         unreachable!()
     };
 
-    let nread_host = checked_mem_const_len(&mut b, ctx, mem, nread_ptr, 4, &results);
+    let ctx_trap = host_ctx.trap_code_off.map(|off| (ctx, off));
+    let nread_host = checked_mem_const_len(
+        &mut b,
+        ctx,
+        mem,
+        nread_ptr,
+        4,
+        &results,
+        host_ctx.trap_code_off,
+    );
     let iovs_ptr64 = b.widen(false, iovs_ptr, Bits::B64);
     let iovs_len64 = b.widen(false, iovs_len, Bits::B64);
     let three64 = b.int(Bits::B64, 3);
@@ -4347,7 +4914,7 @@ fn build_wasi_fd_read_shim(host_ctx: &HostImportContext) -> Result<Function, Low
     let bytes_addr = helper_field_addr(&mut b, ctx, mem.bytes_off);
     let mem_bytes = b.load(Type::Int(Bits::B64), bytes_addr);
     let iovs_oob = b.compare(Compare::LessU, mem_bytes, iovs_end);
-    emit_helper_trap_if(&mut b, iovs_oob, &results);
+    emit_helper_trap_if(&mut b, iovs_oob, &results, ctx_trap);
 
     let zero32 = b.int(Bits::B32, 0);
     let is_stdin = b.compare(Compare::Equal, fd, zero32);
@@ -4393,7 +4960,7 @@ fn build_wasi_fd_read_shim(host_ctx: &HostImportContext) -> Result<Function, Low
     let buf_len64 = b.widen(false, buf_len, Bits::B64);
     let buf_end = b.binary(Binary::Add, buf_ptr64, buf_len64);
     let buf_oob = b.compare(Compare::LessU, mem_bytes, buf_end);
-    emit_helper_trap_if(&mut b, buf_oob, &results);
+    emit_helper_trap_if(&mut b, buf_oob, &results, ctx_trap);
 
     let is_empty = b.compare(Compare::Equal, buf_len64, zero64);
     b.switch(
@@ -4461,7 +5028,15 @@ fn build_wasi_clock_time_get_shim(host_ctx: &HostImportContext) -> Result<Functi
     let [clock_id, _precision, time_ptr] = params[..] else {
         unreachable!()
     };
-    let time_host = checked_mem_const_len(&mut b, ctx, mem, time_ptr, 8, &results);
+    let time_host = checked_mem_const_len(
+        &mut b,
+        ctx,
+        mem,
+        time_ptr,
+        8,
+        &results,
+        host_ctx.trap_code_off,
+    );
     let (ok, total_ns) = emit_clock_ns(&mut b, clock_id);
     let zero64 = b.int(Bits::B64, 0);
     let written = b.choose(ok, total_ns, zero64);
@@ -4500,8 +5075,24 @@ fn build_wasi_two_u32_zero_shim(
         &[Type::Int(Bits::B32), Type::Int(Bits::B32)],
     );
     let (ctx, mem) = require_host_mem0(host_ctx, ctx, module, name)?;
-    let a_host = checked_mem_const_len(&mut b, ctx, mem, params[0], 4, &results);
-    let b_host = checked_mem_const_len(&mut b, ctx, mem, params[1], 4, &results);
+    let a_host = checked_mem_const_len(
+        &mut b,
+        ctx,
+        mem,
+        params[0],
+        4,
+        &results,
+        host_ctx.trap_code_off,
+    );
+    let b_host = checked_mem_const_len(
+        &mut b,
+        ctx,
+        mem,
+        params[1],
+        4,
+        &results,
+        host_ctx.trap_code_off,
+    );
     let zero32 = b.int(Bits::B32, 0);
     b.store(a_host, zero32);
     b.store(b_host, zero32);
@@ -4522,8 +5113,24 @@ fn build_wasi_noop_two_ptrs_shim(
         &[Type::Int(Bits::B32), Type::Int(Bits::B32)],
     );
     let (ctx, mem) = require_host_mem0(host_ctx, ctx, module, name)?;
-    let _ = checked_mem_const_len(&mut b, ctx, mem, params[0], 0, &results);
-    let _ = checked_mem_const_len(&mut b, ctx, mem, params[1], 0, &results);
+    let _ = checked_mem_const_len(
+        &mut b,
+        ctx,
+        mem,
+        params[0],
+        0,
+        &results,
+        host_ctx.trap_code_off,
+    );
+    let _ = checked_mem_const_len(
+        &mut b,
+        ctx,
+        mem,
+        params[1],
+        0,
+        &results,
+        host_ctx.trap_code_off,
+    );
     let zero32 = b.int(Bits::B32, 0);
     b.ret(vec![zero32]);
     Ok(b.finish(&results))
@@ -4543,7 +5150,15 @@ fn build_wasi_poll_oneoff_shim(host_ctx: &HostImportContext) -> Result<Function,
         ],
     );
     let (ctx, mem) = require_host_mem0(host_ctx, ctx, "wasi_snapshot_preview1", "poll_oneoff")?;
-    let nevents_host = checked_mem_const_len(&mut b, ctx, mem, params[3], 4, &results);
+    let nevents_host = checked_mem_const_len(
+        &mut b,
+        ctx,
+        mem,
+        params[3],
+        4,
+        &results,
+        host_ctx.trap_code_off,
+    );
     let zero32 = b.int(Bits::B32, 0);
     b.store(nevents_host, zero32);
     let nosys = b.int(Bits::B32, WASI_ERRNO_NOSYS);
@@ -4748,7 +5363,12 @@ fn build_gpu_dispatch_shim(
     let bytes_addr = helper_field_addr(&mut b, ctx, mem.bytes_off);
     let mem_bytes = b.load(Type::Int(Bits::B64), bytes_addr);
     let bind_oob = b.compare(Compare::LessU, mem_bytes, bind_end);
-    emit_helper_trap_if(&mut b, bind_oob, &results);
+    emit_helper_trap_if(
+        &mut b,
+        bind_oob,
+        &results,
+        host_ctx.trap_code_off.map(|off| (ctx, off)),
+    );
     let base_addr = helper_field_addr(&mut b, ctx, mem.base_off);
     let mem_base = b.load(Type::Address, base_addr);
     let bindings_host = b.binary(Binary::Add, mem_base, bind_ptr64);

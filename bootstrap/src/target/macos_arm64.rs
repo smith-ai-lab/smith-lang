@@ -69,6 +69,150 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
     (executable, super::shifted(parts, at))
 }
 
+/// Emits a relocatable 64-bit Mach-O object file (`.o`) exporting C-ABI symbols.
+pub fn emit_object(program: &Program, exports: &[(String, usize)]) -> Vec<u8> {
+    let (code, symbols, relocs) = arm64::code_object::<ObjectMacos>(program, exports, true);
+    macho::relocatable_object(&MACHINE, &code, &symbols, &relocs)
+}
+
+/// Mach-O object-file system adapter using direct external symbol relocations
+/// (`_mmap`, `_munmap`, `__exit`, `_write`, `_read`, `_getentropy`, `___error`)
+/// instead of executable `__got` slots.
+struct ObjectMacos;
+
+impl System for ObjectMacos {
+    const RESERVED: u32 = 16;
+
+    fn write(asm: &mut Asm, stream: Stream, fail: usize) {
+        asm.store(Place::Frame(0), X19, 8);
+        asm.store(Place::Frame(8), X20, 8);
+        asm.mov(X19, X1);
+        asm.mov(X20, X2);
+        let again = asm.label();
+        let done = asm.label();
+        let refused = asm.label();
+        let interrupted = asm.label();
+        let failed = asm.label();
+        asm.bind(again);
+        asm.cbz(X20, done);
+        asm.mov_w(X0, fd(stream));
+        asm.mov(X1, X19);
+        asm.mov(X2, X20);
+        asm.call_extern("_write");
+        asm.word(0xf100_001f);
+        asm.cond(LE, refused);
+        asm.word(0x8b00_0000 | X0 << 16 | X19 << 5 | X19);
+        asm.word(0xcb00_0000 | X0 << 16 | X20 << 5 | X20);
+        asm.branch(again);
+        asm.bind(refused);
+        asm.cond(LT, interrupted);
+        asm.branch(failed);
+        asm.bind(interrupted);
+        asm.call_extern("___error");
+        asm.word(0xb940_0000 | X0 << 5 | X0);
+        asm.word(0x7100_001f | EINTR << 10 | X0 << 5);
+        asm.cond(EQ, again);
+        asm.bind(failed);
+        asm.load(X19, 8, false, Place::Frame(0));
+        asm.load(X20, 8, false, Place::Frame(8));
+        asm.branch(fail);
+        asm.bind(done);
+        asm.load(X19, 8, false, Place::Frame(0));
+        asm.load(X20, 8, false, Place::Frame(8));
+    }
+
+    fn read(asm: &mut Asm, fail: usize) {
+        asm.store(Place::Frame(0), X19, 8);
+        asm.store(Place::Frame(8), X20, 8);
+        asm.mov(X19, X1);
+        asm.mov(X20, X2);
+        let again = asm.label();
+        let done = asm.label();
+        let refused = asm.label();
+        asm.bind(again);
+        asm.mov_w(X0, 0);
+        asm.mov(X1, X19);
+        asm.mov(X2, X20);
+        asm.call_extern("_read");
+        asm.word(0xf100_001f);
+        asm.cond(LT, refused);
+        asm.branch(done);
+        asm.bind(refused);
+        asm.call_extern("___error");
+        asm.word(0xb940_0000 | X0 << 5 | X0);
+        asm.word(0x7100_001f | EINTR << 10 | X0 << 5);
+        asm.cond(EQ, again);
+        asm.load(X19, 8, false, Place::Frame(0));
+        asm.load(X20, 8, false, Place::Frame(8));
+        asm.branch(fail);
+        asm.bind(done);
+        asm.load(X19, 8, false, Place::Frame(0));
+        asm.load(X20, 8, false, Place::Frame(8));
+    }
+
+    fn entropy(asm: &mut Asm) {
+        asm.store(Place::Frame(0), X19, 8);
+        asm.store(Place::Frame(8), X20, 8);
+        asm.mov(X19, X1);
+        asm.mov(X20, X2);
+        let again = asm.label();
+        let filled = asm.label();
+        let refused = asm.label();
+        let end = asm.label();
+        asm.bind(again);
+        asm.cbz(X20, filled);
+        asm.mov(X0, X19);
+        piece(asm);
+        asm.call_extern("_getentropy");
+        asm.word(0xf100_001f);
+        asm.cond(NE, refused);
+        piece(asm);
+        asm.word(0x8b00_0000 | X1 << 16 | X19 << 5 | X19);
+        asm.word(0xcb00_0000 | X1 << 16 | X20 << 5 | X20);
+        asm.branch(again);
+        asm.bind(refused);
+        asm.mov_w(X0, 1);
+        asm.branch(end);
+        asm.bind(filled);
+        asm.mov_w(X0, 0);
+        asm.bind(end);
+        asm.load(X19, 8, false, Place::Frame(0));
+        asm.load(X20, 8, false, Place::Frame(8));
+    }
+
+    fn raw(asm: &mut Asm, call: Raw) {
+        if call == Raw::Kind {
+            asm.mov_w(X0, 1);
+            return;
+        }
+        asm.mov64(X0, -38i64 as u64);
+    }
+
+    fn end(asm: &mut Asm) {
+        asm.call_extern("__exit");
+    }
+
+    fn alloc(asm: &mut Asm, fail: usize) {
+        let (prot, flags) = MMAP_REQUEST;
+        asm.mov_w(X0, 0);
+        asm.mov_w(X2, prot as u16);
+        asm.mov_w(X3, flags as u16);
+        asm.mov64(X4, u64::MAX);
+        asm.mov_w(X5, 0);
+        asm.call_extern("_mmap");
+        // cmn x0, #1; b.eq fail
+        asm.word(0xb100_041f);
+        asm.cond(EQ, fail);
+    }
+
+    fn dealloc(asm: &mut Asm) {
+        asm.call_extern("_munmap");
+    }
+
+    fn arguments_on_entry(_: &mut Asm) {}
+    fn arguments_by_call(_: &mut Asm) {}
+}
+
 /// `FILES` is whether the program asks for the files, which the calls of the
 /// files are built for, and which no other program is built with.
 struct Macos<const FILES: bool, const PROCESS: bool>;

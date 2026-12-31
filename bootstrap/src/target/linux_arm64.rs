@@ -51,6 +51,12 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
     (executable, super::shifted(parts, CODE_ADDRESS))
 }
 
+/// Emits a relocatable ELF64 object file (`.o`) exporting C-ABI symbols.
+pub fn emit_object(program: &Program, exports: &[(String, usize)]) -> Vec<u8> {
+    let (code, symbols, relocs) = arm64::code_object::<Linux>(program, exports, false);
+    elf::relocatable_object(Machine::Aarch64, &code, &symbols, &relocs)
+}
+
 struct Linux;
 
 impl System for Linux {

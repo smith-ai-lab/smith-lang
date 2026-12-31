@@ -18,7 +18,7 @@ mod new;
 mod watch;
 
 const USAGE: &str =
-    "usage: smith [--timings] build [--target <target>] [-o <out>] [--map] [--emit-wit] [--check-wit <file>.wit] [<file>.smith | <file>.wasm | <task>]
+    "usage: smith [--timings] build [--target <target>] [--emit staticlib] [-o <out>] [--map] [--emit-wit] [--check-wit <file>.wit] [<file>.smith | <file>.wasm | <task>]
        smith [--timings] <task> [--<flag> <value>...]
        smith [--timings] run [--target <target>] [<file>.smith | <file>.wasm [<word>...]]
        smith [--timings] check [<file>.smith | <dir>]
@@ -61,6 +61,8 @@ struct Request {
     timings: bool,
     /// Whether `smith build` writes the map of the executable beside it.
     map: bool,
+    /// Whether `--emit staticlib` was passed on `smith build`.
+    emit_staticlib: bool,
     /// Whether `--emit-wit` was explicitly passed on `smith build`.
     emit_wit: bool,
     /// Optional external host `.wit` contract path to verify against (`--check-wit`).
@@ -227,6 +229,7 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
     let mut output = None;
     let mut task = None;
     let mut map = false;
+    let mut emit_staticlib = false;
     let mut emit_wit = false;
     let mut check_wit = None;
     let mut report = None;
@@ -239,6 +242,18 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
                 return Err("--target needs a target name".to_string());
             };
             target_arg = Some(text(name)?.to_string());
+        } else if arg == "--emit" && !with_words {
+            let Some(kind) = args.next() else {
+                return Err("--emit needs an output kind (e.g. `staticlib`)".to_string());
+            };
+            let kind = text(kind)?;
+            if kind == "staticlib" {
+                emit_staticlib = true;
+            } else {
+                return Err(format!(
+                    "unknown `--emit` kind `{kind}`; supported: staticlib"
+                ));
+            }
         } else if arg == "-o" && !with_words {
             let Some(path) = args.next() else {
                 return Err("-o needs an output file path".to_string());
@@ -329,6 +344,9 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
     if check_wit.is_some() && !target.is_component() {
         return Err("`--check-wit` is only supported with `--target wasm_component`".to_string());
     }
+    if emit_staticlib && !entry.extension().is_some_and(|e| e == "wasm") {
+        return Err("`--emit staticlib` currently requires a `.wasm` input file".to_string());
+    }
     Ok(Request {
         target,
         entry,
@@ -337,6 +355,7 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
         task,
         timings,
         map,
+        emit_staticlib,
         emit_wit,
         check_wit,
         watched: false,
@@ -1573,6 +1592,7 @@ fn try_build_workspace(args: &[OsString], timings: bool) -> Result<Option<ExitCo
                 task: None,
                 timings,
                 map,
+                emit_staticlib: false,
                 emit_wit,
                 check_wit: check_wit.clone(),
                 watched: false,
@@ -1911,6 +1931,9 @@ fn build_wasm_aot(
     timings: &mut Timings,
     read: &mut Vec<PathBuf>,
 ) -> Result<(PathBuf, Vec<PathBuf>, bool, bool), String> {
+    if request.emit_staticlib {
+        return build_wasm_staticlib(request, timings, read);
+    }
     let entry = &request.entry;
     if !request.target.is_machine_code() || request.target.is_freestanding() {
         return Err(format!(
@@ -1964,6 +1987,118 @@ fn build_wasm_aot(
         .stage("write", || write_executable(&output, &executable, true))
         .map_err(|e: std::io::Error| format!("{}: {e}", output.display()))?;
     Ok((output, Vec::new(), false, false))
+}
+
+/// AOT-compiles a core WebAssembly module into an embeddable C-ABI static
+/// library (`lib<name>.a`) and companion C header (`<name>.h`).
+fn build_wasm_staticlib(
+    request: &Request,
+    timings: &mut Timings,
+    read: &mut Vec<PathBuf>,
+) -> Result<(PathBuf, Vec<PathBuf>, bool, bool), String> {
+    let entry = &request.entry;
+    if !request.target.supports_staticlib() {
+        return Err(format!(
+            "target `{}` does not support `--emit staticlib` (supported: linux_x64, linux_arm64, macos_arm64, macos_x64)",
+            request.target.name()
+        ));
+    }
+    let stem = entry
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{}: missing file stem", entry.display()))?;
+
+    let (archive_path, header_path, lib_name) = match &request.output {
+        None => {
+            let cwd =
+                std::env::current_dir().map_err(|e| format!("cannot find this folder: {e}"))?;
+            (
+                cwd.join(format!("lib{stem}.a")),
+                cwd.join(format!("{stem}.h")),
+                stem.to_string(),
+            )
+        }
+        Some(out) => {
+            let out_str = out.to_string_lossy();
+            if out.is_dir()
+                || out_str.ends_with(std::path::MAIN_SEPARATOR)
+                || out_str.ends_with('/')
+            {
+                (
+                    out.join(format!("lib{stem}.a")),
+                    out.join(format!("{stem}.h")),
+                    stem.to_string(),
+                )
+            } else if out.extension().is_some_and(|e| e == "a") {
+                let raw_stem = out
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(stem);
+                let name = raw_stem.strip_prefix("lib").unwrap_or(raw_stem).to_string();
+                let header = out.with_file_name(format!("{name}.h"));
+                (out.clone(), header, name)
+            } else {
+                let name = out
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(stem)
+                    .to_string();
+                let archive = out.with_file_name(format!("lib{name}.a"));
+                let header = out.with_file_name(format!("{name}.h"));
+                (archive, header, name)
+            }
+        }
+    };
+
+    let bytes = timings.stage("read", || {
+        read.push(absolute(entry));
+        std::fs::read(entry).map_err(|e| format!("{}: {e}", entry.display()))
+    })?;
+    if smith::wasm_component_aot::is_component_binary(&bytes) {
+        return Err(format!(
+            "{}: `--emit staticlib` currently supports core WebAssembly modules",
+            entry.display()
+        ));
+    }
+    let module = timings.stage("decode", || {
+        let m = smith::wasm_decode::decode_module(&bytes)
+            .map_err(|e| format!("{}: {e}", entry.display()))?;
+        smith::wasm_decode::validate_module(&m).map_err(|e| format!("{}: {e}", entry.display()))?;
+        Ok::<_, String>(m)
+    })?;
+    let embed = timings.stage("lower", || {
+        smith::wasm_lower::lower_embeddable(
+            &module,
+            &smith::wasm_lower::EmbedOptions {
+                prefix: lib_name.clone(),
+            },
+        )
+        .map_err(|e| format!("{}: {e}", entry.display()))
+    })?;
+    let optimized = timings.stage("passes", || embed.optimize());
+    let exports = embed.exported_symbols();
+    let archive = timings.stage("emit", || {
+        request
+            .target
+            .emit_staticlib(&format!("{}.o", embed.prefix), &optimized, &exports)
+    })?;
+    let header = embed.c_header();
+    timings
+        .stage("write", || -> std::io::Result<()> {
+            if let Some(parent) = archive_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            write_executable(&archive_path, &archive, false)?;
+            write_executable(&header_path, header.as_bytes(), false)?;
+            Ok(())
+        })
+        .map_err(|e| format!("{}: {e}", archive_path.display()))?;
+    Ok((archive_path, vec![header_path], false, false))
 }
 
 /// Writes the executable, replacing any file already there, and lets the
@@ -2269,6 +2404,7 @@ fn run_task(task: &str, flags: &[OsString], timings: bool) -> Result<ExitCode, S
         task: Some(task.to_string()),
         timings,
         map: false,
+        emit_staticlib: false,
         emit_wit: false,
         check_wit: None,
         watched: false,
@@ -2415,6 +2551,7 @@ fn watch_command(name: &str, rest: &[OsString], timings: bool) -> Result<ExitCod
                 task: Some(task.to_string()),
                 timings,
                 map: false,
+                emit_staticlib: false,
                 emit_wit: false,
                 check_wit: None,
                 watched: true,

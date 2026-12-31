@@ -100,6 +100,8 @@ enum Ref {
     Slot(usize),
     /// How far a label is from the start of a table, which is another label.
     From { label: usize, table: usize },
+    /// A PC-relative call to an external undefined symbol in a relocatable object.
+    Extern(&'static str),
 }
 
 /// The operand of an instruction of floats that is read: a register, or a
@@ -1310,11 +1312,63 @@ impl Asm {
                         - (*at as i64 + 4)
                 }
                 Ref::From { label, table } => place(label) - place(table),
+                Ref::Extern(_) => unreachable!("external calls require finish_object"),
             };
             let offset = i32::try_from(offset).expect("in reach");
             self.code[*at..*at + 4].copy_from_slice(&offset.to_le_bytes());
         }
         self.code
+    }
+
+    /// Emits a 5-byte `call rel32` targeting an undefined external symbol,
+    /// resolved via a linker relocation in [`finish_object`].
+    pub fn call_extern(&mut self, symbol: &'static str) {
+        self.bytes(&[0xe8]);
+        self.fixups.push((self.code.len(), Ref::Extern(symbol)));
+        self.bytes(&[0; 4]);
+    }
+
+    /// Finalizes machine code and data for a relocatable object file (`.o`),
+    /// resolving all internal labels and jump tables inside `.text` and
+    /// returning external symbol relocations.
+    pub fn finish_object(
+        mut self,
+        data: &[(usize, Vec<u8>)],
+    ) -> (Vec<u8>, Vec<super::archive::ObjectReloc>) {
+        for (label, bytes) in data {
+            self.bind(*label);
+            self.code.extend_from_slice(bytes);
+        }
+        for (table, labels) in std::mem::take(&mut self.tables) {
+            self.bind(table);
+            for label in labels {
+                self.fixups
+                    .push((self.code.len(), Ref::From { label, table }));
+                self.bytes(&[0; 4]);
+            }
+        }
+        let mut relocs = Vec::new();
+        for (at, to) in &self.fixups {
+            let place = |label: &usize| self.labels[*label].expect("every label is bound") as i64;
+            match to {
+                Ref::Label(label) => {
+                    let offset = i32::try_from(place(label) - (*at as i64 + 4)).expect("in reach");
+                    self.code[*at..*at + 4].copy_from_slice(&offset.to_le_bytes());
+                }
+                Ref::From { label, table } => {
+                    let offset = i32::try_from(place(label) - place(table)).expect("in reach");
+                    self.code[*at..*at + 4].copy_from_slice(&offset.to_le_bytes());
+                }
+                Ref::Extern(symbol) => {
+                    relocs.push(super::archive::ObjectReloc::ExternCall {
+                        at: *at,
+                        symbol: (*symbol).to_string(),
+                    });
+                }
+                Ref::Slot(_) => unreachable!("GOT slots are not used in relocatable objects"),
+            }
+        }
+        (self.code, relocs)
     }
 }
 
@@ -1544,6 +1598,154 @@ pub fn code<S: System>(program: &Program) -> super::Laid<Asm> {
         )
         .collect();
     (asm, data, parts)
+}
+
+/// Emits position-independent x86-64 machine code and System V AMD64 C-ABI
+/// wrapper thunks for `exports`, ready to be packaged into an ELF64 `ET_REL`
+/// or Mach-O `MH_OBJECT` relocatable object file.
+pub fn code_object<S: System>(
+    program: &Program,
+    exports: &[(String, usize)],
+) -> (
+    Vec<u8>,
+    Vec<super::archive::ObjectSymbol>,
+    Vec<super::archive::ObjectReloc>,
+) {
+    let mut asm = Asm::default();
+    let texts: Vec<usize> = program.data.iter().map(|_| asm.label()).collect();
+    let functions: Vec<usize> = program.functions.iter().map(|_| asm.label()).collect();
+    let fail = asm.label();
+    asm.bind(fail);
+    S::exit(&mut asm, 1);
+
+    for (f, &label) in program.functions.iter().zip(&functions) {
+        asm.bind(label);
+        let _ = function::<S>(&mut asm, program, f, &texts, &functions, fail, None);
+    }
+
+    let mut thunk_labels: Vec<(String, usize, usize)> = Vec::with_capacity(exports.len());
+    for (name, fn_idx) in exports {
+        let start = asm.label();
+        let end = asm.label();
+        asm.bind(start);
+        emit_c_abi_thunk::<S>(&mut asm, &program.functions[*fn_idx], functions[*fn_idx]);
+        asm.bind(end);
+        thunk_labels.push((name.clone(), start, end));
+    }
+
+    asm.relax();
+
+    let symbols: Vec<super::archive::ObjectSymbol> = thunk_labels
+        .into_iter()
+        .map(|(name, start, end)| {
+            let offset = asm.label_offset(start);
+            let size = asm.label_offset(end) - offset;
+            super::archive::ObjectSymbol { name, offset, size }
+        })
+        .collect();
+    let data: Vec<(usize, Vec<u8>)> = texts
+        .into_iter()
+        .zip(program.data.iter().map(|d| d.bytes.clone()))
+        .collect();
+    let (bytes, relocs) = asm.finish_object(&data);
+    (bytes, symbols, relocs)
+}
+
+/// Emits a System V AMD64 C-ABI adapter thunk calling internal Smith function
+/// `f` at `target_label`.
+///
+/// System V AMD64 passes integers/pointers in `[RDI, RSI, RDX, RCX, R8, R9]`,
+/// floats in `[XMM0..XMM7]`, remaining arguments on the C stack at
+/// `[rsp + 8 + 8*k]`, and returns integer/pointer results in `RAX`.
+/// Smith's internal ABI passes integers in `[RDI, RSI, R8, R9, R10]`, floats in
+/// `[XMM0..XMM7]`, remaining arguments in the caller's outgoing area
+/// `[rsp + S::RESERVED + at]`, and returns integer/pointer results in `RDI`.
+fn emit_c_abi_thunk<S: System>(asm: &mut Asm, f: &Function, target_label: usize) {
+    const C_INT_REGS: [Reg; 6] = [RDI, RSI, RDX, RCX, R8, R9];
+    let passed = [REGISTERS.passed, FLOAT_REGISTERS.passed];
+    let area = call_area(f, passed);
+    let mut out_size = 0u32;
+    for (p, placed) in f.blocks[0].params.iter().zip(&area.params) {
+        if let Passed::Frame(at) = *placed {
+            out_size = out_size.max(at + size(f.types[p.0]));
+        }
+    }
+    // On entry `rsp % 16 == 8`; reserving `round_up(..., 16) + 8` aligns `rsp` to 16 before `call`.
+    let frame_size = round_up(S::RESERVED + out_size, 16) + 8;
+    asm.reserve_stack(frame_size);
+
+    // Track C ABI source location for every parameter in order.
+    let mut c_int_idx = 0usize;
+    let mut c_flt_idx = 0usize;
+    let mut c_stack_slot = 0u32;
+
+    // Pass 1: copy any parameter that lands in Smith's outgoing stack frame
+    // (`Passed::Frame(at)`) before we clobber any C argument register.
+    for (p, placed) in f.blocks[0].params.iter().zip(&area.params) {
+        let ty = f.types[p.0];
+        let is_float = alloc::kind(ty) == 1;
+        let width = size(ty);
+        let c_stack_off = if is_float {
+            let idx = c_flt_idx;
+            c_flt_idx += 1;
+            if idx < 8 {
+                None
+            } else {
+                let off = frame_size + 8 + c_stack_slot * 8;
+                c_stack_slot += 1;
+                Some(off)
+            }
+        } else {
+            let idx = c_int_idx;
+            c_int_idx += 1;
+            if idx < C_INT_REGS.len() {
+                None
+            } else {
+                let off = frame_size + 8 + c_stack_slot * 8;
+                c_stack_slot += 1;
+                Some(off)
+            }
+        };
+        if let Passed::Frame(at) = *placed {
+            let dst = Place::Frame(S::RESERVED + at);
+            if is_float {
+                let src_off = c_stack_off.expect("float >= 8 arrives on C stack");
+                asm.float_load(XMM15, width, Place::Frame(src_off));
+                asm.float_store(dst, XMM15, width);
+            } else if let Some(src_off) = c_stack_off {
+                asm.load(RAX, width, false, Place::Frame(src_off));
+                asm.store(dst, RAX, width);
+            } else {
+                // Integer arg 5 (0-indexed) arrives in C's R9.
+                let src_reg = C_INT_REGS[c_int_idx - 1];
+                asm.store(dst, src_reg, width);
+            }
+        }
+    }
+
+    // Pass 2: shuffle C integer register args [2, 3, 4] = [RDX, RCX, R8] into
+    // Smith's [R8, R9, R10] in reverse order so R8 is read before being written.
+    // Int args 0..2 (RDI, RSI) and float args 0..8 (XMM0..XMM7) are already in place.
+    if c_int_idx >= 5 {
+        asm.mov(R10, R8);
+    }
+    if c_int_idx >= 4 {
+        asm.mov(R9, RCX);
+    }
+    if c_int_idx >= 3 {
+        asm.mov(R8, RDX);
+    }
+
+    asm.call(target_label);
+
+    if let Some(&ret_ty) = f.results.first()
+        && alloc::kind(ret_ty) == 0
+    {
+        asm.mov(RAX, RDI);
+    }
+
+    asm.release_stack(frame_size);
+    asm.ret();
 }
 
 /// Where a value is held, in the code.
