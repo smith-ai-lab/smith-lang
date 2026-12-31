@@ -151,6 +151,9 @@ enum RawTok<'a> {
     /// Interpolated string broken into verbatim text slices and expression tokens.
     Interp(Vec<RawPiece<'a>>),
     Punct(&'static str),
+    /// `<` with no preceding whitespace on the same line (used to recognize
+    /// unit annotations like `f64<m>` and `0..60<s>`).
+    TightLt,
 }
 
 #[derive(Clone, Debug)]
@@ -161,7 +164,7 @@ enum RawPiece<'a> {
 
 impl RawTok<'_> {
     fn is_punct(&self, p: &str) -> bool {
-        matches!(self, RawTok::Punct(s) if *s == p)
+        matches!(self, RawTok::Punct(s) if *s == p) || (p == "<" && matches!(self, RawTok::TightLt))
     }
 
     fn is_keyword(&self, kw: &str) -> bool {
@@ -366,17 +369,18 @@ fn starts_continuation(tokens: &[RawTok<'_>]) -> bool {
     )
 }
 
-fn ends_with_continuation(tokens: &[RawTok<'_>], effect_angles: &[bool]) -> bool {
+fn ends_with_continuation(tokens: &[RawTok<'_>], angles: &[AngleKind]) -> bool {
     let Some(last) = tokens.last() else {
         return false;
     };
     let last_idx = tokens.len() - 1;
-    if effect_angles[last_idx] {
+    if angles[last_idx] != AngleKind::None {
         return false;
     }
     matches!(
         last,
         RawTok::Keyword("and" | "or")
+            | RawTok::TightLt
             | RawTok::Punct(
                 "+" | "-"
                     | "*"
@@ -402,21 +406,39 @@ fn ends_with_continuation(tokens: &[RawTok<'_>], effect_angles: &[bool]) -> bool
     )
 }
 
-/// Marks `<` and `>` tokens that delimit an effect list (`<Console, Alloc>`),
-/// distinguishing them from comparison operators (`a < b`).
-fn mark_effect_angles(tokens: &[RawTok<'_>]) -> Vec<bool> {
-    let mut marks = vec![false; tokens.len()];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AngleKind {
+    None,
+    /// Effect list delimiter (`<Console, Alloc>`): space before `<`, no space inside.
+    Effect,
+    /// Unit annotation delimiter (`f64<m / s>`, `0..60<s>`): no space before `<` or inside.
+    Unit,
+}
+
+/// Marks `<` and `>` tokens that delimit an effect list (`<Console, Alloc>`) or
+/// a unit annotation (`f64<m / s>`, `0..60<s>`), distinguishing them from
+/// comparison operators (`a < b`).
+fn mark_effect_angles(tokens: &[RawTok<'_>]) -> Vec<AngleKind> {
+    let mut marks = vec![AngleKind::None; tokens.len()];
     let is_effects_def = matches!(
         tokens,
         [RawTok::Keyword("effects"), ..] | [RawTok::Keyword("pub"), RawTok::Keyword("effects"), ..]
     );
     let mut i = 0;
     while i < tokens.len() {
-        if tokens[i].is_punct("<")
-            && let Some(close) = match_effect_list(tokens, i, is_effects_def)
+        if matches!(tokens[i], RawTok::TightLt)
+            && let Some(close) = match_unit_angle(tokens, i)
         {
-            marks[i] = true;
-            marks[close] = true;
+            marks[i] = AngleKind::Unit;
+            marks[close] = AngleKind::Unit;
+            i = close + 1;
+            continue;
+        }
+        if tokens[i].is_punct("<")
+            && let Some(close) = match_effect_list(tokens, i, is_effects_def, &marks)
+        {
+            marks[i] = AngleKind::Effect;
+            marks[close] = AngleKind::Effect;
             i = close + 1;
             continue;
         }
@@ -425,14 +447,99 @@ fn mark_effect_angles(tokens: &[RawTok<'_>]) -> Vec<bool> {
     marks
 }
 
-fn match_effect_list(tokens: &[RawTok<'_>], open: usize, is_effects_def: bool) -> Option<usize> {
+fn is_numeric_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "f32"
+            | "f64"
+            | "Int"
+            | "Nat"
+            | "Byte"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+    )
+}
+
+fn match_unit_angle(tokens: &[RawTok<'_>], open: usize) -> Option<usize> {
+    if open == 0 {
+        return None;
+    }
+    let valid_prev = match &tokens[open - 1] {
+        RawTok::Ident(name) => {
+            is_numeric_type_name(name) || (open >= 2 && tokens[open - 2].is_punct(".."))
+        }
+        RawTok::Literal(_) => open >= 2 && tokens[open - 2].is_punct(".."),
+        _ => false,
+    };
+    if !valid_prev {
+        return None;
+    }
+
+    let mut j = open + 1;
+    let mut paren_depth = 0usize;
+    let mut count = 0usize;
+    while j < tokens.len() {
+        if tokens[j].is_punct(">") && paren_depth == 0 {
+            if count == 0 {
+                return None;
+            }
+            if j == open + 2
+                && let RawTok::Ident(name) = tokens[open + 1]
+                && matches!(tokens.get(j + 1), Some(RawTok::Punct("{")))
+                && matches!(
+                    name,
+                    "Console" | "Alloc" | "Time" | "Fs" | "Net" | "Process" | "Exit" | "Tasks"
+                )
+            {
+                return None;
+            }
+            let valid_next = matches!(
+                tokens.get(j + 1),
+                None | Some(RawTok::Punct(
+                    "{" | "," | ")" | "]" | "=" | ";" | "->" | "<"
+                )) | Some(RawTok::TightLt)
+                    | Some(RawTok::Keyword("requires" | "ensures"))
+                    | Some(RawTok::Ident("decreases"))
+            );
+            return valid_next.then_some(j);
+        }
+        match &tokens[j] {
+            RawTok::Ident(_) | RawTok::Literal(_) => count += 1,
+            RawTok::Punct("(") => paren_depth += 1,
+            RawTok::Punct(")") => {
+                if paren_depth == 0 {
+                    return None;
+                }
+                paren_depth -= 1;
+            }
+            RawTok::Punct("*" | "/" | "^" | "-" | ".") => {}
+            _ => return None,
+        }
+        j += 1;
+    }
+    None
+}
+
+fn match_effect_list(
+    tokens: &[RawTok<'_>],
+    open: usize,
+    is_effects_def: bool,
+    marks: &[AngleKind],
+) -> Option<usize> {
     // Check what precedes `<`.
     if open > 0 {
         let prev = &tokens[open - 1];
         let valid_prev = matches!(
             prev,
             RawTok::Punct(")" | "]") | RawTok::Ident(_) | RawTok::Literal(_)
-        ) || (is_effects_def && prev.is_punct("="));
+        ) || (prev.is_punct(">") && marks[open - 1] == AngleKind::Unit)
+            || (is_effects_def && prev.is_punct("="));
         if !valid_prev {
             return None;
         }
@@ -487,7 +594,7 @@ fn match_effect_list(tokens: &[RawTok<'_>], open: usize, is_effects_def: bool) -
 
 fn format_inline_tokens(
     tokens: &[RawTok<'_>],
-    effect_angles: &[bool],
+    angles: &[AngleKind],
     leading_closed_impl_generics: &[bool],
     out: &mut String,
 ) {
@@ -496,7 +603,7 @@ fn format_inline_tokens(
 
     for i in 0..tokens.len() {
         let curr = &tokens[i];
-        let curr_is_effect = effect_angles[i];
+        let curr_angle = angles[i];
 
         // Track whether the immediately preceding token was a `]` closing `impl[...]`.
         let prev_is_impl_close = if i > 0 && tokens[i - 1].is_punct("]") {
@@ -511,14 +618,14 @@ fn format_inline_tokens(
 
         if i > 0 {
             let prev = &tokens[i - 1];
-            let prev_is_effect = effect_angles[i - 1];
+            let prev_angle = angles[i - 1];
             if needs_space(
                 prev,
-                prev_is_effect,
+                prev_angle,
                 prev_was_unary_minus,
                 prev_is_impl_close,
                 curr,
-                curr_is_effect,
+                curr_angle,
                 is_use_line,
             ) {
                 out.push(' ');
@@ -558,24 +665,25 @@ fn is_unary_minus(tokens: &[RawTok<'_>], idx: usize) -> bool {
 
 fn needs_space(
     prev: &RawTok<'_>,
-    prev_is_effect: bool,
+    prev_angle: AngleKind,
     prev_was_unary_minus: bool,
     prev_is_impl_close: bool,
     curr: &RawTok<'_>,
-    curr_is_effect: bool,
+    curr_angle: AngleKind,
     is_use_line: bool,
 ) -> bool {
-    // Never space after `(`, `[`, `.`, `..`, `!`, unary `-`, or effect `<`.
+    // Never space after `(`, `[`, `.`, `..`, `!`, unary `-`, or opening `<` of effect/unit.
     if matches!(prev, RawTok::Punct("(" | "[" | "." | ".." | "!"))
         || prev_was_unary_minus
-        || (prev.is_punct("<") && prev_is_effect)
+        || (prev.is_punct("<") && prev_angle != AngleKind::None)
     {
         return false;
     }
 
-    // Never space before `)`, `]`, `,`, `:`, `;`, or effect `>`.
+    // Never space before `)`, `]`, `,`, `:`, `;`, unit `<`, or closing `>` of effect/unit.
     if matches!(curr, RawTok::Punct(")" | "]" | "," | ":" | ";"))
-        || (curr.is_punct(">") && curr_is_effect)
+        || (curr.is_punct("<") && curr_angle == AngleKind::Unit)
+        || (curr.is_punct(">") && curr_angle != AngleKind::None)
     {
         return false;
     }
@@ -637,6 +745,7 @@ fn emit_token(tok: &RawTok<'_>, out: &mut String) {
         RawTok::Ident(s) | RawTok::Literal(s) => out.push_str(s),
         RawTok::Keyword(kw) => out.push_str(kw),
         RawTok::Punct(p) => out.push_str(p),
+        RawTok::TightLt => out.push('<'),
         RawTok::Interp(pieces) => {
             out.push('"');
             for piece in pieces {
@@ -708,11 +817,18 @@ impl<'a> LineScanner<'a> {
     fn scan_all(&mut self) -> Vec<RawTok<'a>> {
         let mut tokens = Vec::new();
         loop {
+            let before = self.rest.len();
             self.skip_spaces();
+            let had_space = self.rest.len() != before;
             let Some(c) = self.peek() else {
                 break;
             };
-            tokens.push(self.scan_one(c));
+            let tok = self.scan_one(c);
+            if !had_space && !tokens.is_empty() && tok.is_punct("<") {
+                tokens.push(RawTok::TightLt);
+            } else {
+                tokens.push(tok);
+            }
         }
         tokens
     }
