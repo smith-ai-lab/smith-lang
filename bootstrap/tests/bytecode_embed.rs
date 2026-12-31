@@ -11,7 +11,8 @@ use smith::bytecode_decode::{
     ValType, WasmModule,
 };
 use smith::bytecode_lower::{
-    EmbedOptions, SMITH_AOT_ERR_OOM, SMITH_AOT_ERR_TRAP, SMITH_AOT_OK, lower_embeddable,
+    EmbedOptions, SMITH_AOT_ERR_OOM, SMITH_AOT_ERR_OUT_OF_FUEL, SMITH_AOT_ERR_TRAP, SMITH_AOT_OK,
+    lower_embeddable,
 };
 use smith::scalar;
 use smith::target::Target;
@@ -49,6 +50,14 @@ pub const MACHINE: &[Test] = &[
     (
         "bytecode_embed_multi_instance_trap_propagation",
         bytecode_embed_multi_instance_trap_propagation,
+    ),
+    (
+        "bytecode_embed_sandbox_fuel_and_memory_cap",
+        bytecode_embed_sandbox_fuel_and_memory_cap,
+    ),
+    (
+        "bytecode_embed_multi_instance_sandbox_fuel_and_cap",
+        bytecode_embed_multi_instance_sandbox_fuel_and_cap,
     ),
 ];
 
@@ -576,10 +585,23 @@ fn bytecode_embed_lowering_passes_and_header() {
     assert!(header.contains(&format!("#define SMITH_AOT_OK {SMITH_AOT_OK}")));
     assert!(header.contains(&format!("#define SMITH_AOT_ERR_TRAP {SMITH_AOT_ERR_TRAP}")));
     assert!(header.contains(&format!("#define SMITH_AOT_ERR_OOM {SMITH_AOT_ERR_OOM}")));
+    assert!(header.contains(&format!(
+        "#define SMITH_AOT_ERR_OUT_OF_FUEL {SMITH_AOT_ERR_OUT_OF_FUEL}"
+    )));
     assert!(header.contains("typedef struct my_plugin_instance my_plugin_instance;"));
+    assert!(header.contains("typedef struct my_plugin_config {"));
     assert!(header.contains("my_plugin_instance* my_plugin_new(void);"));
+    assert!(header.contains(
+        "my_plugin_instance* my_plugin_new_with_config(const my_plugin_hosts* hosts, void* user_ctx, const my_plugin_config* config);"
+    ));
     assert!(header.contains("void my_plugin_free(my_plugin_instance* inst);"));
     assert!(header.contains("int32_t my_plugin_last_error(const my_plugin_instance* inst);"));
+    assert!(header.contains("void my_plugin_set_fuel(my_plugin_instance* inst, uint64_t fuel);"));
+    assert!(header.contains("void my_plugin_clear_fuel(my_plugin_instance* inst);"));
+    assert!(header.contains("uint64_t my_plugin_remaining_fuel(const my_plugin_instance* inst);"));
+    assert!(header.contains(
+        "void my_plugin_set_max_memory_pages(my_plugin_instance* inst, uint32_t max_pages);"
+    ));
     assert!(header.contains(
         "int32_t my_plugin_call_add(my_plugin_instance* inst, int32_t p0, int32_t p1, int32_t* out_0);"
     ));
@@ -1933,5 +1955,504 @@ int main(void) {
     assert_eq!(
         String::from_utf8_lossy(&run_out.stdout).trim(),
         "MULTI_COMP_OK"
+    );
+}
+
+fn bytecode_embed_sandbox_fuel_and_memory_cap() {
+    let Some(host) = Target::host() else {
+        return;
+    };
+    if !host.supports_staticlib() {
+        return;
+    }
+
+    fn push_u32(out: &mut Vec<u8>, mut v: u32) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+    fn push_name(out: &mut Vec<u8>, s: &str) {
+        push_u32(out, s.len() as u32);
+        out.extend_from_slice(s.as_bytes());
+    }
+    fn push_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+        out.push(id);
+        push_u32(out, payload.len() as u32);
+        out.extend_from_slice(payload);
+    }
+
+    // Core module with memory (min=2, max=None) and 6 exports:
+    //   0: inf_loop() -> ()
+    //   1: count_loop(n: i32) -> i32
+    //   2: recurse(n: i32) -> i32
+    //   3: grow_mem(delta: i32) -> i32
+    //   4: mem_size() -> i32
+    //   5: mem_bomb() -> i32
+    let mut m = b"\0asm\x01\0\0\0".to_vec();
+    // Types: 0: () -> (), 1: (i32) -> i32, 2: () -> i32
+    push_section(
+        &mut m,
+        1,
+        &[
+            3, 0x60, 0, 0, // type 0
+            0x60, 1, 0x7F, 1, 0x7F, // type 1
+            0x60, 0, 1, 0x7F, // type 2
+        ],
+    );
+    // Functions: 6 defined
+    push_section(&mut m, 3, &[6, 0, 1, 1, 1, 2, 2]);
+    // Memory: 1 memory, flags=0x00 (no max), min=2 pages
+    push_section(&mut m, 5, &[1, 0x00, 2]);
+    // Exports
+    let mut exps = vec![6];
+    for (name, idx) in [
+        ("inf_loop", 0u8),
+        ("count_loop", 1),
+        ("recurse", 2),
+        ("grow_mem", 3),
+        ("mem_size", 4),
+        ("mem_bomb", 5),
+    ] {
+        push_name(&mut exps, name);
+        exps.extend_from_slice(&[0x00, idx]);
+    }
+    push_section(&mut m, 7, &exps);
+
+    // Code bodies:
+    let bodies: Vec<Vec<u8>> = vec![
+        // 0: inf_loop(): loop (br 0) end
+        vec![0x00, 0x03, 0x40, 0x0C, 0x00, 0x0B, 0x0B],
+        // 1: count_loop(n): local i=0; block { loop { if !(i<n) br 1; i+=1; br 0 } }; return i
+        vec![
+            0x01, 0x01, 0x7F, // 1 local of i32
+            0x02, 0x40, 0x03, 0x40, // block, loop
+            0x20, 0x01, 0x20, 0x00, 0x48, 0x45, 0x0D, 0x01, // !(i < n) -> br_if 1
+            0x20, 0x01, 0x41, 0x01, 0x6A, 0x21, 0x01, // i = i + 1
+            0x0C, 0x00, // br 0
+            0x0B, 0x0B, // end loop, end block
+            0x20, 0x01, 0x0B, // local.get 1, end
+        ],
+        // 2: recurse(n): if n == 0 { 0 } else { 1 + recurse(n - 1) }
+        vec![
+            0x00, // 0 locals
+            0x20, 0x00, 0x45, // n == 0
+            0x04, 0x7F, // if (result i32)
+            0x41, 0x00, // 0
+            0x05, // else
+            0x20, 0x00, 0x41, 0x01, 0x6B, // n - 1
+            0x10, 0x02, // call recurse
+            0x41, 0x01, 0x6A, // + 1
+            0x0B, 0x0B, // end if, end fn
+        ],
+        // 3: grow_mem(delta): memory.grow(delta)
+        vec![0x00, 0x20, 0x00, 0x40, 0x00, 0x0B],
+        // 4: mem_size(): memory.size
+        vec![0x00, 0x3F, 0x00, 0x0B],
+        // 5: mem_bomb(): local count=0; loop { if memory.grow(1) == -1 break; count += 1 }; return count
+        vec![
+            0x01, 0x01, 0x7F, // 1 local of i32
+            0x02, 0x40, 0x03, 0x40, // block, loop
+            0x41, 0x01, 0x40, 0x00, // memory.grow(1)
+            0x41, 0x7F, 0x46, 0x0D, 0x01, // == -1 -> br_if 1
+            0x20, 0x00, 0x41, 0x01, 0x6A, 0x21, 0x00, // count += 1
+            0x0C, 0x00, // br 0
+            0x0B, 0x0B, // end loop, end block
+            0x20, 0x00, 0x0B, // return count
+        ],
+    ];
+    let mut code = Vec::new();
+    push_u32(&mut code, bodies.len() as u32);
+    for b in &bodies {
+        push_u32(&mut code, b.len() as u32);
+        code.extend_from_slice(b);
+    }
+    push_section(&mut m, 10, &code);
+
+    let decoded = bytecode_decode::decode_module(&m).expect("decode sandbox module");
+    bytecode_decode::validate_module(&decoded).expect("validate sandbox module");
+
+    let dir = std::env::temp_dir().join(format!(
+        "smith_bytecode_embed_sandbox_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mod_path = dir.join(format!("sandbox.{}sm", "wa"));
+    fs::write(&mod_path, &m).expect("write sandbox module");
+
+    let smith_bin = env!("CARGO_BIN_EXE_smith");
+    let build_out = crate::clock::output_within(
+        Command::new(smith_bin)
+            .arg("build")
+            .arg(&mod_path)
+            .arg("--emit")
+            .arg("staticlib")
+            .arg("-o")
+            .arg(&dir),
+        true,
+    )
+    .expect("run smith build sandbox --emit staticlib");
+    assert!(
+        build_out.status.success(),
+        "smith build sandbox --emit staticlib failed: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+
+    let archive_path = dir.join("libsandbox.a");
+    let header_path = dir.join("sandbox.h");
+    assert!(archive_path.is_file());
+    assert!(header_path.is_file());
+
+    let driver_c = r#"
+#include "sandbox.h"
+#include <stdio.h>
+
+#define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return 1; } } while (0)
+
+int main(void) {
+    // 1. Initial memory cap check: module min_pages = 2 > max_memory_pages = 1 -> NULL without allocating.
+    sandbox_config too_small = { .initial_fuel = 0, .max_memory_pages = 1, .enable_fuel = 0 };
+    CHECK(sandbox_new_with_config(NULL, NULL, &too_small) == NULL, "min_pages > cap must return NULL");
+
+    // 2. Memory bomb capped at max_memory_pages = 4.
+    sandbox_config cap4 = { .initial_fuel = 0, .max_memory_pages = 4, .enable_fuel = 0 };
+    sandbox_instance* inst = sandbox_new_with_config(NULL, NULL, &cap4);
+    CHECK(inst != NULL, "new_with_config cap4");
+    int32_t r = 0;
+    CHECK(sandbox_call_mem_size(inst, &r) == SMITH_AOT_OK && r == 2, "initial mem_size == 2");
+    CHECK(sandbox_call_grow_mem(inst, 1, &r) == SMITH_AOT_OK && r == 2, "grow 2->3");
+    CHECK(sandbox_call_grow_mem(inst, 1, &r) == SMITH_AOT_OK && r == 3, "grow 3->4");
+    CHECK(sandbox_call_grow_mem(inst, 1, &r) == SMITH_AOT_OK && r == -1, "grow past cap returns -1");
+    CHECK(sandbox_call_mem_size(inst, &r) == SMITH_AOT_OK && r == 4, "mem_size capped at 4");
+    CHECK(sandbox_memory_len(inst) == 4 * 65536, "memory_len == 4 pages");
+
+    // Raise runtime cap to 6 and run memory bomb loop: grows 2 more pages then stops cleanly.
+    sandbox_set_max_memory_pages(inst, 6);
+    CHECK(sandbox_call_mem_bomb(inst, &r) == SMITH_AOT_OK && r == 2, "mem_bomb capped at 6");
+    CHECK(sandbox_call_mem_size(inst, &r) == SMITH_AOT_OK && r == 6, "mem_size == 6");
+
+    // Lower runtime cap below current size: grow(0) returns current size, grow(1) returns -1.
+    sandbox_set_max_memory_pages(inst, 3);
+    CHECK(sandbox_call_grow_mem(inst, 0, &r) == SMITH_AOT_OK && r == 6, "grow(0) returns current size");
+    CHECK(sandbox_call_grow_mem(inst, 1, &r) == SMITH_AOT_OK && r == -1, "grow(1) refused below cap");
+
+    // 3. Deterministic fuel metering on infinite loop.
+    sandbox_set_fuel(inst, 50);
+    CHECK(sandbox_remaining_fuel(inst) == 50, "remaining_fuel == 50");
+    CHECK(sandbox_call_inf_loop(inst) == SMITH_AOT_ERR_OUT_OF_FUEL, "inf_loop traps out of fuel");
+    CHECK(sandbox_last_error(inst) == SMITH_AOT_ERR_OUT_OF_FUEL, "last_error == OUT_OF_FUEL");
+    CHECK(sandbox_remaining_fuel(inst) == 0, "remaining_fuel == 0 after inf_loop");
+
+    // 4. Armed with 0 fuel traps immediately on first call.
+    sandbox_set_fuel(inst, 0);
+    CHECK(sandbox_call_mem_size(inst, &r) == SMITH_AOT_ERR_OUT_OF_FUEL, "0 fuel traps immediately");
+    CHECK(sandbox_remaining_fuel(inst) == 0, "remaining_fuel == 0");
+
+    // 5. Refuel and verify exact deterministic decrement.
+    sandbox_set_fuel(inst, 1000);
+    CHECK(sandbox_call_count_loop(inst, 10, &r) == SMITH_AOT_OK && r == 10, "count_loop(10)");
+    // 1 (fn entry) + 11 (loop header checks for i=0..=10) = 12 fuel consumed.
+    CHECK(sandbox_remaining_fuel(inst) == 988, "exact remaining_fuel == 988");
+
+    // 6. Deep recursion traps deterministically before blowing the stack.
+    sandbox_set_fuel(inst, 200);
+    CHECK(sandbox_call_recurse(inst, 1000000, &r) == SMITH_AOT_ERR_OUT_OF_FUEL, "deep recursion traps out of fuel");
+    CHECK(sandbox_last_error(inst) == SMITH_AOT_ERR_OUT_OF_FUEL, "last_error after recursion");
+    CHECK(sandbox_remaining_fuel(inst) == 0, "remaining_fuel == 0 after recursion");
+
+    // 7. Disable fuel metering with clear_fuel.
+    sandbox_clear_fuel(inst);
+    CHECK(sandbox_call_count_loop(inst, 500, &r) == SMITH_AOT_OK && r == 500, "clear_fuel allows unlimited loop");
+
+    // 8. NULL safety.
+    CHECK(sandbox_remaining_fuel(NULL) == 0, "remaining_fuel(NULL) == 0");
+    sandbox_set_fuel(NULL, 10);
+    sandbox_clear_fuel(NULL);
+    sandbox_set_max_memory_pages(NULL, 2);
+    sandbox_free(inst);
+
+    // 9. Initial config with enable_fuel = 1 & initial_fuel = 0 traps immediately.
+    sandbox_config zero_fuel = { .initial_fuel = 0, .max_memory_pages = 0, .enable_fuel = 1 };
+    sandbox_instance* inst2 = sandbox_new_with_config(NULL, NULL, &zero_fuel);
+    CHECK(inst2 != NULL, "new_with_config zero_fuel");
+    CHECK(sandbox_call_mem_size(inst2, &r) == SMITH_AOT_ERR_OUT_OF_FUEL, "config zero_fuel traps");
+    sandbox_free(inst2);
+
+    // 10. Backwards compatibility: _new() is uncapped and unmetered.
+    sandbox_instance* compat = sandbox_new();
+    CHECK(compat != NULL, "sandbox_new()");
+    CHECK(sandbox_call_count_loop(compat, 200, &r) == SMITH_AOT_OK && r == 200, "compat count_loop");
+    CHECK(sandbox_call_grow_mem(compat, 3, &r) == SMITH_AOT_OK && r == 2, "compat grow_mem");
+    sandbox_free(compat);
+
+    printf("SANDBOX_ALL_OK\n");
+    return 0;
+}
+"#;
+
+    let driver_path = dir.join("driver.c");
+    let exe_path = dir.join("driver");
+    fs::write(&driver_path, driver_c).expect("write sandbox driver.c");
+
+    let cc_out = crate::clock::output_within(
+        Command::new("cc")
+            .arg("-std=c11")
+            .arg("-O2")
+            .arg("-pthread")
+            .arg("-I")
+            .arg(&dir)
+            .arg(&driver_path)
+            .arg(&archive_path)
+            .arg("-o")
+            .arg(&exe_path),
+        true,
+    )
+    .expect("compile C sandbox driver with cc");
+    assert!(
+        cc_out.status.success(),
+        "cc link failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cc_out.stdout),
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+
+    let run_out = crate::clock::output_within(&mut Command::new(&exe_path), true)
+        .expect("run linked C sandbox driver");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        run_out.status.success(),
+        "C sandbox driver failed (exit {:?}):\nstdout: {}\nstderr: {}",
+        run_out.status.code(),
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_out.stdout).trim(),
+        "SANDBOX_ALL_OK"
+    );
+}
+
+fn bytecode_embed_multi_instance_sandbox_fuel_and_cap() {
+    let Some(host) = Target::host() else {
+        return;
+    };
+    if !host.supports_staticlib() {
+        return;
+    }
+
+    fn push_u32(out: &mut Vec<u8>, mut v: u32) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+    fn push_name(out: &mut Vec<u8>, s: &str) {
+        push_u32(out, s.len() as u32);
+        out.extend_from_slice(s.as_bytes());
+    }
+    fn push_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+        out.push(id);
+        push_u32(out, payload.len() as u32);
+        out.extend_from_slice(payload);
+    }
+
+    // Core module 0 (`worker`): memory (min=1, max=16), exports `spin_and_grow(iters: i32, delta: i32) -> i32`.
+    let mut mod_a = b"\0asm\x01\0\0\0".to_vec();
+    push_section(&mut mod_a, 1, &[1, 0x60, 2, 0x7F, 0x7F, 1, 0x7F]);
+    push_section(&mut mod_a, 3, &[1, 0]);
+    push_section(&mut mod_a, 5, &[1, 0x01, 1, 16]);
+    let mut ea = vec![1];
+    push_name(&mut ea, "spin_and_grow");
+    ea.extend_from_slice(&[0x00, 0]);
+    push_section(&mut mod_a, 7, &ea);
+    // local i=0; loop until i >= iters { i += 1 }; return memory.grow(delta)
+    let ba = vec![
+        0x01, 0x01, 0x7F, // 1 local (idx 2 = i)
+        0x02, 0x40, 0x03, 0x40, // block, loop
+        0x20, 0x02, 0x20, 0x00, 0x48, 0x45, 0x0D, 0x01, // !(i < iters) -> br_if 1
+        0x20, 0x02, 0x41, 0x01, 0x6A, 0x21, 0x02, // i += 1
+        0x0C, 0x00, // br 0
+        0x0B, 0x0B, // end loop, end block
+        0x20, 0x01, 0x40, 0x00, // memory.grow(delta)
+        0x0B,
+    ];
+    let mut ca = vec![1];
+    push_u32(&mut ca, ba.len() as u32);
+    ca.extend_from_slice(&ba);
+    push_section(&mut mod_a, 10, &ca);
+
+    // Core module 1 (`facade`): imports `("worker", "spin_and_grow")`, exports `run(iters, delta) -> i32`.
+    let mut mod_b = b"\0asm\x01\0\0\0".to_vec();
+    push_section(&mut mod_b, 1, &[1, 0x60, 2, 0x7F, 0x7F, 1, 0x7F]);
+    let mut ib = vec![1];
+    push_name(&mut ib, "worker");
+    push_name(&mut ib, "spin_and_grow");
+    ib.extend_from_slice(&[0x00, 0]);
+    push_section(&mut mod_b, 2, &ib);
+    push_section(&mut mod_b, 3, &[1, 0]);
+    let mut eb = vec![1];
+    push_name(&mut eb, "run");
+    eb.extend_from_slice(&[0x00, 1]);
+    push_section(&mut mod_b, 7, &eb);
+    let bb = vec![0x00, 0x20, 0x00, 0x20, 0x01, 0x10, 0x00, 0x0B];
+    let mut cb = vec![1];
+    push_u32(&mut cb, bb.len() as u32);
+    cb.extend_from_slice(&bb);
+    push_section(&mut mod_b, 10, &cb);
+
+    let mut comp = vec![0x00, b'a', b's', b'm', 0x0d, 0x00, 0x01, 0x00];
+    push_section(&mut comp, 1, &mod_a);
+    push_section(&mut comp, 1, &mod_b);
+    push_section(&mut comp, 2, &[1, 0x00, 0, 0]);
+    let mut al0 = vec![1, 0x00, 0x00, 0x01, 0];
+    push_name(&mut al0, "spin_and_grow");
+    push_section(&mut comp, 6, &al0);
+    let mut ft = vec![1, 0x40, 2];
+    push_name(&mut ft, "iters");
+    ft.push(0x7A);
+    push_name(&mut ft, "delta");
+    ft.extend_from_slice(&[0x7A, 0x00, 0x7A]);
+    push_section(&mut comp, 7, &ft);
+    push_section(&mut comp, 8, &[1, 0x00, 0x00, 0, 0, 0]);
+    push_section(&mut comp, 8, &[1, 0x01, 0x00, 0, 0]);
+    let mut bag = vec![1, 0x01, 1];
+    push_name(&mut bag, "spin_and_grow");
+    bag.extend_from_slice(&[0x00, 1]);
+    push_section(&mut comp, 2, &bag);
+    let mut ci2 = vec![1, 0x00, 1, 1];
+    push_name(&mut ci2, "worker");
+    ci2.extend_from_slice(&[0x12, 1]);
+    push_section(&mut comp, 2, &ci2);
+    let mut al1 = vec![1, 0x00, 0x00, 0x01, 2];
+    push_name(&mut al1, "run");
+    push_section(&mut comp, 6, &al1);
+    push_section(&mut comp, 8, &[1, 0x00, 0x00, 2, 0, 0]);
+    let mut exp = vec![1, 0x00];
+    push_name(&mut exp, "run");
+    exp.extend_from_slice(&[0x01, 1, 0x00]);
+    push_section(&mut comp, 11, &exp);
+
+    let dir = std::env::temp_dir().join(format!(
+        "smith_bytecode_embed_multi_sandbox_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let comp_path = dir.join(format!("multi_sb.{}sm", "wa"));
+    fs::write(&comp_path, &comp).expect("write multi-instance sandbox component");
+
+    let smith_bin = env!("CARGO_BIN_EXE_smith");
+    let build_out = crate::clock::output_within(
+        Command::new(smith_bin)
+            .arg("build")
+            .arg(&comp_path)
+            .arg("--emit")
+            .arg("staticlib")
+            .arg("-o")
+            .arg(&dir),
+        true,
+    )
+    .expect("run smith build multi_sb --emit staticlib");
+    assert!(
+        build_out.status.success(),
+        "smith build multi_sb --emit staticlib failed: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+
+    let archive_path = dir.join("libmulti_sb.a");
+    let header_path = dir.join("multi_sb.h");
+    assert!(archive_path.is_file());
+    assert!(header_path.is_file());
+
+    let driver_c = r#"
+#include "multi_sb.h"
+#include <stdio.h>
+
+#define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return 1; } } while (0)
+
+int main(void) {
+    multi_sb_config cfg = { .initial_fuel = 100, .max_memory_pages = 3, .enable_fuel = 1 };
+    multi_sb_instance* inst = multi_sb_new_with_config(NULL, NULL, &cfg);
+    CHECK(inst != NULL, "multi_sb_new_with_config");
+
+    int32_t out = 0;
+    // Call crosses facade -> worker: fuel = 1 (facade) + 1 (worker) + 11 (loop) = 13 -> 87 left.
+    CHECK(multi_sb_call_run(inst, 10, 1, &out) == SMITH_AOT_OK && out == 1, "run(10, 1) -> 1");
+    CHECK(multi_sb_remaining_fuel(inst) == 87, "shared fuel across instances == 87");
+
+    // Grow 2 -> 3 succeeds; grow 3 -> 4 refused by shared max_memory_pages cap!
+    CHECK(multi_sb_call_run(inst, 5, 1, &out) == SMITH_AOT_OK && out == 2, "run(5, 1) -> 2");
+    CHECK(multi_sb_call_run(inst, 5, 1, &out) == SMITH_AOT_OK && out == -1, "child memory capped at 3");
+
+    // Exhaust fuel inside child worker instance -> propagates SMITH_AOT_ERR_OUT_OF_FUEL to host.
+    CHECK(multi_sb_call_run(inst, 1000, 0, &out) == SMITH_AOT_ERR_OUT_OF_FUEL, "child out-of-fuel propagated");
+    CHECK(multi_sb_last_error(inst) == SMITH_AOT_ERR_OUT_OF_FUEL, "last_error == OUT_OF_FUEL");
+    CHECK(multi_sb_remaining_fuel(inst) == 0, "remaining_fuel == 0");
+
+    // Refuel and verify clean recovery + runtime cap update.
+    multi_sb_set_fuel(inst, 500);
+    multi_sb_set_max_memory_pages(inst, 4);
+    CHECK(multi_sb_call_run(inst, 5, 1, &out) == SMITH_AOT_OK && out == 3, "recovered and grew to 4");
+
+    multi_sb_free(inst);
+    printf("MULTI_SANDBOX_OK\n");
+    return 0;
+}
+"#;
+
+    let driver_path = dir.join("driver.c");
+    let exe_path = dir.join("driver");
+    fs::write(&driver_path, driver_c).expect("write multi_sb driver.c");
+
+    let cc_out = crate::clock::output_within(
+        Command::new("cc")
+            .arg("-std=c11")
+            .arg("-O2")
+            .arg("-pthread")
+            .arg("-I")
+            .arg(&dir)
+            .arg(&driver_path)
+            .arg(&archive_path)
+            .arg("-o")
+            .arg(&exe_path),
+        true,
+    )
+    .expect("compile C multi_sb driver with cc");
+    assert!(
+        cc_out.status.success(),
+        "cc link failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cc_out.stdout),
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+
+    let run_out = crate::clock::output_within(&mut Command::new(&exe_path), true)
+        .expect("run linked C multi_sb driver");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        run_out.status.success(),
+        "C multi_sb driver failed (exit {:?}):\nstdout: {}\nstderr: {}",
+        run_out.status.code(),
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_out.stdout).trim(),
+        "MULTI_SANDBOX_OK"
     );
 }

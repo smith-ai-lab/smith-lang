@@ -118,6 +118,9 @@ pub const SMITH_AOT_OK: i32 = 0;
 pub const SMITH_AOT_ERR_TRAP: i32 = 1;
 /// Out-of-memory error status code.
 pub const SMITH_AOT_ERR_OOM: i32 = 2;
+/// Out-of-fuel error status code returned when deterministic fuel metering
+/// reaches zero.
+pub const SMITH_AOT_ERR_OUT_OF_FUEL: i32 = 3;
 
 /// Context passed to a custom [`HostImportBuilder`].
 #[derive(Clone, Copy, Debug)]
@@ -396,6 +399,13 @@ struct ModuleLayout {
     inst_self_off: Option<u64>,
     /// Offset of the inline host callback vtable slots (`N * 8` bytes) in `ctx`.
     host_vtable_off: Option<u64>,
+    /// Offset of the 8-byte pointer to the active 24-byte `SandboxState`
+    /// (`+0: fuel_enabled: u64`, `+8: fuel: u64`, `+16: max_memory_pages: u64`).
+    /// Points to `ctx + sandbox_inline_off` for single-instance modules, or to
+    /// the parent component's shared `SandboxState` for multi-instance components.
+    sandbox_ptr_off: Option<u64>,
+    /// Offset of this instance's inline 24-byte `SandboxState` in `ctx`.
+    sandbox_inline_off: Option<u64>,
     /// For each imported function in `imported_funcs`: `Some((local_slot, caller_slot))`
     /// when lowered as a C host callback in embeddable mode, or `None` when handled
     /// by an internal/custom `HostImports` shim.
@@ -597,7 +607,14 @@ impl ModuleLayout {
             }
         }
 
-        let (trap_code_off, user_ctx_off, inst_self_off, host_vtable_off) = if embed {
+        let (
+            trap_code_off,
+            user_ctx_off,
+            inst_self_off,
+            host_vtable_off,
+            sandbox_ptr_off,
+            sandbox_inline_off,
+        ) = if embed {
             off = off.next_multiple_of(8);
             let trap_off = off;
             off += 8;
@@ -612,9 +629,20 @@ impl ModuleLayout {
             } else {
                 None
             };
-            (Some(trap_off), Some(user_off), Some(self_off), vtable_off)
+            let s_ptr_off = off;
+            off += 8;
+            let s_inline_off = off;
+            off += 24;
+            (
+                Some(trap_off),
+                Some(user_off),
+                Some(self_off),
+                vtable_off,
+                Some(s_ptr_off),
+                Some(s_inline_off),
+            )
         } else {
-            (None, None, None, None)
+            (None, None, None, None, None, None)
         };
 
         // Ensure ctx_bytes is a non-zero multiple of 8 when needs_ctx is true.
@@ -632,6 +660,8 @@ impl ModuleLayout {
             user_ctx_off,
             inst_self_off,
             host_vtable_off,
+            sandbox_ptr_off,
+            sandbox_inline_off,
             vtable_import_slots,
             num_defined_funcs,
             imported_funcs,
@@ -803,7 +833,7 @@ impl<'a> ModuleHelpers<'a> {
             *self.layout.memories.get(mem_idx as usize).ok_or_else(|| {
                 LowerError::module(format!("memory index {mem_idx} out of bounds"))
             })?;
-        let f = build_memory_grow_helper(mem, mem_idx);
+        let f = build_memory_grow_helper(mem, mem_idx, self.layout.sandbox_ptr_off);
         let idx = self.push_helper(f);
         self.grow_helpers.insert(mem_idx, idx);
         Ok(idx)
@@ -974,6 +1004,8 @@ pub struct EmbeddableProgram {
     pub new_fn: usize,
     /// Index of `<prefix>_new_with_hosts` in `program.functions`.
     pub new_with_hosts_fn: usize,
+    /// Index of `<prefix>_new_with_config` in `program.functions`.
+    pub new_with_config_fn: usize,
     /// Index of `<prefix>_free` in `program.functions`.
     pub free_fn: usize,
     /// Index of `<prefix>_last_error` in `program.functions`.
@@ -986,6 +1018,14 @@ pub struct EmbeddableProgram {
     pub memory_data_fn: usize,
     /// Index of `<prefix>_memory_len` in `program.functions`.
     pub memory_len_fn: usize,
+    /// Index of `<prefix>_set_fuel` in `program.functions`.
+    pub set_fuel_fn: usize,
+    /// Index of `<prefix>_clear_fuel` in `program.functions`.
+    pub clear_fuel_fn: usize,
+    /// Index of `<prefix>_remaining_fuel` in `program.functions`.
+    pub remaining_fuel_fn: usize,
+    /// Index of `<prefix>_set_max_memory_pages` in `program.functions`.
+    pub set_max_memory_pages_fn: usize,
     /// C callback slots for every imported host function.
     pub imports: Vec<EmbedImport>,
     /// C-ABI wrappers for every exported WebAssembly function.
@@ -995,11 +1035,15 @@ pub struct EmbeddableProgram {
 impl EmbeddableProgram {
     /// All C-ABI exported symbols as `(c_symbol_name, function_index)`.
     pub fn exported_symbols(&self) -> Vec<(String, usize)> {
-        let mut syms = Vec::with_capacity(8 + self.exports.len());
+        let mut syms = Vec::with_capacity(13 + self.exports.len());
         syms.push((format!("{}_new", self.prefix), self.new_fn));
         syms.push((
             format!("{}_new_with_hosts", self.prefix),
             self.new_with_hosts_fn,
+        ));
+        syms.push((
+            format!("{}_new_with_config", self.prefix),
+            self.new_with_config_fn,
         ));
         syms.push((format!("{}_free", self.prefix), self.free_fn));
         syms.push((format!("{}_last_error", self.prefix), self.last_error_fn));
@@ -1013,6 +1057,16 @@ impl EmbeddableProgram {
         ));
         syms.push((format!("{}_memory_data", self.prefix), self.memory_data_fn));
         syms.push((format!("{}_memory_len", self.prefix), self.memory_len_fn));
+        syms.push((format!("{}_set_fuel", self.prefix), self.set_fuel_fn));
+        syms.push((format!("{}_clear_fuel", self.prefix), self.clear_fuel_fn));
+        syms.push((
+            format!("{}_remaining_fuel", self.prefix),
+            self.remaining_fuel_fn,
+        ));
+        syms.push((
+            format!("{}_set_max_memory_pages", self.prefix),
+            self.set_max_memory_pages_fn,
+        ));
         for exp in &self.exports {
             syms.push((exp.c_name.clone(), exp.func_index));
         }
@@ -1031,8 +1085,8 @@ impl EmbeddableProgram {
     }
 
     /// Generates a self-contained C99/C++ header declaring the host callback
-    /// vtable struct, instance lifecycle & memory accessors, and every exported
-    /// WebAssembly function.
+    /// vtable struct, sandbox configuration struct, instance lifecycle &
+    /// memory/fuel accessors, and every exported WebAssembly function.
     pub fn c_header(&self) -> String {
         let mut h = String::new();
         h.push_str("#pragma once\n");
@@ -1045,9 +1099,24 @@ impl EmbeddableProgram {
             "#define SMITH_AOT_ERR_TRAP {SMITH_AOT_ERR_TRAP}\n"
         ));
         h.push_str(&format!("#define SMITH_AOT_ERR_OOM {SMITH_AOT_ERR_OOM}\n"));
+        h.push_str(&format!(
+            "#define SMITH_AOT_ERR_OUT_OF_FUEL {SMITH_AOT_ERR_OUT_OF_FUEL}\n"
+        ));
         h.push_str("#endif\n\n");
         let p = &self.prefix;
         h.push_str(&format!("typedef struct {p}_instance {p}_instance;\n\n"));
+        h.push_str("/* Sandbox configuration for instance creation:\n");
+        h.push_str(" *   initial_fuel: fuel units granted when enable_fuel != 0.\n");
+        h.push_str(" *   max_memory_pages: host cap in 64 KiB pages (0 = no host cap).\n");
+        h.push_str(
+            " *   enable_fuel: 0 = unlimited fuel, non-zero = deterministic fuel metering.\n",
+        );
+        h.push_str(" */\n");
+        h.push_str(&format!("typedef struct {p}_config {{\n"));
+        h.push_str("    uint64_t initial_fuel;\n");
+        h.push_str("    uint32_t max_memory_pages;\n");
+        h.push_str("    uint8_t enable_fuel;\n");
+        h.push_str(&format!("}} {p}_config;\n\n"));
         h.push_str(&format!("typedef struct {p}_hosts {{\n"));
         if self.imports.is_empty() {
             h.push_str("    int _reserved;\n");
@@ -1075,6 +1144,9 @@ impl EmbeddableProgram {
         h.push_str(&format!(
             "{p}_instance* {p}_new_with_hosts(const {p}_hosts* hosts, void* user_ctx);\n"
         ));
+        h.push_str(&format!(
+            "{p}_instance* {p}_new_with_config(const {p}_hosts* hosts, void* user_ctx, const {p}_config* config);\n"
+        ));
         h.push_str(&format!("void {p}_free({p}_instance* inst);\n"));
         h.push_str(&format!(
             "int32_t {p}_last_error(const {p}_instance* inst);\n"
@@ -1088,6 +1160,16 @@ impl EmbeddableProgram {
         h.push_str(&format!("uint8_t* {p}_memory_data({p}_instance* inst);\n"));
         h.push_str(&format!(
             "size_t {p}_memory_len(const {p}_instance* inst);\n"
+        ));
+        h.push_str(&format!(
+            "void {p}_set_fuel({p}_instance* inst, uint64_t fuel);\n"
+        ));
+        h.push_str(&format!("void {p}_clear_fuel({p}_instance* inst);\n"));
+        h.push_str(&format!(
+            "uint64_t {p}_remaining_fuel(const {p}_instance* inst);\n"
+        ));
+        h.push_str(&format!(
+            "void {p}_set_max_memory_pages({p}_instance* inst, uint32_t max_pages);\n"
         ));
         if !self.exports.is_empty() {
             h.push('\n');
@@ -1163,6 +1245,8 @@ pub(crate) struct EmbedCoreLowered {
     pub trap_code_off: u64,
     pub user_ctx_off: u64,
     pub inst_self_off: u64,
+    pub sandbox_ptr_off: u64,
+    pub sandbox_inline_off: u64,
     pub imports: Vec<EmbedImport>,
 }
 
@@ -1189,6 +1273,12 @@ pub(crate) fn lower_core_module_embeddable(
     let inst_self_off = layout
         .inst_self_off
         .expect("embeddable lowering always allocates inst_self_off");
+    let sandbox_ptr_off = layout
+        .sandbox_ptr_off
+        .expect("embeddable lowering always allocates sandbox_ptr_off");
+    let sandbox_inline_off = layout
+        .sandbox_inline_off
+        .expect("embeddable lowering always allocates sandbox_inline_off");
 
     let free_fn = lowered.functions.len();
     lowered.functions.push(build_instance_free(&layout, prefix));
@@ -1241,13 +1331,16 @@ pub(crate) fn lower_core_module_embeddable(
         trap_code_off,
         user_ctx_off,
         inst_self_off,
+        sandbox_ptr_off,
+        sandbox_inline_off,
         imports,
     })
 }
 
 /// Lowers `module` in embeddable mode with non-fatal in-process trap return,
 /// host callback vtable (`<prefix>_hosts`), per-instance `void* user_ctx`,
-/// linear memory accessors, and C-ABI `<prefix>_call_<export>` wrappers.
+/// linear memory accessors, configurable memory cap and fuel metering, and
+/// C-ABI `<prefix>_call_<export>` wrappers.
 pub fn lower_embeddable(
     module: &WasmModule,
     opts: &EmbedOptions,
@@ -1270,27 +1363,34 @@ pub fn lower_embeddable_with_hosts(
     let free_fn = core.free_fn;
     let trap_off = core.trap_code_off;
     let user_ctx_off = core.user_ctx_off;
+    let sandbox_off = core.sandbox_inline_off;
     let memory0 = core.lowered.memory0;
 
-    // 1. `<prefix>_new_with_hosts(const <prefix>_hosts* hosts, void* user_ctx) -> ctx`
-    let new_with_hosts_fn = core.lowered.functions.len();
-    core.lowered.functions.push(build_embed_new_with_hosts(
+    // 1. `<prefix>_new_with_config(const <prefix>_hosts* hosts, void* user_ctx, const <prefix>_config* config) -> ctx`
+    let new_with_config_fn = core.lowered.functions.len();
+    core.lowered.functions.push(build_embed_new_with_config(
         init_fn, free_fn, trap_off, &prefix,
     ));
 
-    // 2. `<prefix>_new() -> ctx` (delegates to `<prefix>_new_with_hosts(NULL, NULL)`)
+    // 2. `<prefix>_new_with_hosts(const <prefix>_hosts* hosts, void* user_ctx) -> ctx`
+    let new_with_hosts_fn = core.lowered.functions.len();
+    core.lowered
+        .functions
+        .push(build_embed_new_with_hosts(new_with_config_fn, &prefix));
+
+    // 3. `<prefix>_new() -> ctx` (delegates to `<prefix>_new_with_hosts(NULL, NULL)`)
     let new_fn = core.lowered.functions.len();
     core.lowered
         .functions
         .push(build_embed_new(new_with_hosts_fn, &prefix));
 
-    // 3. `<prefix>_last_error(ctx) -> i32`
+    // 4. `<prefix>_last_error(ctx) -> i32`
     let last_error_fn = core.lowered.functions.len();
     core.lowered
         .functions
         .push(build_embed_last_error(trap_off, &prefix));
 
-    // 4. `<prefix>_set_user_ctx(ctx, void* user_ctx)` & `<prefix>_get_user_ctx(ctx) -> void*`
+    // 5. `<prefix>_set_user_ctx(ctx, void* user_ctx)` & `<prefix>_get_user_ctx(ctx) -> void*`
     let set_user_ctx_fn = core.lowered.functions.len();
     core.lowered
         .functions
@@ -1300,7 +1400,7 @@ pub fn lower_embeddable_with_hosts(
         .functions
         .push(build_embed_get_user_ctx(user_ctx_off, &prefix));
 
-    // 5. `<prefix>_memory_data(ctx) -> uint8_t*` & `<prefix>_memory_len(ctx) -> size_t`
+    // 6. `<prefix>_memory_data(ctx) -> uint8_t*` & `<prefix>_memory_len(ctx) -> size_t`
     let memory_data_fn = core.lowered.functions.len();
     core.lowered
         .functions
@@ -1310,7 +1410,25 @@ pub fn lower_embeddable_with_hosts(
         .functions
         .push(build_embed_memory_len(memory0, &prefix));
 
-    // 6. `<prefix>_call_<export>(ctx, ...params, ...out_ptrs) -> i32`
+    // 7. Fuel metering and runtime max-memory cap helpers
+    let set_fuel_fn = core.lowered.functions.len();
+    core.lowered
+        .functions
+        .push(build_embed_set_fuel(sandbox_off, &prefix));
+    let clear_fuel_fn = core.lowered.functions.len();
+    core.lowered
+        .functions
+        .push(build_embed_clear_fuel(sandbox_off, &prefix));
+    let remaining_fuel_fn = core.lowered.functions.len();
+    core.lowered
+        .functions
+        .push(build_embed_remaining_fuel(sandbox_off, &prefix));
+    let set_max_memory_pages_fn = core.lowered.functions.len();
+    core.lowered
+        .functions
+        .push(build_embed_set_max_memory_pages(sandbox_off, &prefix));
+
+    // 8. `<prefix>_call_<export>(ctx, ...params, ...out_ptrs) -> i32`
     let layout_for_exports = ModuleLayout::build(module, hosts.extra_ctx_bytes, true, hosts, None)?;
     let mut used_c_names: HashMap<String, usize> = HashMap::new();
     let mut embed_exports = Vec::new();
@@ -1373,12 +1491,17 @@ pub fn lower_embeddable_with_hosts(
         prefix,
         new_fn,
         new_with_hosts_fn,
+        new_with_config_fn,
         free_fn,
         last_error_fn,
         set_user_ctx_fn,
         get_user_ctx_fn,
         memory_data_fn,
         memory_len_fn,
+        set_fuel_fn,
+        clear_fuel_fn,
+        remaining_fuel_fn,
+        set_max_memory_pages_fn,
         imports: core.imports,
         exports: embed_exports,
     })
@@ -1867,7 +1990,66 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         self.set_block(ok_bb);
     }
 
+    /// In embeddable mode, decrements fuel if fuel metering is enabled, trapping
+    /// cleanly with `SMITH_AOT_ERR_OUT_OF_FUEL` and returning zeroed results if
+    /// remaining fuel is 0.
+    fn emit_fuel_check(&mut self) {
+        let Some(sandbox_ptr_off) = self.layout.sandbox_ptr_off else {
+            return;
+        };
+        let trap_off = self
+            .layout
+            .trap_code_off
+            .expect("embeddable mode always has trap_code_off");
+        let ctx = self.ctx.expect("embeddable mode always has ctx");
+        let ptr_addr = self.ctx_field_addr(ctx, sandbox_ptr_off);
+        let sandbox = self.builder.load(Type::Address, ptr_addr);
+        let enabled = self.builder.load(Type::Int(Bits::B64), sandbox);
+        let zero64 = self.builder.int(Bits::B64, 0);
+        let is_enabled = self.builder.compare(Compare::LessU, zero64, enabled);
+
+        let (check_bb, _) = self.builder.block(&[]);
+        let (cont_bb, _) = self.builder.block(&[]);
+        self.builder.switch(
+            is_enabled,
+            vec![(cont_bb, Vec::new()), (check_bb, Vec::new())],
+        );
+
+        self.set_block(check_bb);
+        let fuel_off_v = self.builder.int(Bits::B64, 8);
+        let fuel_addr = self.builder.binary(Binary::Add, sandbox, fuel_off_v);
+        let fuel = self.builder.load(Type::Int(Bits::B64), fuel_addr);
+        let is_zero = self.builder.compare(Compare::Equal, fuel, zero64);
+
+        let (dec_bb, _) = self.builder.block(&[]);
+        let (oof_bb, _) = self.builder.block(&[]);
+        self.builder
+            .switch(is_zero, vec![(dec_bb, Vec::new()), (oof_bb, Vec::new())]);
+
+        self.set_block(oof_bb);
+        let trap_addr = self.ctx_field_addr(ctx, trap_off);
+        let code = self
+            .builder
+            .int(Bits::B64, SMITH_AOT_ERR_OUT_OF_FUEL as u64);
+        self.builder.store(trap_addr, code);
+        let dummy: Vec<Value> = self
+            .func_results
+            .iter()
+            .map(|&ty| zero_of(&mut self.builder, ty))
+            .collect();
+        self.builder.ret(dummy);
+
+        self.set_block(dec_bb);
+        let one64 = self.builder.int(Bits::B64, 1);
+        let rem = self.builder.binary(Binary::Sub, fuel, one64);
+        self.builder.store(fuel_addr, rem);
+        self.builder.jump(cont_bb, Vec::new());
+
+        self.set_block(cont_bb);
+    }
+
     fn lower_body(&mut self, body: &FuncBody) -> Result<(), LowerError> {
+        self.emit_fuel_check();
         for (instr_idx, instr) in body.body.iter().enumerate() {
             if !self.reachable {
                 self.lower_unreachable_instr(instr)?;
@@ -1979,6 +2161,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 for (&l, &v) in mutated_locals.iter().zip(loop_locals.iter()) {
                     self.locals[l as usize] = v;
                 }
+                self.emit_fuel_check();
 
                 self.control.push(ControlFrame {
                     kind: FrameKind::Loop { header },
@@ -3588,8 +3771,8 @@ fn build_instance_init(
 ) -> Result<Function, LowerError> {
     let mut b = Builder::new();
     let embed_params = if layout.trap_code_off.is_some() {
-        let p = b.params(&[Type::Address, Type::Address]);
-        Some((p[0], p[1]))
+        let p = b.params(&[Type::Address, Type::Address, Type::Address]);
+        Some((p[0], p[1], p[2]))
     } else {
         None
     };
@@ -3598,11 +3781,13 @@ fn build_instance_init(
     let ctx = b.allocate(ctx_sz);
 
     // 0. Initialize embeddable context fields (trap_code, user_ctx, inst_self,
-    //    and inline host callback vtable slots) before active segments / start.
-    if let Some((hosts_ptr, user_ctx)) = embed_params {
+    //    host callback vtable slots, and sandbox state) before active segments / start.
+    if let Some((hosts_ptr, user_ctx, config_ptr)) = embed_params {
         let trap_off = layout.trap_code_off.unwrap();
         let user_ctx_off = layout.user_ctx_off.unwrap();
         let inst_self_off = layout.inst_self_off.unwrap();
+        let sandbox_ptr_off = layout.sandbox_ptr_off.unwrap();
+        let sandbox_inline_off = layout.sandbox_inline_off.unwrap();
         let zero64 = b.int(Bits::B64, 0);
         let trap_addr = helper_field_addr(&mut b, ctx, trap_off);
         b.store(trap_addr, zero64);
@@ -3610,6 +3795,11 @@ fn build_instance_init(
         b.store(uctx_addr, user_ctx);
         let self_addr = helper_field_addr(&mut b, ctx, inst_self_off);
         b.store(self_addr, ctx);
+
+        let sandbox_inline_addr = helper_field_addr(&mut b, ctx, sandbox_inline_off);
+        let sandbox_ptr_addr = helper_field_addr(&mut b, ctx, sandbox_ptr_off);
+        b.store(sandbox_ptr_addr, sandbox_inline_addr);
+        emit_load_config_into_sandbox(&mut b, config_ptr, sandbox_inline_addr);
 
         if let Some(vtable_off) = layout.host_vtable_off {
             let slots: Vec<(usize, usize)> = layout
@@ -3664,6 +3854,30 @@ fn build_instance_init(
             return Err(LowerError::module(format!(
                 "memory {mem_idx} min pages ({min_pages}) exceeds max pages ({max_pages})"
             )));
+        }
+        // In embeddable mode, enforce host max_memory_pages cap before allocating.
+        if let (Some(trap_off), Some(sandbox_inline_off)) =
+            (layout.trap_code_off, layout.sandbox_inline_off)
+            && min_pages > 0
+        {
+            let cap_addr = helper_field_addr(&mut b, ctx, sandbox_inline_off + 16);
+            let host_cap = b.load(Type::Int(Bits::B64), cap_addr);
+            let zero64 = b.int(Bits::B64, 0);
+            let has_cap = b.compare(Compare::LessU, zero64, host_cap);
+            let min_v = b.int(Bits::B64, min_pages);
+            let exceeds = b.compare(Compare::LessU, host_cap, min_v);
+            let oom = b.binary(Binary::And, has_cap, exceeds);
+            let (ok_bb, _) = b.block(&[]);
+            let (oom_bb, _) = b.block(&[]);
+            b.switch(oom, vec![(ok_bb, Vec::new()), (oom_bb, Vec::new())]);
+
+            b.at(oom_bb);
+            let trap_addr = helper_field_addr(&mut b, ctx, trap_off);
+            let oom_code = b.int(Bits::B64, SMITH_AOT_ERR_OOM as u64);
+            b.store(trap_addr, oom_code);
+            b.ret(vec![ctx]);
+
+            b.at(ok_bb);
         }
         let init_bytes = min_pages * WASM_PAGE_BYTES;
         let base = if init_bytes > 0 {
@@ -3924,20 +4138,71 @@ fn build_instance_free(layout: &ModuleLayout, prefix: &str) -> Function {
     b.finish(&[]).named(format!("{prefix}_free"))
 }
 
-/// Builds `<prefix>_new_with_hosts(hosts, user_ctx) -> *mut u8`: runs
-/// `<instance_init>(hosts, user_ctx)` and returns the instance pointer, or frees
-/// it and returns NULL if initialization or `start` trapped.
-pub(crate) fn build_embed_new_with_hosts(
+/// Copies a C `<prefix>_config` struct (`+0: uint64_t initial_fuel`,
+/// `+8: uint32_t max_memory_pages`, `+12: uint8_t enable_fuel`) into a 24-byte
+/// `SandboxState` (`+0: fuel_enabled: u64`, `+8: fuel: u64`,
+/// `+16: max_memory_pages: u64`). If `config_ptr` is NULL, zeroes all fields
+/// (unlimited fuel, no host memory cap).
+pub(crate) fn emit_load_config_into_sandbox(
+    b: &mut Builder,
+    config_ptr: Value,
+    sandbox_addr: Value,
+) {
+    let is_null = emit_addr_is_null(b, config_ptr);
+    let (load_bb, _) = b.block(&[]);
+    let (null_bb, _) = b.block(&[]);
+    let (done_bb, _) = b.block(&[]);
+    b.switch(is_null, vec![(load_bb, Vec::new()), (null_bb, Vec::new())]);
+
+    b.at(load_bb);
+    let fuel = b.load(Type::Int(Bits::B64), config_ptr);
+    let max_pages_addr = helper_field_addr(b, config_ptr, 8);
+    let max_pages32 = b.load(Type::Int(Bits::B32), max_pages_addr);
+    let max_pages64 = b.widen(false, max_pages32, Bits::B64);
+    let enable_addr = helper_field_addr(b, config_ptr, 12);
+    let enable8 = b.load(Type::Int(Bits::B8), enable_addr);
+    let zero8 = b.int(Bits::B8, 0);
+    let enable_bool = b.compare(Compare::LessU, zero8, enable8);
+    let enable64 = b.widen(false, enable_bool, Bits::B64);
+    b.store(sandbox_addr, enable64);
+    let s_fuel = helper_field_addr(b, sandbox_addr, 8);
+    b.store(s_fuel, fuel);
+    let s_max = helper_field_addr(b, sandbox_addr, 16);
+    b.store(s_max, max_pages64);
+    b.jump(done_bb, Vec::new());
+
+    b.at(null_bb);
+    let zero64 = b.int(Bits::B64, 0);
+    b.store(sandbox_addr, zero64);
+    let s_fuel_z = helper_field_addr(b, sandbox_addr, 8);
+    b.store(s_fuel_z, zero64);
+    let s_max_z = helper_field_addr(b, sandbox_addr, 16);
+    b.store(s_max_z, zero64);
+    b.jump(done_bb, Vec::new());
+
+    b.at(done_bb);
+}
+
+/// Builds `<prefix>_new_with_config(hosts, user_ctx, config) -> *mut u8`: runs
+/// `<instance_init>(hosts, user_ctx, config)` and returns the instance pointer,
+/// or frees it and returns NULL if initialization or `start` trapped (including
+/// `SMITH_AOT_ERR_OOM` when initial memory exceeds `max_memory_pages`).
+pub(crate) fn build_embed_new_with_config(
     init_fn: usize,
     free_fn: usize,
     trap_off: u64,
     prefix: &str,
 ) -> Function {
     let mut b = Builder::new();
-    let params = b.params(&[Type::Address, Type::Address]);
+    let params = b.params(&[Type::Address, Type::Address, Type::Address]);
     let hosts_ptr = params[0];
     let user_ctx = params[1];
-    let ctx = b.call(init_fn, vec![hosts_ptr, user_ctx], &[Type::Address])[0];
+    let config_ptr = params[2];
+    let ctx = b.call(
+        init_fn,
+        vec![hosts_ptr, user_ctx, config_ptr],
+        &[Type::Address],
+    )[0];
     let addr = helper_field_addr(&mut b, ctx, trap_off);
     let code = b.load(Type::Int(Bits::B64), addr);
     let zero = b.int(Bits::B64, 0);
@@ -3952,6 +4217,22 @@ pub(crate) fn build_embed_new_with_hosts(
     b.ret(vec![null]);
 
     b.at(ok_bb);
+    b.ret(vec![ctx]);
+    b.finish(&[Type::Address])
+        .named(format!("{prefix}_new_with_config"))
+}
+
+/// Builds `<prefix>_new_with_hosts(hosts, user_ctx) -> *mut u8`: delegates to
+/// `<prefix>_new_with_config(hosts, user_ctx, NULL)`.
+pub(crate) fn build_embed_new_with_hosts(new_with_config_fn: usize, prefix: &str) -> Function {
+    let mut b = Builder::new();
+    let params = b.params(&[Type::Address, Type::Address]);
+    let null_cfg = b.null();
+    let ctx = b.call(
+        new_with_config_fn,
+        vec![params[0], params[1], null_cfg],
+        &[Type::Address],
+    )[0];
     b.ret(vec![ctx]);
     b.finish(&[Type::Address])
         .named(format!("{prefix}_new_with_hosts"))
@@ -3970,6 +4251,96 @@ pub(crate) fn build_embed_new(new_with_hosts_fn: usize, prefix: &str) -> Functio
     )[0];
     b.ret(vec![ctx]);
     b.finish(&[Type::Address]).named(format!("{prefix}_new"))
+}
+
+/// Builds `<prefix>_set_fuel(ctx: *mut u8, fuel: u64)`: arms fuel metering
+/// with `fuel` units (including 0, which traps on the next entry/loop).
+pub(crate) fn build_embed_set_fuel(sandbox_off: u64, prefix: &str) -> Function {
+    let mut b = Builder::new();
+    let params = b.params(&[Type::Address, Type::Int(Bits::B64)]);
+    let ctx = params[0];
+    let fuel = params[1];
+    let is_null = emit_addr_is_null(&mut b, ctx);
+    let (set_bb, _) = b.block(&[]);
+    let (done_bb, _) = b.block(&[]);
+    b.switch(is_null, vec![(set_bb, Vec::new()), (done_bb, Vec::new())]);
+
+    b.at(set_bb);
+    let one64 = b.int(Bits::B64, 1);
+    let en_addr = helper_field_addr(&mut b, ctx, sandbox_off);
+    b.store(en_addr, one64);
+    let fuel_addr = helper_field_addr(&mut b, ctx, sandbox_off + 8);
+    b.store(fuel_addr, fuel);
+    b.jump(done_bb, Vec::new());
+
+    b.at(done_bb);
+    b.ret(Vec::new());
+    b.finish(&[]).named(format!("{prefix}_set_fuel"))
+}
+
+/// Builds `<prefix>_clear_fuel(ctx: *mut u8)`: disables fuel metering
+/// (unlimited execution).
+pub(crate) fn build_embed_clear_fuel(sandbox_off: u64, prefix: &str) -> Function {
+    let mut b = Builder::new();
+    let ctx = b.params(&[Type::Address])[0];
+    let is_null = emit_addr_is_null(&mut b, ctx);
+    let (set_bb, _) = b.block(&[]);
+    let (done_bb, _) = b.block(&[]);
+    b.switch(is_null, vec![(set_bb, Vec::new()), (done_bb, Vec::new())]);
+
+    b.at(set_bb);
+    let zero64 = b.int(Bits::B64, 0);
+    let en_addr = helper_field_addr(&mut b, ctx, sandbox_off);
+    b.store(en_addr, zero64);
+    b.jump(done_bb, Vec::new());
+
+    b.at(done_bb);
+    b.ret(Vec::new());
+    b.finish(&[]).named(format!("{prefix}_clear_fuel"))
+}
+
+/// Builds `<prefix>_remaining_fuel(ctx: *const u8) -> u64` (returns 0 on NULL).
+pub(crate) fn build_embed_remaining_fuel(sandbox_off: u64, prefix: &str) -> Function {
+    let mut b = Builder::new();
+    let ctx = b.params(&[Type::Address])[0];
+    let is_null = emit_addr_is_null(&mut b, ctx);
+    let (ok_bb, _) = b.block(&[]);
+    let (null_bb, _) = b.block(&[]);
+    b.switch(is_null, vec![(ok_bb, Vec::new()), (null_bb, Vec::new())]);
+
+    b.at(null_bb);
+    let zero = b.int(Bits::B64, 0);
+    b.ret(vec![zero]);
+
+    b.at(ok_bb);
+    let fuel_addr = helper_field_addr(&mut b, ctx, sandbox_off + 8);
+    let fuel = b.load(Type::Int(Bits::B64), fuel_addr);
+    b.ret(vec![fuel]);
+    b.finish(&[Type::Int(Bits::B64)])
+        .named(format!("{prefix}_remaining_fuel"))
+}
+
+/// Builds `<prefix>_set_max_memory_pages(ctx: *mut u8, max_pages: u32)`.
+pub(crate) fn build_embed_set_max_memory_pages(sandbox_off: u64, prefix: &str) -> Function {
+    let mut b = Builder::new();
+    let params = b.params(&[Type::Address, Type::Int(Bits::B32)]);
+    let ctx = params[0];
+    let max_pages32 = params[1];
+    let is_null = emit_addr_is_null(&mut b, ctx);
+    let (set_bb, _) = b.block(&[]);
+    let (done_bb, _) = b.block(&[]);
+    b.switch(is_null, vec![(set_bb, Vec::new()), (done_bb, Vec::new())]);
+
+    b.at(set_bb);
+    let max_pages64 = b.widen(false, max_pages32, Bits::B64);
+    let cap_addr = helper_field_addr(&mut b, ctx, sandbox_off + 16);
+    b.store(cap_addr, max_pages64);
+    b.jump(done_bb, Vec::new());
+
+    b.at(done_bb);
+    b.ret(Vec::new());
+    b.finish(&[])
+        .named(format!("{prefix}_set_max_memory_pages"))
 }
 
 /// Builds `<prefix>_last_error(ctx: *const u8) -> i32`.
@@ -4275,7 +4646,11 @@ pub(crate) fn build_embed_export_wrapper(
     Ok(b.finish(&[Type::Int(Bits::B32)]).named(c_name.to_string()))
 }
 
-fn build_memory_grow_helper(mem: MemLayout, mem_idx: u32) -> Function {
+fn build_memory_grow_helper(
+    mem: MemLayout,
+    mem_idx: u32,
+    sandbox_ptr_off: Option<u64>,
+) -> Function {
     let mut b = Builder::new();
     let params = b.params(&[Type::Address, Type::Int(Bits::B32)]);
     let ctx = params[0];
@@ -4304,8 +4679,18 @@ fn build_memory_grow_helper(mem: MemLayout, mem_idx: u32) -> Function {
     b.at(check_max_bb);
     let new_pages = b.binary(Binary::Add, old_pages, delta64);
     let max_addr = helper_field_addr(&mut b, ctx, mem.max_pages_off);
-    let max_pages = b.load(Type::Int(Bits::B64), max_addr);
-    let exceeds = b.compare(Compare::LessU, max_pages, new_pages);
+    let mut effective_max = b.load(Type::Int(Bits::B64), max_addr);
+    if let Some(s_ptr_off) = sandbox_ptr_off {
+        let s_ptr_addr = helper_field_addr(&mut b, ctx, s_ptr_off);
+        let sandbox = b.load(Type::Address, s_ptr_addr);
+        let cap_addr = helper_field_addr(&mut b, sandbox, 16);
+        let host_cap = b.load(Type::Int(Bits::B64), cap_addr);
+        let has_cap = b.compare(Compare::LessU, zero64, host_cap);
+        let cap_smaller = b.compare(Compare::LessU, host_cap, effective_max);
+        let use_cap = b.binary(Binary::And, has_cap, cap_smaller);
+        effective_max = b.choose(use_cap, host_cap, effective_max);
+    }
+    let exceeds = b.compare(Compare::LessU, effective_max, new_pages);
     let (grow_bb, _) = b.block(&[]);
     let (fail_bb, _) = b.block(&[]);
     b.switch(exceeds, vec![(grow_bb, Vec::new()), (fail_bb, Vec::new())]);

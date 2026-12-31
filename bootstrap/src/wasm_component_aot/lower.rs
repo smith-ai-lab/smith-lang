@@ -2199,6 +2199,8 @@ pub fn lower_component_embeddable(
         trap_code_off: u64,
         user_ctx_off: u64,
         inst_self_off: u64,
+        sandbox_ptr_off: u64,
+        sandbox_inline_off: u64,
         memory0: Option<HostMemLayout>,
         dep_ctx_slots: Vec<(usize, u64)>,
     }
@@ -2506,29 +2508,41 @@ pub fn lower_component_embeddable(
             trap_code_off: core.trap_code_off,
             user_ctx_off: core.user_ctx_off,
             inst_self_off: core.inst_self_off,
+            sandbox_ptr_off: core.sandbox_ptr_off,
+            sandbox_inline_off: core.sandbox_inline_off,
             memory0: core.lowered.memory0,
             dep_ctx_slots,
         });
     }
 
-    // 3. Emit C-ABI lifecycle, context, memory, and export wrappers.
+    // 3. Emit C-ABI lifecycle, context, memory, and sandbox wrappers.
     let single_instance = merged_list.len() == 1;
     let (
         new_fn,
         new_with_hosts_fn,
+        new_with_config_fn,
         free_fn,
         last_error_fn,
         set_user_ctx_fn,
         get_user_ctx_fn,
         memory_data_fn,
         memory_len_fn,
+        set_fuel_fn,
+        clear_fuel_fn,
+        remaining_fuel_fn,
+        set_max_memory_pages_fn,
     ) = if single_instance {
         let m = &merged_list[0];
-        let new_with_hosts_fn = combined_functions.len();
-        combined_functions.push(wasm_lower::build_embed_new_with_hosts(
+        let new_with_config_fn = combined_functions.len();
+        combined_functions.push(wasm_lower::build_embed_new_with_config(
             m.init_fn,
             m.free_fn,
             m.trap_code_off,
+            &prefix,
+        ));
+        let new_with_hosts_fn = combined_functions.len();
+        combined_functions.push(wasm_lower::build_embed_new_with_hosts(
+            new_with_config_fn,
             &prefix,
         ));
         let new_fn = combined_functions.len();
@@ -2549,23 +2563,49 @@ pub fn lower_component_embeddable(
         combined_functions.push(wasm_lower::build_embed_memory_data(m.memory0, &prefix));
         let memory_len_fn = combined_functions.len();
         combined_functions.push(wasm_lower::build_embed_memory_len(m.memory0, &prefix));
+        let set_fuel_fn = combined_functions.len();
+        combined_functions.push(wasm_lower::build_embed_set_fuel(
+            m.sandbox_inline_off,
+            &prefix,
+        ));
+        let clear_fuel_fn = combined_functions.len();
+        combined_functions.push(wasm_lower::build_embed_clear_fuel(
+            m.sandbox_inline_off,
+            &prefix,
+        ));
+        let remaining_fuel_fn = combined_functions.len();
+        combined_functions.push(wasm_lower::build_embed_remaining_fuel(
+            m.sandbox_inline_off,
+            &prefix,
+        ));
+        let set_max_memory_pages_fn = combined_functions.len();
+        combined_functions.push(wasm_lower::build_embed_set_max_memory_pages(
+            m.sandbox_inline_off,
+            &prefix,
+        ));
         (
             new_fn,
             new_with_hosts_fn,
+            new_with_config_fn,
             m.free_fn,
             last_error_fn,
             set_user_ctx_fn,
             get_user_ctx_fn,
             memory_data_fn,
             memory_len_fn,
+            set_fuel_fn,
+            clear_fuel_fn,
+            remaining_fuel_fn,
+            set_max_memory_pages_fn,
         )
     } else {
         // Multi-instance component context:
         //   off 0:  last_trap_code: B64
         //   off 8:  user_ctx: Address
-        //   off 16 + i*8: child_ctx[i]: Address
+        //   off 16: shared SandboxState (fuel_enabled: B64, fuel: B64, max_memory_pages: B64)
+        //   off 40 + i*8: child_ctx[i]: Address
         let n = merged_list.len();
-        let comp_ctx_bytes = 16 + (n as u64) * 8;
+        let comp_ctx_bytes = COMP_CHILD_BASE + (n as u64) * 8;
 
         // `<prefix>_free(comp_ctx)`
         let free_fn = combined_functions.len();
@@ -2578,7 +2618,8 @@ pub fn lower_component_embeddable(
             b.switch(is_null, vec![(work_bb, Vec::new()), (done_bb, Vec::new())]);
             b.at(work_bb);
             for (i, m) in merged_list.iter().enumerate() {
-                let slot = wasm_lower::helper_field_addr(&mut b, cctx, 16 + (i as u64) * 8);
+                let slot =
+                    wasm_lower::helper_field_addr(&mut b, cctx, COMP_CHILD_BASE + (i as u64) * 8);
                 let child = b.load(Type::Address, slot);
                 let _ = b.call(m.free_fn, vec![child], &[]);
             }
@@ -2590,31 +2631,65 @@ pub fn lower_component_embeddable(
             combined_functions.push(b.finish(&[]).named(format!("{prefix}_free")));
         }
 
-        // `<prefix>_new_with_hosts(hosts, user_ctx) -> comp_ctx`
-        let new_with_hosts_fn = combined_functions.len();
+        // `<prefix>_new_with_config(hosts, user_ctx, config) -> comp_ctx`
+        let new_with_config_fn = combined_functions.len();
         {
             let mut b = Builder::new();
-            let params = b.params(&[Type::Address, Type::Address]);
+            let params = b.params(&[Type::Address, Type::Address, Type::Address]);
             let hosts_ptr = params[0];
             let user_ctx = params[1];
+            let config_ptr = params[2];
             let sz = b.int(Bits::B64, comp_ctx_bytes);
             let cctx = b.allocate(sz);
             let zero64 = b.int(Bits::B64, 0);
             b.store(cctx, zero64);
             let uctx_slot = wasm_lower::helper_field_addr(&mut b, cctx, 8);
             b.store(uctx_slot, user_ctx);
+            let comp_sandbox = wasm_lower::helper_field_addr(&mut b, cctx, COMP_SANDBOX_OFF);
+            wasm_lower::emit_load_config_into_sandbox(&mut b, config_ptr, comp_sandbox);
             let init_null = b.null();
             for i in 0..n {
-                let child_slot = wasm_lower::helper_field_addr(&mut b, cctx, 16 + (i as u64) * 8);
+                let child_slot =
+                    wasm_lower::helper_field_addr(&mut b, cctx, COMP_CHILD_BASE + (i as u64) * 8);
                 b.store(child_slot, init_null);
             }
+
+            // Stack-allocated `<prefix>_config` passed to each child's `init_fn`
+            // so remaining fuel carries across child `start` functions.
+            let local_cfg = b.emit(Op::Frame { bytes: 16 }, &[Type::Address])[0];
+            let comp_en = b.load(Type::Int(Bits::B64), comp_sandbox);
+            let comp_en8 = b.narrow(comp_en, Bits::B8);
+            let comp_max_addr = wasm_lower::helper_field_addr(&mut b, comp_sandbox, 16);
+            let comp_max64 = b.load(Type::Int(Bits::B64), comp_max_addr);
+            let comp_max32 = b.narrow(comp_max64, Bits::B32);
+            let cfg_max_addr = wasm_lower::helper_field_addr(&mut b, local_cfg, 8);
+            b.store(cfg_max_addr, comp_max32);
+            let cfg_en_addr = wasm_lower::helper_field_addr(&mut b, local_cfg, 12);
+            b.store(cfg_en_addr, comp_en8);
+            let comp_fuel_addr = wasm_lower::helper_field_addr(&mut b, comp_sandbox, 8);
 
             let (fail_bb, _) = b.block(&[]);
             let mut child_vals: HashMap<usize, Value> = HashMap::new();
             for (i, m) in merged_list.iter().enumerate() {
-                let child = b.call(m.init_fn, vec![hosts_ptr, user_ctx], &[Type::Address])[0];
-                let child_slot = wasm_lower::helper_field_addr(&mut b, cctx, 16 + (i as u64) * 8);
+                let cur_fuel = b.load(Type::Int(Bits::B64), comp_fuel_addr);
+                b.store(local_cfg, cur_fuel);
+                let child = b.call(
+                    m.init_fn,
+                    vec![hosts_ptr, user_ctx, local_cfg],
+                    &[Type::Address],
+                )[0];
+                let child_slot =
+                    wasm_lower::helper_field_addr(&mut b, cctx, COMP_CHILD_BASE + (i as u64) * 8);
                 b.store(child_slot, child);
+                // Sync remaining fuel back into shared component sandbox and
+                // point child's `sandbox_ptr` to `cctx + COMP_SANDBOX_OFF`.
+                let child_fuel_addr =
+                    wasm_lower::helper_field_addr(&mut b, child, m.sandbox_inline_off + 8);
+                let after_fuel = b.load(Type::Int(Bits::B64), child_fuel_addr);
+                b.store(comp_fuel_addr, after_fuel);
+                let child_sptr_addr =
+                    wasm_lower::helper_field_addr(&mut b, child, m.sandbox_ptr_off);
+                b.store(child_sptr_addr, comp_sandbox);
                 // Point child's `inst_self` to the outer `comp_ctx`.
                 let self_addr = wasm_lower::helper_field_addr(&mut b, child, m.inst_self_off);
                 b.store(self_addr, cctx);
@@ -2642,9 +2717,15 @@ pub fn lower_component_embeddable(
             b.ret(vec![null]);
             combined_functions.push(
                 b.finish(&[Type::Address])
-                    .named(format!("{prefix}_new_with_hosts")),
+                    .named(format!("{prefix}_new_with_config")),
             );
         }
+
+        let new_with_hosts_fn = combined_functions.len();
+        combined_functions.push(wasm_lower::build_embed_new_with_hosts(
+            new_with_config_fn,
+            &prefix,
+        ));
 
         let new_fn = combined_functions.len();
         combined_functions.push(wasm_lower::build_embed_new(new_with_hosts_fn, &prefix));
@@ -2667,7 +2748,8 @@ pub fn lower_component_embeddable(
             let uctx_slot = wasm_lower::helper_field_addr(&mut b, cctx, 8);
             b.store(uctx_slot, user_ctx);
             for (i, m) in merged_list.iter().enumerate() {
-                let child_slot = wasm_lower::helper_field_addr(&mut b, cctx, 16 + (i as u64) * 8);
+                let child_slot =
+                    wasm_lower::helper_field_addr(&mut b, cctx, COMP_CHILD_BASE + (i as u64) * 8);
                 let child = b.load(Type::Address, child_slot);
                 let dst = wasm_lower::helper_field_addr(&mut b, child, m.user_ctx_off);
                 b.store(dst, user_ctx);
@@ -2698,7 +2780,8 @@ pub fn lower_component_embeddable(
                 let null = b.null();
                 b.ret(vec![null]);
                 b.at(ok_bb);
-                let child_slot = wasm_lower::helper_field_addr(&mut b, cctx, 16 + (i as u64) * 8);
+                let child_slot =
+                    wasm_lower::helper_field_addr(&mut b, cctx, COMP_CHILD_BASE + (i as u64) * 8);
                 let child = b.load(Type::Address, child_slot);
                 let base_addr = wasm_lower::helper_field_addr(&mut b, child, mem.base_off);
                 let base = b.load(Type::Address, base_addr);
@@ -2725,7 +2808,8 @@ pub fn lower_component_embeddable(
                 let zero = b.int(Bits::B64, 0);
                 b.ret(vec![zero]);
                 b.at(ok_bb);
-                let child_slot = wasm_lower::helper_field_addr(&mut b, cctx, 16 + (i as u64) * 8);
+                let child_slot =
+                    wasm_lower::helper_field_addr(&mut b, cctx, COMP_CHILD_BASE + (i as u64) * 8);
                 let child = b.load(Type::Address, child_slot);
                 let bytes_addr = wasm_lower::helper_field_addr(&mut b, child, mem.bytes_off);
                 let len = b.load(Type::Int(Bits::B64), bytes_addr);
@@ -2740,15 +2824,38 @@ pub fn lower_component_embeddable(
             );
         }
 
+        let set_fuel_fn = combined_functions.len();
+        combined_functions.push(wasm_lower::build_embed_set_fuel(COMP_SANDBOX_OFF, &prefix));
+        let clear_fuel_fn = combined_functions.len();
+        combined_functions.push(wasm_lower::build_embed_clear_fuel(
+            COMP_SANDBOX_OFF,
+            &prefix,
+        ));
+        let remaining_fuel_fn = combined_functions.len();
+        combined_functions.push(wasm_lower::build_embed_remaining_fuel(
+            COMP_SANDBOX_OFF,
+            &prefix,
+        ));
+        let set_max_memory_pages_fn = combined_functions.len();
+        combined_functions.push(wasm_lower::build_embed_set_max_memory_pages(
+            COMP_SANDBOX_OFF,
+            &prefix,
+        ));
+
         (
             new_fn,
             new_with_hosts_fn,
+            new_with_config_fn,
             free_fn,
             last_error_fn,
             set_user_ctx_fn,
             get_user_ctx_fn,
             memory_data_fn,
             memory_len_fn,
+            set_fuel_fn,
+            clear_fuel_fn,
+            remaining_fuel_fn,
+            set_max_memory_pages_fn,
         )
     };
 
@@ -2866,16 +2973,28 @@ pub fn lower_component_embeddable(
         prefix,
         new_fn,
         new_with_hosts_fn,
+        new_with_config_fn,
         free_fn,
         last_error_fn,
         set_user_ctx_fn,
         get_user_ctx_fn,
         memory_data_fn,
         memory_len_fn,
+        set_fuel_fn,
+        clear_fuel_fn,
+        remaining_fuel_fn,
+        set_max_memory_pages_fn,
         imports: embed_imports,
         exports: embed_exports,
     })
 }
+
+/// Byte offset of the shared 24-byte `SandboxState` inside a multi-instance
+/// component context (`cctx`).
+const COMP_SANDBOX_OFF: u64 = 16;
+/// Byte offset of the first `child_ctx[0]` pointer inside a multi-instance
+/// component context (`cctx`).
+const COMP_CHILD_BASE: u64 = 40;
 
 fn build_component_multi_export_wrapper(
     callee_idx: usize,
@@ -2913,7 +3032,8 @@ fn build_component_multi_export_wrapper(
     b.at(run_bb);
     let zero64 = b.int(Bits::B64, 0);
     b.store(cctx, zero64);
-    let child_slot = wasm_lower::helper_field_addr(&mut b, cctx, 16 + (owner_pos as u64) * 8);
+    let child_slot =
+        wasm_lower::helper_field_addr(&mut b, cctx, COMP_CHILD_BASE + (owner_pos as u64) * 8);
     let owner_ctx = b.load(Type::Address, child_slot);
     let owner_trap_addr = wasm_lower::helper_field_addr(&mut b, owner_ctx, owner_trap_off);
     b.store(owner_trap_addr, zero64);
