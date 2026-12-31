@@ -132,6 +132,8 @@ enum Fixup {
         label: usize,
         table: usize,
     },
+    /// `bl` to an external undefined symbol in a relocatable object.
+    ExternCall { at: usize, symbol: &'static str },
 }
 
 /// Machine code with labels, each resolved once the code and its data are
@@ -826,9 +828,81 @@ impl Asm {
                     let distance = i32::try_from(distance).expect("in reach");
                     self.code[at..at + 4].copy_from_slice(&distance.to_le_bytes());
                 }
+                Fixup::ExternCall { .. } => {
+                    unreachable!("external calls require finish_object")
+                }
             }
         }
         self.code
+    }
+
+    /// Emits `bl 0` targeting an undefined external symbol, resolved via a
+    /// linker relocation in [`finish_object`].
+    pub fn call_extern(&mut self, symbol: &'static str) {
+        self.fixups.push(Fixup::ExternCall {
+            at: self.code.len(),
+            symbol,
+        });
+        self.word(0x9400_0000);
+    }
+
+    /// Finalizes machine code and data for a relocatable object file (`.o`),
+    /// resolving internal branches/tables and emitting relocations for
+    /// `adrp`/`add` data references and external symbol calls.
+    pub fn finish_object(
+        mut self,
+        data: &[(usize, Vec<u8>)],
+    ) -> (Vec<u8>, Vec<super::archive::ObjectReloc>) {
+        for (label, bytes) in data {
+            self.bind(*label);
+            self.code.extend_from_slice(bytes);
+        }
+        for (table, labels) in std::mem::take(&mut self.tables) {
+            self.bind(table);
+            for label in labels {
+                let at = self.code.len();
+                self.fixups.push(Fixup::From { at, label, table });
+                self.word(0);
+            }
+        }
+        let mut relocs = Vec::new();
+        let fixups = std::mem::take(&mut self.fixups);
+        for fixup in fixups {
+            match fixup {
+                Fixup::Branch { at, label } => {
+                    let words = self.offset(at, label) / 4;
+                    self.patch(at, words as u32 & 0x3ff_ffff);
+                }
+                Fixup::Conditional { at, label } => {
+                    let words = self.offset(at, label) / 4;
+                    assert!(
+                        (-(1 << 18)..1 << 18).contains(&words),
+                        "a conditional branch that reaches 1 MB or more"
+                    );
+                    self.patch(at, (words as u32 & 0x7_ffff) << 5);
+                }
+                Fixup::Address { at, label } => {
+                    let target_offset = self.place(label);
+                    relocs
+                        .push(super::archive::ObjectReloc::Aarch64PageAndOff { at, target_offset });
+                }
+                Fixup::ExternCall { at, symbol } => {
+                    relocs.push(super::archive::ObjectReloc::ExternCall {
+                        at,
+                        symbol: symbol.to_string(),
+                    });
+                }
+                Fixup::From { at, label, table } => {
+                    let distance = self.place(label) as i64 - self.place(table) as i64;
+                    let distance = i32::try_from(distance).expect("in reach");
+                    self.code[at..at + 4].copy_from_slice(&distance.to_le_bytes());
+                }
+                Fixup::Slot { .. } | Fixup::SlotAddr { .. } => {
+                    unreachable!("GOT slots are not used in relocatable objects")
+                }
+            }
+        }
+        (self.code, relocs)
     }
 
     fn place(&self, label: usize) -> usize {
@@ -1292,6 +1366,143 @@ pub fn code<S: System>(program: &Program) -> super::Laid<Asm> {
         .zip(program.data.iter().map(|d| d.bytes.clone()))
         .collect();
     (asm, data, parts)
+}
+
+/// Emits position-independent AArch64 machine code and AAPCS64 C-ABI wrapper
+/// thunks for `exports`, ready to be packaged into an ELF64 `ET_REL` or
+/// Mach-O `MH_OBJECT` relocatable object file.
+pub fn code_object<S: System>(
+    program: &Program,
+    exports: &[(String, usize)],
+    darwin_stack: bool,
+) -> (
+    Vec<u8>,
+    Vec<super::archive::ObjectSymbol>,
+    Vec<super::archive::ObjectReloc>,
+) {
+    let mut asm = Asm::default();
+    let texts: Vec<usize> = program.data.iter().map(|_| asm.label()).collect();
+    let functions: Vec<usize> = program.functions.iter().map(|_| asm.label()).collect();
+    let fail = asm.label();
+    asm.bind(fail);
+    S::exit(&mut asm, 1);
+
+    for (f, &label) in program.functions.iter().zip(&functions) {
+        asm.bind(label);
+        let _ = function::<S>(&mut asm, program, f, &texts, &functions, fail, None);
+    }
+
+    let mut symbols = Vec::with_capacity(exports.len());
+    for (name, fn_idx) in exports {
+        let offset = asm.code_len();
+        emit_c_abi_thunk::<S>(
+            &mut asm,
+            &program.functions[*fn_idx],
+            functions[*fn_idx],
+            darwin_stack,
+        );
+        let size = asm.code_len() - offset;
+        symbols.push(super::archive::ObjectSymbol {
+            name: name.clone(),
+            offset,
+            size,
+        });
+    }
+
+    let data: Vec<(usize, Vec<u8>)> = texts
+        .into_iter()
+        .zip(program.data.iter().map(|d| d.bytes.clone()))
+        .collect();
+    let (bytes, relocs) = asm.finish_object(&data);
+    (bytes, symbols, relocs)
+}
+
+/// Emits an AAPCS64 C-ABI adapter thunk calling internal Smith function `f` at
+/// `target_label`.
+///
+/// AAPCS64 passes integers/pointers in `X0..X7`, floats in `V0..V7`, remaining
+/// arguments on the C stack, and returns integer/pointer results in `X0`.
+/// Smith's internal ABI passes integers in `X0..X14`, floats in `V0..V7`,
+/// remaining arguments in `[sp + S::RESERVED + at]`, and returns integer/pointer
+/// results in `X0`.
+fn emit_c_abi_thunk<S: System>(
+    asm: &mut Asm,
+    f: &Function,
+    target_label: usize,
+    darwin_stack: bool,
+) {
+    let passed = [REGISTERS.passed, FLOAT_REGISTERS.passed];
+    let area = call_area(f, passed);
+    let mut out_size = 0u32;
+    for (p, placed) in f.blocks[0].params.iter().zip(&area.params) {
+        if let Passed::Frame(at) = *placed {
+            out_size = out_size.max(at + size(f.types[p.0]));
+        }
+    }
+    let frame_size = round_up(S::RESERVED + out_size, 16) + 16;
+    asm.reserve_stack(frame_size);
+    asm.store(Place::Frame(frame_size - 16), X29, 8);
+    asm.store(Place::Frame(frame_size - 8), X30, 8);
+
+    let mut c_int_idx = 0usize;
+    let mut c_flt_idx = 0usize;
+    let mut c_stack_off = 0u32;
+
+    for (p, placed) in f.blocks[0].params.iter().zip(&area.params) {
+        let ty = f.types[p.0];
+        let is_float = alloc::kind(ty) == 1;
+        let width = size(ty);
+        let stack_src = if is_float {
+            let idx = c_flt_idx;
+            c_flt_idx += 1;
+            if idx < 8 {
+                None
+            } else {
+                let align = if darwin_stack { width } else { 8 };
+                c_stack_off = round_up(c_stack_off, align);
+                let off = frame_size + c_stack_off;
+                c_stack_off += align;
+                Some(off)
+            }
+        } else {
+            let idx = c_int_idx;
+            c_int_idx += 1;
+            if idx < 8 {
+                None
+            } else {
+                let align = if darwin_stack { width } else { 8 };
+                c_stack_off = round_up(c_stack_off, align);
+                let off = frame_size + c_stack_off;
+                c_stack_off += align;
+                Some(off)
+            }
+        };
+        if let Some(src_off) = stack_src {
+            match *placed {
+                Passed::Register(k) => {
+                    // Integer args 8..14 arrive on the C stack and go into X8..X14.
+                    asm.load(HOMES[k], width, false, Place::Frame(src_off));
+                }
+                Passed::Frame(at) => {
+                    let dst = Place::Frame(S::RESERVED + at);
+                    if is_float {
+                        asm.float_load(V31, width, Place::Frame(src_off));
+                        asm.float_store(dst, V31, width);
+                    } else {
+                        asm.load(X16, width, false, Place::Frame(src_off));
+                        asm.store(dst, X16, width);
+                    }
+                }
+            }
+        }
+    }
+
+    asm.call_label(target_label);
+
+    asm.load(X29, 8, false, Place::Frame(frame_size - 16));
+    asm.load(X30, 8, false, Place::Frame(frame_size - 8));
+    asm.release_stack(frame_size);
+    asm.ret();
 }
 
 /// The routine a failure calls, with the failure in x29. It goes up the frames

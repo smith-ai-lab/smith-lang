@@ -3,6 +3,7 @@
 
 mod aarch64_none;
 pub mod alloc;
+pub mod archive;
 mod arm64;
 mod branch;
 mod elf;
@@ -496,6 +497,58 @@ impl Target {
             Target::Wasm => wasm::emit(program),
             Target::WasmComponent => wasm_component::emit(program),
             Target::Aarch64None => aarch64_none::emit(program),
+        }
+    }
+
+    /// Whether the target supports relocatable `.o` and static library
+    /// (`lib<name>.a`) emission via `--emit staticlib`.
+    pub fn supports_staticlib(self) -> bool {
+        matches!(
+            self,
+            Target::LinuxX64 | Target::LinuxArm64 | Target::MacosArm64 | Target::MacosX64
+        )
+    }
+
+    /// Emits a relocatable native object file (`.o`) exporting the C-ABI
+    /// functions listed in `exports` as `(c_symbol_name, function_index)`.
+    pub fn emit_object(
+        self,
+        program: &Program,
+        exports: &[(String, usize)],
+    ) -> Result<Vec<u8>, String> {
+        match self {
+            Target::LinuxX64 => Ok(linux_x64::emit_object(program, exports)),
+            Target::LinuxArm64 => Ok(linux_arm64::emit_object(program, exports)),
+            Target::MacosArm64 => Ok(macos_arm64::emit_object(program, exports)),
+            Target::MacosX64 => Ok(macos_x64::emit_object(program, exports)),
+            _ => Err(format!(
+                "target `{}` does not support `--emit staticlib` (supported: linux_x64, linux_arm64, macos_arm64, macos_x64)",
+                self.name()
+            )),
+        }
+    }
+
+    /// Emits a POSIX static archive (`lib<name>.a`) containing a relocatable
+    /// object file for `program` with C-ABI exports `exports`.
+    pub fn emit_staticlib(
+        self,
+        member_name: &str,
+        program: &Program,
+        exports: &[(String, usize)],
+    ) -> Result<Vec<u8>, String> {
+        let obj = self.emit_object(program, exports)?;
+        let names: Vec<&str> = exports.iter().map(|(n, _)| n.as_str()).collect();
+        match self {
+            Target::LinuxX64 | Target::LinuxArm64 => {
+                Ok(archive::elf_static_archive(member_name, &obj, &names))
+            }
+            Target::MacosArm64 | Target::MacosX64 => {
+                Ok(archive::macho_static_archive(member_name, &obj, &names))
+            }
+            _ => Err(format!(
+                "target `{}` does not support `--emit staticlib`",
+                self.name()
+            )),
         }
     }
 

@@ -96,12 +96,29 @@ pub use wellformed::{Malformed, Why, check};
 /// made. Each pass takes a step for each instruction of the program it is
 /// given, the end of each block included.
 pub fn passes(program: &Program) -> Program {
-    let passes: [fn(Program) -> Program; 8] =
-        [tail, inline, trim, thread, fold, common, hoist, remove];
-    passes.iter().fold(program.clone(), |program, pass| {
-        crate::work::step(program.functions.iter().map(|f| size(f) as u64).sum());
-        pass(program)
-    })
+    passes_preserving(program, &[])
+}
+
+/// Like [`passes`], but preserves the exact parameter and result signatures of
+/// every function index in `keep` (used for C-ABI exported library entrypoints).
+pub fn passes_preserving(program: &Program, keep: &[usize]) -> Program {
+    let mut p = program.clone();
+    let run = |p: Program, pass: fn(Program) -> Program| -> Program {
+        crate::work::step(p.functions.iter().map(|f| size(f) as u64).sum());
+        pass(p)
+    };
+    p = run(p, tail);
+    if keep.is_empty() {
+        p = run(p, inline);
+    }
+    crate::work::step(p.functions.iter().map(|f| size(f) as u64).sum());
+    p = trim::trim_preserving(p, keep);
+    p = run(p, thread);
+    p = run(p, fold);
+    p = run(p, common);
+    p = run(p, hoist);
+    p = run(p, remove);
+    p
 }
 
 /// Runs the five per-function optimization passes (`thread`, `fold`, `common`,

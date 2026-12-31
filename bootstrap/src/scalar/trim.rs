@@ -44,7 +44,18 @@ impl Trimmed {
 /// The program with every function passed what it reads and giving back what
 /// it makes.
 pub fn trim(program: Program) -> Program {
+    trim_preserving(program, &[])
+}
+
+/// Like [`trim`], but leaves the parameter and result signatures of every
+/// function index in `keep` unchanged (e.g. C-ABI exported entrypoints).
+pub fn trim_preserving(program: Program, keep: &[usize]) -> Program {
     let mut pinned = vec![false; program.functions.len()];
+    for &idx in keep {
+        if let Some(slot) = pinned.get_mut(idx) {
+            *slot = true;
+        }
+    }
     for (idx, func) in program.functions.iter().enumerate() {
         if func.name == "<gemm_f32_rows>"
             || func.name == "<gemm_f64_rows>"
