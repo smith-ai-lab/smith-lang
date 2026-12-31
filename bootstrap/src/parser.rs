@@ -901,6 +901,7 @@ fn parse_file(
         bound_names_allowed: false,
         no_names: None,
         name_bound_ok: false,
+        in_return_type: false,
         trailing_lambda: TrailingLambda::Allow,
         in_index: false,
         binds: Vec::new(),
@@ -1510,6 +1511,9 @@ struct Parser<'a> {
     /// Whether the type read next is the whole type of such a parameter, so
     /// that it may have a name for a bound.
     name_bound_ok: bool,
+    /// Whether the type read next is the return type of a function or function
+    /// type, where an effect list `<...>` may immediately follow.
+    in_return_type: bool,
     /// What is not built yet and was read past, which is not a mistake of
     /// the syntax.
     unbuilt: Vec<Error>,
@@ -2121,6 +2125,7 @@ impl Parser<'_> {
     fn ty(&mut self) -> Result<Type, Error> {
         let pos = self.pos();
         let names = std::mem::take(&mut self.name_bound_ok);
+        let in_return_type = std::mem::take(&mut self.in_return_type);
         match self.tok() {
             Tok::Ident(name) => {
                 let mut name = name.clone();
@@ -2135,7 +2140,7 @@ impl Parser<'_> {
                         ));
                 if is_range {
                     let first = self.name_bound(name, pos)?;
-                    return self.range_type(pos, names, Some(first));
+                    return self.range_type(pos, names, in_return_type, Some(first));
                 }
                 if self.tok() == &Tok::Punct(".") {
                     self.bump();
@@ -2150,7 +2155,11 @@ impl Parser<'_> {
                 let unit = if args.is_empty()
                     && let Some(end_pos) = self.prev_end_pos()
                 {
-                    self.parse_unit_annotation(end_pos)?
+                    self.parse_unit_annotation(
+                        end_pos,
+                        units::is_numeric_type_name(&name),
+                        in_return_type,
+                    )?
                 } else {
                     None
                 };
@@ -2166,7 +2175,7 @@ impl Parser<'_> {
                     unit,
                 })
             }
-            Tok::Number(_) | Tok::Punct("-") => self.range_type(pos, names, None),
+            Tok::Number(_) | Tok::Punct("-") => self.range_type(pos, names, in_return_type, None),
             Tok::Punct("[") => self.array_type(pos),
             Tok::Keyword("fn") => Ok(self.function_type(false)?.0),
             Tok::Punct("(") => self.tuple_type(pos),
@@ -2177,7 +2186,13 @@ impl Parser<'_> {
     /// Parses a range type, `a..b`, whose bounds are numbers written out, or
     /// the name of a parameter where `names` says one may be. `first` is the
     /// first bound if it was read already.
-    fn range_type(&mut self, pos: Pos, names: bool, first: Option<Bound>) -> Result<Type, Error> {
+    fn range_type(
+        &mut self,
+        pos: Pos,
+        names: bool,
+        in_return_type: bool,
+        first: Option<Bound>,
+    ) -> Result<Type, Error> {
         let first = match first {
             Some(first) => first,
             None => self.range_bound()?,
@@ -2196,7 +2211,7 @@ impl Parser<'_> {
             .with_fix("bind the number to a name first, and write the name"));
         }
         let unit = if let Some(end_pos) = self.prev_end_pos() {
-            self.parse_unit_annotation(end_pos)?
+            self.parse_unit_annotation(end_pos, true, in_return_type)?
         } else {
             None
         };

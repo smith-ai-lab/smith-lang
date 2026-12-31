@@ -312,20 +312,85 @@ impl Parser<'_> {
             tok => Err(self.expected("a unit name or `1`", &tok)),
         }
     }
+}
 
+/// Whether `name` is a built-in numeric type name that can carry a unit
+/// annotation.
+pub(super) fn is_numeric_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "f16"
+            | "bf16"
+            | "f32"
+            | "f64"
+            | "Int"
+            | "Nat"
+            | "Pos"
+            | "Byte"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+    )
+}
+
+impl Parser<'_> {
     /// Parses a `<unit_expr>` annotation directly attached (with no whitespace)
     /// to a numeric or range type whose last token ended at `end_pos`.
+    ///
+    /// In function return-type position (`in_return_type`), a spaceless `<...>`
+    /// that is a valid effect list on a non-numeric type (such as
+    /// `-> str<Console>` or `-> Name< Console >`), or that has whitespace after
+    /// `<` or a `,` between names (such as `-> Int< Console >` or
+    /// `-> Int<Console, Alloc>`), is left unconsumed for `effects()`.
     pub(super) fn parse_unit_annotation(
         &mut self,
         end_pos: Pos,
+        is_numeric: bool,
+        in_return_type: bool,
     ) -> Result<Option<Box<UnitExpr>>, Error> {
-        if self.tok() == &Tok::Punct("<") && self.pos() == end_pos {
-            self.bump(); // `<`
-            let expr = self.unit_expr()?;
-            self.expect_punct(">", "`>`")?;
-            Ok(Some(Box::new(expr)))
-        } else {
-            Ok(None)
+        if self.tok() != &Tok::Punct("<") || self.pos() != end_pos {
+            return Ok(None);
         }
+        if in_return_type && self.effects_at(self.at) {
+            if !is_numeric {
+                return Ok(None);
+            }
+            let space_after_lt = self.tokens.get(self.at + 1).is_some_and(|next| {
+                next.pos
+                    != Pos {
+                        line: end_pos.line,
+                        col: end_pos.col + 1,
+                    }
+            });
+            let has_comma = self.effect_list_has_comma(self.at);
+            if space_after_lt || has_comma {
+                return Ok(None);
+            }
+        }
+        self.bump(); // `<`
+        let expr = self.unit_expr()?;
+        self.expect_punct(">", "`>`")?;
+        Ok(Some(Box::new(expr)))
+    }
+
+    /// Whether the `<...>` starting at `at` contains a `,` before its matching
+    /// `>`, which only an effect list can have.
+    fn effect_list_has_comma(&self, at: usize) -> bool {
+        let mut i = at + 1;
+        while let Some(tok) = self.tokens.get(i) {
+            match &tok.tok {
+                Tok::Punct(",") => return true,
+                Tok::Punct(">") | Tok::Eof => return false,
+                _ => i += 1,
+            }
+        }
+        false
     }
 }

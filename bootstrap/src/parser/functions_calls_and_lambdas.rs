@@ -290,7 +290,9 @@ impl Parser<'_> {
                 result = Some(statement);
             } else {
                 self.name_bound_ok = self.bound_names_allowed && self.tok() != &Tok::Keyword("fn");
+                self.in_return_type = true;
                 let ty = self.ty();
+                self.in_return_type = false;
                 self.name_bound_ok = false;
                 result = Some(ty?);
             }
@@ -332,8 +334,8 @@ impl Parser<'_> {
         }
     }
 
-    /// If token `at` is a `<` directly attached (no whitespace) to the
-    /// previous token, returns the index of the matching `>` of a unit
+    /// If token `at` is a `<` directly attached (no whitespace) to a numeric
+    /// type or range bound, returns the index of the matching `>` of a unit
     /// annotation so statement/effect scanners skip over `<unit_expr>`.
     fn unit_annotation_end(&self, at: usize) -> Option<usize> {
         let lt = self.tokens.get(at)?;
@@ -342,8 +344,18 @@ impl Parser<'_> {
         }
         let prev = self.tokens.get(at.checked_sub(1)?)?;
         let prev_len = match &prev.tok {
-            Tok::Ident(s) | Tok::Number(s) => s.len(),
-            Tok::Punct(s) => s.len(),
+            Tok::Ident(s) => {
+                let is_range_bound = at >= 2
+                    && self
+                        .tokens
+                        .get(at - 2)
+                        .is_some_and(|t| t.tok == Tok::Punct(".."));
+                if !units::is_numeric_type_name(s) && !is_range_bound {
+                    return None;
+                }
+                s.len()
+            }
+            Tok::Number(s) => s.len(),
             _ => return None,
         };
         if lt.pos
@@ -353,6 +365,18 @@ impl Parser<'_> {
             })
         {
             return None;
+        }
+        if self.effects_at(at) {
+            let space_after_lt = self.tokens.get(at + 1).is_some_and(|next| {
+                next.pos
+                    != Pos {
+                        line: lt.pos.line,
+                        col: lt.pos.col + 1,
+                    }
+            });
+            if space_after_lt {
+                return None;
+            }
         }
         let mut i = at + 1;
         let mut depth = 0usize;
@@ -506,7 +530,7 @@ impl Parser<'_> {
     /// Whether the `<` at token `at` opens a list of effects: names between
     /// commas, then `>`. A comparison has no such form, as `>` does not
     /// follow a comparison.
-    fn effects_at(&self, at: usize) -> bool {
+    pub(super) fn effects_at(&self, at: usize) -> bool {
         let mut i = at + 1;
         loop {
             match self.tokens.get(i).map(|t| &t.tok) {
@@ -663,7 +687,10 @@ impl Parser<'_> {
         };
         let own = if self.tok() == &Tok::Punct("->") {
             self.bump();
-            Some(self.type_or_statement()?)
+            self.in_return_type = true;
+            let ty = self.type_or_statement();
+            self.in_return_type = false;
+            Some(ty?)
         } else {
             None
         };
