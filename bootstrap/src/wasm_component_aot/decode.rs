@@ -572,12 +572,17 @@ impl<'a> Reader<'a> {
                 ComponentDecodeError::new(start, format!("valtype index {v} overflows u32"))
             })?;
             Ok(ComponentValType::TypeIdx(idx))
-        } else {
+        } else if (-128..0).contains(&v) {
             let byte = (v & 0x7F) as u8;
             let prim = decode_prim_byte(byte).ok_or_else(|| {
                 ComponentDecodeError::new(start, format!("unknown primitive valtype {byte:#x}"))
             })?;
             Ok(ComponentValType::Primitive(prim))
+        } else {
+            Err(ComponentDecodeError::new(
+                start,
+                format!("invalid primitive valtype encoding {v}"),
+            ))
         }
     }
 
@@ -1647,7 +1652,12 @@ pub fn validate_component_structure(comp: &WasmComponent) -> Result<(), Componen
                             ));
                         }
                     }
-                    comp_values += st.results;
+                    comp_values = comp_values.checked_add(st.results).ok_or_else(|| {
+                        ComponentDecodeError::new(
+                            0,
+                            "start section result count overflows component value index space",
+                        )
+                    })?;
                 }
             }
         }

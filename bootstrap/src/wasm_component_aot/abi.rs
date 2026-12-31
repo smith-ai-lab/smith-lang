@@ -676,6 +676,8 @@ impl<'a> CabiEmitCtx<'a> {
             .checked_mul(count)
             .ok_or_else(|| "list byte size overflow".to_string())?;
         let guest_ptr = self.emit_realloc(b, elem_align, total_bytes)?;
+        let total_v = b.int(Bits::B32, u64::from(total_bytes));
+        let _ = self.emit_checked_host_ptr(b, guest_ptr, total_v)?;
         for (i, elem) in elems.iter().enumerate() {
             let off = (i as u32) * elem_size;
             let off_v = b.int(Bits::B32, u64::from(off));
@@ -969,6 +971,16 @@ impl<'a> CabiEmitCtx<'a> {
                 let n = b.int(Bits::B64, 4);
                 b.write_output(scratch, n);
             }
+            ResolvedType::Option(inner) if inner.flat_types().is_empty() => {
+                // Option of a zero-flat-slot type (e.g. empty record/tuple/flags):
+                // single flat i32 discriminant (0 = none, 1 = some).
+                let one32 = b.int(Bits::B32, 1);
+                let invalid = b.compare(Compare::LessU, one32, flat_val);
+                emit_trap_if(b, invalid, &[]);
+                b.store(scratch, flat_val);
+                let n = b.int(Bits::B64, 4);
+                b.write_output(scratch, n);
+            }
             ResolvedType::String | ResolvedType::List(_) | ResolvedType::Option(_) => {
                 return Err(format!(
                     "type {ty:?} has >1 flat slot and must be serialized from retptr memory"
@@ -1043,13 +1055,20 @@ impl<'a> CabiEmitCtx<'a> {
                 let four = b.int(Bits::B64, 4);
                 let len_addr = b.binary(Binary::Add, host_addr, four);
                 let len = b.load(Type::Int(Bits::B32), len_addr);
+                let elem_sz = elem_ty.size();
+                // 64-bit overflow-free bounds check before writing `len` or looping,
+                // preventing u32 wraparound in `len * elem_sz` or `ptr + len * elem_sz`.
+                let len64 = b.widen(false, len, Bits::B64);
+                let elem_sz64 = b.int(Bits::B64, u64::from(elem_sz));
+                let total_bytes64 = b.binary(Binary::Mul, len64, elem_sz64);
+                let _ = self.emit_checked_host_ptr(b, ptr, total_bytes64)?;
+
                 let n4 = b.int(Bits::B64, 4);
                 let scratch = b.allocate(n4);
                 b.store(scratch, len);
                 b.write_output(scratch, n4);
 
                 // Loop i = 0..len, serializing each element at ptr + i * elem_size.
-                let elem_sz = elem_ty.size();
                 let (loop_blk, loop_params) = b.block(&[Type::Int(Bits::B32)]);
                 let (body_blk, _) = b.block(&[]);
                 let (done_blk, _) = b.block(&[]);
@@ -1118,6 +1137,9 @@ impl<'a> CabiEmitCtx<'a> {
             ResolvedType::Option(inner) => {
                 let (d_sz, payload_off, _, _) = variant_layout([None, Some(inner.as_ref())]);
                 let disc = load_discriminant(b, host_addr, d_sz);
+                let one32 = b.int(Bits::B32, 1);
+                let invalid = b.compare(Compare::LessU, one32, disc);
+                emit_trap_if(b, invalid, &[]);
                 let n4 = b.int(Bits::B64, 4);
                 let scratch = b.allocate(n4);
                 b.store(scratch, disc);
@@ -1126,7 +1148,6 @@ impl<'a> CabiEmitCtx<'a> {
                 let (none_blk, _) = b.block(&[]);
                 let (some_blk, _) = b.block(&[]);
                 let (done_blk, _) = b.block(&[]);
-                let one32 = b.int(Bits::B32, 1);
                 let is_some = b.compare(Compare::Equal, disc, one32);
                 b.switch(is_some, vec![(none_blk, vec![]), (some_blk, vec![])]);
 
@@ -1144,6 +1165,9 @@ impl<'a> CabiEmitCtx<'a> {
             ResolvedType::Result { ok, err } => {
                 let (d_sz, payload_off, _, _) = variant_layout([ok.as_deref(), err.as_deref()]);
                 let disc = load_discriminant(b, host_addr, d_sz);
+                let one32 = b.int(Bits::B32, 1);
+                let invalid = b.compare(Compare::LessU, one32, disc);
+                emit_trap_if(b, invalid, &[]);
                 let n4 = b.int(Bits::B64, 4);
                 let scratch = b.allocate(n4);
                 b.store(scratch, disc);
@@ -1152,7 +1176,6 @@ impl<'a> CabiEmitCtx<'a> {
                 let (ok_blk, _) = b.block(&[]);
                 let (err_blk, _) = b.block(&[]);
                 let (done_blk, _) = b.block(&[]);
-                let one32 = b.int(Bits::B32, 1);
                 let is_err = b.compare(Compare::Equal, disc, one32);
                 b.switch(is_err, vec![(ok_blk, vec![]), (err_blk, vec![])]);
 

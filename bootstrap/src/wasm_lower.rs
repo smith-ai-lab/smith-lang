@@ -126,6 +126,35 @@ pub struct HostImportContext {
     pub extra_ctx_off: Option<u64>,
 }
 
+/// Computes the exact [`HostImportContext`] that [`lower_module_with_hosts`]
+/// produces for `module` with `extra_ctx_bytes` of extra context storage.
+///
+/// Mirrors `ModuleLayout::build`: 24 bytes per memory, 8 bytes per global
+/// (regardless of `ValType`), 16 bytes per table, 1 byte per data-dropped flag,
+/// then 8-byte aligned `extra_ctx_off`.
+pub fn preview_host_context(module: &WasmModule, extra_ctx_bytes: u64) -> HostImportContext {
+    let needs_ctx = !module.memories.is_empty()
+        || !module.globals.is_empty()
+        || !module.tables.is_empty()
+        || !module.data.is_empty()
+        || !module.elements.is_empty()
+        || extra_ctx_bytes > 0;
+    let memory0 = (!module.memories.is_empty()).then_some(HostMemLayout {
+        base_off: 0,
+        bytes_off: 8,
+    });
+    let off = (module.memories.len() as u64) * 24
+        + (module.globals.len() as u64) * 8
+        + (module.tables.len() as u64) * 16
+        + (module.data.len() as u64);
+    let extra_ctx_off = (extra_ctx_bytes > 0).then(|| off.next_multiple_of(8));
+    HostImportContext {
+        needs_ctx,
+        memory0,
+        extra_ctx_off,
+    }
+}
+
 impl HostImportContext {
     /// Emits a bounds-checked linear-memory pointer calculation for `(ptr, len)`
     /// in memory 0, trapping if `ptr + len > mem_bytes`. Returns `(host_ptr, len64)`.
