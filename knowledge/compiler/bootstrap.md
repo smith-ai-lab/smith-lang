@@ -8,7 +8,7 @@ description: The Rust bootstrap compiler, how it grows toward self-hosting, `ari
 
 The first compiler is written in Rust with no dependencies. It is retired once Smith compiles itself, and until then its code is the measure: the port must match it byte for byte, so it is made fast before the port and not after.
 
-The compiler is being rewritten in Smith in `compiler/`, one stage at a time, beginning with the lexer in `compiler/lexer.smith`. Each stage is held to the Rust compiler by a test in `bootstrap/tests` that runs both on the same input and compares what they print, and a release contains nothing from `compiler/`.
+The compiler is being rewritten in Smith in `compiler/`, one stage at a time, beginning with the lexer in `compiler/lexer.smith` and the parser in `compiler/parser.smith`. Each stage is held to the Rust compiler by a test in `bootstrap/tests` that runs both on the same input and compares what they print, and a release contains nothing from `compiler/`.
 
 - **It implements only enough Smith to write a compiler:** functions, structs, enums, `match`, generics and traits, strings, lists, maps, files, arenas, `with`, and `try`, followed by contracts and the `arith` procedure. Arrays with `for`, differentiation, devices, and tasks are built afterwards, in Smith.
 - **It grows one feature at a time, end to end.** Each step takes a feature from source text to a running executable on each target built so far, starting with a program that prints one line. A program that uses a feature not built yet gets an ordinary error, with a line and column, that says so. The test generators cover what the compiler accepts so far and grow with it.
