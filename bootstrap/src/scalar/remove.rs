@@ -61,6 +61,7 @@ pub fn simplify_gpu_function(f: &mut Function) {
 /// many initial walks `removed` made.
 pub(super) fn remove_fn(f: Function, data: &mut lookup::DataPool) -> (Function, usize) {
     let (mut f, walks) = removed(f);
+    let mut folds = 0;
     loop {
         while lookup::transform(&mut f, data) {
             f = common::shared(f);
@@ -75,14 +76,23 @@ pub(super) fn remove_fn(f: Function, data: &mut lookup::DataPool) -> (Function, 
             let (next, _) = removed(f);
             f = next;
         }
-        if !rotate::transform(&mut f) {
-            break;
+        if rotate::transform(&mut f) {
+            f = fold::folded(f);
+            f = common::shared(f);
+            hoist::hoist_invariants(&mut f);
+            let (next, _) = removed(f);
+            f = next;
+            continue;
         }
-        f = fold::folded(f);
-        f = common::shared(f);
-        hoist::hoist_invariants(&mut f);
-        let (next, _) = removed(f);
-        f = next;
+        if folds < WALKS && fold::has_foldable(&f) {
+            folds += 1;
+            f = fold::folded(f);
+            f = common::shared(f);
+            let (next, _) = removed(f);
+            f = next;
+            continue;
+        }
+        break;
     }
     (f, walks)
 }

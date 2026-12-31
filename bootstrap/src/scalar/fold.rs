@@ -399,6 +399,137 @@ fn graph_renamed(op: &Op, sub: &[Value]) -> Op {
     super::inline::renamed(op, &|v| sub[v.0])
 }
 
+/// Whether `f` contains any instruction or switch that [`folded`] would fold
+/// using constants already defined in `f`.
+pub(super) fn has_foldable(f: &Function) -> bool {
+    let mut known: Vec<Option<u64>> = vec![None; f.types.len()];
+    let mut has_int_or_float = false;
+    let mut has_vector = false;
+    for block in &f.blocks {
+        for i in &block.instructions {
+            let [result] = i.results[..] else { continue };
+            match &i.op {
+                Op::Constant(Constant::Int(n)) => {
+                    known[result.0] = Some(n & mask(bits_of(f.types[result.0])));
+                    has_int_or_float = true;
+                }
+                Op::Constant(Constant::Float(n)) => {
+                    known[result.0] = Some(n & float_mask(float_bits_of(f.types[result.0])));
+                    has_int_or_float = true;
+                }
+                Op::Constant(c @ Constant::Vector(..)) if c.vector_bits().is_some() => {
+                    has_vector = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if !has_int_or_float && !has_vector {
+        return false;
+    }
+    let vector_known: Vec<bool> = if has_vector {
+        let mut vk = vec![false; f.types.len()];
+        for block in &f.blocks {
+            for i in &block.instructions {
+                if let ([result], Op::Constant(c @ Constant::Vector(..))) = (&i.results[..], &i.op)
+                    && c.vector_bits().is_some()
+                {
+                    vk[result.0] = true;
+                }
+            }
+        }
+        vk
+    } else {
+        Vec::new()
+    };
+    let vk = |v: &Value| has_vector && vector_known[v.0];
+    for block in &f.blocks {
+        for i in &block.instructions {
+            let [result] = i.results[..] else { continue };
+            let ty = f.types[result.0];
+            let folds = match &i.op {
+                Op::VectorBinary { a, b, .. }
+                | Op::VectorFloatBinary { a, b, .. }
+                | Op::VectorCompare { a, b, .. }
+                | Op::VectorFloatCompare { a, b, .. } => vk(a) && vk(b),
+                Op::VectorFloatFused { a, b, c, .. } => vk(a) && vk(b) && vk(c),
+                Op::VectorChoose {
+                    mask,
+                    then,
+                    otherwise,
+                } => vk(mask) && vk(then) && vk(otherwise),
+                Op::VectorSplat(v) => known[v.0].is_some(),
+                Op::VectorInsert { vector, value, .. } => vk(vector) && known[value.0].is_some(),
+                Op::VectorExtract { vector, .. }
+                | Op::VectorSum(vector)
+                | Op::VectorFirstSet(vector) => vk(vector),
+                Op::FloatBinary { a, b, .. } | Op::FloatCompare { a, b, .. } => {
+                    known[a.0].is_some() && known[b.0].is_some()
+                }
+                Op::FloatFused { a, b, c, .. } => {
+                    known[a.0].is_some() && known[b.0].is_some() && known[c.0].is_some()
+                }
+                Op::FloatNegate(v)
+                | Op::FloatSqrt(v)
+                | Op::FloatRound { value: v, .. }
+                | Op::FloatBits(v)
+                | Op::FloatFromBits(v)
+                | Op::FloatFromInt { value: v, .. }
+                | Op::IntFromFloat { value: v, .. }
+                | Op::FloatResize(v)
+                | Op::Widen { value: v, .. }
+                | Op::Narrow(v) => known[v.0].is_some(),
+                Op::Binary {
+                    op,
+                    a,
+                    b,
+                    secret: false,
+                } => {
+                    let leaves = matches!(
+                        (op, known[b.0]),
+                        (
+                            Binary::Add
+                                | Binary::Sub
+                                | Binary::Or
+                                | Binary::Xor
+                                | Binary::ShiftLeft
+                                | Binary::ShiftRightU
+                                | Binary::ShiftRightS,
+                            Some(0)
+                        ) | (Binary::Mul, Some(1))
+                    );
+                    leaves
+                        || matches!(
+                            (known[a.0], known[b.0]),
+                            (Some(x), Some(y))
+                                if matches!(ty, Type::Int(_))
+                                    && !divides_wrongly(*op, bits_of(ty), x, y)
+                        )
+                }
+                Op::Compare {
+                    a,
+                    b,
+                    secret: false,
+                    ..
+                } => known[a.0].is_some() && known[b.0].is_some(),
+                Op::Choose {
+                    on, secret: false, ..
+                } => known[on.0].is_some(),
+                _ => false,
+            };
+            if folds {
+                return true;
+            }
+        }
+        if let End::Switch { on, .. } = &block.end
+            && known[on.0].is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn empty() -> super::Block {
     super::Block {
         params: Vec::new(),
