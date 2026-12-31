@@ -40,6 +40,22 @@ pub const ONCE: &[Test] = &[
         "units_erase_to_identical_scalar_ir_as_bare_numbers",
         units_erase_to_identical_scalar_ir_as_bare_numbers,
     ),
+    (
+        "private_unit_is_refused_when_imported_from_another_module",
+        private_unit_is_refused_when_imported_from_another_module,
+    ),
+    (
+        "unit_keyword_remains_contextual_for_variables_params_and_fields",
+        unit_keyword_remains_contextual_for_variables_params_and_fields,
+    ),
+    (
+        "hash_is_refused_on_float_units_and_allowed_on_int_units",
+        hash_is_refused_on_float_units_and_allowed_on_int_units,
+    ),
+    (
+        "wide_integer_scaled_unit_conversion_and_dimensionless_int_suffix",
+        wide_integer_scaled_unit_conversion_and_dimensionless_int_suffix,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -488,6 +504,111 @@ fn main() <Console, Alloc> {
     assert_eq!(
         unit_prog, bare_prog,
         "unit-typed program must lower to identical scalar IR as bare numeric program"
+    );
+}
+
+fn private_unit_is_refused_when_imported_from_another_module() {
+    let secret = "unit secret_m
+pub unit pub_m
+";
+    let main = "use secret (secret_m)
+
+fn main() {
+  x: f64<secret_m> = 1.0secret_m
+  _ = x
+}
+";
+    let err = lower_project(main.as_bytes(), &[("secret", secret)])
+        .expect_err("importing a private unit must fail");
+    assert!(
+        err.iter().any(|e| e.message.contains("secret_m")),
+        "expected error mentioning `secret_m`, got: {err:?}"
+    );
+}
+
+fn unit_keyword_remains_contextual_for_variables_params_and_fields() {
+    let source = "use std.console (Console, print)
+
+unit m
+
+struct Boxed {
+  unit: 0..100
+}
+
+fn double_unit(unit: 0..100) -> Int {
+  unit * 2
+}
+
+fn main() <Console, Alloc> {
+  unit = 21
+  b = Boxed(unit: unit)
+  r = double_unit(b.unit)
+  d: f64<m> = 3.0m
+  print(\"{r} {d}\")
+}
+";
+    assert_eq!(printed(source), ["42 3.0"]);
+}
+
+fn hash_is_refused_on_float_units_and_allowed_on_int_units() {
+    let ok = "use std.console (Console, print)
+
+unit ms
+
+fn main() <Console, Alloc> {
+  a: Int<ms> = 42ms
+  h = Hash.hash(a)
+  print(\"{h == Hash.hash(42ms)}\")
+}
+";
+    assert_eq!(printed(ok), ["true"]);
+
+    let bad = "unit m
+
+fn main() {
+  x: f64<m> = 1.0m
+  _ = Hash.hash(x)
+}
+";
+    let errs = refused_messages(bad);
+    assert!(
+        errs.iter().any(|m| m.contains("Hash")),
+        "expected Hash error for float unit, got: {errs:?}"
+    );
+}
+
+fn wide_integer_scaled_unit_conversion_and_dimensionless_int_suffix() {
+    let source = "use std.console (Console, print)
+
+unit ms
+unit s = 1000 ms
+unit one = 1
+
+fn to_wide_ms(t: i64<s>) -> i128<ms> {
+  Convert.convert(t)
+}
+
+fn to_wide_from_wide(t: -10_000_000_000_000_000_000_000..10_000_000_000_000_000_000_000<s>) -> i128<ms> {
+  Convert.convert(t)
+}
+
+fn zero_to_wide(t: 0..1<s>) -> i128<ms> {
+  Convert.convert(t)
+}
+
+fn main() <Console, Alloc> {
+  a: i64<s> = 5_000_000_000_000_000s
+  w1 = to_wide_ms(a)
+  b: -10_000_000_000_000_000_000_000..10_000_000_000_000_000_000_000<s> = -2_000_000_000_000_000_000_000s
+  w2 = to_wide_from_wide(b)
+  z = zero_to_wide(0s)
+  plain: Int = 5one
+  print(\"{w1} {w2} {z} {plain}\")
+}
+";
+    assert_eq!(
+        printed(source),
+        ["5000000000000000000 -2000000000000000000000000 0 5"]
     );
 }
 

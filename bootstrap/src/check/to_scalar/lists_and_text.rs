@@ -123,7 +123,7 @@ impl<'a> Lowering<'a> {
         if from == to {
             return values;
         }
-        match (from, to) {
+        match (from.strip_unit(), to.strip_unit()) {
             (Ty::Int(a), Ty::Int(b)) => {
                 if self.scalars(from) == self.scalars(to) {
                     return values;

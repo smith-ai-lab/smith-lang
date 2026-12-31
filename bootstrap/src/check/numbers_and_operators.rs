@@ -2216,7 +2216,7 @@ impl<'a> Checker<'a> {
                     .push(Error::new(pos, format!("unknown unit `{u_name}`")));
                 return Ty::Unknown;
             };
-            Some(dim)
+            (!dim.is_empty()).then_some(dim)
         } else {
             None
         };

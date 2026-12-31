@@ -99,7 +99,7 @@ impl<'a> Lowering<'a> {
     /// dimension: exact integer multiplication when `den == 1`, or float
     /// scaling for floats.
     fn scale_unit(
-        &self,
+        &mut self,
         out: &mut Out<'a>,
         from_inner: &Ty,
         from_dim: &Dim,
@@ -112,6 +112,32 @@ impl<'a> Lowering<'a> {
         match (from_inner, to_inner) {
             (Ty::Int(from), Ty::Int(to)) => {
                 debug_assert_eq!(den, 1);
+                if from.min() == 0 && from.max() == 0 && from.above() == 0 {
+                    return if to.wide() {
+                        vec![out.int(form::Bits::B64, 0), out.int(form::Bits::B64, 0)]
+                    } else {
+                        vec![out.int(bits_of(*to), 0)]
+                    };
+                }
+                if to.wide() {
+                    let wide_a = self.wide_from(out, *from, a);
+                    if num == 1 {
+                        return wide_a;
+                    }
+                    let num_lo = out.int(form::Bits::B64, (num as u64) as i128);
+                    let low = out.binary(form::Binary::Mul, wide_a[0], num_lo);
+                    let carried = out.binary(form::Binary::MulHighU, wide_a[0], num_lo);
+                    let second = out.binary(form::Binary::Mul, wide_a[1], num_lo);
+                    let high = if num > u64::MAX as u128 {
+                        let num_hi = out.int(form::Bits::B64, ((num >> 64) as u64) as i128);
+                        let first = out.binary(form::Binary::Mul, wide_a[0], num_hi);
+                        let sum = out.binary(form::Binary::Add, carried, first);
+                        out.binary(form::Binary::Add, sum, second)
+                    } else {
+                        out.binary(form::Binary::Add, carried, second)
+                    };
+                    return vec![low, high];
+                }
                 let bits = bits_of(*to);
                 let resized = out.resize(from.signed(), a[0], bits);
                 if num == 1 {
