@@ -4,7 +4,7 @@ title: Time
 description: std.time, with the Time effect, Instant, Duration, range-typed civil dates and times, and embedded IANA time zones with explicit DST resolution.
 status: partial
 built:
-  - "`std.time`: `Instant` and `Duration`, each with a private field of `0..4611686018427387904` milliseconds; `ms`, `seconds`, `instant`, `milliseconds`, and `since_1970`; `after`, `between`, `until`, and `elapsed_ms`; and the comparison of two of one type"
+  - "`std.time`: `Instant` and `Duration`, each with a private field of `0..4611686018427387904` milliseconds; `ms`, `seconds`, `instant`, `instant_from_ms`, `instant_clamped`, `milliseconds`, and `since_1970`; `after`, `between`, `until`, and `elapsed_ms`; and the comparison of two of one type"
   - "`std.time` exports time units `ms`, `s` (`1000 ms`), `min` (`60 s`), and `hr` (`60 min`), and unit-typed duration helpers `duration`, `duration_s`, `duration_min`, `duration_hr`, and `as_ms`"
   - "`std.time` declares `Time`, with `now` and `sleep` as the page shows them"
   - "`std.time`: `CivilDate`, `CivilTime`, `Weekday`, `DateError`, `UnknownTimeZone`, `TimeZone`, `ZonedDateTime`, and `Resolve`; `is_leap_year`, `days_in_month`, `civil_date`, `civil_time`, `weekday_of`, `add_days`, `add_months`, `start_of_week`, `start_of_month`, `parse_date`, `format_date`, `format_rfc3339_utc`, `parse_rfc3339_utc`, `utc`, `zone`, `in_zone`, and `to_instant` — all pure (zero OS or effect dependencies) with embedded IANA rules"
@@ -50,6 +50,8 @@ The field of `Instant` and `Duration` is private, as [Public and private](../lan
 | `duration_hr(span)` | The `Duration` of `span` in `0..1281023894007<hr>` |
 | `as_ms(d)` | The milliseconds of a `Duration` as `0..2^62<ms>` |
 | `instant(n)` | The `Instant` that is `n` milliseconds after the start of 1970, for `n` in `0..2^62` |
+| `instant_from_ms(ms)` | `.some` of the `Instant` `ms` milliseconds after the start of 1970 for an `Int` in `0..2^62`, and `.none` outside that range |
+| `instant_clamped(ms)` | The `Instant` `ms` milliseconds after the start of 1970 for an `Int`, clamped to `0..2^62` |
 | `milliseconds(d)` | The milliseconds of a `Duration`, for what writes one down or hands one to the system |
 | `since_1970(i)` | The milliseconds from the start of 1970 to an `Instant`, for the same |
 | `after(at, span)` | `.some` of the `Instant` a `Duration` after `at`, and `.none` when that is past `2^62` milliseconds |
