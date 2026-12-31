@@ -36,6 +36,10 @@ pub const ONCE: &[Test] = &[
         "time_units_and_unit_typed_duration_helpers",
         time_units_and_unit_typed_duration_helpers,
     ),
+    (
+        "instant_from_ms_and_instant_clamped_handle_valid_and_out_of_range_ints",
+        instant_from_ms_and_instant_clamped_handle_valid_and_out_of_range_ints,
+    ),
 ];
 
 fn errors(source: &str) -> Vec<Error> {
@@ -245,3 +249,38 @@ fn main() <Console, Alloc> {
     }
 }
 
+fn instant_from_ms_and_instant_clamped_handle_valid_and_out_of_range_ints() {
+    let source = r#"use std.console (Console, print)
+use std.time (Instant, instant, instant_clamped, instant_from_ms, since_1970)
+
+fn show_opt(o: Option[Instant]) -> str <Alloc> {
+  match o {
+    .some(at) { "{since_1970(at)}" }
+    .none { "none" }
+  }
+}
+
+fn main() <Console, Alloc> {
+  epoch: Int = 1735689600000
+  max_valid: Int = 4611686018427387903
+  overflow: Int = 4611686018427387904
+  min_i64: Int = -9223372036854775807 - 1
+  max_i64: Int = 9223372036854775807
+
+  print("{show_opt(instant_from_ms(0))} {show_opt(instant_from_ms(epoch))} {show_opt(instant_from_ms(max_valid))}")
+  print("{show_opt(instant_from_ms(-1))} {show_opt(instant_from_ms(min_i64))} {show_opt(instant_from_ms(overflow))} {show_opt(instant_from_ms(max_i64))}")
+  print("{since_1970(instant_clamped(0))} {since_1970(instant_clamped(epoch))} {since_1970(instant_clamped(max_valid))}")
+  print("{since_1970(instant_clamped(-1))} {since_1970(instant_clamped(min_i64))} {since_1970(instant_clamped(overflow))} {since_1970(instant_clamped(max_i64))}")
+  print("{instant_from_ms(epoch) == .some(instant(1735689600000))} {instant_clamped(epoch) == instant(1735689600000)}")
+}
+"#;
+    let said = String::from_utf8(outcome(source).stdout).unwrap();
+    assert_eq!(
+        said,
+        "0 1735689600000 4611686018427387903\n\
+         none none none none\n\
+         0 1735689600000 4611686018427387903\n\
+         0 0 4611686018427387903 4611686018427387903\n\
+         true true\n"
+    );
+}
