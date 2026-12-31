@@ -1,20 +1,15 @@
 // The parser of Smith, written in Smith, following bootstrap/src/parser.rs for
 // what it does and knowledge/grammar.md for what it accepts: the tokens of
-// compiler/lexer.smith in, the tree of a file out, and the errors the parser
-// gives, each with its place. This file is not a program of its own: it uses
-// the types `Pos`, `Tok` and `Token` of the lexer, which sit above it when the
-// two are put together, as the tests do.
-//
-// The file compiles with the compiler on main, and the tests hold it to the
-// Rust parser. It reads the `use` lines of a file and steps over the other
-// items.
+// compiler/lexer.smith in, the syntax tree of a file out, and the errors the
+// parser gives, each with its place. This file is not a program of its own: it
+// uses the types `Pos`, `Keyword`, `Punct`, `Piece`, `Tok`, and `Token` of the
+// lexer, which sit above it when the two are put together, as the tests do.
 
 use std.int (saturating_add, saturating_sub)
 use std.list (push)
 
 // ---- the tokens, as the parser reads them ----
 
-// The keywords and punctuation that the parser asks for.
 fn kw_as() -> Keyword { .kw_as }
 fn kw_use() -> Keyword { .kw_use }
 fn p_lparen() -> Punct { .open_paren }
@@ -50,6 +45,19 @@ fn is_eof(t: Tok) -> bool {
   }
 }
 
+fn is_ident_word(t: Tok, word: str) -> bool {
+  match t {
+    .ident(s) { s == word }
+    other { false }
+  }
+}
+
+fn is_ident_tok(t: Tok) -> bool {
+  match t {
+    .ident(s) { true }
+    other { false }
+  }
+}
 
 // ---- what the parser says ----
 
@@ -58,6 +66,7 @@ fn is_eof(t: Tok) -> bool {
 // 3 a name for the module       4 a name to import or `)`
 // 5 the name to give it         6 `,` or `)`
 // 7 a line break                9 `use` after another item
+// 10.. general item, type, statement, pattern, and expression expectations
 struct ParseError {
   pos: Pos
   wanted: u64
@@ -82,7 +91,7 @@ struct Use {
   names: List[Listed]
 }
 
-// ---- a place among the tokens ----
+// ---- a place among the tokens (for `parse_uses`) ----
 
 struct Cursor {
   tokens: List[Token]
@@ -110,7 +119,6 @@ fn pos(c: Cursor) -> Pos {
   if c.at < c.tokens.size { c.tokens[c.at].pos } else { Pos(line: 1, col: 1) }
 }
 
-// One token on, but never past the last, which is `eof`.
 fn step(c: take Cursor) -> Cursor {
   after = saturating_add(c.at, 1)
   if after < c.tokens.size {
@@ -135,7 +143,6 @@ fn expected(c: Cursor, wanted: u64) -> ParseError {
   ParseError(pos: pos(c), wanted: wanted, found: tok(c))
 }
 
-// A mistake, and the cursor it was found at, which the parser reads on from.
 struct Failed {
   at: Cursor
   error: ParseError
@@ -145,13 +152,11 @@ fn fail(c: take Cursor, wanted: u64) -> Failed {
   Failed(error: expected(c, wanted), at: c)
 }
 
-// A name, and the cursor after it.
 struct Got {
   at: Cursor
   name: Name
 }
 
-// A name, or what was wanted in its place.
 fn ident(c: take Cursor, wanted: u64) -> Result[Got, Failed] {
   if c.at < c.tokens.size {
     match c.tokens[c.at].tok {
@@ -166,11 +171,6 @@ fn ident(c: take Cursor, wanted: u64) -> Result[Got, Failed] {
   }
 }
 
-// ---- skipping an item that holds a mistake ----
-
-// From `from`: to the next token, outside any bracket, that starts a line at its
-// first column. A brace, `requires` or `ensures` there belongs to the item
-// before it.
 fn skip_item(c: take Cursor, from: Nat) -> Cursor {
   rounds = saturating_add(c.tokens.size, 1)
   mut next = Cursor(tokens: c.tokens, at: from)
@@ -195,18 +195,15 @@ fn skip_item(c: take Cursor, from: Nat) -> Cursor {
 }
 
 fn continues_item(t: Tok) -> bool {
-  is_punct(t, .open_brace) or is_punct(t, .close_brace) or is_keyword(t, .kw_requires) or is_keyword(t, .kw_ensures)
+  is_punct(t, .open_brace) or is_punct(t, .close_brace) or is_keyword(t, .kw_requires) or is_keyword(t, .kw_ensures) or is_ident_word(t, "decreases")
 }
 
-// ---- use ----
-
-// What follows a name in a list: `as` and the name it gives.
 struct Aliased {
   at: Cursor
   alias: Option[Name]
 }
 
-fn alias_after(c: take Cursor, wanted: u64) -> Result[Aliased, Failed] <Alloc> {
+fn alias_after(c: take Cursor, wanted: u64) -> Result[Aliased, Failed] {
   if is_keyword(tok(c), kw_as()) {
     got = try ident(step(take c), wanted)
     .ok(Aliased(at: got.at, alias: .some(got.name)))
@@ -220,7 +217,6 @@ struct Names {
   names: List[Listed]
 }
 
-// The names between the parentheses of a `use`, and the `)`.
 fn listed_names(c: take Cursor) -> Result[Names, Failed] <Alloc> {
   rounds = c.tokens.size
   mut at = step(take c)
@@ -252,8 +248,6 @@ struct UseLine {
   line: Use
 }
 
-// A `use` line and the line break after it: the module's name, then the names
-// taken from it in parentheses.
 fn use_line(c: take Cursor) -> Result[UseLine, Failed] <Alloc> {
   start = pos(c)
   rounds = c.tokens.size
@@ -287,16 +281,11 @@ fn use_line(c: take Cursor) -> Result[UseLine, Failed] <Alloc> {
   }
 }
 
-// ---- the `use` lines of a file ----
-
 struct Uses {
   uses: List[Use]
   errors: List[ParseError]
 }
 
-// The `use` lines of a file, and the mistakes of the file in them. An item that
-// is not a `use` is stepped over, as the lines after it are not this part's:
-// it is read to the next item and no further.
 fn parse_uses(tokens: take List[Token]) -> Uses <Alloc> {
   rounds = tokens.size
   mut at = Cursor(tokens: tokens, at: 0)
@@ -329,4 +318,2455 @@ fn parse_uses(tokens: take List[Token]) -> Uses <Alloc> {
     }
   }
   Uses(uses: uses, errors: errors)
+}
+
+// ============================================================================
+// Core AST types
+// ============================================================================
+
+struct File {
+  uses: List[Use]
+  items: List[Item]
+}
+
+struct Parsed {
+  file: File
+  errors: List[ParseError]
+}
+
+enum ParamMode {
+  lend
+  take_val
+  mut_val
+}
+
+struct EffectRef {
+  module: Option[Name]
+  name: Name
+}
+
+enum NodeKind {
+  e_name
+  e_num
+  e_string
+  e_interp
+  e_tuple
+  e_list
+  e_case
+  e_unary_neg
+  e_unary_not
+  e_unary_try
+  e_binary
+  e_is
+  e_call
+  e_index
+  e_slice
+  e_field
+  e_if
+  e_match
+  e_match_arm
+  e_for
+  e_loop
+  e_lambda
+  e_break
+  e_return
+  s_define
+  s_mut_define
+  s_assign
+  s_with
+  s_break
+  s_return
+  s_expr
+  s_block
+  t_named
+  t_range
+  t_array
+  t_tuple
+  t_func
+  t_statement
+  p_wildcard
+  p_bind
+  p_mut_bind
+  p_case
+  p_code
+  p_tuple
+  p_list
+  p_num
+  p_str
+  u_one
+  u_named
+  u_scale
+  u_mul
+  u_div
+  u_pow
+}
+
+struct Node {
+  kind: NodeKind
+  pos: Pos
+  text: str
+  children: List[Node]
+}
+
+type Expr = Node
+type Stmt = Node
+type Type = Node
+type Pattern = Node
+type UnitExpr = Node
+
+struct Generic {
+  name: Name
+  is_out: bool
+  bound: List[Type]
+  default: List[Type]
+}
+
+struct Param {
+  pattern: Pattern
+  mode: ParamMode
+  ty: Type
+  default: List[Expr]
+  by_name: bool
+}
+
+struct Field {
+  is_pub: bool
+  name: Name
+  ty: Type
+  default: List[Expr]
+}
+
+struct Case {
+  name: Name
+  payload: List[Type]
+}
+
+struct FnSig {
+  pos: Pos
+  is_pub: bool
+  name: Name
+  generics: List[Generic]
+  params: List[Param]
+  result_name: Option[Name]
+  result: List[Type]
+  effect_list: List[EffectRef]
+  contracts: List[Expr]
+}
+
+struct FnDef {
+  sig: FnSig
+  body: List[Stmt]
+}
+
+struct StructDef {
+  pos: Pos
+  is_pub: bool
+  name: Name
+  generics: List[Generic]
+  fields: List[Field]
+}
+
+struct AliasDef {
+  pos: Pos
+  is_pub: bool
+  name: Name
+  generics: List[Generic]
+  ty: Type
+}
+
+struct EnumDef {
+  pos: Pos
+  is_pub: bool
+  name: Name
+  generics: List[Generic]
+  cases: List[Case]
+}
+
+struct TraitDef {
+  pos: Pos
+  is_pub: bool
+  name: Name
+  generics: List[Generic]
+  requires_list: List[Expr]
+  sigs: List[FnSig]
+}
+
+struct ImplDef {
+  pos: Pos
+  generics: List[Generic]
+  trait_name: Name
+  args: List[Type]
+  requires_list: List[Expr]
+  methods: List[FnDef]
+}
+
+struct EffectDef {
+  pos: Pos
+  is_pub: bool
+  name: Name
+  ops: List[FnSig]
+}
+
+struct GroupDef {
+  pos: Pos
+  is_pub: bool
+  name: Name
+  effect_list: List[EffectRef]
+}
+
+struct UnitDef {
+  pos: Pos
+  is_pub: bool
+  name: Name
+  decl: List[UnitExpr]
+}
+
+struct ValueDef {
+  pos: Pos
+  is_pub: bool
+  name: Name
+  ty: List[Type]
+  value: Expr
+}
+
+struct DeriveDef {
+  pos: Pos
+  trait_name: Name
+  target: Name
+}
+
+struct WithoutDef {
+  pos: Pos
+  trait_name: Name
+  target: Name
+}
+
+enum Item {
+  fn_def: FnDef
+  struct_def: StructDef
+  alias_def: AliasDef
+  enum_def: EnumDef
+  trait_def: TraitDef
+  impl_def: ImplDef
+  effect_def: EffectDef
+  group_def: GroupDef
+  unit_def: UnitDef
+  value_def: ValueDef
+  derive_def: DeriveDef
+  without_def: WithoutDef
+}
+
+// Lightweight Copy error token index; converted to ParseError at item boundary.
+struct ErrPos {
+  at: Nat
+  wanted: u64
+}
+
+// ============================================================================
+// Lent-token helpers
+// ============================================================================
+
+fn tok_at(tokens: List[Token], at: Nat) -> Tok {
+  if at < tokens.size {
+    match tokens[at].tok {
+      .ident(s) { .ident(s) }
+      .keyword(k) { .keyword(k) }
+      .number(s) { .number(s) }
+      .string(s) { .string(s) }
+      .interp(pieces) { .interp([]) }
+      .punct(pk) { .punct(pk) }
+      .newline { .newline }
+      .eof { .eof }
+    }
+  } else {
+    .eof
+  }
+}
+
+fn at_punct(tokens: List[Token], at: Nat, pk: Punct) -> bool {
+  if at < tokens.size {
+    match tokens[at].tok {
+      .punct(n) { n == pk }
+      other { false }
+    }
+  } else {
+    false
+  }
+}
+
+fn at_kw(tokens: List[Token], at: Nat, k: Keyword) -> bool {
+  if at < tokens.size {
+    match tokens[at].tok {
+      .keyword(n) { n == k }
+      other { false }
+    }
+  } else {
+    false
+  }
+}
+
+fn at_nl(tokens: List[Token], at: Nat) -> bool {
+  if at < tokens.size {
+    match tokens[at].tok {
+      .newline { true }
+      other { false }
+    }
+  } else {
+    false
+  }
+}
+
+fn at_eof(tokens: List[Token], at: Nat) -> bool {
+  if at < tokens.size {
+    match tokens[at].tok {
+      .eof { true }
+      other { false }
+    }
+  } else {
+    true
+  }
+}
+
+fn at_ident(tokens: List[Token], at: Nat) -> bool {
+  if at < tokens.size {
+    match tokens[at].tok {
+      .ident(s) { true }
+      other { false }
+    }
+  } else {
+    false
+  }
+}
+
+fn at_word(tokens: List[Token], at: Nat, word: str) -> bool {
+  if at < tokens.size {
+    match tokens[at].tok {
+      .ident(s) { s == word }
+      other { false }
+    }
+  } else {
+    false
+  }
+}
+
+fn at_num(tokens: List[Token], at: Nat) -> bool {
+  if at < tokens.size {
+    match tokens[at].tok {
+      .number(s) { true }
+      other { false }
+    }
+  } else {
+    false
+  }
+}
+
+fn pos_at(tokens: List[Token], at: Nat) -> Pos {
+  if at < tokens.size { tokens[at].pos } else { Pos(line: 1, col: 1) }
+}
+
+fn next_at(tokens: List[Token], at: Nat) -> Nat {
+  after = saturating_add(at, 1)
+  if after < tokens.size { after } else { at }
+}
+
+fn skip_nl(tokens: List[Token], at: Nat) -> Nat {
+  rounds = tokens.size
+  mut cur = at
+  loop round in 0..rounds {
+    if at_nl(tokens, cur) {
+      cur = next_at(tokens, cur)
+    } else {
+      break
+    }
+  }
+  cur
+}
+
+fn to_parse_error(tokens: List[Token], e: ErrPos) -> ParseError {
+  ParseError(pos: pos_at(tokens, e.at), wanted: e.wanted, found: tok_at(tokens, e.at))
+}
+
+fn leaf(kind: NodeKind, pos_here: Pos, text: str) -> Node {
+  Node(kind: kind, pos: pos_here, text: text, children: [])
+}
+
+fn node(kind: NodeKind, pos_here: Pos, text: str, children: take List[Node]) -> Node {
+  Node(kind: kind, pos: pos_here, text: text, children: children)
+}
+
+fn read_ident(tokens: List[Token], at: Nat, wanted: u64) -> Result[(Name, Nat), ErrPos] {
+  if at < tokens.size {
+    match tokens[at].tok {
+      .ident(s) { .ok((Name(text: s, pos: tokens[at].pos), next_at(tokens, at))) }
+      other { .err(ErrPos(at: at, wanted: wanted)) }
+    }
+  } else {
+    .err(ErrPos(at: at, wanted: wanted))
+  }
+}
+
+fn read_case_name(tokens: List[Token], at: Nat, wanted: u64) -> Result[(Name, Nat), ErrPos] {
+  if at < tokens.size {
+    p = tokens[at].pos
+    match tokens[at].tok {
+      .ident(s) { .ok((Name(text: s, pos: p), next_at(tokens, at))) }
+      .keyword(k) {
+        if k == .kw_fn {
+          .ok((Name(text: "fn", pos: p), next_at(tokens, at)))
+        } else if k == .kw_match {
+          .ok((Name(text: "match", pos: p), next_at(tokens, at)))
+        } else if k == .kw_for {
+          .ok((Name(text: "for", pos: p), next_at(tokens, at)))
+        } else if k == .kw_loop {
+          .ok((Name(text: "loop", pos: p), next_at(tokens, at)))
+        } else {
+          .err(ErrPos(at: at, wanted: wanted))
+        }
+      }
+      other { .err(ErrPos(at: at, wanted: wanted)) }
+    }
+  } else {
+    .err(ErrPos(at: at, wanted: wanted))
+  }
+}
+
+fn expect_punct(tokens: List[Token], at: Nat, pk: Punct, wanted: u64) -> Result[Nat, ErrPos] {
+  if at_punct(tokens, at, pk) {
+    .ok(next_at(tokens, at))
+  } else {
+    .err(ErrPos(at: at, wanted: wanted))
+  }
+}
+
+fn expect_kw(tokens: List[Token], at: Nat, k: Keyword, wanted: u64) -> Result[Nat, ErrPos] {
+  if at_kw(tokens, at, k) {
+    .ok(next_at(tokens, at))
+  } else {
+    .err(ErrPos(at: at, wanted: wanted))
+  }
+}
+
+fn skip_item_at(tokens: List[Token], from: Nat) -> Nat {
+  rounds = saturating_add(tokens.size, 1)
+  mut cur = from
+  mut depth: Nat = 0
+  loop round in 0..rounds {
+    t = tok_at(tokens, cur)
+    if is_eof(t) {
+      break
+    } else if is_newline_tok(t) and depth == 0 {
+      cur = skip_nl(tokens, cur)
+      if pos_at(tokens, cur).col == 1 and not continues_item(tok_at(tokens, cur)) { break }
+    } else {
+      if is_punct(t, .open_paren) or is_punct(t, .open_bracket) or is_punct(t, .open_brace) {
+        depth = saturating_add(depth, 1)
+      } else if is_punct(t, .close_paren) or is_punct(t, .close_bracket) or is_punct(t, .close_brace) {
+        depth = saturating_sub(depth, 1)
+      }
+      cur = next_at(tokens, cur)
+    }
+  }
+  cur
+}
+
+fn is_numeric_type_name(s: str) -> bool {
+  s == "f32" or s == "f64" or s == "i8" or s == "i16" or s == "i32" or s == "i64" or s == "i128" or s == "u8" or s == "u16" or s == "u32" or s == "u64" or s == "u128" or s == "Int" or s == "Nat" or s == "Byte"
+}
+
+fn tok_end_pos(tokens: List[Token], idx: Nat) -> Pos {
+  if idx < tokens.size {
+    p = tokens[idx].pos
+    width: Nat = match tokens[idx].tok {
+      .ident(s) { s.size }
+      .number(s) { s.size }
+      other { 1 }
+    }
+    Pos(line: p.line, col: saturating_add(p.col, width))
+  } else {
+    Pos(line: 0, col: 0)
+  }
+}
+
+fn is_effect_list_at(tokens: List[Token], at: Nat) -> bool {
+  if not at_punct(tokens, at, .less) { return false }
+  rounds = tokens.size
+  mut cur = skip_nl(tokens, next_at(tokens, at))
+  if at_punct(tokens, cur, .greater) { return true }
+  mut ok = false
+  loop round in 0..rounds {
+    if not at_ident(tokens, cur) { break }
+    cur = next_at(tokens, cur)
+    if at_punct(tokens, cur, .dot) {
+      cur = next_at(tokens, cur)
+      if not at_ident(tokens, cur) { break }
+      cur = next_at(tokens, cur)
+    }
+    cur = skip_nl(tokens, cur)
+    if at_punct(tokens, cur, .comma) {
+      cur = skip_nl(tokens, next_at(tokens, cur))
+      if at_punct(tokens, cur, .greater) {
+        ok = true
+        break
+      }
+    } else if at_punct(tokens, cur, .greater) {
+      ok = true
+      break
+    } else {
+      break
+    }
+  }
+  ok
+}
+
+fn effect_list_has_comma(tokens: List[Token], at: Nat) -> bool {
+  rounds = tokens.size
+  mut cur = next_at(tokens, at)
+  mut found = false
+  loop round in 0..rounds {
+    t = tok_at(tokens, cur)
+    if is_punct(t, .comma) {
+      found = true
+      break
+    } else if is_punct(t, .greater) or is_eof(t) {
+      break
+    }
+    cur = next_at(tokens, cur)
+  }
+  found
+}
+
+fn parse_effects(tokens: List[Token], at: Nat) -> Result[(List[EffectRef], Nat), ErrPos] <Alloc> {
+  mut cur = try expect_punct(tokens, at, .less, 10)
+  mut list: List[EffectRef] = []
+  rounds = tokens.size
+  loop round in 0..rounds {
+    cur = skip_nl(tokens, cur)
+    if at_punct(tokens, cur, .greater) {
+      return .ok((list, next_at(tokens, cur)))
+    }
+    (first, after_first) = try read_ident(tokens, cur, 11)
+    if at_punct(tokens, after_first, .dot) {
+      (second, after_second) = try read_ident(tokens, next_at(tokens, after_first), 11)
+      push(mut list, EffectRef(module: .some(first), name: second))
+      cur = skip_nl(tokens, after_second)
+    } else {
+      push(mut list, EffectRef(module: .none, name: first))
+      cur = skip_nl(tokens, after_first)
+    }
+    if at_punct(tokens, cur, .comma) {
+      cur = next_at(tokens, cur)
+    } else if at_punct(tokens, cur, .greater) {
+      return .ok((list, next_at(tokens, cur)))
+    } else {
+      return .err(ErrPos(at: cur, wanted: 12))
+    }
+  }
+  .err(ErrPos(at: cur, wanted: 12))
+}
+
+// ============================================================================
+// Units
+// ============================================================================
+
+fn parse_unit_atom(tokens: List[Token], at: Nat, fuel: u64) -> Result[(Node, Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  cur = skip_nl(tokens, at)
+  p = pos_at(tokens, cur)
+  match tok_at(tokens, cur) {
+    .number(s) {
+      if s == "1" {
+        .ok((leaf(.u_one, p, "1"), next_at(tokens, cur)))
+      } else {
+        .err(ErrPos(at: cur, wanted: 13))
+      }
+    }
+    .ident(s) {
+      after = next_at(tokens, cur)
+      if at_punct(tokens, after, .dot) {
+        (second, after2) = try read_ident(tokens, next_at(tokens, after), 13)
+        .ok((leaf(.u_named, p, second.text), after2))
+      } else {
+        .ok((leaf(.u_named, p, s), after))
+      }
+    }
+    .punct(pk) {
+      if pk == .open_paren {
+        (inner, after_inner) = try parse_unit_expr(tokens, next_at(tokens, cur), fuel - 1)
+        after_close = try expect_punct(tokens, skip_nl(tokens, after_inner), .close_paren, 14)
+        .ok((inner, after_close))
+      } else {
+        .err(ErrPos(at: cur, wanted: 13))
+      }
+    }
+    other { .err(ErrPos(at: cur, wanted: 13)) }
+  }
+}
+
+fn parse_unit_term(tokens: List[Token], at: Nat, fuel: u64) -> Result[(Node, Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  (base, after_base) = try parse_unit_atom(tokens, at, fuel - 1)
+  if at_punct(tokens, after_base, .caret) {
+    p = pos_at(tokens, after_base)
+    mut cur = next_at(tokens, after_base)
+    if at_punct(tokens, cur, .minus) { cur = next_at(tokens, cur) }
+    match tok_at(tokens, cur) {
+      .number(exp) { .ok((node(.u_pow, p, exp, [base]), next_at(tokens, cur))) }
+      other { .err(ErrPos(at: cur, wanted: 15)) }
+    }
+  } else {
+    .ok((base, after_base))
+  }
+}
+
+fn parse_unit_expr(tokens: List[Token], at: Nat, fuel: u64) -> Result[(Node, Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  (first, after_first) = try parse_unit_term(tokens, at, fuel - 1)
+  mut lhs = first
+  mut cur = after_first
+  rounds = tokens.size
+  loop round in 0..rounds {
+    t = tok_at(tokens, cur)
+    if is_punct(t, .star) {
+      p = pos_at(tokens, cur)
+      (rhs, after_rhs) = try parse_unit_term(tokens, next_at(tokens, cur), fuel - 1)
+      lhs = node(.u_mul, p, "*", [lhs, rhs])
+      cur = after_rhs
+    } else if is_punct(t, .slash) {
+      p = pos_at(tokens, cur)
+      (rhs, after_rhs) = try parse_unit_term(tokens, next_at(tokens, cur), fuel - 1)
+      lhs = node(.u_div, p, "/", [lhs, rhs])
+      cur = after_rhs
+    } else {
+      break
+    }
+  }
+  .ok((lhs, cur))
+}
+
+fn parse_unit_decl(tokens: List[Token], at: Nat, fuel: u64) -> Result[(Node, Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  cur = skip_nl(tokens, at)
+  p = pos_at(tokens, cur)
+  match tok_at(tokens, cur) {
+    .number(num_text) {
+      after_num = next_at(tokens, cur)
+      if num_text == "1" and at_punct(tokens, after_num, .slash) and not at_num(tokens, next_at(tokens, after_num)) {
+        parse_unit_expr(tokens, cur, fuel - 1)
+      } else {
+        mut at2 = after_num
+        if at_punct(tokens, at2, .slash) {
+          after_slash = next_at(tokens, at2)
+          if at_num(tokens, after_slash) {
+            at2 = next_at(tokens, after_slash)
+          } else {
+            return .err(ErrPos(at: after_slash, wanted: 15))
+          }
+        }
+        if at_punct(tokens, at2, .star) { at2 = next_at(tokens, at2) }
+        (inner, after_inner) = try parse_unit_expr(tokens, at2, fuel - 1)
+        .ok((node(.u_scale, p, num_text, [inner]), after_inner))
+      }
+    }
+    other { parse_unit_expr(tokens, cur, fuel - 1) }
+  }
+}
+
+fn try_unit_annotation(tokens: List[Token], at: Nat, end_pos: Pos, is_numeric: bool, in_return: bool, fuel: u64) -> Result[(List[Node], Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  p = pos_at(tokens, at)
+  if not at_punct(tokens, at, .less) or p.line != end_pos.line or p.col != end_pos.col {
+    return .ok(([], at))
+  }
+  if in_return and is_effect_list_at(tokens, at) {
+    if not is_numeric { return .ok(([], at)) }
+    nxt_pos = pos_at(tokens, next_at(tokens, at))
+    space_after_lt = nxt_pos.line != end_pos.line or nxt_pos.col != saturating_add(end_pos.col, 1)
+    if space_after_lt or effect_list_has_comma(tokens, at) { return .ok(([], at)) }
+  }
+  (u, after_u) = try parse_unit_expr(tokens, next_at(tokens, at), fuel - 1)
+  after_gt = try expect_punct(tokens, skip_nl(tokens, after_u), .greater, 12)
+  .ok(([u], after_gt))
+}
+
+// ============================================================================
+// Types
+// ============================================================================
+
+fn parse_range_bound(tokens: List[Token], at: Nat) -> Option[(Nat, Pos)] {
+  match tok_at(tokens, at) {
+    .punct(pk) {
+      if pk == .minus {
+        nxt = next_at(tokens, at)
+        if at_num(tokens, nxt) {
+          .some((next_at(tokens, nxt), tok_end_pos(tokens, nxt)))
+        } else {
+          .none
+        }
+      } else {
+        .none
+      }
+    }
+    .number(s) { .some((next_at(tokens, at), tok_end_pos(tokens, at))) }
+    .ident(s) {
+      after = next_at(tokens, at)
+      if at_punct(tokens, after, .dot) {
+        after_dot = next_at(tokens, after)
+        if at_word(tokens, after_dot, "size") {
+          .some((next_at(tokens, after_dot), tok_end_pos(tokens, after_dot)))
+        } else {
+          .none
+        }
+      } else {
+        .some((after, tok_end_pos(tokens, at)))
+      }
+    }
+    other { .none }
+  }
+}
+
+fn starts_stmt_type_after(tokens: List[Token], at: Nat) -> bool {
+  t = tok_at(tokens, at)
+  if is_punct(t, .equal_equal) or is_punct(t, .bang_equal) or is_punct(t, .less_equal) or is_punct(t, .greater_equal) or is_punct(t, .greater) or is_punct(t, .plus) or is_punct(t, .minus) or is_punct(t, .star) or is_punct(t, .slash) or is_punct(t, .percent) or is_keyword(t, .kw_and) or is_keyword(t, .kw_or) or is_keyword(t, .kw_is) {
+    true
+  } else if is_punct(t, .less) {
+    not is_effect_list_at(tokens, at)
+  } else {
+    false
+  }
+}
+
+fn parse_type(tokens: List[Token], at: Nat, in_return: bool, fuel: u64) -> Result[(Node, Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  cur = skip_nl(tokens, at)
+  start = pos_at(tokens, cur)
+
+  if at_kw(tokens, cur, .kw_not) {
+    (ex, after_ex) = try parse_binop(tokens, cur, 1, 2, fuel - 1)
+    return .ok((node(.t_statement, start, "", [ex]), after_ex))
+  }
+
+  match parse_range_bound(tokens, cur) {
+    .some((after_lo, _lo_end)) {
+      if at_punct(tokens, after_lo, .dot_dot) {
+        match parse_range_bound(tokens, next_at(tokens, after_lo)) {
+          .some((after_hi, hi_end)) {
+            (u, after_u) = try try_unit_annotation(tokens, after_hi, hi_end, true, in_return, fuel - 1)
+            return .ok((node(.t_range, start, "..", take u), after_u))
+          }
+          .none { return .err(ErrPos(at: next_at(tokens, after_lo), wanted: 24)) }
+        }
+      }
+    }
+    .none { }
+  }
+
+  if at_kw(tokens, cur, .kw_fn) {
+    mut c2 = try expect_punct(tokens, next_at(tokens, cur), .open_paren, 21)
+    mut params: List[Node] = []
+    rounds = tokens.size
+    loop round in 0..rounds {
+      c2 = skip_nl(tokens, c2)
+      if at_punct(tokens, c2, .close_paren) {
+        c2 = next_at(tokens, c2)
+        break
+      }
+      if at_ident(tokens, c2) and at_punct(tokens, next_at(tokens, c2), .colon) {
+        c2 = next_at(tokens, next_at(tokens, c2))
+      }
+      if at_kw(tokens, c2, .kw_take) or at_kw(tokens, c2, .kw_mut) {
+        c2 = next_at(tokens, c2)
+      }
+      (pty, after_pty) = try parse_type(tokens, c2, false, fuel - 1)
+      push(mut params, take pty)
+      c2 = skip_nl(tokens, after_pty)
+      if at_punct(tokens, c2, .comma) {
+        c2 = next_at(tokens, c2)
+      } else if at_punct(tokens, c2, .close_paren) {
+        c2 = next_at(tokens, c2)
+        break
+      } else {
+        return .err(ErrPos(at: c2, wanted: 23))
+      }
+    }
+    if at_punct(tokens, c2, .arrow) {
+      (rty, after_rty) = try parse_type(tokens, next_at(tokens, c2), true, fuel - 1)
+      push(mut params, take rty)
+      c2 = after_rty
+    }
+    if is_effect_list_at(tokens, c2) {
+      (_, after_es) = try parse_effects(tokens, c2)
+      c2 = after_es
+    }
+    return .ok((node(.t_func, start, "fn", take params), c2))
+  }
+
+  if at_punct(tokens, cur, .open_bracket) {
+    mut c2 = next_at(tokens, cur)
+    mut kids: List[Node] = []
+    rounds = tokens.size
+    loop round in 0..rounds {
+      c2 = skip_nl(tokens, c2)
+      (sz, after_sz) = try parse_binop(tokens, c2, 1, 2, fuel - 1)
+      push(mut kids, take sz)
+      c2 = skip_nl(tokens, after_sz)
+      if at_punct(tokens, c2, .comma) {
+        c2 = next_at(tokens, c2)
+      } else if at_punct(tokens, c2, .close_bracket) {
+        c2 = next_at(tokens, c2)
+        break
+      } else {
+        return .err(ErrPos(at: c2, wanted: 25))
+      }
+    }
+    (elem, after_elem) = try parse_type(tokens, c2, in_return, fuel - 1)
+    push(mut kids, take elem)
+    return .ok((node(.t_array, start, "[]", take kids), after_elem))
+  }
+
+  if at_punct(tokens, cur, .open_paren) {
+    mut c2 = skip_nl(tokens, next_at(tokens, cur))
+    mut elems: List[Node] = []
+    if at_punct(tokens, c2, .close_paren) {
+      c2 = next_at(tokens, c2)
+    } else {
+      rounds = tokens.size
+      loop round in 0..rounds {
+        c2 = skip_nl(tokens, c2)
+        (el, after_el) = try parse_type(tokens, c2, false, fuel - 1)
+        push(mut elems, take el)
+        c2 = skip_nl(tokens, after_el)
+        if at_punct(tokens, c2, .comma) {
+          c2 = skip_nl(tokens, next_at(tokens, c2))
+          if at_punct(tokens, c2, .close_paren) {
+            c2 = next_at(tokens, c2)
+            break
+          }
+        } else if at_punct(tokens, c2, .close_paren) {
+          c2 = next_at(tokens, c2)
+          break
+        } else {
+          return .err(ErrPos(at: c2, wanted: 23))
+        }
+      }
+    }
+    if starts_stmt_type_after(tokens, c2) {
+      (ex, after_ex) = try parse_binop(tokens, cur, 1, 2, fuel - 1)
+      return .ok((node(.t_statement, start, "", [ex]), after_ex))
+    }
+    return .ok((node(.t_tuple, start, "()", take elems), c2))
+  }
+
+  if at_ident(tokens, cur) {
+    (first, after_first) = try read_ident(tokens, cur, 26)
+    mut tname = first.text
+    mut name_idx = cur
+    mut c2 = after_first
+    if at_punct(tokens, c2, .dot) {
+      after_dot = next_at(tokens, c2)
+      (second, after_second) = try read_ident(tokens, after_dot, 26)
+      tname = second.text
+      name_idx = after_dot
+      c2 = after_second
+    }
+    if at_punct(tokens, c2, .open_bracket) {
+      mut args: List[Node] = []
+      mut ok_args = true
+      mut ac = next_at(tokens, c2)
+      rounds = tokens.size
+      loop round in 0..rounds {
+        ac = skip_nl(tokens, ac)
+        if at_punct(tokens, ac, .close_bracket) {
+          ac = next_at(tokens, ac)
+          break
+        }
+        arg_res = if at_num(tokens, ac) and not at_punct(tokens, next_at(tokens, ac), .dot_dot) {
+          parse_binop(tokens, ac, 1, 2, fuel - 1)
+        } else {
+          match parse_type(tokens, ac, false, fuel - 1) {
+            .ok(res) { .ok(res) }
+            .err(e1) { parse_binop(tokens, ac, 1, 2, fuel - 1) }
+          }
+        }
+        match arg_res {
+          .ok((arg, after_arg)) {
+            push(mut args, take arg)
+            ac = skip_nl(tokens, after_arg)
+            if at_punct(tokens, ac, .comma) {
+              ac = next_at(tokens, ac)
+            } else if at_punct(tokens, ac, .close_bracket) {
+              ac = next_at(tokens, ac)
+              break
+            } else {
+              ok_args = false
+              break
+            }
+          }
+          .err(e) {
+            ok_args = false
+            break
+          }
+        }
+      }
+      if ok_args and not starts_stmt_type_after(tokens, ac) {
+        return .ok((node(.t_named, start, tname, take args), ac))
+      }
+      (ex, after_ex) = try parse_binop(tokens, cur, 1, 2, fuel - 1)
+      return .ok((node(.t_statement, start, "", [ex]), after_ex))
+    }
+
+    end_p = tok_end_pos(tokens, name_idx)
+    (unit_list, after_unit) = try try_unit_annotation(tokens, c2, end_p, is_numeric_type_name(tname), in_return, fuel - 1)
+    if unit_list.size > 0 {
+      return .ok((node(.t_named, start, tname, take unit_list), after_unit))
+    }
+
+    if starts_stmt_type_after(tokens, c2) or at_punct(tokens, c2, .open_paren) {
+      (ex, after_ex) = try parse_binop(tokens, cur, 1, 2, fuel - 1)
+      return .ok((node(.t_statement, start, "", [ex]), after_ex))
+    }
+
+    return .ok((leaf(.t_named, start, tname), c2))
+  }
+
+  if at_num(tokens, cur) or at_punct(tokens, cur, .minus) {
+    (ex, after_ex) = try parse_binop(tokens, cur, 1, 2, fuel - 1)
+    return .ok((node(.t_statement, start, "", [ex]), after_ex))
+  }
+
+  .err(ErrPos(at: cur, wanted: 26))
+}
+
+// ============================================================================
+// Patterns
+// ============================================================================
+
+fn parse_bind_pat(tokens: List[Token], at: Nat, fuel: u64) -> Result[(Node, Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  cur = skip_nl(tokens, at)
+  p = pos_at(tokens, cur)
+  t = tok_at(tokens, cur)
+  if is_keyword(t, .kw_mut) {
+    (n, after_n) = try read_ident(tokens, next_at(tokens, cur), 30)
+    .ok((leaf(.p_mut_bind, p, n.text), after_n))
+  } else if is_punct(t, .open_paren) {
+    mut c2 = next_at(tokens, cur)
+    mut elems: List[Node] = []
+    rounds = tokens.size
+    loop round in 0..rounds {
+      c2 = skip_nl(tokens, c2)
+      if at_punct(tokens, c2, .close_paren) {
+        c2 = next_at(tokens, c2)
+        break
+      }
+      (el, after_el) = try parse_bind_pat(tokens, c2, fuel - 1)
+      push(mut elems, take el)
+      c2 = skip_nl(tokens, after_el)
+      if at_punct(tokens, c2, .comma) {
+        c2 = next_at(tokens, c2)
+      } else if at_punct(tokens, c2, .close_paren) {
+        c2 = next_at(tokens, c2)
+        break
+      } else {
+        return .err(ErrPos(at: c2, wanted: 23))
+      }
+    }
+    .ok((node(.p_tuple, p, "", take elems), c2))
+  } else if is_ident_word(t, "_") {
+    .ok((leaf(.p_wildcard, p, "_"), next_at(tokens, cur)))
+  } else {
+    (n, after_n) = try read_ident(tokens, cur, 30)
+    .ok((leaf(.p_bind, p, n.text), after_n))
+  }
+}
+
+fn parse_case_payload_pat(tokens: List[Token], at: Nat, fuel: u64) -> Result[(List[Node], Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  if not at_punct(tokens, at, .open_paren) {
+    return .ok(([], at))
+  }
+  mut c2 = skip_nl(tokens, next_at(tokens, at))
+  mut elems: List[Node] = []
+  rounds = tokens.size
+  loop round in 0..rounds {
+    c2 = skip_nl(tokens, c2)
+    if at_punct(tokens, c2, .close_paren) {
+      return .ok((elems, next_at(tokens, c2)))
+    }
+    (el, after_el) = try parse_pattern(tokens, c2, fuel - 1)
+    push(mut elems, take el)
+    c2 = skip_nl(tokens, after_el)
+    if at_punct(tokens, c2, .comma) {
+      c2 = next_at(tokens, c2)
+    } else if at_punct(tokens, c2, .close_paren) {
+      return .ok((elems, next_at(tokens, c2)))
+    } else {
+      return .err(ErrPos(at: c2, wanted: 23))
+    }
+  }
+  .err(ErrPos(at: c2, wanted: 23))
+}
+
+fn parse_pattern(tokens: List[Token], at: Nat, fuel: u64) -> Result[(Node, Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  cur = skip_nl(tokens, at)
+  p = pos_at(tokens, cur)
+  t = tok_at(tokens, cur)
+
+  if is_keyword(t, .kw_mut) {
+    (n, after_n) = try read_ident(tokens, next_at(tokens, cur), 30)
+    return .ok((leaf(.p_mut_bind, p, n.text), after_n))
+  }
+
+  if is_punct(t, .dot) {
+    (cname, after_c) = try read_case_name(tokens, next_at(tokens, cur), 31)
+    (payload, after_p) = try parse_case_payload_pat(tokens, after_c, fuel - 1)
+    return .ok((node(.p_case, p, cname.text, take payload), after_p))
+  }
+
+  if is_ident_word(t, "code") and at_punct(tokens, next_at(tokens, cur), .open_brace) {
+    (body, after_b) = try parse_block(tokens, next_at(tokens, cur), true, fuel - 1)
+    return .ok((node(.p_code, p, "code", take body), after_b))
+  }
+
+  if is_punct(t, .open_paren) {
+    mut c2 = next_at(tokens, cur)
+    mut elems: List[Node] = []
+    rounds = tokens.size
+    loop round in 0..rounds {
+      c2 = skip_nl(tokens, c2)
+      if at_punct(tokens, c2, .close_paren) {
+        c2 = next_at(tokens, c2)
+        break
+      }
+      (el, after_el) = try parse_pattern(tokens, c2, fuel - 1)
+      push(mut elems, take el)
+      c2 = skip_nl(tokens, after_el)
+      if at_punct(tokens, c2, .comma) {
+        c2 = next_at(tokens, c2)
+      } else if at_punct(tokens, c2, .close_paren) {
+        c2 = next_at(tokens, c2)
+        break
+      } else {
+        return .err(ErrPos(at: c2, wanted: 23))
+      }
+    }
+    return .ok((node(.p_tuple, p, "", take elems), c2))
+  }
+
+  if is_punct(t, .open_bracket) {
+    mut c2 = next_at(tokens, cur)
+    mut elems: List[Node] = []
+    rounds = tokens.size
+    loop round in 0..rounds {
+      c2 = skip_nl(tokens, c2)
+      if at_punct(tokens, c2, .close_bracket) {
+        c2 = next_at(tokens, c2)
+        break
+      }
+      (el, after_el) = try parse_pattern(tokens, c2, fuel - 1)
+      push(mut elems, take el)
+      c2 = skip_nl(tokens, after_el)
+      if at_punct(tokens, c2, .comma) {
+        c2 = next_at(tokens, c2)
+      } else if at_punct(tokens, c2, .close_bracket) {
+        c2 = next_at(tokens, c2)
+        break
+      } else {
+        return .err(ErrPos(at: c2, wanted: 25))
+      }
+    }
+    return .ok((node(.p_list, p, "", take elems), c2))
+  }
+
+  if is_punct(t, .minus) {
+    nxt = next_at(tokens, cur)
+    match tok_at(tokens, nxt) {
+      .number(s) { return .ok((leaf(.p_num, p, s), next_at(tokens, nxt))) }
+      other { return .err(ErrPos(at: nxt, wanted: 32)) }
+    }
+  }
+
+  match tok_at(tokens, cur) {
+    .number(s) { return .ok((leaf(.p_num, p, s), next_at(tokens, cur))) }
+    .string(s) { return .ok((leaf(.p_str, p, s), next_at(tokens, cur))) }
+    other { }
+  }
+
+  if is_ident_word(t, "_") {
+    return .ok((leaf(.p_wildcard, p, "_"), next_at(tokens, cur)))
+  }
+
+  if is_ident_tok(t) {
+    (first, after_first) = try read_ident(tokens, cur, 30)
+    if at_punct(tokens, after_first, .dot) {
+      (second, after_second) = try read_case_name(tokens, next_at(tokens, after_first), 31)
+      if at_punct(tokens, after_second, .dot) {
+        (third, after_third) = try read_case_name(tokens, next_at(tokens, after_second), 31)
+        (payload, after_p) = try parse_case_payload_pat(tokens, after_third, fuel - 1)
+        return .ok((node(.p_case, p, third.text, take payload), after_p))
+      } else {
+        (payload, after_p) = try parse_case_payload_pat(tokens, after_second, fuel - 1)
+        return .ok((node(.p_case, p, second.text, take payload), after_p))
+      }
+    }
+    return .ok((leaf(.p_bind, p, first.text), after_first))
+  }
+
+  .err(ErrPos(at: cur, wanted: 30))
+}
+
+// ============================================================================
+// Statements and blocks
+// ============================================================================
+
+fn is_assign_punct(t: Tok) -> bool {
+  match t {
+    .punct(pk) { pk == .equal or pk == .plus_equal or pk == .minus_equal or pk == .star_equal or pk == .slash_equal }
+    other { false }
+  }
+}
+
+fn parse_block(tokens: List[Token], at: Nat, need_lbrace: bool, fuel: u64) -> Result[(List[Node], Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  mut cur = if need_lbrace { try expect_punct(tokens, at, .open_brace, 40) } else { at }
+  mut stmts: List[Node] = []
+  rounds = tokens.size
+  loop round in 0..rounds {
+    cur = skip_nl(tokens, cur)
+    if at_punct(tokens, cur, .close_brace) {
+      return .ok((stmts, next_at(tokens, cur)))
+    }
+    if at_eof(tokens, cur) {
+      return .err(ErrPos(at: cur, wanted: 41))
+    }
+    (st, after_st) = try parse_stmt(tokens, cur, fuel - 1)
+    push(mut stmts, take st)
+    if at_nl(tokens, after_st) {
+      cur = next_at(tokens, after_st)
+    } else if at_punct(tokens, after_st, .close_brace) {
+      return .ok((stmts, next_at(tokens, after_st)))
+    } else {
+      return .err(ErrPos(at: after_st, wanted: 7))
+    }
+  }
+  .err(ErrPos(at: cur, wanted: 41))
+}
+
+fn parse_stmt(tokens: List[Token], at: Nat, fuel: u64) -> Result[(Node, Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  cur = skip_nl(tokens, at)
+  p = pos_at(tokens, cur)
+
+  if at_kw(tokens, cur, .kw_break) {
+    return .ok((leaf(.s_break, p, "break"), next_at(tokens, cur)))
+  }
+
+  if at_kw(tokens, cur, .kw_return) {
+    after_ret = next_at(tokens, cur)
+    if at_nl(tokens, after_ret) or at_punct(tokens, after_ret, .close_brace) or at_eof(tokens, after_ret) {
+      return .ok((leaf(.s_return, p, "return"), after_ret))
+    }
+    (val, after_val) = try parse_binop(tokens, after_ret, 1, 0, fuel - 1)
+    return .ok((node(.s_return, p, "return", [val]), after_val))
+  }
+
+  if at_kw(tokens, cur, .kw_mut) {
+    (name, after_name) = try read_ident(tokens, next_at(tokens, cur), 42)
+    mut c2 = after_name
+    mut kids: List[Node] = []
+    if at_punct(tokens, c2, .colon) {
+      (ty, after_ty) = try parse_type(tokens, next_at(tokens, c2), false, fuel - 1)
+      push(mut kids, take ty)
+      c2 = after_ty
+    }
+    c2 = try expect_punct(tokens, c2, .equal, 43)
+    (val, after_val) = try parse_binop(tokens, skip_nl(tokens, c2), 1, 0, fuel - 1)
+    push(mut kids, take val)
+    return .ok((node(.s_mut_define, p, name.text, take kids), after_val))
+  }
+
+  if at_kw(tokens, cur, .kw_with) {
+    after_with = next_at(tokens, cur)
+    match parse_bind_pat(tokens, after_with, fuel - 1) {
+      .ok((bpat, after_pat)) {
+        if at_punct(tokens, after_pat, .equal) {
+          (ex, after_ex) = try parse_binop(tokens, skip_nl(tokens, next_at(tokens, after_pat)), 1, 0, fuel - 1)
+          return .ok((node(.s_with, p, "with", [bpat, ex]), after_ex))
+        }
+      }
+      .err(e) { }
+    }
+    (ex, after_ex) = try parse_binop(tokens, after_with, 1, 0, fuel - 1)
+    return .ok((node(.s_with, p, "with", [ex]), after_ex))
+  }
+
+  if at_ident(tokens, cur) and at_punct(tokens, next_at(tokens, cur), .colon) {
+    (name, after_name) = try read_ident(tokens, cur, 42)
+    (ty, after_ty) = try parse_type(tokens, next_at(tokens, after_name), false, fuel - 1)
+    after_eq = try expect_punct(tokens, after_ty, .equal, 43)
+    (val, after_val) = try parse_binop(tokens, skip_nl(tokens, after_eq), 1, 0, fuel - 1)
+    return .ok((node(.s_define, p, name.text, [ty, val]), after_val))
+  }
+
+  if at_punct(tokens, cur, .open_paren) {
+    match parse_bind_pat(tokens, cur, fuel - 1) {
+      .ok((bpat, after_pat)) {
+        mut c2 = after_pat
+        mut kids: List[Node] = [bpat]
+        mut matched_def = false
+        if at_punct(tokens, c2, .colon) {
+          match parse_type(tokens, next_at(tokens, c2), false, fuel - 1) {
+            .ok((ty, after_ty)) {
+              if at_punct(tokens, after_ty, .equal) {
+                push(mut kids, take ty)
+                c2 = next_at(tokens, after_ty)
+                matched_def = true
+              }
+            }
+            .err(e) { }
+          }
+        } else if at_punct(tokens, c2, .equal) {
+          c2 = next_at(tokens, c2)
+          matched_def = true
+        }
+        if matched_def {
+          (val, after_val) = try parse_binop(tokens, skip_nl(tokens, c2), 1, 0, fuel - 1)
+          push(mut kids, take val)
+          return .ok((node(.s_define, p, "", take kids), after_val))
+        }
+      }
+      .err(e) { }
+    }
+  }
+
+  (lhs, after_lhs) = try parse_binop(tokens, cur, 1, 0, fuel - 1)
+  if is_assign_punct(tok_at(tokens, after_lhs)) {
+    (rhs, after_rhs) = try parse_binop(tokens, skip_nl(tokens, next_at(tokens, after_lhs)), 1, 0, fuel - 1)
+    .ok((node(.s_assign, p, "=", [lhs, rhs]), after_rhs))
+  } else {
+    .ok((node(.s_expr, p, "", [lhs]), after_lhs))
+  }
+}
+
+// ============================================================================
+// Expressions (Pratt precedence climbing)
+// ============================================================================
+
+fn binop_prec(t: Tok) -> (u64, bool) {
+  match t {
+    .keyword(k) {
+      if k == .kw_or {
+        (3, false)
+      } else if k == .kw_and {
+        (4, false)
+      } else {
+        (0, false)
+      }
+    }
+    .punct(pk) {
+      if pk == .fallback {
+        (1, true)
+      } else if pk == .pipe {
+        (2, false)
+      } else if pk == .equal_equal or pk == .bang_equal or pk == .less or pk == .less_equal or pk == .greater or pk == .greater_equal {
+        (6, false)
+      } else if pk == .dot_dot {
+        (7, false)
+      } else if pk == .plus or pk == .minus {
+        (8, false)
+      } else if pk == .star or pk == .slash or pk == .percent or pk == .at_sign {
+        (9, false)
+      } else if pk == .caret {
+        (11, true)
+      } else {
+        (0, false)
+      }
+    }
+    other { (0, false) }
+  }
+}
+
+
+fn parse_binop(tokens: List[Token], at: Nat, min_prec: u64, brace_mode: u64, fuel: u64) -> Result[(Node, Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  p0 = pos_at(tokens, at)
+  (first, after_first) = if at_kw(tokens, at, .kw_not) {
+    (inner, after_i) = try parse_binop(tokens, next_at(tokens, at), 5, brace_mode, fuel - 1)
+    (node(.e_unary_not, p0, "not", [inner]), after_i)
+  } else if at_punct(tokens, at, .minus) {
+    nxt = next_at(tokens, at)
+    match tok_at(tokens, nxt) {
+      .number(s) { (leaf(.e_num, p0, s), next_at(tokens, nxt)) }
+      other {
+        (inner, after_i) = try parse_binop(tokens, nxt, 10, brace_mode, fuel - 1)
+        (node(.e_unary_neg, p0, "-", [inner]), after_i)
+      }
+    }
+  } else if at_kw(tokens, at, .kw_try) {
+    (inner, after_i) = try parse_binop(tokens, next_at(tokens, at), 10, brace_mode, fuel - 1)
+    probe = skip_nl(tokens, after_i)
+    if at_punct(tokens, probe, .pipe) {
+      mut plhs = inner
+      mut pcur = after_i
+      prounds = tokens.size
+      loop round in 0..prounds {
+        nl_pipe = skip_nl(tokens, pcur)
+        if not at_punct(tokens, nl_pipe, .pipe) { break }
+        pp = pos_at(tokens, nl_pipe)
+        (prhs, after_r) = try parse_binop(tokens, skip_nl(tokens, next_at(tokens, nl_pipe)), 3, brace_mode, fuel - 1)
+        plhs = node(.e_binary, pp, "|>", [plhs, prhs])
+        pcur = after_r
+      }
+      (node(.e_unary_try, p0, "try", [plhs]), pcur)
+    } else {
+      (node(.e_unary_try, p0, "try", [inner]), after_i)
+    }
+  } else {
+    try parse_postfix(tokens, at, brace_mode, fuel - 1)
+  }
+  mut lhs = first
+  mut cur = after_first
+  rounds = tokens.size
+  loop round in 0..rounds {
+    if min_prec <= 2 and at_nl(tokens, cur) {
+      probe = skip_nl(tokens, cur)
+      if at_punct(tokens, probe, .pipe) { cur = probe }
+    }
+    t = tok_at(tokens, cur)
+    if is_keyword(t, .kw_is) and min_prec <= 6 {
+      p = pos_at(tokens, cur)
+      (pat, after_pat) = try parse_pattern(tokens, skip_nl(tokens, next_at(tokens, cur)), fuel - 1)
+      lhs = node(.e_is, p, "is", [lhs, pat])
+      cur = after_pat
+    } else {
+      (prec, right_assoc) = binop_prec(t)
+      if prec == 0 or prec < min_prec { break }
+      p = pos_at(tokens, cur)
+      rhs_at = skip_nl(tokens, next_at(tokens, cur))
+      if prec == 1 and at_kw(tokens, rhs_at, .kw_break) {
+        rhs = leaf(.e_break, pos_at(tokens, rhs_at), "break")
+        lhs = node(.e_binary, p, "??", [lhs, rhs])
+        cur = next_at(tokens, rhs_at)
+      } else if prec == 1 and at_kw(tokens, rhs_at, .kw_return) {
+        after_ret = next_at(tokens, rhs_at)
+        nt = tok_at(tokens, after_ret)
+        if is_newline_tok(nt) or is_punct(nt, .close_brace) or is_punct(nt, .close_paren) or is_punct(nt, .close_bracket) or is_punct(nt, .comma) or is_eof(nt) {
+          rhs = leaf(.e_return, pos_at(tokens, rhs_at), "return")
+          lhs = node(.e_binary, p, "??", [lhs, rhs])
+          cur = after_ret
+        } else {
+          (rval, after_rval) = try parse_binop(tokens, after_ret, 1, brace_mode, fuel - 1)
+          rhs = node(.e_return, pos_at(tokens, rhs_at), "return", [rval])
+          lhs = node(.e_binary, p, "??", [lhs, rhs])
+          cur = after_rval
+        }
+      } else {
+        next_min = if right_assoc { prec } else { saturating_add(prec, 1) }
+        (rhs, after_rhs) = try parse_binop(tokens, rhs_at, next_min, brace_mode, fuel - 1)
+        lhs = node(.e_binary, p, "", [lhs, rhs])
+        cur = after_rhs
+      }
+    }
+  }
+  .ok((lhs, cur))
+}
+
+fn find_matching_rbrace(tokens: List[Token], at: Nat) -> Option[Nat] {
+  if not at_punct(tokens, at, .open_brace) { return .none }
+  rounds = tokens.size
+  mut cur = next_at(tokens, at)
+  mut depth: Nat = 1
+  mut found: Option[Nat] = .none
+  loop round in 0..rounds {
+    t = tok_at(tokens, cur)
+    if is_eof(t) {
+      break
+    } else if is_punct(t, .open_brace) {
+      depth = saturating_add(depth, 1)
+    } else if is_punct(t, .close_brace) {
+      depth = saturating_sub(depth, 1)
+      if depth == 0 {
+        found = .some(next_at(tokens, cur))
+        break
+      }
+    }
+    cur = next_at(tokens, cur)
+  }
+  found
+}
+
+fn find_lambda_arrow(tokens: List[Token], at: Nat) -> Option[Nat] {
+  mut cur = skip_nl(tokens, at)
+  if at_punct(tokens, cur, .arrow) {
+    return .some(next_at(tokens, cur))
+  }
+  rounds = tokens.size
+  mut depth: Nat = 0
+  mut found: Option[Nat] = .none
+  loop round in 0..rounds {
+    if at_eof(tokens, cur) { break }
+    if depth == 0 {
+      if at_punct(tokens, cur, .arrow) {
+        found = .some(next_at(tokens, cur))
+        break
+      }
+      if at_punct(tokens, cur, .close_brace) or at_punct(tokens, cur, .open_brace) or at_nl(tokens, cur) or at_punct(tokens, cur, .equal) or at_kw(tokens, cur, .kw_return) or at_kw(tokens, cur, .kw_break) or at_kw(tokens, cur, .kw_if) or at_kw(tokens, cur, .kw_match) or at_kw(tokens, cur, .kw_loop) or at_kw(tokens, cur, .kw_for) or at_kw(tokens, cur, .kw_with) {
+        break
+      }
+    }
+    if at_punct(tokens, cur, .open_paren) or at_punct(tokens, cur, .open_bracket) {
+      depth = saturating_add(depth, 1)
+    } else if at_punct(tokens, cur, .close_paren) or at_punct(tokens, cur, .close_bracket) {
+      if depth == 0 { break }
+      depth = saturating_sub(depth, 1)
+    }
+    cur = next_at(tokens, cur)
+  }
+  found
+}
+
+fn allows_trailing_brace(tokens: List[Token], at: Nat, brace_mode: u64) -> bool {
+  if not at_punct(tokens, at, .open_brace) { return false }
+  if brace_mode == 0 {
+    true
+  } else if brace_mode == 2 {
+    false
+  } else if brace_mode == 1 {
+    match find_lambda_arrow(tokens, next_at(tokens, at)) {
+      .some(_) { true }
+      .none { false }
+    }
+  } else {
+    match find_matching_rbrace(tokens, at) {
+      .some(after_rbrace) {
+        nxt = skip_nl(tokens, after_rbrace)
+        at_punct(tokens, nxt, .open_brace) or at_punct(tokens, nxt, .pipe) or at_word(tokens, nxt, "invariant")
+      }
+      .none { false }
+    }
+  }
+}
+
+fn parse_call_args(tokens: List[Token], at: Nat, fuel: u64) -> Result[(List[Node], Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  mut cur = at
+  mut args: List[Node] = []
+  rounds = tokens.size
+  loop round in 0..rounds {
+    cur = skip_nl(tokens, cur)
+    if at_punct(tokens, cur, .close_paren) {
+      return .ok((args, next_at(tokens, cur)))
+    }
+    if at_punct(tokens, cur, .dot_dot) {
+      cur = next_at(tokens, cur)
+      if at_kw(tokens, cur, .kw_take) { cur = next_at(tokens, cur) }
+      (val, after_val) = try parse_binop(tokens, cur, 1, 0, fuel - 1)
+      push(mut args, take val)
+      cur = skip_nl(tokens, after_val)
+    } else {
+      if at_ident(tokens, cur) and at_punct(tokens, next_at(tokens, cur), .colon) {
+        cur = skip_nl(tokens, next_at(tokens, next_at(tokens, cur)))
+      }
+      if at_kw(tokens, cur, .kw_mut) or at_kw(tokens, cur, .kw_take) {
+        cur = next_at(tokens, cur)
+      }
+      (val, after_val) = try parse_binop(tokens, cur, 1, 0, fuel - 1)
+      push(mut args, take val)
+      cur = skip_nl(tokens, after_val)
+    }
+    if at_punct(tokens, cur, .comma) {
+      cur = next_at(tokens, cur)
+    } else if at_punct(tokens, cur, .close_paren) {
+      return .ok((args, next_at(tokens, cur)))
+    } else {
+      return .err(ErrPos(at: cur, wanted: 23))
+    }
+  }
+  .err(ErrPos(at: cur, wanted: 23))
+}
+
+fn parse_postfix(tokens: List[Token], at: Nat, brace_mode: u64, fuel: u64) -> Result[(Node, Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  (first, after_first) = try parse_primary(tokens, at, fuel - 1)
+  mut expr = first
+  mut cur = after_first
+  rounds = tokens.size
+  loop round in 0..rounds {
+    t = tok_at(tokens, cur)
+    p = pos_at(tokens, cur)
+    if is_punct(t, .open_paren) {
+      (args_init, after_rp) = try parse_call_args(tokens, next_at(tokens, cur), fuel - 1)
+      mut args = args_init
+      mut c2 = after_rp
+      if allows_trailing_brace(tokens, c2, brace_mode) {
+        (lam, after_lam) = try parse_brace_lambda(tokens, c2, fuel - 1)
+        push(mut args, take lam)
+        c2 = after_lam
+      } else if at_kw(tokens, c2, .kw_fn) {
+        (lam, after_lam) = try parse_fn_lambda(tokens, c2, fuel - 1)
+        push(mut args, take lam)
+        c2 = after_lam
+      }
+      push(mut args, take expr)
+      expr = node(.e_call, p, "", take args)
+      cur = c2
+    } else if is_punct(t, .open_bracket) {
+      mut c2 = next_at(tokens, cur)
+      mut indices: List[Node] = [expr]
+      loop iround in 0..rounds {
+        c2 = skip_nl(tokens, c2)
+        if at_punct(tokens, c2, .close_bracket) {
+          c2 = next_at(tokens, c2)
+          break
+        }
+        ip = pos_at(tokens, c2)
+        (idx, after_idx) = if at_punct(tokens, c2, .dot_dot) {
+          after_dd = skip_nl(tokens, next_at(tokens, c2))
+          if at_punct(tokens, after_dd, .close_bracket) or at_punct(tokens, after_dd, .comma) {
+            (leaf(.e_slice, ip, ".."), after_dd)
+          } else {
+            (end_e, after_end) = try parse_binop(tokens, after_dd, 1, 0, fuel - 1)
+            (node(.e_slice, ip, "..", [end_e]), after_end)
+          }
+        } else {
+          (start_e, after_start) = try parse_binop(tokens, c2, 8, 0, fuel - 1)
+          if at_punct(tokens, after_start, .dot_dot) {
+            after_dd = skip_nl(tokens, next_at(tokens, after_start))
+            if at_punct(tokens, after_dd, .close_bracket) or at_punct(tokens, after_dd, .comma) {
+              (node(.e_slice, ip, "..", [start_e]), after_dd)
+            } else {
+              (end_e, after_end) = try parse_binop(tokens, after_dd, 1, 0, fuel - 1)
+              (node(.e_slice, ip, "..", [start_e, end_e]), after_end)
+            }
+          } else if at_punct(tokens, after_start, .close_bracket) or at_punct(tokens, after_start, .comma) or at_nl(tokens, after_start) {
+            (start_e, after_start)
+          } else {
+            try parse_binop(tokens, c2, 1, 0, fuel - 1)
+          }
+        }
+        push(mut indices, take idx)
+        c2 = skip_nl(tokens, after_idx)
+        if at_punct(tokens, c2, .comma) {
+          c2 = next_at(tokens, c2)
+        } else if at_punct(tokens, c2, .close_bracket) {
+          c2 = next_at(tokens, c2)
+          break
+        } else {
+          return .err(ErrPos(at: c2, wanted: 25))
+        }
+      }
+      expr = node(.e_index, p, "", take indices)
+      cur = c2
+    } else if is_punct(t, .dot) {
+      (fname, after_f) = try read_case_name(tokens, next_at(tokens, cur), 51)
+      expr = node(.e_field, p, fname.text, [expr])
+      cur = after_f
+    } else if allows_trailing_brace(tokens, cur, brace_mode) {
+      (lam, after_lam) = try parse_brace_lambda(tokens, cur, fuel - 1)
+      expr = node(.e_call, p, "", [expr, lam])
+      cur = after_lam
+    } else {
+      break
+    }
+  }
+  .ok((expr, cur))
+}
+
+fn parse_brace_lambda(tokens: List[Token], at: Nat, fuel: u64) -> Result[(Node, Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  start = pos_at(tokens, at)
+  after_open = try expect_punct(tokens, at, .open_brace, 40)
+  body_at = match find_lambda_arrow(tokens, after_open) {
+    .some(after_arrow) { after_arrow }
+    .none { after_open }
+  }
+  (body, after_body) = try parse_block(tokens, body_at, false, fuel - 1)
+  .ok((node(.e_lambda, start, "", take body), after_body))
+}
+
+fn parse_fn_lambda(tokens: List[Token], at: Nat, fuel: u64) -> Result[(Node, Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  start = pos_at(tokens, at)
+  mut cur = try expect_kw(tokens, at, .kw_fn, 20)
+  if at_punct(tokens, cur, .open_bracket) {
+    mut bdepth: Nat = 1
+    cur = next_at(tokens, cur)
+    brounds = tokens.size
+    loop br in 0..brounds {
+      if at_eof(tokens, cur) { return .err(ErrPos(at: cur, wanted: 25)) }
+      if at_punct(tokens, cur, .open_bracket) {
+        bdepth = saturating_add(bdepth, 1)
+      } else if at_punct(tokens, cur, .close_bracket) {
+        bdepth = saturating_sub(bdepth, 1)
+        cur = next_at(tokens, cur)
+        if bdepth == 0 { break }
+      } else {
+        cur = next_at(tokens, cur)
+      }
+    }
+  }
+  cur = try expect_punct(tokens, cur, .open_paren, 21)
+  rounds = tokens.size
+  loop round in 0..rounds {
+    cur = skip_nl(tokens, cur)
+    if at_punct(tokens, cur, .close_paren) {
+      cur = next_at(tokens, cur)
+      break
+    }
+    (_, after_pat) = try parse_bind_pat(tokens, cur, fuel - 1)
+    mut c2 = after_pat
+    if at_punct(tokens, c2, .colon) {
+      c2 = next_at(tokens, c2)
+      if at_kw(tokens, c2, .kw_take) or at_kw(tokens, c2, .kw_mut) {
+        c2 = next_at(tokens, c2)
+      }
+      (_, after_ty) = try parse_type(tokens, c2, false, fuel - 1)
+      c2 = after_ty
+    }
+    cur = skip_nl(tokens, c2)
+    if at_punct(tokens, cur, .comma) {
+      cur = next_at(tokens, cur)
+    } else if at_punct(tokens, cur, .close_paren) {
+      cur = next_at(tokens, cur)
+      break
+    } else {
+      return .err(ErrPos(at: cur, wanted: 23))
+    }
+  }
+  if at_punct(tokens, cur, .arrow) {
+    (_, after_rty) = try parse_type(tokens, next_at(tokens, cur), true, fuel - 1)
+    cur = after_rty
+  }
+  (body, after_body) = try parse_block(tokens, skip_nl(tokens, cur), true, fuel - 1)
+  .ok((node(.e_lambda, start, "fn", take body), after_body))
+}
+
+fn parse_primary(tokens: List[Token], at: Nat, fuel: u64) -> Result[(Node, Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  if at >= tokens.size { return .err(ErrPos(at: at, wanted: 60)) }
+  p = tokens[at].pos
+  match tokens[at].tok {
+    .ident(s) { .ok((leaf(.e_name, p, s), next_at(tokens, at))) }
+    .number(s) { .ok((leaf(.e_num, p, s), next_at(tokens, at))) }
+    .string(s) { .ok((leaf(.e_string, p, s), next_at(tokens, at))) }
+    .interp(pieces) {
+      mut parts: List[Node] = []
+      loop i in 0..pieces.size {
+        match pieces[i] {
+          .text(s) { push(mut parts, leaf(.e_string, p, s)) }
+          .expr(inner_tokens) {
+            (ex, _) = try parse_binop(inner_tokens, 0, 1, 0, fuel - 1)
+            push(mut parts, take ex)
+          }
+        }
+      }
+      .ok((node(.e_interp, p, "", take parts), next_at(tokens, at)))
+    }
+    .keyword(k) {
+      if k == .kw_if {
+        mut cur = next_at(tokens, at)
+        mut kids: List[Node] = []
+        rounds = tokens.size
+        loop round in 0..rounds {
+          (cond, after_cond) = try parse_binop(tokens, cur, 1, 1, fuel - 1)
+          (then_body, after_then) = try parse_block(tokens, skip_nl(tokens, after_cond), true, fuel - 1)
+          push(mut kids, take cond)
+          push(mut kids, node(.s_block, p, "", take then_body))
+          cur = after_then
+          if at_kw(tokens, cur, .kw_else) {
+            after_else = skip_nl(tokens, next_at(tokens, cur))
+            if at_kw(tokens, after_else, .kw_if) {
+              cur = next_at(tokens, after_else)
+            } else {
+              (else_body, after_eb) = try parse_block(tokens, after_else, true, fuel - 1)
+              push(mut kids, node(.s_block, p, "", take else_body))
+              cur = after_eb
+              break
+            }
+          } else {
+            break
+          }
+        }
+        .ok((node(.e_if, p, "", take kids), cur))
+      } else if k == .kw_match {
+        (scrutinee, after_scr) = try parse_binop(tokens, next_at(tokens, at), 1, 1, fuel - 1)
+        mut cur = try expect_punct(tokens, skip_nl(tokens, after_scr), .open_brace, 40)
+        mut kids: List[Node] = [scrutinee]
+        rounds = tokens.size
+        loop round in 0..rounds {
+          cur = skip_nl(tokens, cur)
+          if at_punct(tokens, cur, .close_brace) {
+            return .ok((node(.e_match, p, "", take kids), next_at(tokens, cur)))
+          }
+          if at_eof(tokens, cur) { return .err(ErrPos(at: cur, wanted: 41)) }
+          (pat, after_pat) = try parse_pattern(tokens, cur, fuel - 1)
+          (body, after_body) = try parse_block(tokens, skip_nl(tokens, after_pat), true, fuel - 1)
+          arm_pos = pat.pos
+          arm = node(.e_match_arm, arm_pos, "", [pat, node(.s_block, arm_pos, "", take body)])
+          push(mut kids, take arm)
+          cur = after_body
+        }
+        .err(ErrPos(at: cur, wanted: 41))
+      } else if k == .kw_for {
+        (_, after_first) = try read_ident(tokens, next_at(tokens, at), 55)
+        mut cur = after_first
+        rounds = tokens.size
+        loop round in 0..rounds {
+          if at_punct(tokens, cur, .comma) {
+            (_, after_more) = try read_ident(tokens, skip_nl(tokens, next_at(tokens, cur)), 55)
+            cur = after_more
+          } else {
+            break
+          }
+        }
+        (body, after_body) = try parse_block(tokens, skip_nl(tokens, cur), true, fuel - 1)
+        .ok((node(.e_for, p, "", take body), after_body))
+      } else if k == .kw_loop {
+        mut cur = next_at(tokens, at)
+        if at_punct(tokens, skip_nl(tokens, cur), .open_brace) {
+          (body, after_body) = try parse_block(tokens, skip_nl(tokens, cur), true, fuel - 1)
+          return .ok((node(.e_loop, p, "open", take body), after_body))
+        }
+        if at_word(tokens, cur, "decreases") {
+          cur = next_at(tokens, cur)
+          rounds = tokens.size
+          loop round in 0..rounds {
+            (_, after_m) = try parse_binop(tokens, skip_nl(tokens, cur), 1, 2, fuel - 1)
+            cur = after_m
+            if at_punct(tokens, cur, .comma) {
+              cur = next_at(tokens, cur)
+            } else {
+              break
+            }
+          }
+          (body, after_body) = try parse_block(tokens, skip_nl(tokens, cur), true, fuel - 1)
+          return .ok((node(.e_loop, p, "decreases", take body), after_body))
+        }
+        (pat, after_pat) = try parse_bind_pat(tokens, cur, fuel - 1)
+        cur = try expect_kw(tokens, after_pat, .kw_in, 57)
+        if at_kw(tokens, cur, .kw_take) { cur = next_at(tokens, cur) }
+        (iter_expr, after_iter) = try parse_binop(tokens, cur, 1, 3, fuel - 1)
+        cur = after_iter
+        rounds = tokens.size
+        loop round in 0..rounds {
+          probe = skip_nl(tokens, cur)
+          if at_word(tokens, probe, "invariant") {
+            (_, after_inv) = try parse_binop(tokens, next_at(tokens, probe), 1, 2, fuel - 1)
+            cur = after_inv
+          } else {
+            break
+          }
+        }
+        (body, after_body) = try parse_block(tokens, skip_nl(tokens, cur), true, fuel - 1)
+        .ok((node(.e_loop, p, "in", [pat, iter_expr, node(.s_block, p, "", take body)]), after_body))
+      } else if k == .kw_fn {
+        parse_fn_lambda(tokens, at, fuel - 1)
+      } else {
+        .err(ErrPos(at: at, wanted: 60))
+      }
+    }
+    .punct(pk) {
+      if pk == .dot {
+        (cname, after_c) = try read_case_name(tokens, next_at(tokens, at), 31)
+        if at_punct(tokens, after_c, .open_paren) {
+          (args, after_rp) = try parse_call_args(tokens, next_at(tokens, after_c), fuel - 1)
+          .ok((node(.e_case, p, cname.text, take args), after_rp))
+        } else {
+          .ok((leaf(.e_case, p, cname.text), after_c))
+        }
+      } else if pk == .open_paren {
+        mut c2 = skip_nl(tokens, next_at(tokens, at))
+        if at_punct(tokens, c2, .close_paren) {
+          return .ok((leaf(.e_tuple, p, "()"), next_at(tokens, c2)))
+        }
+        (first, after_first) = try parse_binop(tokens, c2, 1, 0, fuel - 1)
+        c2 = skip_nl(tokens, after_first)
+        if at_punct(tokens, c2, .comma) {
+          mut elems: List[Node] = [first]
+          c2 = next_at(tokens, c2)
+          rounds = tokens.size
+          loop round in 0..rounds {
+            c2 = skip_nl(tokens, c2)
+            if at_punct(tokens, c2, .close_paren) {
+              c2 = next_at(tokens, c2)
+              break
+            }
+            (el, after_el) = try parse_binop(tokens, c2, 1, 0, fuel - 1)
+            push(mut elems, take el)
+            c2 = skip_nl(tokens, after_el)
+            if at_punct(tokens, c2, .comma) {
+              c2 = next_at(tokens, c2)
+            } else if at_punct(tokens, c2, .close_paren) {
+              c2 = next_at(tokens, c2)
+              break
+            } else {
+              return .err(ErrPos(at: c2, wanted: 23))
+            }
+          }
+          .ok((node(.e_tuple, p, "", take elems), c2))
+        } else {
+          after_close = try expect_punct(tokens, c2, .close_paren, 23)
+          .ok((first, after_close))
+        }
+      } else if pk == .open_bracket {
+        mut c2 = next_at(tokens, at)
+        mut elems: List[Node] = []
+        rounds = tokens.size
+        loop round in 0..rounds {
+          c2 = skip_nl(tokens, c2)
+          if at_punct(tokens, c2, .close_bracket) {
+            return .ok((node(.e_list, p, "", take elems), next_at(tokens, c2)))
+          }
+          (el, after_el) = try parse_binop(tokens, c2, 1, 0, fuel - 1)
+          push(mut elems, take el)
+          c2 = skip_nl(tokens, after_el)
+          if at_punct(tokens, c2, .comma) {
+            c2 = next_at(tokens, c2)
+          } else if at_punct(tokens, c2, .close_bracket) {
+            return .ok((node(.e_list, p, "", take elems), next_at(tokens, c2)))
+          } else {
+            return .err(ErrPos(at: c2, wanted: 25))
+          }
+        }
+        .err(ErrPos(at: c2, wanted: 25))
+      } else if pk == .open_brace {
+        parse_brace_lambda(tokens, at, fuel - 1)
+      } else {
+        .err(ErrPos(at: at, wanted: 60))
+      }
+    }
+    other { .err(ErrPos(at: at, wanted: 60)) }
+  }
+}
+
+// ============================================================================
+// Generics, parameters, signatures, and items
+// ============================================================================
+
+fn parse_generics(tokens: List[Token], at: Nat, fuel: u64) -> Result[(List[Generic], Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  mut cur = try expect_punct(tokens, at, .open_bracket, 70)
+  mut list: List[Generic] = []
+  rounds = tokens.size
+  loop round in 0..rounds {
+    cur = skip_nl(tokens, cur)
+    if at_punct(tokens, cur, .close_bracket) {
+      return .ok((list, next_at(tokens, cur)))
+    }
+    mut is_out = false
+    if at_kw(tokens, cur, .kw_out) {
+      is_out = true
+      cur = next_at(tokens, cur)
+    }
+    (gname, after_gname) = try read_ident(tokens, cur, 71)
+    mut c2 = after_gname
+    mut bound: List[Type] = []
+    if at_punct(tokens, c2, .colon) {
+      (bty, after_bty) = try parse_type(tokens, next_at(tokens, c2), false, fuel - 1)
+      push(mut bound, take bty)
+      c2 = after_bty
+    }
+    mut def_val: List[Type] = []
+    if at_punct(tokens, c2, .equal) {
+      dc = skip_nl(tokens, next_at(tokens, c2))
+      (darg, after_darg) = if at_num(tokens, dc) and not at_punct(tokens, next_at(tokens, dc), .dot_dot) {
+        try parse_binop(tokens, dc, 1, 2, fuel - 1)
+      } else {
+        match parse_type(tokens, dc, false, fuel - 1) {
+          .ok(res) { res }
+          .err(e1) { try parse_binop(tokens, dc, 1, 2, fuel - 1) }
+        }
+      }
+      push(mut def_val, take darg)
+      c2 = after_darg
+    }
+    push(mut list, Generic(name: gname, is_out: is_out, bound: bound, default: def_val))
+    cur = skip_nl(tokens, c2)
+    if at_punct(tokens, cur, .comma) {
+      cur = next_at(tokens, cur)
+    } else if at_punct(tokens, cur, .close_bracket) {
+      return .ok((list, next_at(tokens, cur)))
+    } else {
+      return .err(ErrPos(at: cur, wanted: 25))
+    }
+  }
+  .err(ErrPos(at: cur, wanted: 25))
+}
+
+fn parse_params(tokens: List[Token], at: Nat, fuel: u64) -> Result[(List[Param], Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  mut cur = try expect_punct(tokens, at, .open_paren, 21)
+  mut params: List[Param] = []
+  mut by_name = false
+  rounds = tokens.size
+  loop round in 0..rounds {
+    cur = skip_nl(tokens, cur)
+    if at_punct(tokens, cur, .close_paren) {
+      return .ok((params, next_at(tokens, cur)))
+    }
+    if at_punct(tokens, cur, .semicolon) and not by_name {
+      by_name = true
+      cur = skip_nl(tokens, next_at(tokens, cur))
+      if at_punct(tokens, cur, .close_paren) {
+        return .err(ErrPos(at: cur, wanted: 73))
+      }
+    }
+    (pat, after_pat) = try parse_bind_pat(tokens, cur, fuel - 1)
+    mut c2 = try expect_punct(tokens, after_pat, .colon, 72)
+    mut mode: ParamMode = .lend
+    if at_kw(tokens, c2, .kw_take) {
+      mode = .take_val
+      c2 = next_at(tokens, c2)
+    } else if at_kw(tokens, c2, .kw_mut) {
+      mode = .mut_val
+      c2 = next_at(tokens, c2)
+    }
+    (ty, after_ty) = try parse_type(tokens, c2, false, fuel - 1)
+    c2 = after_ty
+    mut def_val: List[Expr] = []
+    if at_punct(tokens, c2, .equal) {
+      (dv, after_dv) = try parse_binop(tokens, skip_nl(tokens, next_at(tokens, c2)), 1, 0, fuel - 1)
+      push(mut def_val, take dv)
+      c2 = after_dv
+    }
+    push(mut params, Param(pattern: pat, mode: mode, ty: ty, default: def_val, by_name: by_name))
+    cur = skip_nl(tokens, c2)
+    if at_punct(tokens, cur, .comma) {
+      cur = next_at(tokens, cur)
+    } else if at_punct(tokens, cur, .semicolon) and not by_name {
+      by_name = true
+      cur = next_at(tokens, cur)
+    } else if at_punct(tokens, cur, .close_paren) {
+      return .ok((params, next_at(tokens, cur)))
+    } else {
+      return .err(ErrPos(at: cur, wanted: 23))
+    }
+  }
+  .err(ErrPos(at: cur, wanted: 23))
+}
+
+fn parse_fn_sig(tokens: List[Token], at: Nat, is_pub: bool, fuel: u64) -> Result[(FnSig, Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  start = pos_at(tokens, at)
+  mut cur = try expect_kw(tokens, at, .kw_fn, 20)
+  (fname, after_name) = try read_ident(tokens, cur, 74)
+  cur = after_name
+  mut generics: List[Generic] = []
+  if at_punct(tokens, cur, .open_bracket) {
+    (gs, after_gs) = try parse_generics(tokens, cur, fuel - 1)
+    generics = gs
+    cur = after_gs
+  }
+  (params, after_params) = try parse_params(tokens, cur, fuel - 1)
+  cur = after_params
+  mut result_name: Option[Name] = .none
+  mut result_ty: List[Type] = []
+  if at_punct(tokens, cur, .arrow) {
+    cur = skip_nl(tokens, next_at(tokens, cur))
+    if at_ident(tokens, cur) and at_punct(tokens, next_at(tokens, cur), .colon) {
+      (rn, after_rn) = try read_ident(tokens, cur, 74)
+      result_name = .some(rn)
+      cur = next_at(tokens, after_rn)
+    }
+    (rty, after_rty) = try parse_type(tokens, cur, true, fuel - 1)
+    push(mut result_ty, take rty)
+    cur = after_rty
+  }
+  mut effs: List[EffectRef] = []
+  if is_effect_list_at(tokens, cur) {
+    (es, after_es) = try parse_effects(tokens, cur)
+    effs = es
+    cur = after_es
+  }
+  mut contracts: List[Expr] = []
+  rounds = tokens.size
+  loop round in 0..rounds {
+    probe = skip_nl(tokens, cur)
+    t = tok_at(tokens, probe)
+    if is_keyword(t, .kw_requires) or is_keyword(t, .kw_ensures) {
+      (c_ex, after_c) = try parse_binop(tokens, next_at(tokens, probe), 1, 2, fuel - 1)
+      push(mut contracts, take c_ex)
+      cur = after_c
+    } else if is_ident_word(t, "decreases") {
+      mut dc = next_at(tokens, probe)
+      loop dround in 0..rounds {
+        (m, after_m) = try parse_binop(tokens, skip_nl(tokens, dc), 1, 2, fuel - 1)
+        push(mut contracts, take m)
+        dc = after_m
+        if at_punct(tokens, dc, .comma) {
+          dc = next_at(tokens, dc)
+        } else {
+          break
+        }
+      }
+      cur = dc
+    } else {
+      break
+    }
+  }
+  .ok((FnSig(pos: start, is_pub: is_pub, name: fname, generics: generics, params: params,
+             result_name: result_name, result: result_ty, effect_list: effs, contracts: contracts), cur))
+}
+
+fn parse_fn_def(tokens: List[Token], at: Nat, is_pub: bool, fuel: u64) -> Result[(FnDef, Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  (sig, after_sig) = try parse_fn_sig(tokens, at, is_pub, fuel - 1)
+  (body, after_body) = try parse_block(tokens, skip_nl(tokens, after_sig), true, fuel - 1)
+  .ok((FnDef(sig: sig, body: body), after_body))
+}
+
+fn parse_struct_def(tokens: List[Token], at: Nat, is_pub: bool, fuel: u64) -> Result[(StructDef, Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  start = pos_at(tokens, at)
+  mut cur = try expect_kw(tokens, at, .kw_struct, 75)
+  (sname, after_name) = try read_ident(tokens, cur, 75)
+  cur = after_name
+  mut generics: List[Generic] = []
+  if at_punct(tokens, cur, .open_bracket) {
+    (gs, after_gs) = try parse_generics(tokens, cur, fuel - 1)
+    generics = gs
+    cur = after_gs
+  }
+  cur = try expect_punct(tokens, skip_nl(tokens, cur), .open_brace, 40)
+  mut fields: List[Field] = []
+  rounds = tokens.size
+  loop round in 0..rounds {
+    cur = skip_nl(tokens, cur)
+    if at_punct(tokens, cur, .close_brace) {
+      return .ok((StructDef(pos: start, is_pub: is_pub, name: sname, generics: generics, fields: fields), next_at(tokens, cur)))
+    }
+    if at_eof(tokens, cur) { return .err(ErrPos(at: cur, wanted: 41)) }
+    mut fpub = false
+    if at_kw(tokens, cur, .kw_pub) {
+      fpub = true
+      cur = next_at(tokens, cur)
+    }
+    (fname, after_fn) = try read_ident(tokens, cur, 76)
+    cur = try expect_punct(tokens, after_fn, .colon, 72)
+    (fty, after_fty) = try parse_type(tokens, cur, false, fuel - 1)
+    cur = after_fty
+    mut def_val: List[Expr] = []
+    if at_punct(tokens, cur, .equal) {
+      (dv, after_dv) = try parse_binop(tokens, skip_nl(tokens, next_at(tokens, cur)), 1, 0, fuel - 1)
+      push(mut def_val, take dv)
+      cur = after_dv
+    }
+    push(mut fields, Field(is_pub: fpub, name: fname, ty: fty, default: def_val))
+    t_after = tok_at(tokens, cur)
+    if is_newline_tok(t_after) {
+      cur = next_at(tokens, cur)
+    } else if is_punct(t_after, .close_brace) {
+      return .ok((StructDef(pos: start, is_pub: is_pub, name: sname, generics: generics, fields: fields), next_at(tokens, cur)))
+    } else {
+      return .err(ErrPos(at: cur, wanted: 7))
+    }
+  }
+  .err(ErrPos(at: cur, wanted: 41))
+}
+
+fn parse_enum_def(tokens: List[Token], at: Nat, is_pub: bool, fuel: u64) -> Result[(EnumDef, Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  start = pos_at(tokens, at)
+  mut cur = try expect_kw(tokens, at, .kw_enum, 78)
+  (ename, after_name) = try read_ident(tokens, cur, 78)
+  cur = after_name
+  mut generics: List[Generic] = []
+  if at_punct(tokens, cur, .open_bracket) {
+    (gs, after_gs) = try parse_generics(tokens, cur, fuel - 1)
+    generics = gs
+    cur = after_gs
+  }
+  cur = try expect_punct(tokens, skip_nl(tokens, cur), .open_brace, 40)
+  mut cases: List[Case] = []
+  rounds = tokens.size
+  loop round in 0..rounds {
+    cur = skip_nl(tokens, cur)
+    if at_punct(tokens, cur, .close_brace) {
+      return .ok((EnumDef(pos: start, is_pub: is_pub, name: ename, generics: generics, cases: cases), next_at(tokens, cur)))
+    }
+    if at_eof(tokens, cur) { return .err(ErrPos(at: cur, wanted: 41)) }
+    (cname, after_cn) = try read_case_name(tokens, cur, 31)
+    cur = after_cn
+    mut payload: List[Type] = []
+    if at_punct(tokens, cur, .colon) {
+      (pty, after_pty) = try parse_type(tokens, next_at(tokens, cur), false, fuel - 1)
+      push(mut payload, take pty)
+      cur = after_pty
+    }
+    push(mut cases, Case(name: cname, payload: payload))
+    t_after = tok_at(tokens, cur)
+    if is_newline_tok(t_after) {
+      cur = next_at(tokens, cur)
+    } else if is_punct(t_after, .close_brace) {
+      return .ok((EnumDef(pos: start, is_pub: is_pub, name: ename, generics: generics, cases: cases), next_at(tokens, cur)))
+    } else {
+      return .err(ErrPos(at: cur, wanted: 7))
+    }
+  }
+  .err(ErrPos(at: cur, wanted: 41))
+}
+
+fn parse_trait_def(tokens: List[Token], at: Nat, is_pub: bool, fuel: u64) -> Result[(TraitDef, Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  start = pos_at(tokens, at)
+  mut cur = try expect_kw(tokens, at, .kw_trait, 79)
+  (tname, after_name) = try read_ident(tokens, cur, 79)
+  (generics, after_gs) = try parse_generics(tokens, after_name, fuel - 1)
+  cur = after_gs
+  mut reqs: List[Expr] = []
+  rounds = tokens.size
+  loop round in 0..rounds {
+    probe = skip_nl(tokens, cur)
+    if at_kw(tokens, probe, .kw_requires) {
+      (req, after_req) = try parse_binop(tokens, next_at(tokens, probe), 1, 2, fuel - 1)
+      push(mut reqs, take req)
+      cur = after_req
+    } else {
+      break
+    }
+  }
+  cur = try expect_punct(tokens, skip_nl(tokens, cur), .open_brace, 40)
+  mut sigs: List[FnSig] = []
+  loop round in 0..rounds {
+    cur = skip_nl(tokens, cur)
+    if at_punct(tokens, cur, .close_brace) {
+      return .ok((TraitDef(pos: start, is_pub: is_pub, name: tname, generics: generics, requires_list: reqs, sigs: sigs), next_at(tokens, cur)))
+    }
+    if at_eof(tokens, cur) { return .err(ErrPos(at: cur, wanted: 41)) }
+    (sig, after_sig) = try parse_fn_sig(tokens, cur, false, fuel - 1)
+    push(mut sigs, take sig)
+    cur = after_sig
+  }
+  .err(ErrPos(at: cur, wanted: 41))
+}
+
+fn parse_impl_def(tokens: List[Token], at: Nat, fuel: u64) -> Result[(ImplDef, Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  start = pos_at(tokens, at)
+  mut cur = try expect_kw(tokens, at, .kw_impl, 80)
+  mut generics: List[Generic] = []
+  if at_punct(tokens, cur, .open_bracket) {
+    (gs, after_gs) = try parse_generics(tokens, cur, fuel - 1)
+    generics = gs
+    cur = after_gs
+  }
+  (tname, after_name) = try read_ident(tokens, cur, 80)
+  cur = try expect_punct(tokens, after_name, .open_bracket, 70)
+  mut args: List[Type] = []
+  rounds = tokens.size
+  loop round in 0..rounds {
+    cur = skip_nl(tokens, cur)
+    if at_punct(tokens, cur, .close_bracket) {
+      cur = next_at(tokens, cur)
+      break
+    }
+    (aty, after_aty) = try parse_type(tokens, cur, false, fuel - 1)
+    push(mut args, take aty)
+    cur = skip_nl(tokens, after_aty)
+    if at_punct(tokens, cur, .comma) {
+      cur = next_at(tokens, cur)
+    } else if at_punct(tokens, cur, .close_bracket) {
+      cur = next_at(tokens, cur)
+      break
+    } else {
+      return .err(ErrPos(at: cur, wanted: 25))
+    }
+  }
+  mut reqs: List[Expr] = []
+  loop round in 0..rounds {
+    probe = skip_nl(tokens, cur)
+    if at_kw(tokens, probe, .kw_requires) {
+      (req, after_req) = try parse_binop(tokens, next_at(tokens, probe), 1, 2, fuel - 1)
+      push(mut reqs, take req)
+      cur = after_req
+    } else {
+      break
+    }
+  }
+  cur = try expect_punct(tokens, skip_nl(tokens, cur), .open_brace, 40)
+  mut methods: List[FnDef] = []
+  loop round in 0..rounds {
+    cur = skip_nl(tokens, cur)
+    if at_punct(tokens, cur, .close_brace) {
+      return .ok((ImplDef(pos: start, generics: generics, trait_name: tname, args: args, requires_list: reqs, methods: methods), next_at(tokens, cur)))
+    }
+    if at_eof(tokens, cur) { return .err(ErrPos(at: cur, wanted: 41)) }
+    (m, after_m) = try parse_fn_def(tokens, cur, false, fuel - 1)
+    push(mut methods, take m)
+    cur = after_m
+  }
+  .err(ErrPos(at: cur, wanted: 41))
+}
+
+fn parse_effect_def(tokens: List[Token], at: Nat, is_pub: bool, fuel: u64) -> Result[(EffectDef, Nat), ErrPos] <Alloc>
+  decreases fuel
+{
+  if fuel == 0 { return .err(ErrPos(at: at, wanted: 99)) }
+  start = pos_at(tokens, at)
+  mut cur = try expect_kw(tokens, at, .kw_effect, 81)
+  (ename, after_name) = try read_ident(tokens, cur, 81)
+  cur = try expect_punct(tokens, skip_nl(tokens, after_name), .open_brace, 40)
+  mut ops: List[FnSig] = []
+  rounds = tokens.size
+  loop round in 0..rounds {
+    cur = skip_nl(tokens, cur)
+    if at_punct(tokens, cur, .close_brace) {
+      return .ok((EffectDef(pos: start, is_pub: is_pub, name: ename, ops: ops), next_at(tokens, cur)))
+    }
+    if at_eof(tokens, cur) { return .err(ErrPos(at: cur, wanted: 41)) }
+    mut op_pub = false
+    if at_kw(tokens, cur, .kw_pub) {
+      op_pub = true
+      cur = next_at(tokens, cur)
+    }
+    (sig, after_sig) = try parse_fn_sig(tokens, cur, op_pub, fuel - 1)
+    push(mut ops, take sig)
+    cur = after_sig
+  }
+  .err(ErrPos(at: cur, wanted: 41))
+}
+
+fn parse_use_at(tokens: List[Token], at: Nat) -> Result[(Use, Nat), ErrPos] <Alloc> {
+  start = pos_at(tokens, at)
+  rounds = tokens.size
+  (first, after_first) = try read_ident(tokens, next_at(tokens, at), 1)
+  mut cur = after_first
+  mut module: List[Name] = [first]
+  loop round in 0..rounds {
+    if at_punct(tokens, cur, .dot) {
+      (more, after_more) = try read_ident(tokens, next_at(tokens, cur), 2)
+      push(mut module, more)
+      cur = after_more
+    } else {
+      break
+    }
+  }
+  mut mod_alias: Option[Name] = .none
+  if at_kw(tokens, cur, .kw_as) {
+    (al, after_al) = try read_ident(tokens, next_at(tokens, cur), 3)
+    mod_alias = .some(al)
+    cur = after_al
+  }
+  listed = at_punct(tokens, cur, .open_paren)
+  mut names: List[Listed] = []
+  if listed {
+    cur = next_at(tokens, cur)
+    loop round in 0..rounds {
+      cur = skip_nl(tokens, cur)
+      if at_punct(tokens, cur, .close_paren) {
+        cur = next_at(tokens, cur)
+        break
+      }
+      (item_name, after_in) = try read_ident(tokens, cur, 4)
+      mut item_alias: Option[Name] = .none
+      mut c2 = after_in
+      if at_kw(tokens, c2, .kw_as) {
+        (ia, after_ia) = try read_ident(tokens, next_at(tokens, c2), 5)
+        item_alias = .some(ia)
+        c2 = after_ia
+      }
+      push(mut names, Listed(name: item_name, alias: item_alias))
+      cur = skip_nl(tokens, c2)
+      if at_punct(tokens, cur, .comma) {
+        cur = next_at(tokens, cur)
+      } else if at_punct(tokens, cur, .close_paren) {
+        cur = next_at(tokens, cur)
+        break
+      } else {
+        return .err(ErrPos(at: cur, wanted: 6))
+      }
+    }
+  }
+  t = tok_at(tokens, cur)
+  if is_newline_tok(t) or is_eof(t) {
+    .ok((Use(pos: start, module: module, alias: mod_alias, listed: listed, names: names), cur))
+  } else {
+    .err(ErrPos(at: cur, wanted: 7))
+  }
+}
+
+fn parse_one_item(tokens: List[Token], at: Nat, is_pub: bool, fuel: u64) -> Result[(Item, Nat), ErrPos] <Alloc> {
+  t = tok_at(tokens, at)
+  start = pos_at(tokens, at)
+  if is_keyword(t, .kw_fn) {
+    (f, after) = try parse_fn_def(tokens, at, is_pub, fuel)
+    .ok((.fn_def(f), after))
+  } else if is_keyword(t, .kw_struct) {
+    (s, after) = try parse_struct_def(tokens, at, is_pub, fuel)
+    .ok((.struct_def(s), after))
+  } else if is_ident_word(t, "type") and at_ident(tokens, next_at(tokens, at)) {
+    (aname, after_name) = try read_ident(tokens, next_at(tokens, at), 77)
+    mut cur = after_name
+    mut generics: List[Generic] = []
+    if at_punct(tokens, cur, .open_bracket) {
+      (gs, after_gs) = try parse_generics(tokens, cur, fuel)
+      generics = gs
+      cur = after_gs
+    }
+    cur = try expect_punct(tokens, cur, .equal, 43)
+    (ty, after_ty) = try parse_type(tokens, skip_nl(tokens, cur), false, fuel)
+    .ok((.alias_def(AliasDef(pos: start, is_pub: is_pub, name: aname, generics: generics, ty: ty)), after_ty))
+  } else if is_ident_word(t, "unit") and at_ident(tokens, next_at(tokens, at)) {
+    (uname, after_name) = try read_ident(tokens, next_at(tokens, at), 83)
+    if at_punct(tokens, after_name, .equal) {
+      (decl, after_decl) = try parse_unit_decl(tokens, next_at(tokens, after_name), fuel)
+      .ok((.unit_def(UnitDef(pos: start, is_pub: is_pub, name: uname, decl: [decl])), after_decl))
+    } else {
+      .ok((.unit_def(UnitDef(pos: start, is_pub: is_pub, name: uname, decl: [])), after_name))
+    }
+  } else if is_keyword(t, .kw_enum) {
+    (en, after) = try parse_enum_def(tokens, at, is_pub, fuel)
+    .ok((.enum_def(en), after))
+  } else if is_keyword(t, .kw_trait) {
+    (tr, after) = try parse_trait_def(tokens, at, is_pub, fuel)
+    .ok((.trait_def(tr), after))
+  } else if is_keyword(t, .kw_impl) and not is_pub {
+    (im, after) = try parse_impl_def(tokens, at, fuel)
+    .ok((.impl_def(im), after))
+  } else if is_keyword(t, .kw_effect) {
+    (ef, after) = try parse_effect_def(tokens, at, is_pub, fuel)
+    .ok((.effect_def(ef), after))
+  } else if is_keyword(t, .kw_effects) {
+    (gname, after_name) = try read_ident(tokens, next_at(tokens, at), 82)
+    after_eq = try expect_punct(tokens, after_name, .equal, 43)
+    (effs, after_effs) = try parse_effects(tokens, skip_nl(tokens, after_eq))
+    .ok((.group_def(GroupDef(pos: start, is_pub: is_pub, name: gname, effect_list: effs)), after_effs))
+  } else if is_keyword(t, .kw_derive) and not is_pub {
+    (tname, after_t) = try read_ident(tokens, next_at(tokens, at), 85)
+    after_for = try expect_kw(tokens, after_t, .kw_for, 54)
+    (target, after_target) = try read_ident(tokens, after_for, 85)
+    .ok((.derive_def(DeriveDef(pos: start, trait_name: tname, target: target)), after_target))
+  } else if is_keyword(t, .kw_without) and not is_pub {
+    (tname, after_t) = try read_ident(tokens, next_at(tokens, at), 86)
+    after_for = try expect_kw(tokens, after_t, .kw_for, 54)
+    (target, after_target) = try read_ident(tokens, after_for, 86)
+    .ok((.without_def(WithoutDef(pos: start, trait_name: tname, target: target)), after_target))
+  } else if is_ident_tok(t) and (at_punct(tokens, next_at(tokens, at), .colon) or at_punct(tokens, next_at(tokens, at), .equal)) {
+    (vname, after_name) = try read_ident(tokens, at, 84)
+    mut cur = after_name
+    mut tys: List[Type] = []
+    if at_punct(tokens, cur, .colon) {
+      (ty, after_ty) = try parse_type(tokens, next_at(tokens, cur), false, fuel)
+      push(mut tys, take ty)
+      cur = after_ty
+    }
+    cur = try expect_punct(tokens, cur, .equal, 43)
+    (val, after_val) = try parse_binop(tokens, skip_nl(tokens, cur), 1, 0, fuel)
+    .ok((.value_def(ValueDef(pos: start, is_pub: is_pub, name: vname, ty: tys, value: val)), after_val))
+  } else {
+    .err(ErrPos(at: at, wanted: 90))
+  }
+}
+
+// Parses a complete Smith source file from its token list into a `File` AST
+// and any syntax errors encountered.
+fn parse_file(tokens: List[Token]) -> Parsed <Alloc> {
+  rounds = tokens.size
+  fuel: u64 = 4096
+  mut cur: Nat = 0
+  mut uses: List[Use] = []
+  mut items: List[Item] = []
+  mut errors: List[ParseError] = []
+  mut seen_item = false
+  loop round in 0..rounds {
+    cur = skip_nl(tokens, cur)
+    start = cur
+    t0 = tok_at(tokens, cur)
+    if is_eof(t0) { break }
+
+    mut is_pub = false
+    if is_keyword(t0, .kw_pub) {
+      is_pub = true
+      cur = next_at(tokens, cur)
+    }
+
+    t = tok_at(tokens, cur)
+    if is_keyword(t, .kw_use) and not is_pub {
+      late = seen_item
+      here = pos_at(tokens, cur)
+      match parse_use_at(tokens, cur) {
+        .ok((u, after_u)) {
+          if late { push(mut errors, ParseError(pos: here, wanted: 9, found: t)) }
+          push(mut uses, take u)
+          cur = after_u
+        }
+        .err(e) {
+          push(mut errors, to_parse_error(tokens, e))
+          cur = skip_item_at(tokens, start)
+        }
+      }
+    } else {
+      seen_item = true
+      match parse_one_item(tokens, cur, is_pub, fuel) {
+        .ok((item, after_item)) {
+          end_t = tok_at(tokens, after_item)
+          if is_newline_tok(end_t) or is_eof(end_t) {
+            push(mut items, take item)
+            cur = after_item
+          } else {
+            push(mut errors, to_parse_error(tokens, ErrPos(at: after_item, wanted: 7)))
+            cur = skip_item_at(tokens, start)
+          }
+        }
+        .err(e) {
+          push(mut errors, to_parse_error(tokens, e))
+          cur = skip_item_at(tokens, start)
+        }
+      }
+    }
+    if cur == start {
+      cur = skip_item_at(tokens, next_at(tokens, start))
+    }
+  }
+  Parsed(file: File(uses: uses, items: items), errors: errors)
 }
