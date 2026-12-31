@@ -1,4 +1,4 @@
-use cortex (AgentFastState, Cortex, init_agent_fast_state, init_cortex, pool_to_48x64, upsample_from_48x64, upsample_from_48x64_gpu)
+use cortex (AgentFastState, Cortex, init_agent_fast_state, init_cortex, pool_to_48x64, upsample_from_48x64)
 use flow (
   FlowDreamHead,
   adaptive_ode_step_cap,

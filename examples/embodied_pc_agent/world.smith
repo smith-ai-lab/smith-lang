@@ -1,5 +1,5 @@
 use std.float (abs, clamp, cos, floor, is_finite, is_nan, sin, sqrt)
-use std.gpu as gpu (Buffer, Mesh, Pipeline, Vec3, Vec4, vec3, vec4)
+use std.gpu as gpu (Mesh, Pipeline, Vec3, Vec4, vec3, vec4)
 use std.int
 use std.int (wrapping_add, wrapping_mul)
 use std.random (seeded, uniform)
@@ -1940,7 +1940,7 @@ pub fn observe_body_multi(state: MultiWorldState, viewer: 0..4) -> [8]f32 {
 // persistent GPU-resident buffer `obs_buf` and pools a compact `[48, 64, 3]`
 // cortex observation on the GPU with zero full-frame host download.
 pub fn observe_agent_into_buf[h: Pos = 48, w: Pos = 64](
-  obs_buf: mut Buffer[[h, w, 3]f32],
+  obs_buf: mut gpu.Buffer[[h, w, 3]f32],
   state: MultiWorldState,
   viewer: 0..4,
 ) -> Obs[48, 64] <Gpu> {
