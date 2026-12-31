@@ -7,9 +7,7 @@ use std::fmt;
 use crate::scalar::{
     self, Binary, Bits, Builder, Compare, Constant, Datum, Function, Op, Program, Type, Value,
 };
-use crate::wasm_decode::{
-    ElemItems, ElemMode, ExportKind, FuncType, ImportDesc, Instr, ValType, WasmModule,
-};
+use crate::wasm_decode::{ElemItems, ElemMode, ExportKind, FuncType, ImportDesc, Instr, ValType};
 use crate::wasm_lower::{
     self, HostImportContext, HostImports, HostMemLayout, LowerError, LoweredModule,
 };
@@ -240,6 +238,10 @@ impl LoweredComponent {
             let (offsets, total_size, align) = record_layout(param_types);
             let params_ptr = abi_ctx
                 .emit_realloc(&mut b, align, total_size)
+                .map_err(ComponentLowerError::new)?;
+            let total_v = b.int(Bits::B32, u64::from(total_size));
+            abi_ctx
+                .emit_checked_host_ptr(&mut b, params_ptr, total_v)
                 .map_err(ComponentLowerError::new)?;
             for (((_, pty), pval), off) in exp.func_type.params.iter().zip(args.iter()).zip(offsets)
             {
@@ -1481,8 +1483,10 @@ pub fn lower_component_with_hosts(
                                     // right here from `core_mod` + `total_extra_bytes`, call
                                     // `builder_ref(&comp_ctx)` NOW, and move the resulting `Function`
                                     // into `core_hosts.register`!
-                                    let preview_hctx =
-                                        preview_host_context(core_mod, total_extra_bytes);
+                                    let preview_hctx = wasm_lower::preview_host_context(
+                                        core_mod,
+                                        total_extra_bytes,
+                                    );
                                     let imp_type_idx = match imp.desc {
                                         ImportDesc::Func(ti) => ti,
                                         _ => unreachable!(),
@@ -1755,45 +1759,6 @@ pub fn lower_component_with_hosts(
         imports: lowered_imports,
         init_plan,
     })
-}
-
-/// Computes the exact `HostImportContext` that `wasm_lower` will produce for
-/// `module` with `extra_ctx_bytes` (so custom `ComponentHostBuilder` closures
-/// can be invoked cleanly before `lower_module_with_hosts`).
-fn preview_host_context(module: &WasmModule, extra_ctx_bytes: u64) -> HostImportContext {
-    let needs_ctx = !module.memories.is_empty()
-        || !module.globals.is_empty()
-        || !module.tables.is_empty()
-        || !module.data.is_empty()
-        || !module.elements.is_empty()
-        || extra_ctx_bytes > 0;
-    let memory0 = (!module.memories.is_empty()).then_some(HostMemLayout {
-        base_off: 0,
-        bytes_off: 8,
-    });
-    // Replicate exact offset arithmetic from `ModuleLayout::build`.
-    let mut off: u64 = (module.memories.len() as u64) * 24;
-    for g in &module.globals {
-        let (align, sz) = match g.ty.val_type {
-            ValType::I32 | ValType::F32 | ValType::FuncRef | ValType::ExternRef => (4u64, 4u64),
-            ValType::I64 | ValType::F64 => (8u64, 8u64),
-        };
-        off = off.next_multiple_of(align);
-        off += sz;
-    }
-    off = off.next_multiple_of(8);
-    off += (module.tables.len() as u64) * 16;
-    off += module.data.len() as u64;
-    let extra_ctx_off = if extra_ctx_bytes > 0 {
-        Some(off.next_multiple_of(8))
-    } else {
-        None
-    };
-    HostImportContext {
-        needs_ctx,
-        memory0,
-        extra_ctx_off,
-    }
 }
 
 fn lower_err(msg: impl Into<String>) -> LowerError {

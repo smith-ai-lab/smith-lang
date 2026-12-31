@@ -236,6 +236,38 @@ pub fn greet(who: str) -> str <Alloc> { "hi, {who}" }
         );
     }
 
+    // Regression: start-section result count overflowing u32 comp_values must
+    // return Err (never panic with integer overflow).
+    let mut start_overflow = COMPONENT_HEADER.to_vec();
+    // Type 0: func() -> ()
+    push_section(&mut start_overflow, 7, &[1, 0x40, 0, 0x01, 0]);
+    // Import 0: func "f" of type 0; Import 1: value "v" of u32 (comp_values = 1)
+    let mut imp_ov = vec![2, 0x00];
+    push_name(&mut imp_ov, "f");
+    imp_ov.extend_from_slice(&[0x01, 0x00, 0x00]);
+    push_name(&mut imp_ov, "v");
+    imp_ov.extend_from_slice(&[0x02, 0x79]);
+    push_section(&mut start_overflow, 10, &imp_ov);
+    // Start section: func 0, 0 args, results = u32::MAX (1 + u32::MAX overflows!)
+    let mut st_ov = vec![0x00, 0x00];
+    push_u32(&mut st_ov, u32::MAX);
+    push_section(&mut start_overflow, 9, &st_ov);
+    assert!(
+        decode_component(&start_overflow).is_err(),
+        "start section result count overflow must return Err"
+    );
+
+    // Regression: negative s33 below -128 in valtype must be rejected rather
+    // than aliased into a primitive byte via `(v & 0x7F)`.
+    let mut bad_s33 = COMPONENT_HEADER.to_vec();
+    let mut bad_ty = vec![1, 0x70]; // list<...>
+    push_s33(&mut bad_ty, -128 - 5); // (-133 & 0x7F) == 0x7B (u16), must fail!
+    push_section(&mut bad_s33, 7, &bad_ty);
+    assert!(
+        decode_component(&bad_s33).is_err(),
+        "out-of-range negative s33 valtype must return Err"
+    );
+
     // Truncating a valid component at every prefix must return Err (never panic).
     for cut in 0..compiled.bytes.len().min(64) {
         let _ = decode_component(&compiled.bytes[..cut]);
@@ -523,6 +555,82 @@ fn bytecode_component_cabi_layout_and_types() {
             .invoke_eval("quad", &[ComponentValue::S32(11)])
             .expect("invoke quad"),
         Some(ComponentValue::S32(44))
+    );
+
+    // 4. Regression: `preview_host_context` must match `lower_module_with_hosts`
+    //    when a core module has `i32` globals (each global occupies 8 bytes).
+    let mut gmod_bytes = b"\0asm\x01\0\0\0".to_vec();
+    core_section(&mut gmod_bytes, 1, &[1, 0x60, 0, 0]);
+    core_section(&mut gmod_bytes, 3, &[1, 0]);
+    core_section(&mut gmod_bytes, 5, &[1, 0x00, 1]); // 1 memory (24 bytes)
+    let mut g3 = vec![3];
+    for _ in 0..3 {
+        g3.extend_from_slice(&[0x7F, 0x01, 0x41, 0x00, 0x0B]); // 3x mut i32 globals (24 bytes)
+    }
+    core_section(&mut gmod_bytes, 6, &g3);
+    let mut gcode = vec![1, 2, 0x00, 0x0B];
+    core_section(&mut gmod_bytes, 10, &gcode);
+    gcode.clear();
+    let gmod = smith::bytecode_decode::decode_module(&gmod_bytes).expect("decode gmod");
+    let mut ghosts = smith::bytecode_lower::HostImports::new();
+    ghosts.with_extra_ctx_bytes(24);
+    let glowered =
+        smith::bytecode_lower::lower_module_with_hosts(&gmod, &ghosts).expect("lower gmod");
+    let gpreview = smith::bytecode_lower::preview_host_context(&gmod, 24);
+    assert_eq!(gpreview.extra_ctx_off, glowered.extra_ctx_off);
+    assert_eq!(gpreview.extra_ctx_off, Some(48));
+
+    // 5. Regression: list lifting must perform a 64-bit overflow-free bounds check
+    //    so a malicious `(ptr=0, len=0x2000_0001)` for `list<u64>` (where
+    //    `len * 8` wraps u32 to 8) traps instead of reading out of bounds.
+    let mut bad_list_core = b"\0asm\x01\0\0\0".to_vec();
+    core_section(&mut bad_list_core, 1, &[1, 0x60, 0, 1, 0x7F]); // () -> i32
+    core_section(&mut bad_list_core, 3, &[1, 0]);
+    core_section(&mut bad_list_core, 5, &[1, 0x00, 1]); // 1 page
+    let mut ble = vec![2];
+    push_name(&mut ble, "memory");
+    ble.extend_from_slice(&[0x02, 0]);
+    push_name(&mut ble, "bad-list");
+    ble.extend_from_slice(&[0x00, 0]);
+    core_section(&mut bad_list_core, 7, &ble);
+    // Write ptr=0 at 64, len=0x2000_0001 at 68, return retptr=64.
+    let mut blb = vec![0x00, 0x41];
+    push_s33(&mut blb, 64);
+    blb.extend_from_slice(&[0x41, 0x00, 0x36, 0x02, 0x00]); // mem[64] = 0
+    blb.push(0x41);
+    push_s33(&mut blb, 68);
+    blb.push(0x41);
+    push_s33(&mut blb, 0x2000_0001);
+    blb.extend_from_slice(&[0x36, 0x02, 0x00]); // mem[68] = 0x2000_0001
+    blb.push(0x41);
+    push_s33(&mut blb, 64);
+    blb.push(0x0B);
+    let mut blc = vec![1];
+    push_u32(&mut blc, blb.len() as u32);
+    blc.extend_from_slice(&blb);
+    core_section(&mut bad_list_core, 10, &blc);
+
+    let mut blcomp = COMPONENT_HEADER.to_vec();
+    push_section(&mut blcomp, 1, &bad_list_core);
+    push_section(&mut blcomp, 2, &[1, 0x00, 0, 0]);
+    let mut bla = vec![2, 0x00, 0x02, 0x01, 0];
+    push_name(&mut bla, "memory");
+    bla.extend_from_slice(&[0x00, 0x00, 0x01, 0]);
+    push_name(&mut bla, "bad-list");
+    push_section(&mut blcomp, 6, &bla);
+    // type 0: list<u64>, type 1: func() -> type 0
+    push_section(&mut blcomp, 7, &[2, 0x70, 0x77, 0x40, 0, 0x00, 0]);
+    // canon lift core func 0 with memory 0 -> type 1
+    push_section(&mut blcomp, 8, &[1, 0x00, 0x00, 0, 1, 0x03, 0, 1]);
+    let mut blexp = vec![1, 0x00];
+    push_name(&mut blexp, "bad-list");
+    blexp.extend_from_slice(&[0x01, 0, 0x00]);
+    push_section(&mut blcomp, 11, &blexp);
+
+    let bl_low = lower_component_bytes(&blcomp).expect("lower bad-list component");
+    assert!(
+        bl_low.invoke_eval("bad-list", &[]).is_err(),
+        "list with u32-wrapping byte length must trap"
     );
 }
 
