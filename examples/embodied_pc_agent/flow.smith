@@ -1,5 +1,4 @@
 use std.float (abs, clamp, floor, sqrt)
-use std.gpu (Buffer)
 use std.gpu
 use std.int
 use std.int (wrapping_add, wrapping_mul)
@@ -1404,8 +1403,8 @@ pub fn adaptive_ode_step_cap(
 // reading `obs_buf` via `gpu.read` and writing `dream_buf` in VRAM with zero
 // full-frame host upload or download.
 pub fn sample_flow_dream_into_buf[h: Pos, w: Pos, a: Pos](
-  dream_buf: mut Buffer[[h, w, 3]f32],
-  obs_buf: Buffer[[h, w, 3]f32],
+  dream_buf: mut gpu.Buffer[[h, w, 3]f32],
+  obs_buf: gpu.Buffer[[h, w, 3]f32],
   head: FlowDreamHead[a],
   cur_obs48: Obs[48, 64],
   motor: [a]f32,
