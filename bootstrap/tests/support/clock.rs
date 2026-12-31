@@ -177,7 +177,16 @@ fn run(
         command.stderr(Stdio::null());
     }
     let started = Instant::now();
-    let spawned = command.spawn();
+    let mut attempts = 0u32;
+    let spawned = loop {
+        match command.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 50 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            other => break other,
+        }
+    };
     say_if_slow(&format!("starting {:?}", command.get_program()), started);
     let mut child = match spawned {
         Ok(child) => child,
