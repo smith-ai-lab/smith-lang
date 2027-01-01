@@ -328,17 +328,25 @@ struct Declared {
     traits: Vec<Arc<Trait>>,
 }
 
-/// The items of the prelude's own, parsed once in a process.
+/// The items of the prelude's own, parsed once in a process. Raw encoded bytes
+/// loaded from `p-*.scache` are kept in `disk_*` and decoded lazily only when
+/// an item is actually reached.
 struct Parsed {
     declarations: OnceLock<File>,
     numeric: [OnceLock<File>; PRELUDE_NUMERIC.len()],
     impls: [OnceLock<Arc<Impl>>; PRELUDE_IMPLS.len()],
+    disk_declarations: OnceLock<Vec<u8>>,
+    disk_numeric: [OnceLock<Vec<u8>>; PRELUDE_NUMERIC.len()],
+    disk_impls: [OnceLock<Vec<u8>>; PRELUDE_IMPLS.len()],
 }
 
 static PARSED: Parsed = Parsed {
     declarations: OnceLock::new(),
     numeric: [const { OnceLock::new() }; PRELUDE_NUMERIC.len()],
     impls: [const { OnceLock::new() }; PRELUDE_IMPLS.len()],
+    disk_declarations: OnceLock::new(),
+    disk_numeric: [const { OnceLock::new() }; PRELUDE_NUMERIC.len()],
+    disk_impls: [const { OnceLock::new() }; PRELUDE_IMPLS.len()],
 };
 
 static PRELUDE_DISK_LOADED: OnceLock<()> = OnceLock::new();
@@ -352,16 +360,16 @@ fn ensure_prelude_disk_loaded() {
         let key = module_cache::prelude_disk_key();
         if let Some(disk) = crate::cache::load_prelude_disk(&key) {
             if let Some(decl) = disk.declarations {
-                let _ = PARSED.declarations.set(decl);
+                let _ = PARSED.disk_declarations.set(decl);
             }
-            for (i, file) in disk.numeric {
-                if let Some(slot) = PARSED.numeric.get(i) {
-                    let _ = slot.set(file);
+            for (i, raw) in disk.numeric {
+                if let Some(slot) = PARSED.disk_numeric.get(i) {
+                    let _ = slot.set(raw);
                 }
             }
-            for (i, im) in disk.impls {
-                if let Some(slot) = PARSED.impls.get(i) {
-                    let _ = slot.set(im);
+            for (i, raw) in disk.impls {
+                if let Some(slot) = PARSED.disk_impls.get(i) {
+                    let _ = slot.set(raw);
                 }
             }
         }
@@ -374,53 +382,56 @@ fn flush_prelude_disk() -> bool {
     {
         return false;
     }
-    let declarations = PARSED.declarations.get().map(clone_file_shallow);
-    let numeric: Vec<(usize, File)> = PARSED
-        .numeric
-        .iter()
-        .enumerate()
-        .filter_map(|(i, slot)| slot.get().map(|f| (i, clone_file_shallow(f))))
-        .collect();
-    let impls: Vec<(usize, Arc<Impl>)> = PARSED
-        .impls
-        .iter()
-        .enumerate()
-        .filter_map(|(i, slot)| slot.get().map(|im| (i, im.clone())))
-        .collect();
     let key = module_cache::prelude_disk_key();
+    let existing = crate::cache::read_prelude_disk_silent(&key);
+    let mut existing_numeric: std::collections::BTreeMap<usize, Vec<u8>> = existing
+        .as_ref()
+        .map(|d| d.numeric.iter().cloned().collect())
+        .unwrap_or_default();
+    let mut existing_impls: std::collections::BTreeMap<usize, Vec<u8>> = existing
+        .as_ref()
+        .map(|d| d.impls.iter().cloned().collect())
+        .unwrap_or_default();
+
+    let declarations = PARSED
+        .disk_declarations
+        .get()
+        .cloned()
+        .or_else(|| {
+            PARSED
+                .declarations
+                .get()
+                .map(crate::cache::ast_codec::encode_file_bytes)
+        })
+        .or_else(|| existing.and_then(|d| d.declarations));
+
+    for i in 0..PRELUDE_NUMERIC.len() {
+        if let Some(raw) = PARSED.disk_numeric[i].get() {
+            existing_numeric.entry(i).or_insert_with(|| raw.clone());
+        } else if let Some(file) = PARSED.numeric[i].get() {
+            existing_numeric
+                .entry(i)
+                .or_insert_with(|| crate::cache::ast_codec::encode_file_bytes(file));
+        }
+    }
+    for i in 0..PRELUDE_IMPLS.len() {
+        if let Some(raw) = PARSED.disk_impls[i].get() {
+            existing_impls.entry(i).or_insert_with(|| raw.clone());
+        } else if let Some(im) = PARSED.impls[i].get() {
+            existing_impls
+                .entry(i)
+                .or_insert_with(|| crate::cache::ast_codec::encode_impl_bytes(im));
+        }
+    }
+
     crate::cache::store_prelude_disk(
         &key,
         &crate::cache::CachedPreludeDisk {
             declarations,
-            numeric,
-            impls,
+            numeric: existing_numeric.into_iter().collect(),
+            impls: existing_impls.into_iter().collect(),
         },
     )
-}
-
-fn clone_file_shallow(file: &File) -> File {
-    File {
-        modules: file.modules.clone(),
-        functions: file.functions.clone(),
-        structs: file.structs.clone(),
-        enums: file.enums.clone(),
-        traits: file.traits.clone(),
-        effects: file.effects.clone(),
-        units: file.units.clone(),
-        impls: file.impls.clone(),
-        withouts: file.withouts.clone(),
-        derives: file.derives.clone(),
-        uses: file.uses.clone(),
-        exports: file.exports.clone(),
-        written: file.written.clone(),
-        idents: file.idents.clone(),
-        floats: file.floats,
-        qualified: file.qualified.clone(),
-        unbuilt: file.unbuilt.clone(),
-        args: file.args.clone(),
-        abouts: file.abouts.clone(),
-        text: file.text.clone(),
-    }
 }
 
 /// The prelude the compiler holds.
@@ -490,6 +501,8 @@ impl CachedStdPiece {
 
 /// The outline and parsed items of a built-in embedded `std/` module, each
 /// piece lexed and parsed at most once per process and shared by `Arc`.
+/// Pre-encoded piece bytes loaded from `s-*.scache` are decoded lazily on
+/// demand only for pieces actually reached.
 struct CachedStdModule {
     std_idx: usize,
     source: &'static str,
@@ -497,6 +510,8 @@ struct CachedStdModule {
     pieces: Vec<Piece>,
     aliases: Vec<(String, String)>,
     traits: Vec<String>,
+    base_uses_template: OnceLock<bool>,
+    disk_items: Vec<OnceLock<Vec<u8>>>,
     items: Vec<OnceLock<Option<CachedStdPiece>>>,
     parses: Vec<std::sync::atomic::AtomicUsize>,
     dirty: std::sync::atomic::AtomicBool,
@@ -504,6 +519,30 @@ struct CachedStdModule {
 
 static STD_CACHE: [OnceLock<Option<CachedStdModule>>; STD_MODULE_COUNT] =
     [const { OnceLock::new() }; STD_MODULE_COUNT];
+
+/// Returns the cached `base_uses_template` result for built-in `std/` module
+/// `std_idx`, if already known in memory or on disk.
+pub(crate) fn cached_std_base_uses_template(std_idx: usize) -> Option<bool> {
+    cached_std_module(std_idx)?
+        .base_uses_template
+        .get()
+        .copied()
+}
+
+/// Records `base_uses_template` for built-in `std/` module `std_idx` so future
+/// invocations skip lexing the module when no importer asks for its templates.
+pub(crate) fn record_std_base_uses_template(std_idx: usize, uses: bool) {
+    if let Some(cached) = cached_std_module(std_idx)
+        && cached.base_uses_template.set(uses).is_ok()
+    {
+        cached
+            .dirty
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if !uses {
+            cached.flush_disk();
+        }
+    }
+}
 
 /// The names of the traits declared in `std/prelude.smith`, collected from its
 /// source without parsing unused numeric traits.
@@ -536,15 +575,22 @@ fn cached_std_module(std_idx: usize) -> Option<&'static CachedStdModule> {
             if !crate::cache::is_disabled() {
                 let key = module_cache::builtin_std_disk_key(std_idx);
                 if let Some(disk) = crate::cache::load_std_disk(&key) {
+                    let count = disk.pieces.len();
+                    let disk_items: Vec<OnceLock<Vec<u8>>> =
+                        (0..count).map(|_| OnceLock::new()).collect();
                     let items: Vec<OnceLock<Option<CachedStdPiece>>> =
-                        (0..disk.pieces.len()).map(|_| OnceLock::new()).collect();
-                    let parses: Vec<std::sync::atomic::AtomicUsize> = (0..disk.pieces.len())
+                        (0..count).map(|_| OnceLock::new()).collect();
+                    let parses: Vec<std::sync::atomic::AtomicUsize> = (0..count)
                         .map(|_| std::sync::atomic::AtomicUsize::new(0))
                         .collect();
-                    for (at, file) in disk.parsed {
-                        if let Some(slot) = items.get(at) {
-                            let _ = slot.set(Some(CachedStdPiece::from_file(file)));
+                    for (at, raw) in disk.parsed {
+                        if let Some(slot) = disk_items.get(at) {
+                            let _ = slot.set(raw);
                         }
+                    }
+                    let base_uses_template = OnceLock::new();
+                    if let Some(uses) = disk.base_uses_template {
+                        let _ = base_uses_template.set(uses);
                     }
                     return Some(CachedStdModule {
                         std_idx,
@@ -553,6 +599,8 @@ fn cached_std_module(std_idx: usize) -> Option<&'static CachedStdModule> {
                         pieces: disk.pieces,
                         aliases: disk.aliases,
                         traits: disk.traits,
+                        base_uses_template,
+                        disk_items,
                         items,
                         parses,
                         dirty: std::sync::atomic::AtomicBool::new(false),
@@ -562,6 +610,8 @@ fn cached_std_module(std_idx: usize) -> Option<&'static CachedStdModule> {
             let pieces = outline(source)?;
             let mut aliases = Vec::new();
             let mut traits = prelude_trait_names();
+            let disk_items: Vec<OnceLock<Vec<u8>>> =
+                (0..pieces.len()).map(|_| OnceLock::new()).collect();
             let items: Vec<OnceLock<Option<CachedStdPiece>>> =
                 (0..pieces.len()).map(|_| OnceLock::new()).collect();
             let parses: Vec<std::sync::atomic::AtomicUsize> = (0..pieces.len())
@@ -650,6 +700,8 @@ fn cached_std_module(std_idx: usize) -> Option<&'static CachedStdModule> {
                 pieces,
                 aliases,
                 traits,
+                base_uses_template: OnceLock::new(),
+                disk_items,
                 items,
                 parses,
                 dirty: std::sync::atomic::AtomicBool::new(true),
@@ -659,11 +711,16 @@ fn cached_std_module(std_idx: usize) -> Option<&'static CachedStdModule> {
 }
 
 impl CachedStdModule {
-    /// Returns the parsed piece at `at`, lexing and parsing it on the first
-    /// request in the process and sharing the result thereafter.
+    /// Returns the parsed piece at `at`, decoding from disk bytes or lexing
+    /// and parsing on the first request in the process and sharing thereafter.
     fn item(&self, at: usize) -> Option<&CachedStdPiece> {
         self.items[at]
             .get_or_init(|| {
+                if let Some(raw) = self.disk_items[at].get()
+                    && let Some(file) = crate::cache::ast_codec::decode_file_bytes(raw)
+                {
+                    return Some(CachedStdPiece::from_file(file));
+                }
                 self.parses[at].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let piece = self.pieces[at];
                 let text = &self.source[piece.text.0..piece.text.1];
@@ -683,24 +740,34 @@ impl CachedStdModule {
         {
             return false;
         }
-        let parsed: Vec<(usize, File)> = self
-            .items
-            .iter()
-            .enumerate()
-            .filter_map(|(at, slot)| {
-                slot.get()
-                    .and_then(|opt| opt.as_ref())
-                    .map(|p| (at, p.to_file()))
-            })
-            .collect();
         let key = module_cache::builtin_std_disk_key(self.std_idx);
+        let existing = crate::cache::read_std_disk_silent(&key);
+        let mut merged: std::collections::BTreeMap<usize, Vec<u8>> = existing
+            .as_ref()
+            .map(|d| d.parsed.iter().cloned().collect())
+            .unwrap_or_default();
+        for at in 0..self.pieces.len() {
+            if let Some(raw) = self.disk_items[at].get() {
+                merged.entry(at).or_insert_with(|| raw.clone());
+            } else if let Some(Some(piece)) = self.items[at].get() {
+                merged.entry(at).or_insert_with(|| {
+                    crate::cache::ast_codec::encode_file_bytes(&piece.to_file())
+                });
+            }
+        }
+        let base_uses_template = self
+            .base_uses_template
+            .get()
+            .copied()
+            .or_else(|| existing.and_then(|d| d.base_uses_template));
         crate::cache::store_std_disk(
             &key,
             &crate::cache::CachedStdDisk {
                 pieces: self.pieces.clone(),
                 aliases: self.aliases.clone(),
                 traits: self.traits.clone(),
-                parsed,
+                base_uses_template,
+                parsed: merged.into_iter().collect(),
             },
         )
     }
@@ -759,6 +826,11 @@ impl Prelude<'_> {
                 ensure_prelude_disk_loaded();
                 of(
                     parsed.declarations.get_or_init(|| {
+                        if let Some(raw) = parsed.disk_declarations.get()
+                            && let Some(file) = crate::cache::ast_codec::decode_file_bytes(raw)
+                        {
+                            return file;
+                        }
                         PRELUDE_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
                         parse(self.declarations)
                     }),
@@ -767,6 +839,11 @@ impl Prelude<'_> {
                 for (i, n) in self.numeric.iter().enumerate().filter(|(i, _)| wanted[*i]) {
                     of(
                         parsed.numeric[i].get_or_init(|| {
+                            if let Some(raw) = parsed.disk_numeric[i].get()
+                                && let Some(file) = crate::cache::ast_codec::decode_file_bytes(raw)
+                            {
+                                return file;
+                            }
                             PRELUDE_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
                             parse(n.source)
                         }),
@@ -811,6 +888,11 @@ impl Prelude<'_> {
                 ensure_prelude_disk_loaded();
                 parsed.impls[i]
                     .get_or_init(|| {
+                        if let Some(raw) = parsed.disk_impls[i].get()
+                            && let Some(im) = crate::cache::ast_codec::decode_impl_bytes(raw)
+                        {
+                            return Arc::new(im);
+                        }
                         PRELUDE_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
                         parse()
                     })
@@ -4186,7 +4268,6 @@ fn check_reading(
     let use_entry_cache = use_cache
         && !want_core
         && !want_gpu
-        && !want_component
         && file.unbuilt.is_empty()
         && file.text.is_some()
         && !crate::values::active();
@@ -4197,6 +4278,7 @@ fn check_reading(
             &file.uses,
             &entry_path,
             build,
+            want_component,
             library,
         )
     } else {
@@ -6584,10 +6666,15 @@ impl<'a> Library<'a> {
         self.include_std && library_index(short).is_some()
     }
 
+    /// Whether this library uses the unmodified built-in `std/` with zero overrides.
+    pub(crate) fn has_no_std_overrides(&self) -> bool {
+        self.include_std && self.overrides.is_empty()
+    }
+
     /// The index into `STD_MODULES` when `module` is an unmodified
     /// built-in standard library module (same source as `library_source`),
     /// so its parsed items may be shared in the per-process cache.
-    fn builtin_std_index(&self, module: &str) -> Option<usize> {
+    pub(crate) fn builtin_std_index(&self, module: &str) -> Option<usize> {
         let short = module.strip_prefix("std.")?;
         if let Some(&(source, embedded)) = self.overrides.get(short) {
             if !embedded {

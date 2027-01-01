@@ -31,7 +31,7 @@ pub(crate) use sha256::Sha256;
 
 /// On-disk envelope magic + format version. Bump whenever the wire format
 /// changes incompatibly.
-const MAGIC: &[u8; 8] = b"SMCACH05";
+const MAGIC: &[u8; 8] = b"SMCACH06";
 
 /// Default maximum cache size in megabytes.
 const DEFAULT_MAX_MB: u64 = 256;
@@ -435,6 +435,13 @@ pub(crate) fn load_std_disk(key: &[u8; 32]) -> Option<CachedStdDisk> {
     None
 }
 
+/// Reads an existing `std/` disk entry without updating hit/miss telemetry,
+/// used to merge newly parsed pieces across concurrent `smith` processes.
+pub(crate) fn read_std_disk_silent(key: &[u8; 32]) -> Option<CachedStdDisk> {
+    let bytes = read_raw('s', key)?;
+    ast_codec::decode_std_disk(&bytes)
+}
+
 /// Stores a built-in `std/` module outline and parsed pieces.
 pub(crate) fn store_std_disk(key: &[u8; 32], data: &CachedStdDisk) -> bool {
     let payload = ast_codec::encode_std_disk(data);
@@ -451,6 +458,13 @@ pub(crate) fn load_prelude_disk(key: &[u8; 32]) -> Option<CachedPreludeDisk> {
     }
     PRELUDE_MISSES.set(PRELUDE_MISSES.get() + 1);
     None
+}
+
+/// Reads an existing `prelude` disk entry without updating hit/miss telemetry,
+/// used to merge newly parsed items across concurrent `smith` processes.
+pub(crate) fn read_prelude_disk_silent(key: &[u8; 32]) -> Option<CachedPreludeDisk> {
+    let bytes = read_raw('p', key)?;
+    ast_codec::decode_prelude_disk(&bytes)
 }
 
 /// Stores parsed `std/prelude.smith` items.

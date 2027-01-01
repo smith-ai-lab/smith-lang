@@ -51,6 +51,14 @@ pub const ONCE: &[Test] = &[
         "non_template_fn_invoking_local_template_in_interp_expands",
         non_template_fn_invoking_local_template_in_interp_expands,
     ),
+    (
+        "std_style_and_component_staticlib_hit_cache_with_identical_bytes",
+        std_style_and_component_staticlib_hit_cache_with_identical_bytes,
+    ),
+    (
+        "qualified_template_import_expands_only_when_referenced",
+        qualified_template_import_expands_only_when_referenced,
+    ),
 ];
 
 const FIFTY_LINE_PROGRAM: &str = "\
@@ -878,5 +886,190 @@ fn main() <Console, Alloc> {
     assert_eq!(out.status, 0);
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "n=4\n");
 }
+
+fn std_style_and_component_staticlib_hit_cache_with_identical_bytes() {
+    let dir = scratch::path("mod_cache_std_style_comp");
+    let cache = scratch::path("mod_cache_std_style_comp_dir");
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&cache);
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    let cache_str = cache.to_str().unwrap();
+
+    let comp_src = "\
+use std.sql
+use std.json (encode)
+use std.html (div, p, render, text)
+use std.style (rgb, px)
+use std.text (trim)
+
+pub fn handle(input: str) -> str <Alloc> {
+  page = render() {
+    div() {
+      p() { text(trim(input)) }
+    }
+  }
+  j = encode(\"ok\")
+  c = rgb(10, 20, 30)
+  l = px(12.0)
+  v = sql.Value.text(\"hi\")
+  _ = page
+  _ = j
+  _ = c
+  _ = l
+  _ = v
+  \"done\"
+}
+";
+    fs::write(dir.join("mod_a.smith"), comp_src).unwrap();
+
+    // 1. Uncached baseline (`SMITH_NO_CACHE=1`).
+    let run_staticlib = |sub: &str, env: &[(&str, &str)]| -> (Vec<u8>, Vec<u8>) {
+        let out_dir = dir.join(sub);
+        fs::create_dir_all(&out_dir).unwrap();
+        let a_path = out_dir.join("libmod_a.a");
+        let h_path = out_dir.join("mod_a.h");
+        let out = run_smith(
+            &dir,
+            &[
+                "build",
+                "--emit",
+                "staticlib",
+                "mod_a.smith",
+                "-o",
+                a_path.to_str().unwrap(),
+            ],
+            env,
+        );
+        assert!(
+            out.status.success(),
+            "{sub} staticlib failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (fs::read(&a_path).unwrap(), fs::read(&h_path).unwrap())
+    };
+
+    let (expected_a, expected_h) = run_staticlib("nocache", &[("SMITH_NO_CACHE", "1")]);
+
+    // 2. Cold cache build.
+    let (cold_a, cold_h) = run_staticlib("cold", &[("SMITH_CACHE_DIR", cache_str)]);
+    assert_eq!(cold_a, expected_a);
+    assert_eq!(cold_h, expected_h);
+
+    // Verify both entry (`c-*`) and stdlib (`s-*`) cache files were written.
+    let entries: Vec<String> = fs::read_dir(&cache)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        entries
+            .iter()
+            .any(|n| n.starts_with("c-") && n.ends_with(".scache")),
+        "component staticlib with std.style must populate entry cache: {entries:?}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|n| n.starts_with("s-") && n.ends_with(".scache")),
+        "stdlib pieces must populate std cache: {entries:?}"
+    );
+
+    // 3. Warm cache build must produce byte-identical archive and header.
+    let (warm_a, warm_h) = run_staticlib("warm", &[("SMITH_CACHE_DIR", cache_str)]);
+    assert_eq!(warm_a, expected_a);
+    assert_eq!(warm_h, expected_h);
+
+    // 4. Corrupt every `.scache` file and verify clean fallback + identical output.
+    for entry in fs::read_dir(&cache).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "scache") {
+            fs::write(&path, b"corrupted").unwrap();
+        }
+    }
+    let (recovered_a, recovered_h) = run_staticlib("recovered", &[("SMITH_CACHE_DIR", cache_str)]);
+    assert_eq!(recovered_a, expected_a);
+    assert_eq!(recovered_h, expected_h);
+
+    // 5. In-process check of a program importing `std.style` (which uses
+    //    `use std.view` qualified) must hit the entry cache on warm runs.
+    let style_prog = br#"use std.style (rgb, px)
+
+fn main() {
+  c = rgb(1, 2, 3)
+  l = px(8.0)
+  _ = c
+  _ = l
+}
+"#;
+    let inproc_cache = scratch::path("mod_cache_std_style_inproc");
+    let _ = fs::remove_dir_all(&inproc_cache);
+    fs::create_dir_all(&inproc_cache).unwrap();
+    smith::cache::with_dir(inproc_cache, || {
+        let before = smith::cache::stats();
+        smith::check(style_prog).expect("cold std.style check");
+        let after_cold = smith::cache::stats();
+        assert_eq!(after_cold.entry_misses, before.entry_misses + 1);
+        smith::check(style_prog).expect("warm std.style check");
+        let after_warm = smith::cache::stats();
+        assert_eq!(
+            after_warm.entry_hits,
+            after_cold.entry_hits + 1,
+            "warm check of std.style program must hit entry cache"
+        );
+    });
+}
+
+fn qualified_template_import_expands_only_when_referenced() {
+    let helper = "\
+pub fn make[n: Nat]() -> Nat {
+  n
+}
+
+pub fn plain() -> Nat {
+  7
+}
+";
+    let plain_main = br#"use helper
+use std.console (Console, print)
+
+fn main() <Console, Alloc> {
+  print("{helper.plain()}")
+}
+"#;
+    let qual_main = br#"use helper
+use std.console (Console, print)
+
+fn main() <Console, Alloc> {
+  print("{helper.make[5]()}")
+}
+"#;
+    let aliased_main = br#"use helper as h
+use std.console (Console, print)
+
+fn main() <Console, Alloc> {
+  print("{h.make[9]()}")
+}
+"#;
+
+    let p_plain = smith::lower_project(plain_main, &[("helper", helper)]).expect("plain lowers");
+    assert_eq!(
+        String::from_utf8(smith::scalar::run(&p_plain).stdout).unwrap(),
+        "7\n"
+    );
+
+    let p_qual = smith::lower_project(qual_main, &[("helper", helper)]).expect("qual lowers");
+    assert_eq!(
+        String::from_utf8(smith::scalar::run(&p_qual).stdout).unwrap(),
+        "5\n"
+    );
+
+    let p_alias =
+        smith::lower_project(aliased_main, &[("helper", helper)]).expect("aliased lowers");
+    assert_eq!(
+        String::from_utf8(smith::scalar::run(&p_alias).stdout).unwrap(),
+        "9\n"
+    );
+}
+
 
 

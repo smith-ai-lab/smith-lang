@@ -6,8 +6,6 @@
 //! and adding the new build's `slot * STEP` on decode, so a cached module hits
 //! regardless of import order or module slot assignment.
 
-use std::sync::Arc;
-
 use crate::diag::Pos;
 use crate::parser::outline::{Kind as PieceKind, Piece};
 use crate::parser::{
@@ -28,21 +26,57 @@ pub(crate) struct CachedUserModule {
     pub(crate) verified_spans: Vec<(Pos, Pos)>,
 }
 
-/// Cached built-in `std/` module: outline pieces, aliases, traits, and any
-/// parsed piece ASTs collected across runs.
+/// Cached built-in `std/` module: outline pieces, aliases, traits,
+/// cached `base_uses_template` flag (when computed by `values.rs`), and
+/// pre-encoded `File` bytes per piece index decoded lazily on demand.
 pub(crate) struct CachedStdDisk {
     pub(crate) pieces: Vec<Piece>,
     pub(crate) aliases: Vec<(String, String)>,
     pub(crate) traits: Vec<String>,
-    pub(crate) parsed: Vec<(usize, File)>,
+    pub(crate) base_uses_template: Option<bool>,
+    pub(crate) parsed: Vec<(usize, Vec<u8>)>,
 }
 
-/// Cached built-in `std/prelude.smith` items: declarations, numeric traits, and
-/// parsed `impl`s collected across runs.
+/// Cached built-in `std/prelude.smith` items: pre-encoded declarations,
+/// numeric traits, and `impl`s decoded lazily on demand.
 pub(crate) struct CachedPreludeDisk {
-    pub(crate) declarations: Option<File>,
-    pub(crate) numeric: Vec<(usize, File)>,
-    pub(crate) impls: Vec<(usize, Arc<Impl>)>,
+    pub(crate) declarations: Option<Vec<u8>>,
+    pub(crate) numeric: Vec<(usize, Vec<u8>)>,
+    pub(crate) impls: Vec<(usize, Vec<u8>)>,
+}
+
+/// Encodes a single `File` into compact binary bytes.
+pub(crate) fn encode_file_bytes(file: &File) -> Vec<u8> {
+    let mut w = Encoder::new();
+    encode_file(&mut w, file);
+    w.buf
+}
+
+/// Decodes a single `File` from compact binary bytes.
+pub(crate) fn decode_file_bytes(bytes: &[u8]) -> Option<File> {
+    let mut r = Decoder::new(bytes);
+    let file = decode_file(&mut r)?;
+    if !r.is_finished() {
+        return None;
+    }
+    Some(file)
+}
+
+/// Encodes a single `Impl` into compact binary bytes.
+pub(crate) fn encode_impl_bytes(im: &Impl) -> Vec<u8> {
+    let mut w = Encoder::new();
+    encode_impl(&mut w, im);
+    w.buf
+}
+
+/// Decodes a single `Impl` from compact binary bytes.
+pub(crate) fn decode_impl_bytes(bytes: &[u8]) -> Option<Impl> {
+    let mut r = Decoder::new(bytes);
+    let im = decode_impl(&mut r)?;
+    if !r.is_finished() {
+        return None;
+    }
+    Some(im)
 }
 
 /// Encodes a parsed user module `File` normalized by subtracting `line_subtract`.
@@ -92,9 +126,10 @@ pub(crate) fn encode_std_disk(data: &CachedStdDisk) -> Vec<u8> {
         w.str(m);
     });
     w.slice(&data.traits, |w, t| w.str(t));
-    w.slice(&data.parsed, |w, (at, file)| {
+    w.opt(&data.base_uses_template, |w, &b| w.bool(b));
+    w.slice(&data.parsed, |w, (at, raw)| {
         w.usize(*at);
-        encode_file(w, file);
+        w.bytes(raw);
     });
     w.buf
 }
@@ -104,7 +139,8 @@ pub(crate) fn decode_std_disk(bytes: &[u8]) -> Option<CachedStdDisk> {
     let pieces = r.vec(decode_piece)?;
     let aliases = r.vec(|r| Some((r.string()?, r.string()?)))?;
     let traits = r.vec(Decoder::string)?;
-    let parsed = r.vec(|r| Some((r.usize()?, decode_file(r)?)))?;
+    let base_uses_template = r.opt(Decoder::bool)?;
+    let parsed = r.vec(|r| Some((r.usize()?, r.bytes()?)))?;
     if !r.is_finished() {
         return None;
     }
@@ -112,29 +148,30 @@ pub(crate) fn decode_std_disk(bytes: &[u8]) -> Option<CachedStdDisk> {
         pieces,
         aliases,
         traits,
+        base_uses_template,
         parsed,
     })
 }
 
 pub(crate) fn encode_prelude_disk(data: &CachedPreludeDisk) -> Vec<u8> {
     let mut w = Encoder::new();
-    w.opt(&data.declarations, encode_file);
-    w.slice(&data.numeric, |w, (i, f)| {
+    w.opt(&data.declarations, |w, raw| w.bytes(raw));
+    w.slice(&data.numeric, |w, (i, raw)| {
         w.usize(*i);
-        encode_file(w, f);
+        w.bytes(raw);
     });
-    w.slice(&data.impls, |w, (i, im)| {
+    w.slice(&data.impls, |w, (i, raw)| {
         w.usize(*i);
-        encode_impl(w, im);
+        w.bytes(raw);
     });
     w.buf
 }
 
 pub(crate) fn decode_prelude_disk(bytes: &[u8]) -> Option<CachedPreludeDisk> {
     let mut r = Decoder::new(bytes);
-    let declarations = r.opt(decode_file)?;
-    let numeric = r.vec(|r| Some((r.usize()?, decode_file(r)?)))?;
-    let impls = r.vec(|r| Some((r.usize()?, Arc::new(decode_impl(r)?))))?;
+    let declarations = r.opt(Decoder::bytes)?;
+    let numeric = r.vec(|r| Some((r.usize()?, r.bytes()?)))?;
+    let impls = r.vec(|r| Some((r.usize()?, r.bytes()?)))?;
     if !r.is_finished() {
         return None;
     }
