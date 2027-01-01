@@ -12103,10 +12103,16 @@ impl<'a> Checker<'a> {
     fn look_twice(&mut self, template: Template) {
         USES.with(|u| *u.borrow_mut() = Uses::default());
         let (errors, refusals, no_impl) = (self.errors.len(), self.refusals, self.no_impl);
+        let widened = std::mem::take(&mut self.widened);
+        let wrapped = std::mem::take(&mut self.wrapped);
+        let dyn_coerced = std::mem::take(&mut self.dyn_coerced);
         let places = self.run_body(template, Numbers::Finding(Vec::new()));
         self.errors.truncate(errors);
         self.refusals = refusals;
         self.no_impl = no_impl;
+        self.widened = widened;
+        self.wrapped = wrapped;
+        self.dyn_coerced = dyn_coerced;
         let uses = USES.with(|u| std::mem::take(&mut *u.borrow_mut()));
         // The numbers that must be of one type are decided together.
         let mut root: Vec<usize> = (0..places.len()).collect();

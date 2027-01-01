@@ -68,6 +68,10 @@ pub const ONCE: &[Test] = &[
         "the_product_of_two_numbers_of_64_bits_is_the_one_instruction_each_chip_gives_both_halves_with",
         the_product_of_two_numbers_of_64_bits_is_the_one_instruction_each_chip_gives_both_halves_with,
     ),
+    (
+        "a_wide_quotient_multiplied_again_gives_the_exact_result",
+        a_wide_quotient_multiplied_again_gives_the_exact_result,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -86,6 +90,10 @@ pub const MACHINE: &[Test] = &[
     (
         "every_executable_gives_what_the_evaluator_gives_for_narrow_and_clamp_of_a_wide_number",
         every_executable_gives_what_the_evaluator_gives_for_narrow_and_clamp_of_a_wide_number,
+    ),
+    (
+        "every_executable_gives_what_the_evaluator_gives_for_a_wide_quotient_multiplied_again",
+        every_executable_gives_what_the_evaluator_gives_for_a_wide_quotient_multiplied_again,
     ),
 ];
 
@@ -741,4 +749,60 @@ fn every_executable_gives_the_exact_product_of_two_numbers_known_only_when_it_ru
             }
         }
     });
+}
+
+/// Program and expected output for dividing a widened >64-bit integer by a
+/// power of two (and non-power of two) and multiplying the quotient again.
+/// Exercises positive, negative, zero, and i64::MIN/MAX edge inputs so stale
+/// narrowings from the first pass of `look_twice` cannot truncate operands.
+fn wide_quotient_multiplied_again_case() -> (String, String) {
+    let inputs: &[i64] = &[
+        0,
+        1,
+        -1,
+        524_287,
+        524_288,
+        1_572_864,
+        2_097_152,
+        -524_288,
+        -1_572_864,
+        -2_097_152,
+        i64::MAX - 1,
+        i64::MAX,
+        i64::MIN + 1,
+        i64::MIN,
+    ];
+    let mut calls = String::new();
+    let mut expected = String::new();
+    for &b in inputs {
+        let bw = i128::from(b);
+        let tenths = (bw * 10 + 524_288) / 1_048_576;
+        let whole = tenths / 10;
+        let frac = tenths - whole * 10;
+        let rev = 10 * whole;
+        let rem = (bw * 10 + 524_288) % 1_048_576;
+        let non_pow2 = ((bw * 10) / 1_048_575) * 10;
+        calls += &format!("  show({b})\n  show_non_pow2({b})\n");
+        expected += &format!("{tenths} {whole} {frac} {rev} {rem}\n{non_pow2}\n");
+    }
+    let source = with_header(format!(
+        "fn show(bytes: Int) <Console, Alloc> {{\n  tenths = (bytes * 10 + 524288) / 1048576\n  whole = tenths / 10\n  frac = tenths - whole * 10\n  rev = 10 * whole\n  rem = (bytes * 10 + 524288) % 1048576\n  print(\"{{tenths}} {{whole}} {{frac}} {{rev}} {{rem}}\")\n}}\n\nfn show_non_pow2(bytes: Int) <Console, Alloc> {{\n  q = (bytes * 10) / 1048575\n  p = q * 10\n  print(\"{{p}}\")\n}}\n\nfn main() <Console, Alloc> {{\n{calls}}}\n"
+    ));
+    (source, expected)
+}
+
+fn a_wide_quotient_multiplied_again_gives_the_exact_result() {
+    let (source, expected) = wide_quotient_multiplied_again_case();
+    assert_eq!(stdout(&source), expected, "for\n{source}");
+}
+
+fn every_executable_gives_what_the_evaluator_gives_for_a_wide_quotient_multiplied_again() {
+    let (source, expected) = wide_quotient_multiplied_again_case();
+    let said = Outcome {
+        status: 0,
+        stdout: expected.into_bytes(),
+    };
+    for target in targets::runnable() {
+        targets::runs_as(source.as_bytes(), target, &said);
+    }
 }
