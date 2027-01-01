@@ -966,9 +966,14 @@ fn default_parameter_requires_checks_work_across_modules_and_ignore_caller_local
     let consts = "\
 pub GOOD = 75
 pub BAD = 2
+pub S: str = \"hi\"
 ";
     let lib = "\
-use consts (GOOD, BAD)
+use consts (GOOD, BAD, S)
+
+pub trait Check[A, B] {
+  fn ok(a: A, b: B) -> bool
+}
 
 pub fn fold_line(s: str, first_limit: Nat = 75, cont_limit: Nat = 74) -> (Nat, Nat)
   requires first_limit >= 4 and cont_limit >= 4
@@ -992,6 +997,19 @@ pub fn with_bad_lit(x: Nat = 2) -> Nat
   requires x >= 4
 {
   x - 4
+}
+
+pub fn need_long_text(t: str = S) -> Nat
+  requires t.size >= 5
+{
+  t.size - 5
+}
+
+pub fn need_check[A](a: A, b: Nat = BAD) -> Nat
+  requires Check[A, Nat]
+  requires Check.ok(a, b)
+{
+  b
 }
 ";
     let files = |name: &str| match name {
@@ -1081,5 +1099,64 @@ fn main() <Console, Alloc> {
     assert!(
         errors.iter().any(|e| e.message.contains("with_bad")),
         "expected error mentioning `with_bad`, got {errors:?}"
+    );
+
+    // Caller's top-level `S = "hello world"` must NOT collide via `^S` with
+    // `consts.S = "hi"` used as `need_long_text`'s default.
+    let bad_top_text = "\
+use std.console (Console, print)
+use ics (need_long_text)
+
+S: str = \"hello world\"
+
+fn main() <Console, Alloc> {
+  if S.size >= 5 {
+    print(\"{need_long_text()}\")
+  }
+}
+";
+    let errors = smith::check_project_timed(
+        bad_top_text.as_bytes(),
+        &project,
+        &mut smith::timings::Timings::new(),
+    )
+    .expect_err(bad_top_text);
+    assert!(
+        errors.iter().any(|e| e.message.contains("need_long_text")),
+        "expected error mentioning `need_long_text`, got {errors:?}"
+    );
+
+    // Caller's `requires Check.ok(a, BAD)` over its own parameter `BAD` must NOT
+    // satisfy `need_check`'s `requires Check.ok(a, b)` for default `b = consts.BAD`.
+    let bad_opaque_trait = "\
+use std.console (Console, print)
+use ics (Check, need_check)
+
+impl Check[Nat, Nat] {
+  fn ok(a: Nat, b: Nat) -> bool { a == b }
+}
+
+fn caller[A](a: A, BAD: Nat) -> Nat
+  requires Check[A, Nat]
+  requires Check.ok(a, BAD)
+{
+  need_check(a)
+}
+
+fn main() <Console, Alloc> {
+  x: Nat = 10
+  y: Nat = 10
+  print(\"{caller(x, y)}\")
+}
+";
+    let errors = smith::check_project_timed(
+        bad_opaque_trait.as_bytes(),
+        &project,
+        &mut smith::timings::Timings::new(),
+    )
+    .expect_err(bad_opaque_trait);
+    assert!(
+        errors.iter().any(|e| e.message.contains("need_check")),
+        "expected error mentioning `need_check`, got {errors:?}"
     );
 }

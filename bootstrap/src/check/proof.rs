@@ -526,6 +526,9 @@ impl Builder<'_, '_> {
         if let Some(sums) = &self.facts.subst {
             return sums.get(&old_of(self.checker.defs, call)?).cloned();
         }
+        if self.in_default {
+            return None;
+        }
         let name = super::mut_parameters::old_name(self.checker.defs, call)?;
         let at = self.body.names.iter().rposition(|(n, _)| n == name)?;
         match &self.body.names[at].1 {
@@ -1234,11 +1237,10 @@ impl Builder<'_, '_> {
                 _ => None,
             };
         }
-        if self.facts.subst.is_some() {
+        if self.facts.subst.is_some() || self.in_default {
             return None;
         }
         match e {
-            Expr::Name { .. } if self.in_default => None,
             Expr::Name { name, .. } => {
                 let at = self.body.names.iter().rposition(|(n, _)| n == name)?;
                 Some(root(self.body, self.facts, at))
@@ -3808,7 +3810,12 @@ impl<'a> Checker<'a> {
                 Ty::Param(_) => (self.expr_type(addr(arg)).cloned()).unwrap_or(ty.clone()),
                 ty => ty.clone(),
             };
-            given.insert(name.clone(), (written_expr(arg), ty.clone()));
+            let arg_text = if is_default && literal_value(arg).is_none() {
+                format!("#default@{:x}", addr(arg))
+            } else {
+                written_expr(arg)
+            };
+            given.insert(name.clone(), (arg_text, ty.clone()));
             let changed = !is_default && callee.params.get(place).is_some_and(|p| p.mutable);
             if matches!(ty, Ty::Struct(..)) && !self.defs.is_secret_slice(ty) {
                 let mut builder = self.builder(body, &mut facts, true);
