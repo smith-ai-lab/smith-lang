@@ -30,7 +30,9 @@ use crate::lexer::{Piece, Tok, Token};
 use crate::timings::Timings;
 
 /// How many lines apart two copies are. A file has fewer lines than this.
-const LINES: usize = 1 << 24;
+/// Must be small enough that `(copies.len() + 1) * LINES < STEP (1 << 32)` so
+/// synthetic copy line numbers never overflow into the next module's bucket.
+const LINES: usize = 1 << 18;
 
 /// How many times the file is expanded again at most, as a use whose numbers
 /// come from the copy of another needs one more time for each step.
