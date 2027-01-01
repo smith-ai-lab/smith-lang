@@ -1927,24 +1927,49 @@ fn base_uses_template(
             _ => break,
         }
     }
-    while i < base.len() {
-        if let Tok::Ident(id) = &base[i].tok {
-            if let Some(&from) = qualifiers.get(id)
-                && base.get(i + 1).is_some_and(|t| t.tok == Tok::Punct("."))
-                && let Some(Tok::Ident(member)) = base.get(i + 2).map(|t| &t.tok)
-                && files[from].templates.contains_key(member)
-            {
-                return true;
-            }
-            if templates.contains_key(id) || imports.contains_key(id) {
-                let after_dot = i > 0 && base[i - 1].tok == Tok::Punct(".");
-                let before_colon = base.get(i + 1).is_some_and(|t| t.tok == Tok::Punct(":"));
-                if !after_dot && !before_colon {
+    tokens_use_template(&base[i..], templates, imports, qualifiers, files)
+}
+
+/// Recursively checks whether any token in `tokens` (including expressions
+/// inside interpolated strings) could reference a template defined in
+/// `templates`, imported in `imports`, or qualified via `qualifiers`.
+fn tokens_use_template(
+    tokens: &[Token],
+    templates: &HashMap<String, Rc<Template>>,
+    imports: &HashMap<String, (usize, String)>,
+    qualifiers: &HashMap<String, usize>,
+    files: &[FileState],
+) -> bool {
+    for (i, token) in tokens.iter().enumerate() {
+        match &token.tok {
+            Tok::Interp(pieces) => {
+                if pieces.iter().any(|piece| match piece {
+                    Piece::Expr(inner) => {
+                        tokens_use_template(inner, templates, imports, qualifiers, files)
+                    }
+                    Piece::Text(_) => false,
+                }) {
                     return true;
                 }
             }
+            Tok::Ident(id) => {
+                if let Some(&from) = qualifiers.get(id)
+                    && tokens.get(i + 1).is_some_and(|t| t.tok == Tok::Punct("."))
+                    && let Some(Tok::Ident(member)) = tokens.get(i + 2).map(|t| &t.tok)
+                    && files[from].templates.contains_key(member)
+                {
+                    return true;
+                }
+                if templates.contains_key(id) || imports.contains_key(id) {
+                    let after_dot = i > 0 && tokens[i - 1].tok == Tok::Punct(".");
+                    let before_colon = tokens.get(i + 1).is_some_and(|t| t.tok == Tok::Punct(":"));
+                    if !after_dot && !before_colon {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
         }
-        i += 1;
     }
     false
 }
