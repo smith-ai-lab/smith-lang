@@ -1096,5 +1096,26 @@ fn main() {
         lower_project(reject_range_too_tight.as_bytes(), &[("limits", limits)]).is_err(),
         "expected imported RANGE_CONST: 10..201 to fail requires x >= 11"
     );
+
+    // Soundness: a parameter shadowing an imported `pub` constant must never
+    // fall through to the imported constant when the call argument has no `Lin`.
+    let shadow_mod = "pub x: Nat = 100\n";
+    let reject_shadow_param = "\
+use m (x)
+
+fn f(x: Nat) -> Nat
+  requires x >= 50
+{
+  x
+}
+
+fn main() {
+  _ = f(0 ^ 1)
+}
+";
+    assert!(
+        lower_project(reject_shadow_param.as_bytes(), &[("m", shadow_mod)]).is_err(),
+        "expected parameter `x` shadowing imported `m.x = 100` to reject `f(0 ^ 1)`"
+    );
 }
 

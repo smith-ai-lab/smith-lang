@@ -9,7 +9,7 @@
 //! but the range of its type, except inside one round of a loop that assigns
 //! it, where the value it holds is tracked as a sum of the variables.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::arith::{Formula, Lin, proves, proves_one_of};
 use super::proof_functions::{Held, owed_by};
@@ -196,6 +196,11 @@ pub(super) struct Facts {
     /// While a function's contract is read at a call, the sum each of its
     /// parameters, and its result, stands for there.
     subst: Option<HashMap<String, Lin>>,
+    /// All names bound in the active `subst` scope (parameters, struct fields,
+    /// `result_name`, and enum `ensures` pattern bindings), so a bound name
+    /// without a `Lin` or `place` never falls through to an imported top-level
+    /// constant of the same name.
+    subst_bound: Option<HashSet<String>>,
     /// While a requirement of a trait's function is read, the text and the
     /// type each of its parameters stands for at the call, or in the body of
     /// the implementation, it is read for.
@@ -263,6 +268,7 @@ pub(super) struct Facts {
 struct EnumEnsures {
     callee: usize,
     subst: HashMap<String, Lin>,
+    bound: HashSet<String>,
 }
 
 /// A `boundary(s, i)` that was read: the variable that is the place `i`, the
@@ -702,6 +708,14 @@ impl Builder<'_, '_> {
                 if let Some(lin) = self.facts.subst.as_ref().and_then(|s| s.get(name)) {
                     return Some(lin.clone());
                 }
+                if self
+                    .facts
+                    .subst_bound
+                    .as_ref()
+                    .is_some_and(|bound| bound.contains(name))
+                {
+                    return None;
+                }
                 let f = self.checker.defs.top_value_at(*pos, name)?;
                 self.top_value_lin(f)
             }
@@ -977,14 +991,17 @@ impl Builder<'_, '_> {
                 _ => {}
             }
         }
+        let bound: HashSet<String> = def.fields.iter().map(|f| f.name.clone()).collect();
         let overflow = self.overflow;
         for field in &def.fields {
             let Some(statement) = field.ty.statement.as_deref() else {
                 continue;
             };
             self.facts.subst = Some(sums.clone());
+            self.facts.subst_bound = Some(bound.clone());
             let said = self.checker.said(self.body, self.facts, statement, true);
             self.facts.subst = None;
+            self.facts.subst_bound = None;
             if let Some(said) = said
                 && !self.facts.known.contains(&said)
             {
@@ -1227,6 +1244,14 @@ impl Builder<'_, '_> {
         if let Some(places) = &self.facts.places {
             return match e {
                 Expr::Name { name, pos } => places.get(name).cloned().or_else(|| {
+                    if self
+                        .facts
+                        .subst_bound
+                        .as_ref()
+                        .is_some_and(|bound| bound.contains(name))
+                    {
+                        return None;
+                    }
                     let f = self.checker.defs.top_value_at(*pos, name)?;
                     Some(format!("^{f}"))
                 }),
@@ -1852,8 +1877,10 @@ impl<'a> Checker<'a> {
         let named_paths: HashMap<String, String> = (arg_paths.into_iter())
             .filter_map(|(place, path)| Some((def.params.get(place)?.name.clone(), path)))
             .collect();
+        let bound: HashSet<String> = def.params.iter().map(|p| p.name.clone()).collect();
         let outer = (
             facts.subst.replace(named),
+            facts.subst_bound.replace(bound),
             facts.args.replace(HashMap::new()),
         );
         let sibling = facts.sibling.take();
@@ -1866,7 +1893,8 @@ impl<'a> Checker<'a> {
         facts.paths = texts;
         facts.sibling = sibling;
         facts.subst = outer.0;
-        facts.args = outer.1;
+        facts.subst_bound = outer.1;
+        facts.args = outer.2;
         said
     }
 
@@ -1911,13 +1939,16 @@ impl<'a> Checker<'a> {
                 sums.insert(name.clone(), sum);
             }
         }
+        let bound: HashSet<String> = def.params.iter().map(|p| p.name.clone()).collect();
         let outer = facts.subst.replace(sums);
+        let outer_bound = facts.subst_bound.replace(bound);
         let texts = facts.paths.replace(HashMap::new());
         let places = facts.places.replace(HashMap::new());
         facts.depth += 1;
         let said = self.said_in(body, facts, inner, holds, exact);
         facts.depth -= 1;
         facts.subst = outer;
+        facts.subst_bound = outer_bound;
         facts.paths = texts;
         facts.places = places;
         said
@@ -3880,7 +3911,9 @@ impl<'a> Checker<'a> {
                 },
             );
         }
+        let bound: HashSet<String> = callee.params.iter().map(|p| p.name.clone()).collect();
         facts.subst = Some(sums);
+        facts.subst_bound = Some(bound);
         facts.paths = Some(paths);
         facts.places = Some(places);
         facts.args = Some(given);
@@ -3968,6 +4001,13 @@ impl<'a> Checker<'a> {
         if callee.result_name.is_none() && gives_back(callee) {
             self.given_back(body, &mut facts, (key, &args), callee, sig);
         }
+        if let Some((name, _)) = &callee.result_name {
+            facts
+                .subst_bound
+                .as_mut()
+                .expect("set above")
+                .insert(name.clone());
+        }
         if let (Some((name, _)), Ty::Int(t)) = (&callee.result_name, &sig.gives) {
             let id = facts.id(Key::Call(key, t.min(), t.max()));
             let result = Lin {
@@ -3997,12 +4037,14 @@ impl<'a> Checker<'a> {
                     .position(|f| std::ptr::eq(f.as_ref(), callee))
             })
             && let Some(subst) = facts.subst.clone()
+            && let Some(bound) = facts.subst_bound.clone()
         {
             facts.enum_calls.insert(
                 key,
                 EnumEnsures {
                     callee: callee_idx,
                     subst,
+                    bound,
                 },
             );
         }
@@ -4020,6 +4062,7 @@ impl<'a> Checker<'a> {
             facts.known.extend(said);
         }
         facts.subst = None;
+        facts.subst_bound = None;
         facts.paths = None;
         facts.places = None;
         facts.args = None;
@@ -4534,6 +4577,7 @@ impl<'a> Checker<'a> {
                 continue;
             };
             let mut subst = info.subst.clone();
+            let mut bound = info.bound.clone();
             if let (
                 Pattern::Case {
                     inner: Some(ens_inner),
@@ -4549,6 +4593,9 @@ impl<'a> Checker<'a> {
                     &em_arm.pattern,
                     &mut ens_tys,
                 );
+                for (ens_name, _) in &ens_tys {
+                    bound.insert(ens_name.clone());
+                }
                 let mut pairs = Vec::new();
                 match_pattern_pattern(ens_inner, caller_inner, &mut pairs);
                 for (ens_name, caller_name) in pairs {
@@ -4592,10 +4639,12 @@ impl<'a> Checker<'a> {
                 }
             }
             facts.subst = Some(subst);
+            facts.subst_bound = Some(bound);
             if let Some(said) = self.said(body, &mut facts, em_body, true) {
                 facts.known.push(said);
             }
             facts.subst = None;
+            facts.subst_bound = None;
         }
         body.facts = facts;
     }
@@ -5680,6 +5729,7 @@ impl<'a> Checker<'a> {
         }
         if !args.is_empty() {
             facts.subst = Some(sums);
+            facts.subst_bound = Some(args.iter().map(|(name, _)| (*name).to_string()).collect());
         }
         let mut found = Vec::new();
         for part in parts {
@@ -5688,6 +5738,7 @@ impl<'a> Checker<'a> {
             found.push(sum);
         }
         facts.subst = None;
+        facts.subst_bound = None;
         body.facts = facts;
         found.into_iter().collect()
     }
