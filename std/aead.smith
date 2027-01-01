@@ -11,6 +11,7 @@ pub enum Error {
   invalid_nonce_length: Nat
   invalid_prk_length: Nat
   output_too_long: Nat
+  input_too_long: Nat
   ciphertext_too_short: Nat
   authentication_failed
 }
@@ -22,6 +23,7 @@ impl Fmt[Error] {
       .invalid_nonce_length(got) { "aead: invalid nonce length {got}" }
       .invalid_prk_length(got) { "aead: invalid PRK length {got} (expected at least 32)" }
       .output_too_long(got) { "aead: HKDF output length {got} exceeds 8160" }
+      .input_too_long(got) { "aead: input length {got} exceeds cipher limit" }
       .ciphertext_too_short(got) { "aead: ciphertext length {got} is too short" }
       .authentication_failed { "aead: authentication failed" }
     }
@@ -544,14 +546,23 @@ fn key_words_32(key: List[u8]) -> [8]u32
   ]
 }
 
-fn chacha20_poly1305_seal_words(key: [8]u32, nonce: [3]u32, aad: List[u8], plaintext: List[u8]) -> List[u8] <Alloc> {
+fn chacha20_poly1305_seal_words(
+  key: [8]u32,
+  nonce: [3]u32,
+  aad: List[u8],
+  plaintext: List[u8],
+) -> Result[List[u8], Error] <Alloc> {
+  // RFC 8439 §2.8: max (2^32 - 1) * 64 = 274877906880 bytes so counter never wraps to 0.
+  if plaintext.size > 274877906880 {
+    return .err(.input_too_long(plaintext.size))
+  }
   otk = chacha20_block(key, 0, nonce)
   mut res = chacha20_xor(key, nonce, 1, plaintext, plaintext.size)
   tag = poly1305_aead_tag(otk, aad, res, res.size)
   loop i in 0..16 {
     push(mut res, tag[i])
   }
-  res
+  .ok(res)
 }
 
 fn chacha20_poly1305_open_words(
@@ -564,6 +575,9 @@ fn chacha20_poly1305_open_words(
     return .err(.ciphertext_too_short(ciphertext_and_tag.size))
   }
   ct_len = ciphertext_and_tag.size - 16
+  if ct_len > 274877906880 {
+    return .err(.input_too_long(ct_len))
+  }
   otk = chacha20_block(key, 0, nonce)
   expected = poly1305_aead_tag(otk, aad, ciphertext_and_tag, ct_len)
   mut received: [16]Byte = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -592,7 +606,7 @@ pub fn chacha20_poly1305_seal(
   }
   kw = key_words_32(key)
   nw: [3]u32 = [load_u32_le(nonce, 0), load_u32_le(nonce, 4), load_u32_le(nonce, 8)]
-  .ok(chacha20_poly1305_seal_words(kw, nw, aad, plaintext))
+  chacha20_poly1305_seal_words(kw, nw, aad, plaintext)
 }
 
 // RFC 8439: ChaCha20-Poly1305 authenticated decryption (32-byte key, 12-byte nonce).
@@ -634,7 +648,7 @@ pub fn xchacha20_poly1305_seal(
   ]
   subkey = hchacha20_subkey(kw, n16)
   chacha_nonce: [3]u32 = [0, load_u32_le(nonce, 16), load_u32_le(nonce, 20)]
-  .ok(chacha20_poly1305_seal_words(subkey, chacha_nonce, aad, plaintext))
+  chacha20_poly1305_seal_words(subkey, chacha_nonce, aad, plaintext)
 }
 
 // draft-irtf-cfrg-xchacha: XChaCha20-Poly1305 authenticated decryption (32-byte key, 24-byte nonce).
@@ -1079,6 +1093,14 @@ pub fn aes256_gcm_seal(
   if nonce.size != 12 {
     return .err(.invalid_nonce_length(nonce.size))
   }
+  // NIST SP 800-38D §5.2.1.1: max plaintext 2^36 - 32 bytes (so inc32 never wraps to J0)
+  // and max AAD 2^61 - 1 bytes (so bit length fits u64 without overflow).
+  if plaintext.size > 68719476704 {
+    return .err(.input_too_long(plaintext.size))
+  }
+  if aad.size > 2305843009213693951 {
+    return .err(.input_too_long(aad.size))
+  }
   rk = aes256_expand_key(key)
   zero_block: [16]Byte = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
   h = gf128_from_block(aes256_encrypt_block(rk, zero_block))
@@ -1109,6 +1131,12 @@ pub fn aes256_gcm_open(
     return .err(.ciphertext_too_short(ciphertext_and_tag.size))
   }
   ct_len = ciphertext_and_tag.size - 16
+  if ct_len > 68719476704 {
+    return .err(.input_too_long(ct_len))
+  }
+  if aad.size > 2305843009213693951 {
+    return .err(.input_too_long(aad.size))
+  }
   rk = aes256_expand_key(key)
   zero_block: [16]Byte = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
   h = gf128_from_block(aes256_encrypt_block(rk, zero_block))
