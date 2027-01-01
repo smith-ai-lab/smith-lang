@@ -7,7 +7,15 @@
 //! 3. Matches `bootstrap/src/parser.rs` on parse success/failure and top-level
 //!    item counts and names across valid and invalid Smith snippets.
 
+use std::process::Command;
+use std::time::Duration;
+
+use smith::target::Target;
+
 use crate::Test;
+use crate::cli;
+use crate::clock;
+use crate::shared;
 use crate::targets;
 
 pub const ONCE: &[Test] = &[(
@@ -15,15 +23,27 @@ pub const ONCE: &[Test] = &[(
     self_hosted_parser_compiles_without_errors_or_warnings,
 )];
 
-pub const MACHINE: &[Test] = &[(
-    "self_hosted_parser_parses_modules_and_matches_bootstrap_parser",
-    self_hosted_parser_parses_modules_and_matches_bootstrap_parser,
-)];
+pub const MACHINE: &[Test] = &[
+    (
+        "self_hosted_parser_parses_compiler_modules",
+        self_hosted_parser_parses_compiler_modules,
+    ),
+    (
+        "self_hosted_parser_parses_std_modules",
+        self_hosted_parser_parses_std_modules,
+    ),
+    (
+        "self_hosted_parser_matches_bootstrap_parser_on_valid_and_invalid_cases",
+        self_hosted_parser_matches_bootstrap_parser_on_valid_and_invalid_cases,
+    ),
+];
+
+const INPUT_END: &str = "===SMITH_PARSER_INPUT_END===";
 
 /// Concatenates `compiler/lexer.smith` (without its `main`) and
 /// `compiler/parser.smith` (without its duplicate `use` lines).
 fn parser_source() -> &'static str {
-    static PARSER: crate::shared::Once<String> = crate::shared::Once::new();
+    static PARSER: shared::Once<String> = shared::Once::new();
     PARSER.get(|| {
         let lexer = include_str!("../../compiler/lexer.smith");
         let lexer = &lexer[..lexer.find("\nfn main()").expect("lexer.smith has a main") + 1];
@@ -35,26 +55,6 @@ fn parser_source() -> &'static str {
             .collect();
         format!("{lexer}{built}")
     })
-}
-
-/// Escapes a UTF-8 string into a single-line Smith string literal.
-fn smith_string_literal(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 16);
-    out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '{' => out.push_str("\\{"),
-            '}' => out.push_str("\\}"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            other => out.push(other),
-        }
-    }
-    out.push('"');
-    out
 }
 
 const DRIVER: &str = r#"
@@ -75,9 +75,9 @@ fn item_summary(item: Item) -> str <Alloc> {
   }
 }
 
-fn run_parse(src: str) <Console, Alloc> {
+fn run_parse_bytes(src: Slice[Byte]) <Console, Alloc> {
   print("input")
-  lx = Lexer(src: src.bytes, at: 0, pos: Pos(line: 1, col: 1), tokens: [], errors: [], line_has_token: false)
+  lx = Lexer(src: src, at: 0, pos: Pos(line: 1, col: 1), tokens: [], errors: [], line_has_token: false)
   lexed = run(take lx)
   if lexed.errors.size > 0 {
     print("lex_errors {lexed.errors.size}")
@@ -97,25 +97,95 @@ fn run_parse(src: str) <Console, Alloc> {
 }
 "#;
 
-fn build_and_run(inputs: &[&str]) -> Vec<Vec<String>> {
-    let mut source = String::from(parser_source());
-    source.push_str(DRIVER);
-    source.push_str("\nfn main() <Console, Alloc> {\n");
-    for text in inputs {
-        source.push_str("  run_parse(");
-        source.push_str(&smith_string_literal(text));
-        source.push_str(")\n");
+const STDIN_MAIN: &str = r#"
+fn main() <Console, Alloc, Diverge> {
+  mut src: List[Byte] = []
+  loop {
+    match input() {
+      .some(line) {
+        if line == "===SMITH_PARSER_INPUT_END===" {
+          run_parse_bytes(freeze(take src))
+          src = []
+        } else {
+          append(mut src, line.bytes)
+          push(mut src, 10)
+        }
+      }
+      .none { break }
     }
-    source.push_str("}\n");
+  }
+}
+"#;
+
+/// Full self-hosted parser driver program that reads sentinel-delimited Smith
+/// sources from standard input, built once per target and shared by all tests.
+fn driver_source() -> &'static str {
+    static SOURCE: shared::Once<String> = shared::Once::new();
+    SOURCE.get(|| {
+        let base = parser_source()
+            .replacen(
+                "use std.console (Console, print)",
+                "use std.console (Console, input, print)",
+                1,
+            )
+            .replacen(
+                "use std.list (freeze, index_of, push, starts_with)",
+                "use std.list (append, freeze, index_of, push, starts_with)",
+                1,
+            );
+        format!("{base}{DRIVER}{STDIN_MAIN}")
+    })
+}
+
+/// Builds the self-hosted parser executable once per target. Uses `smith build`
+/// with an extended wall-clock limit during normal runs so slow debug runners
+/// do not trip the 12s hang watchdog, and `targets::build` when fingerprinting.
+fn parser_executable(target: Target) -> Vec<u8> {
+    static BUILT: shared::Keyed<Target, Vec<u8>> = shared::Keyed::new();
+    BUILT.get(target, || {
+        if targets::fingerprinting() {
+            targets::build(driver_source().as_bytes(), target)
+                .unwrap_or_else(|e| panic!("{e:?}"))
+        } else {
+            let dir = cli::folder(&format!("self_hosted_parser_{}", target.name()));
+            std::fs::write(dir.join("parser.smith"), driver_source()).unwrap();
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_smith"));
+            cmd.args(["build", "--target", target.name(), "parser.smith"])
+                .current_dir(&dir);
+            let built = clock::output_within_limit(&mut cmd, Duration::from_secs(60), true)
+                .unwrap();
+            assert!(built.status.success(), "{}", cli::stderr(&built));
+            std::fs::read(dir.join(target.executable_name("parser"))).unwrap()
+        }
+    })
+}
+
+fn run_inputs(inputs: &[&str]) -> Vec<Vec<String>> {
+    let mut stdin = String::new();
+    for text in inputs {
+        assert!(
+            !text.contains(INPUT_END),
+            "test input unexpectedly contains sentinel"
+        );
+        stdin.push_str(text);
+        if !text.ends_with('\n') {
+            stdin.push('\n');
+        }
+        stdin.push_str(INPUT_END);
+        stdin.push('\n');
+    }
 
     let mut first_output: Option<Vec<Vec<String>>> = None;
-    for target in targets::runnable() {
-        let bytes = targets::build(source.as_bytes(), target).unwrap_or_else(|e| panic!("{e:?}"));
-        targets::record(target, &[&bytes]);
+    for target in targets::runnable()
+        .into_iter()
+        .filter(|t| t.is_machine_code() && !t.is_freestanding())
+    {
+        let bytes = parser_executable(target);
+        targets::record(target, &[&bytes, stdin.as_bytes()]);
         if targets::fingerprinting() {
             continue;
         }
-        let said = targets::run(&bytes);
+        let said = targets::run_given(&bytes, stdin.as_bytes());
         assert_eq!(said.status, 0, "target {} failed", target.name());
         let stdout = String::from_utf8(said.stdout).expect("utf-8 stdout");
         let mut groups: Vec<Vec<String>> = Vec::new();
@@ -133,11 +203,34 @@ fn build_and_run(inputs: &[&str]) -> Vec<Vec<String>> {
     first_output.unwrap_or_default()
 }
 
+fn assert_modules_parse_cleanly(named_inputs: &[(&str, &str)], results: &[Vec<String>]) {
+    assert_eq!(results.len(), named_inputs.len());
+    for ((name, _), lines) in named_inputs.iter().zip(results) {
+        let errors_line = lines
+            .iter()
+            .find(|l| l.starts_with("errors "))
+            .unwrap_or_else(|| panic!("no errors line for {name}: {lines:?}"));
+        assert_eq!(
+            errors_line, "errors 0",
+            "self-hosted parser reported errors on {name}: {lines:?}"
+        );
+        let items_count: usize = lines
+            .iter()
+            .find_map(|l| l.strip_prefix("items "))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        assert!(
+            items_count > 0,
+            "self-hosted parser parsed 0 items for {name}: {lines:?}"
+        );
+    }
+}
+
 fn self_hosted_parser_compiles_without_errors_or_warnings() {
     let mut source = String::from(parser_source());
     source.push_str(DRIVER);
     source.push_str(
-        "\nfn main() <Console, Alloc> {\n  run_parse(\"fn ok() -> i32 { 1 }\\n\")\n  match lex(['f', 'n', ' ', 'a', '(', ')', ' ', '{', '}', '\\n']) {\n    .ok(toks) {\n      r = parse_uses(take toks)\n      print(\"{r.uses.size} {r.errors.size}\")\n    }\n    .err(errs) { print(\"{errs.size}\") }\n  }\n}\n",
+        "\nfn main() <Console, Alloc> {\n  run_parse_bytes(\"fn ok() -> i32 { 1 }\\n\".bytes)\n  match lex(['f', 'n', ' ', 'a', '(', ')', ' ', '{', '}', '\\n']) {\n    .ok(toks) {\n      r = parse_uses(take toks)\n      print(\"{r.uses.size} {r.errors.size}\")\n    }\n    .err(errs) { print(\"{errs.size}\") }\n  }\n}\n",
     );
     let warnings = smith::check(source.as_bytes())
         .unwrap_or_else(|errs| panic!("compiler/parser.smith failed to check: {errs:#?}"));
@@ -147,21 +240,74 @@ fn self_hosted_parser_compiles_without_errors_or_warnings() {
     );
 }
 
-fn self_hosted_parser_parses_modules_and_matches_bootstrap_parser() {
+fn self_hosted_parser_parses_compiler_modules() {
     let lexer_src = include_str!("../../compiler/lexer.smith");
     let parser_src = include_str!("../../compiler/parser.smith");
-    let url_src = include_str!("../../std/url.smith");
-    let bits_src = include_str!("../../std/bits.smith");
-    let int_src = include_str!("../../std/int.smith");
-
     let named_inputs = [
         ("compiler/lexer.smith", lexer_src),
         ("compiler/parser.smith", parser_src),
+    ];
+
+    let inputs: Vec<&str> = named_inputs.iter().map(|(_, src)| *src).collect();
+    let results = run_inputs(&inputs);
+    if targets::fingerprinting() {
+        return;
+    }
+    assert_modules_parse_cleanly(&named_inputs, &results);
+
+    // Spot-check key items in `compiler/parser.smith`.
+    let parser_items: Vec<&str> = results[1]
+        .iter()
+        .filter_map(|l| l.strip_prefix("item "))
+        .collect();
+    assert!(parser_items.contains(&"fn:parse_file"));
+    assert!(parser_items.contains(&"fn:parse_uses"));
+    assert!(parser_items.contains(&"struct:File"));
+    assert!(parser_items.contains(&"struct:Node"));
+    assert!(parser_items.contains(&"enum:NodeKind"));
+    assert!(parser_items.contains(&"type:Expr"));
+    assert!(parser_items.contains(&"type:Stmt"));
+    assert!(parser_items.contains(&"type:Type"));
+    assert!(parser_items.contains(&"type:Pattern"));
+}
+
+fn self_hosted_parser_parses_std_modules() {
+    let url_src = include_str!("../../std/url.smith");
+    let bits_src = include_str!("../../std/bits.smith");
+    let int_src = include_str!("../../std/int.smith");
+    let named_inputs = [
         ("std/url.smith", url_src),
         ("std/bits.smith", bits_src),
         ("std/int.smith", int_src),
     ];
 
+    let inputs: Vec<&str> = named_inputs.iter().map(|(_, src)| *src).collect();
+    let results = run_inputs(&inputs);
+    if targets::fingerprinting() {
+        return;
+    }
+    assert_modules_parse_cleanly(&named_inputs, &results);
+
+    // Spot-check key items in `std/bits.smith`.
+    let bits_items: Vec<&str> = results[1]
+        .iter()
+        .filter_map(|l| l.strip_prefix("item "))
+        .collect();
+    assert_eq!(
+        bits_items,
+        vec![
+            "trait:Bits",
+            "fn:bit_and",
+            "fn:bit_or",
+            "fn:bit_xor",
+            "fn:bit_not",
+            "fn:shift_left",
+            "fn:shift_right",
+        ]
+    );
+}
+
+fn self_hosted_parser_matches_bootstrap_parser_on_valid_and_invalid_cases() {
     let valid_cases: &[(&str, &[&str])] = &[
         (
             r#"use std.list (push, freeze as lock)
@@ -322,9 +468,6 @@ fn test_parser_smoke() -> Result[(), str] {
     ];
 
     let mut all_inputs: Vec<&str> = Vec::new();
-    for (_, src) in &named_inputs {
-        all_inputs.push(src);
-    }
     for (src, _) in valid_cases {
         all_inputs.push(src);
     }
@@ -332,75 +475,21 @@ fn test_parser_smoke() -> Result[(), str] {
         all_inputs.push(src);
     }
 
-    let results = build_and_run(&all_inputs);
+    let results = run_inputs(&all_inputs);
     if targets::fingerprinting() {
         return;
     }
     assert_eq!(results.len(), all_inputs.len());
 
-    // 1. Compiler and std modules parse with zero errors.
-    for ((name, _), lines) in named_inputs.iter().zip(&results) {
-        let errors_line = lines
-            .iter()
-            .find(|l| l.starts_with("errors "))
-            .unwrap_or_else(|| panic!("no errors line for {name}: {lines:?}"));
-        assert_eq!(
-            errors_line, "errors 0",
-            "self-hosted parser reported errors on {name}: {lines:?}"
-        );
-        let items_count: usize = lines
-            .iter()
-            .find_map(|l| l.strip_prefix("items "))
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(0);
-        assert!(
-            items_count > 0,
-            "self-hosted parser parsed 0 items for {name}: {lines:?}"
-        );
-    }
-
-    // Spot-check key items in `std/bits.smith` and `compiler/parser.smith`.
-    let bits_items: Vec<&str> = results[3]
-        .iter()
-        .filter_map(|l| l.strip_prefix("item "))
-        .collect();
-    assert_eq!(
-        bits_items,
-        vec![
-            "trait:Bits",
-            "fn:bit_and",
-            "fn:bit_or",
-            "fn:bit_xor",
-            "fn:bit_not",
-            "fn:shift_left",
-            "fn:shift_right",
-        ]
-    );
-    let parser_items: Vec<&str> = results[1]
-        .iter()
-        .filter_map(|l| l.strip_prefix("item "))
-        .collect();
-    assert!(parser_items.contains(&"fn:parse_file"));
-    assert!(parser_items.contains(&"fn:parse_uses"));
-    assert!(parser_items.contains(&"struct:File"));
-    assert!(parser_items.contains(&"struct:Node"));
-    assert!(parser_items.contains(&"enum:NodeKind"));
-    assert!(parser_items.contains(&"type:Expr"));
-    assert!(parser_items.contains(&"type:Stmt"));
-    assert!(parser_items.contains(&"type:Type"));
-    assert!(parser_items.contains(&"type:Pattern"));
-
-    let valid_base = named_inputs.len();
-    // 2. Valid cases: both bootstrap parser (`smith::item_comments`) and self-hosted parser
+    // Valid cases: both bootstrap parser (`smith::item_comments`) and self-hosted parser
     // succeed and top-level item counts & names match.
     for (offset, (src, expected_items)) in valid_cases.iter().enumerate() {
-        let idx = valid_base + offset;
         let rust_res = smith::item_comments(src.as_bytes());
         assert!(
             rust_res.is_ok(),
             "bootstrap parser unexpectedly rejected valid case {offset}: {rust_res:?}\n{src}"
         );
-        let lines = &results[idx];
+        let lines = &results[offset];
         let err_line = lines
             .iter()
             .find(|l| l.starts_with("errors "))
@@ -419,8 +508,8 @@ fn test_parser_smoke() -> Result[(), str] {
         );
     }
 
-    let invalid_base = valid_base + valid_cases.len();
-    // 3. Invalid cases: both bootstrap parser and self-hosted parser report errors.
+    let invalid_base = valid_cases.len();
+    // Invalid cases: both bootstrap parser and self-hosted parser report errors.
     for (offset, src) in invalid_cases.iter().enumerate() {
         let idx = invalid_base + offset;
         let rust_rejected = smith::item_comments(src.as_bytes()).is_err()
