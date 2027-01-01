@@ -229,6 +229,14 @@ pub const ONCE: &[Test] = &[
         "sql_update_error_reports_sane_position",
         sql_update_error_reports_sane_position,
     ),
+    (
+        "sql_first_returns_option_applies_limit_1_and_works_under_sql_ro",
+        sql_first_returns_option_applies_limit_1_and_works_under_sql_ro,
+    ),
+    (
+        "sql_update_case_when_coalesce_arith_and_col_refs",
+        sql_update_case_when_coalesce_arith_and_col_refs,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -251,6 +259,10 @@ pub const MACHINE: &[Test] = &[
     (
         "sql_where_top_level_constants_and_update_some_shorthand_native",
         sql_where_top_level_constants_and_update_some_shorthand_native,
+    ),
+    (
+        "sql_first_and_update_exprs_native",
+        sql_first_and_update_exprs_native,
     ),
 ];
 
@@ -7937,5 +7949,405 @@ fn main() <Alloc> {
         }
     }
 }
+
+const SQL_FIRST_AND_UPDATE_EXPRS_SOURCE: &str = r#"
+use std.console (Console, print)
+use std.fs
+use std.sql
+use std.sql (Sql, SqlRo)
+
+struct Thread {
+  id: Int
+  bucket: str
+  is_spam: bool
+  message_count: Int
+  triaged_message_count: Int
+  priority: Int
+  first_seen_at: Option[str]
+  label: str
+}
+
+fn find_first_ro(threads: sql.Table[Thread], min_id: Int) -> Result[Option[Thread], sql.Error] <SqlRo, Alloc> {
+  sql.from(threads)
+    |> sql.where { t -> t.id >= min_id }
+    |> sql.order_by(.asc) { t -> t.id }
+    |> sql.first()
+}
+
+fn fmt_opt(o: Option[str]) -> str {
+  match o {
+    .some(s) { s }
+    .none { "none" }
+  }
+}
+
+fn run_demo() -> Result[(), sql.Error] <Sql, Console, Alloc> {
+  threads: sql.Table[Thread] = sql.table("threads")
+
+  // 1. sql.first() on empty/untouched table -> .none
+  f0 = try (sql.from(threads) |> sql.first())
+  match f0 {
+    .none { print("first_empty:none") }
+    .some(r) { print("first_empty:some:{r.id}") }
+  }
+
+  try sql.insert(threads, Thread(
+    id: 1, bucket: "inbox", is_spam: false, message_count: 5,
+    triaged_message_count: 0, priority: 0, first_seen_at: .none, label: "",
+  ))
+  try sql.insert(threads, Thread(
+    id: 2, bucket: "inbox", is_spam: true, message_count: 3,
+    triaged_message_count: 1, priority: 1, first_seen_at: .some("2026-01-01"), label: "",
+  ))
+  try sql.insert(threads, Thread(
+    id: 3, bucket: "sent", is_spam: false, message_count: 0,
+    triaged_message_count: 0, priority: 2, first_seen_at: .none, label: "",
+  ))
+
+  // 2. sql.first() with 0 matching rows, 1 matching row, >1 matching rows, LIMIT 0, and SqlRo
+  f_miss = try (sql.from(threads) |> sql.where { t -> t.id == 99 } |> sql.first())
+  match f_miss {
+    .none { print("first_miss:none") }
+    .some(r) { print("first_miss:some:{r.id}") }
+  }
+
+  f_one = try (sql.from(threads) |> sql.where { t -> t.id == 2 } |> sql.first())
+  match f_one {
+    .some(r) { print("first_one:{r.id}:{r.bucket}") }
+    .none { print("first_one:none") }
+  }
+
+  f_many = try (sql.from(threads) |> sql.order_by(.desc) { t -> t.id } |> sql.first())
+  match f_many {
+    .some(r) { print("first_many:{r.id}:{r.bucket}") }
+    .none { print("first_many:none") }
+  }
+
+  f_zero = try (sql.from(threads) |> sql.limit(0) |> sql.first())
+  match f_zero {
+    .none { print("first_limit0:none") }
+    .some(r) { print("first_limit0:some:{r.id}") }
+  }
+
+  f_ro = try sql.read_only { find_first_ro(threads, 2) }
+  match f_ro {
+    .some(r) { print("first_ro:{r.id}") }
+    .none { print("first_ro:none") }
+  }
+
+  // 3. sql.update with column-to-column ref, if/else, chained else if, arithmetic, and sql.coalesce
+  now = "2026-06-15"
+  _ = try (sql.from(threads)
+    |> sql.update { r ->
+      Thread(
+        ..r,
+        triaged_message_count: r.message_count,
+        bucket: if r.is_spam { "spam" } else if r.bucket == "sent" { "archive" } else { "inbox" },
+        message_count: if r.message_count > 0 { r.message_count - 1 } else { 0 },
+        first_seen_at: .some(sql.coalesce(r.first_seen_at, now)),
+        label: match r.priority {
+          0 { "low" }
+          1 { "med" }
+          _ { "high" }
+        },
+      )
+    })
+
+  rows1 = try (sql.from(threads) |> sql.order_by(.asc) { t -> t.id } |> sql.all())
+  loop i in 0..rows1.size {
+    r = rows1[i]
+    print("u1:{r.id}:{r.bucket}:{r.message_count}:{r.triaged_message_count}:{fmt_opt(r.first_seen_at)}:{r.label}")
+  }
+
+  // 4. sql.update_returning with Option match (COALESCE & CASE WHEN), string match, bool match, ?? and arithmetic
+  updated = try (sql.from(threads)
+    |> sql.where { t -> t.id == 1 or t.id == 2 }
+    |> sql.update_returning { r ->
+      Thread(
+        ..r,
+        bucket: match r.bucket {
+          "inbox" { "triaged" }
+          "spam" { "junk" }
+          _ { r.bucket }
+        },
+        label: match r.is_spam {
+          true { "flagged" }
+          false { r.first_seen_at ?? "unknown" }
+        },
+        priority: if r.priority >= 0 and r.priority < 1000000 and r.triaged_message_count >= 0 and r.triaged_message_count < 1000000 { r.priority + r.triaged_message_count } else { r.priority },
+      )
+    })
+  loop i in 0..updated.size {
+    r = updated[i]
+    print("u2:{r.id}:{r.bucket}:{r.priority}:{r.label}")
+  }
+
+  // 5. match on Option with non-trivial .some(v) arm + sql.do_update with arithmetic & coalesce
+  _ = try (sql.from(threads)
+    |> sql.where { t -> t.id == 3 }
+    |> sql.update { r ->
+      Thread(
+        ..r,
+        first_seen_at: match r.first_seen_at {
+          .some(v) { .some(v) }
+          .none { .some("fallback") }
+        },
+        label: match r.first_seen_at {
+          .none { "was_none" }
+          .some(_) { "was_some" }
+        },
+      )
+    })
+
+  r3 = try (sql.from(threads) |> sql.where { t -> t.id == 3 } |> sql.one())
+  print("u3:{r3.id}:{fmt_opt(r3.first_seen_at)}:{r3.label}")
+
+  up = try (sql.upsert(
+    threads,
+    Thread(
+      id: 1, bucket: "incoming", is_spam: false, message_count: 10,
+      triaged_message_count: 0, priority: 0, first_seen_at: .some("2026-07-01"), label: "new",
+    ),
+    on_conflict: { t -> t.id },
+  )
+    |> sql.do_update { existing, incoming ->
+      Thread(
+        ..existing,
+        message_count: if existing.message_count >= 0 and existing.message_count < 1000000 and incoming.message_count >= 0 and incoming.message_count < 1000000 { existing.message_count + incoming.message_count } else { existing.message_count },
+        first_seen_at: .some(sql.coalesce(existing.first_seen_at, "2026-07-01")),
+      )
+    }
+    |> sql.returning())
+  if up.size > 0 {
+    print("up:{up[0].id}:{up[0].message_count}:{fmt_opt(up[0].first_seen_at)}")
+  }
+  .ok(())
+}
+
+fn check_reopen() -> Result[(), sql.Error] <Sql, Console, Alloc> {
+  threads: sql.Table[Thread] = sql.table("threads")
+  f = try (sql.from(threads) |> sql.order_by(.asc) { t -> t.id } |> sql.first())
+  match f {
+    .some(r) { print("reopen:{r.id}:{r.bucket}:{r.message_count}:{r.priority}:{fmt_opt(r.first_seen_at)}") }
+    .none { print("reopen:none") }
+  }
+  .ok(())
+}
+
+fn main() <Console, Alloc> {
+  // Also check SqlRo via sql.memory_ro
+  ro_empty: Result[Option[Thread], sql.Error] = sql.memory_ro {
+    threads: sql.Table[Thread] = sql.table("threads")
+    find_first_ro(threads, 0)
+  }
+  match ro_empty {
+    .ok(.none) { print("memory_ro:none") }
+    _ { print("memory_ro:unexpected") }
+  }
+
+  // Test under sql.open with fs.memory + reopen to verify WAL round-trip of new Expr variants
+  fs.memory([]) {
+    res = sql.open("mail.db") {
+      run_demo()
+    }
+    match res {
+      .ok(.ok(())) {}
+      .ok(.err(e)) { print("err:{e}") }
+      .err(e) { print("open_err:{e}") }
+    }
+    reopen = sql.open("mail.db") {
+      check_reopen()
+    }
+    match reopen {
+      .ok(.ok(())) {}
+      .ok(.err(e)) { print("reopen_err:{e}") }
+      .err(e) { print("reopen_open_err:{e}") }
+    }
+  }
+}
+"#;
+
+const SQL_FIRST_AND_UPDATE_EXPRS_EXPECTED: &str = concat!(
+    "memory_ro:none\n",
+    "first_empty:none\n",
+    "first_miss:none\n",
+    "first_one:2:inbox\n",
+    "first_many:3:sent\n",
+    "first_limit0:none\n",
+    "first_ro:2\n",
+    "u1:1:inbox:4:5:2026-06-15:low\n",
+    "u1:2:spam:2:3:2026-01-01:med\n",
+    "u1:3:archive:0:0:2026-06-15:high\n",
+    "u2:1:triaged:5:2026-06-15\n",
+    "u2:2:junk:4:flagged\n",
+    "u3:3:2026-06-15:was_some\n",
+    "up:1:14:2026-06-15\n",
+    "reopen:1:triaged:14:5:2026-06-15\n",
+);
+
+fn sql_first_returns_option_applies_limit_1_and_works_under_sql_ro() {
+    // Verify sql.first() injects LIMIT 1 into the SelectPlan passed to SqlRo.query.
+    let source = r#"
+use std.console (Console, print)
+use std.sql
+use std.sql (SqlRo)
+
+struct Item {
+  id: Int
+  name: str
+}
+
+fn main() <Console, Alloc> {
+  items: sql.Table[Item] = sql.table("items")
+  res: Result[Option[Item], sql.Error] = SqlRo(
+    query: fn(stmt) {
+      r = sql.render_sqlite(stmt)
+      print("sql:{r.sql}")
+      .ok([])
+    },
+    body: {
+      sql.from(items)
+        |> sql.order_by(.asc) { x -> x.id }
+        |> sql.first()
+    },
+  )
+  match res {
+    .ok(.none) { print("res:none") }
+    _ { print("res:other") }
+  }
+}
+"#;
+    let out = run_eval(source);
+    assert_eq!(
+        out,
+        "sql:SELECT * FROM \"items\" ORDER BY \"id\" ASC LIMIT 1\nres:none\n"
+    );
+}
+
+fn sql_update_case_when_coalesce_arith_and_col_refs() {
+    let out = run_eval(SQL_FIRST_AND_UPDATE_EXPRS_SOURCE);
+    assert_eq!(out, SQL_FIRST_AND_UPDATE_EXPRS_EXPECTED);
+
+    // Verify SQLite & PostgreSQL dialect rendering for CASE WHEN, COALESCE, arith, and col-to-col refs.
+    let render_src = r#"
+use std.console (Console, print)
+use std.sql
+use std.sql (SqlRo, SqlWrite)
+
+struct Thread {
+  id: Int
+  bucket: str
+  is_spam: bool
+  count: Int
+  triaged: Int
+  first_seen_at: Option[str]
+}
+
+fn main() <Console, Alloc> {
+  threads: sql.Table[Thread] = sql.table("threads")
+  now = "2026-06-15"
+  _ = SqlRo(
+    query: fn(_stmt) { .ok([]) },
+    body: {
+      SqlWrite(
+        execute: fn(stmt) {
+          sq = sql.render_sqlite(stmt)
+          pg = sql.render_postgres(stmt)
+          print("sqlite:{sq.sql}")
+          print("postgres:{pg.sql}")
+          print("params:{sq.params.size}")
+          .ok(0)
+        },
+        query_write: fn(_stmt) { .ok([]) },
+        begin: { .ok(sql.make_tx(1)) },
+        commit: fn(tx) {
+          _ = sql.release_tx(take tx)
+          .ok(())
+        },
+        rollback: fn(tx) {
+          _ = sql.release_tx(take tx)
+          .ok(())
+        },
+        body: {
+          sql.from(threads)
+            |> sql.where { r -> r.id == 1 }
+            |> sql.update { r ->
+              Thread(
+                ..r,
+                triaged: r.count,
+                bucket: if r.is_spam { "spam" } else if r.count == 0 { "empty" } else { "inbox" },
+                count: if r.count > 0 { r.count - 1 } else { 0 },
+                first_seen_at: .some(sql.coalesce(r.first_seen_at, now)),
+              )
+            }
+        },
+      )
+    },
+  )
+}
+"#;
+    let rendered = run_eval(render_src);
+    let expected_rendered = concat!(
+        "sqlite:UPDATE \"threads\" SET \"bucket\" = CASE WHEN \"is_spam\" THEN 'spam' WHEN \"count\" = 0 THEN 'empty' ELSE 'inbox' END, \"count\" = CASE WHEN \"count\" > 0 THEN (\"count\" - 1) ELSE 0 END, \"triaged\" = \"count\", \"first_seen_at\" = COALESCE(\"first_seen_at\", ?) WHERE \"id\" = 1\n",
+        "postgres:UPDATE \"threads\" SET \"bucket\" = CASE WHEN \"is_spam\" THEN 'spam' WHEN \"count\" = 0 THEN 'empty' ELSE 'inbox' END, \"count\" = CASE WHEN \"count\" > 0 THEN (\"count\" - 1) ELSE 0 END, \"triaged\" = \"count\", \"first_seen_at\" = COALESCE(\"first_seen_at\", $1) WHERE \"id\" = 1\n",
+        "params:1\n",
+    );
+    assert_eq!(rendered, expected_rendered);
+
+    // Compile-time refusal: arbitrary function call inside if branch of sql.update.
+    let bad_call = r#"
+use std.sql
+use std.sql (Sql)
+
+struct Row {
+  id: Int
+  flag: bool
+  label: str
+}
+
+fn helper(s: str) -> str { s }
+
+fn bad(t: sql.Table[Row]) -> Result[Nat, sql.Error] <Sql, Alloc> {
+  sql.from(t)
+    |> sql.update { r -> Row(..r, label: if r.flag { helper(r.label) } else { "ok" }) }
+}
+
+fn main() <Alloc> {
+  sql.memory {
+    t: sql.Table[Row] = sql.table("rows")
+    _ = bad(t)
+  }
+}
+"#;
+    let errs = check(bad_call.as_bytes())
+        .expect_err("arbitrary function call inside sql.update if branch must be refused");
+    assert!(
+        errs.iter().any(|e| e.message.contains("helper")),
+        "expected error mentioning `helper`, got: {errs:#?}"
+    );
+}
+
+fn sql_first_and_update_exprs_native() {
+    let runnable: Vec<Target> = targets::runnable();
+    for target in runnable {
+        let bytes = targets::build(SQL_FIRST_AND_UPDATE_EXPRS_SOURCE.as_bytes(), target)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        targets::record(target, &[&bytes]);
+        if targets::fingerprinting() {
+            continue;
+        }
+        let out = output_of(&bytes, &[]);
+        assert!(
+            out.status.success(),
+            "{} ended with {} and said {:?}",
+            target.name(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(stdout, SQL_FIRST_AND_UPDATE_EXPRS_EXPECTED);
+    }
+}
+
 
 
