@@ -24,6 +24,10 @@ pub const ONCE: &[Test] = &[
         ui_capture_value_and_checked_state_tracks_live_reads_and_writes,
     ),
     (
+        "ui_capture_history_focus_scroll_dialog_and_popover_ops",
+        ui_capture_history_focus_scroll_dialog_and_popover_ops,
+    ),
+    (
         "ui_hypermedia_helpers_emit_expected_data_attributes",
         ui_hypermedia_helpers_emit_expected_data_attributes,
     ),
@@ -34,6 +38,10 @@ pub const ONCE: &[Test] = &[
     (
         "ui_form_input_keyboard_and_focus_helpers_emit_strict_csp_attributes",
         ui_form_input_keyboard_and_focus_helpers_emit_strict_csp_attributes,
+    ),
+    (
+        "ui_popstate_toggle_cancel_and_oob_helpers_emit_strict_csp_attributes",
+        ui_popstate_toggle_cancel_and_oob_helpers_emit_strict_csp_attributes,
     ),
     (
         "ui_lifecycle_helpers_reject_non_serializable_payloads_at_compile_time",
@@ -48,8 +56,16 @@ pub const ONCE: &[Test] = &[
         ui_dispatch_event_decodes_submit_input_and_key_events,
     ),
     (
+        "ui_dispatch_event_decodes_popstate_and_toggle_events",
+        ui_dispatch_event_decodes_popstate_and_toggle_events,
+    ),
+    (
         "ui_runtime_js_handles_events_and_preserves_morph_state_in_node",
         ui_runtime_js_handles_events_and_preserves_morph_state_in_node,
+    ),
+    (
+        "ui_runtime_js_history_focus_dialog_popover_and_oob_in_node",
+        ui_runtime_js_history_focus_dialog_popover_and_oob_in_node,
     ),
     (
         "ui_helpers_escape_attribute_values_and_ignore_calls_after_children",
@@ -121,6 +137,17 @@ fn main() <Console, Alloc> {
       .set_value(v) { print("set_value:{v.target}:{v.value}") }
       .get_checked(t) { print("get_checked:{t}") }
       .set_checked(c) { print("set_checked:{c.target}:{c.checked}") }
+      .push_url(u) { print("push_url:{u}") }
+      .replace_url(u) { print("replace_url:{u}") }
+      .location { print("location") }
+      .focus(t) { print("focus:{t}") }
+      .blur(t) { print("blur:{t}") }
+      .scroll_into_view(t) { print("scroll:{t}") }
+      .show_modal(t) { print("show_modal:{t}") }
+      .close_dialog(t) { print("close_dialog:{t}") }
+      .show_popover(t) { print("show_popover:{t}") }
+      .hide_popover(t) { print("hide_popover:{t}") }
+      .toggle_popover(t) { print("toggle_popover:{t}") }
     }
   }
   if ops.size == 10 {
@@ -1199,4 +1226,626 @@ Promise.resolve().then(() => Promise.resolve()).then(() => {
         "ALL_RUNTIME_JS_OK"
     );
 }
+
+fn ui_capture_history_focus_scroll_dialog_and_popover_ops() {
+    let source = r##"use std.console (Console, print)
+use std.ui (Ui, UiOp, blur, capture, close_dialog, focus, hide_popover, location, push_url, replace_url, scroll_into_view, set_attr, show_modal, show_popover, toggle_popover)
+
+fn drive_shell() <Ui, Alloc> {
+  loc0 = location()
+  push_url("/tasks?filter=open")
+  loc1 = location()
+  replace_url("/tasks?filter=all")
+  loc2 = location()
+  focus("#search")
+  blur("#search")
+  scroll_into_view("#msg-42")
+  show_modal("#palette")
+  close_dialog("#palette")
+  show_popover("#menu")
+  hide_popover("#menu")
+  toggle_popover("#menu")
+  set_attr("#route", "data-loc", "{loc0}|{loc1}|{loc2}")
+}
+
+fn main() <Console, Alloc> {
+  ops = capture(location: "/inbox") {
+    drive_shell()
+  }
+  print("{ops.size}")
+  loop op in ops {
+    match op {
+      .location { print("location") }
+      .push_url(u) { print("push_url:{u}") }
+      .replace_url(u) { print("replace_url:{u}") }
+      .focus(t) { print("focus:{t}") }
+      .blur(t) { print("blur:{t}") }
+      .scroll_into_view(t) { print("scroll:{t}") }
+      .show_modal(t) { print("show_modal:{t}") }
+      .close_dialog(t) { print("close_dialog:{t}") }
+      .show_popover(t) { print("show_popover:{t}") }
+      .hide_popover(t) { print("hide_popover:{t}") }
+      .toggle_popover(t) { print("toggle_popover:{t}") }
+      .set_attr(a) { print("attr:{a.target}:{a.name}:{a.value}") }
+      _ { }
+    }
+  }
+  if ops.size == 14 {
+    eq0 = ops[0] == UiOp.location
+    eq1 = ops[1] == UiOp.push_url("/tasks?filter=open")
+    eq3 = ops[3] == UiOp.replace_url("/tasks?filter=all")
+    eq5 = ops[5] == UiOp.focus("#search")
+    eq8 = ops[8] == UiOp.show_modal("#palette")
+    eq12 = ops[12] == UiOp.toggle_popover("#menu")
+    print("{eq0},{eq1},{eq3},{eq5},{eq8},{eq12}")
+  }
+}
+"##;
+    let out = run_stdout(source);
+    assert_eq!(
+        out,
+        concat!(
+            "14\n",
+            "location\n",
+            "push_url:/tasks?filter=open\n",
+            "location\n",
+            "replace_url:/tasks?filter=all\n",
+            "location\n",
+            "focus:#search\n",
+            "blur:#search\n",
+            "scroll:#msg-42\n",
+            "show_modal:#palette\n",
+            "close_dialog:#palette\n",
+            "show_popover:#menu\n",
+            "hide_popover:#menu\n",
+            "toggle_popover:#menu\n",
+            "attr:#route:data-loc:/inbox|/tasks?filter=open|/tasks?filter=all\n",
+            "true,true,true,true,true,true\n",
+        )
+    );
+}
+
+fn ui_popstate_toggle_cancel_and_oob_helpers_emit_strict_csp_attributes() {
+    let source = r##"use std.console (Console, print)
+use std.html (div, li, render, span, text)
+use std.ui
+
+struct ScopeArg {
+  panel: str
+}
+
+fn main() <Console, Alloc> {
+  p_pop = render() {
+    div(id: "shell") {
+      ui.on_popstate("route_change")
+    }
+  }
+  p_pop_with = render() {
+    div {
+      ui.on_popstate_with("route_change", ScopeArg(panel: "main"))
+    }
+  }
+  p_toggle = render() {
+    div(id: "menu") {
+      ui.on_toggle("menu_toggle")
+      ui.on_cancel("dialog_cancel")
+    }
+  }
+  p_toggle_with = render() {
+    div {
+      ui.on_toggle_with("menu_toggle", ScopeArg(panel: "menu"))
+    }
+  }
+  p_cancel_with = render() {
+    div {
+      ui.on_cancel_with("dialog_cancel", ScopeArg(panel: "dlg"))
+    }
+  }
+  p_oob = render() {
+    span(id: "badge") {
+      ui.oob()
+      text("5")
+    }
+    span(id: "count") {
+      ui.oob(mode: .inner)
+      text("12")
+    }
+    li {
+      ui.oob("#log", mode: .before_end)
+      text("Saved")
+    }
+  }
+  print("{p_pop}")
+  print("{p_pop_with}")
+  print("{p_toggle}")
+  print("{p_toggle_with}")
+  print("{p_cancel_with}")
+  print("{p_oob}")
+}
+"##;
+    let out = run_stdout(source);
+    assert!(
+        !out.contains("onpopstate=")
+            && !out.contains("ontoggle=")
+            && !out.contains("oncancel=")
+            && !out.contains("<script"),
+        "must emit strict-CSP data attributes only, got:\n{out}"
+    );
+    assert_eq!(
+        out,
+        concat!(
+            "<div id=\"shell\" data-smith-popstate=\"route_change\"></div>\n",
+            "<div data-smith-popstate=\"route_change\" data-smith-arg=\"{&quot;panel&quot;:&quot;main&quot;}\"></div>\n",
+            "<div id=\"menu\" data-smith-toggle=\"menu_toggle\" data-smith-cancel=\"dialog_cancel\"></div>\n",
+            "<div data-smith-toggle=\"menu_toggle\" data-smith-arg=\"{&quot;panel&quot;:&quot;menu&quot;}\"></div>\n",
+            "<div data-smith-cancel=\"dialog_cancel\" data-smith-arg=\"{&quot;panel&quot;:&quot;dlg&quot;}\"></div>\n",
+            "<span id=\"badge\" data-smith-oob=\"outer_morph\">5</span>",
+            "<span id=\"count\" data-smith-oob=\"inner\">12</span>",
+            "<li data-smith-oob=\"before_end:#log\">Saved</li>\n",
+        )
+    );
+}
+
+fn ui_dispatch_event_decodes_popstate_and_toggle_events() {
+    let source = r##"use std.console (Console, print)
+use std.deserialize (ReadError)
+use std.json (encode)
+use std.ui (PopstateEvent, ToggleEvent, Ui, capture, dispatch_event, focus, swap)
+
+fn on_event(id: str, payload: str) -> Result[(), ReadError] <Ui, Alloc> {
+  match id {
+    "route" {
+      dispatch_event(payload) { ev: PopstateEvent ->
+        swap("#view", .inner, "<p>{ev.url}</p>")
+      }
+    }
+    "menu_toggle" {
+      dispatch_event(payload) { ev: ToggleEvent ->
+        swap("#state", .inner, "<span>{ev.old_state}->{ev.new_state}:{ev.open}</span>")
+        if ev.open {
+          focus("#menu-first")
+        }
+      }
+    }
+    _ { .ok(()) }
+  }
+}
+
+fn main() <Console, Alloc> {
+  pop_wire = encode(PopstateEvent(url: "/tasks?filter=open"))
+  tog_wire = encode(ToggleEvent(new_state: "open", old_state: "closed", open: true))
+  ops = capture {
+    _ = on_event("route", pop_wire)
+    _ = on_event("menu_toggle", tog_wire)
+  }
+  print("{ops.size}")
+  loop op in ops {
+    match op {
+      .swap(s) { print("swap:{s.target}:{s.html}") }
+      .focus(t) { print("focus:{t}") }
+      _ { }
+    }
+  }
+}
+"##;
+    let out = run_stdout(source);
+    assert_eq!(
+        out,
+        concat!(
+            "3\n",
+            "swap:#view:<p>/tasks?filter=open</p>\n",
+            "swap:#state:<span>closed->open:true</span>\n",
+            "focus:#menu-first\n",
+        )
+    );
+}
+
+fn ui_runtime_js_history_focus_dialog_popover_and_oob_in_node() {
+    let source = r##"use std.console (Console, print)
+use std.ui (runtime_js)
+
+fn main() <Console> {
+  print("{runtime_js()}")
+}
+"##;
+    let js = run_stdout(source);
+    if !node() {
+        return;
+    }
+
+    let dir = folder("std_ui_runtime_js_shell");
+    let runtime_path = dir.join("smith_ui.js");
+    std::fs::write(&runtime_path, &js).unwrap();
+
+    let script = r##"
+const fs = require("fs");
+const assert = require("assert");
+
+class Node {
+  constructor(nodeType, doc) {
+    this.nodeType = nodeType;
+    this.ownerDocument = doc;
+    this.parentNode = null;
+    this.childNodes = [];
+  }
+  get isConnected() {
+    let cur = this;
+    while (cur) {
+      if (cur === this.ownerDocument.root) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  appendChild(child) { return this.insertBefore(child, null); }
+  insertBefore(child, ref) {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    if (ref) {
+      const i = this.childNodes.indexOf(ref);
+      if (i >= 0) {
+        this.childNodes.splice(i, 0, child);
+        return child;
+      }
+    }
+    this.childNodes.push(child);
+    return child;
+  }
+  removeChild(child) {
+    const i = this.childNodes.indexOf(child);
+    if (i >= 0) this.childNodes.splice(i, 1);
+    child.parentNode = null;
+    return child;
+  }
+}
+
+class TextNode extends Node {
+  constructor(text, doc) {
+    super(3, doc);
+    this.nodeValue = text;
+  }
+  cloneNode() { return new TextNode(this.nodeValue, this.ownerDocument); }
+}
+
+class Element extends Node {
+  constructor(tag, doc) {
+    super(1, doc);
+    this.tagName = tag.toUpperCase();
+    this._attrs = new Map();
+    this._listeners = new Map();
+    this._open = false;
+    this.popoverOpen = false;
+    this.scrolledWith = null;
+    this.blurredCount = 0;
+  }
+  get id() { return this._attrs.get("id") || ""; }
+  get open() { return this._open; }
+  set open(v) {
+    this._open = Boolean(v);
+    if (this._open) this._attrs.set("open", "");
+    else this._attrs.delete("open");
+  }
+  get attributes() {
+    return Array.from(this._attrs.entries()).map(([name, value]) => ({ name, value }));
+  }
+  getAttribute(name) { return this._attrs.has(name) ? this._attrs.get(name) : null; }
+  hasAttribute(name) { return this._attrs.has(name); }
+  setAttribute(name, value) {
+    this._attrs.set(name, String(value));
+    if (name === "open") this._open = true;
+  }
+  removeAttribute(name) {
+    this._attrs.delete(name);
+    if (name === "open") this._open = false;
+  }
+  get textContent() {
+    return this.childNodes.map(c => c.nodeType === 3 ? c.nodeValue : c.textContent).join("");
+  }
+  set textContent(v) {
+    this.childNodes = [];
+    if (v) this.appendChild(new TextNode(String(v), this.ownerDocument));
+  }
+  set innerHTML(html) {
+    this.childNodes = [];
+    const parsed = parseHtml(String(html), this.ownerDocument);
+    for (const n of parsed) this.appendChild(n);
+  }
+  get content() { return this; }
+  focus() { this.ownerDocument.activeElement = this; }
+  blur() {
+    this.blurredCount++;
+    if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = null;
+  }
+  scrollIntoView(opts) { this.scrolledWith = opts; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+  showPopover() { this.popoverOpen = true; }
+  hidePopover() { this.popoverOpen = false; }
+  togglePopover() { this.popoverOpen = !this.popoverOpen; }
+  cloneNode(deep) {
+    const c = new Element(this.tagName, this.ownerDocument);
+    for (const [k, v] of this._attrs.entries()) c.setAttribute(k, v);
+    c._open = this._open;
+    c.popoverOpen = this.popoverOpen;
+    if (deep) for (const k of this.childNodes) c.appendChild(k.cloneNode(true));
+    return c;
+  }
+  addEventListener(type, fn, capture) {
+    if (!this._listeners.has(type)) this._listeners.set(type, []);
+    this._listeners.get(type).push({ fn, capture: Boolean(capture) });
+  }
+  dispatchEvent(ev) {
+    ev.target = ev.target || this;
+    const bubbles = ev.bubbles !== false;
+    const path = [];
+    let cur = this;
+    while (cur) { path.push(cur); cur = cur.parentNode; }
+    // Capture phase (root -> target)
+    for (let i = path.length - 1; i >= 0; i--) {
+      const fns = path[i]._listeners ? path[i]._listeners.get(ev.type) : null;
+      if (fns) for (const entry of fns) { if (entry.capture) entry.fn(ev); }
+    }
+    // Bubble phase (target -> root if bubbles, else target only)
+    for (let i = 0; i < path.length; i++) {
+      if (i > 0 && !bubbles) break;
+      const fns = path[i]._listeners ? path[i]._listeners.get(ev.type) : null;
+      if (fns) for (const entry of fns) { if (!entry.capture) entry.fn(ev); }
+    }
+    return true;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  querySelectorAll(sel) {
+    const out = [];
+    const parts = sel.split(",").map(s => s.trim());
+    const matchOne = (el, s) => {
+      if (s.startsWith("#")) return el.id === s.slice(1);
+      if (s.startsWith("[") && s.endsWith("]")) return el.hasAttribute(s.slice(1, -1));
+      return el.tagName === s.toUpperCase();
+    };
+    const walk = (n) => {
+      for (const c of n.childNodes) {
+        if (c.nodeType === 1) {
+          if (parts.some(p => matchOne(c, p))) out.push(c);
+          walk(c);
+        }
+      }
+    };
+    walk(this);
+    return out;
+  }
+}
+
+const VOID_TAGS = new Set(["INPUT", "BR", "HR", "IMG", "META", "LINK"]);
+function parseHtml(html, doc) {
+  const stack = [{ childNodes: [], appendChild(n) { n.parentNode = null; this.childNodes.push(n); } }];
+  let i = 0;
+  while (i < html.length) {
+    if (html[i] === "<") {
+      if (html.startsWith("</", i)) {
+        const end = html.indexOf(">", i);
+        if (stack.length > 1) stack.pop();
+        i = end + 1;
+      } else {
+        const end = html.indexOf(">", i);
+        const inside = html.slice(i + 1, end).trim();
+        const selfClose = inside.endsWith("/");
+        const body = selfClose ? inside.slice(0, -1).trim() : inside;
+        const m = body.match(/^([a-zA-Z0-9-]+)([\s\S]*)$/);
+        const el = new Element(m[1], doc);
+        const attrStr = m[2] || "";
+        const re = /([a-zA-Z0-9:-]+)(?:="([^"]*)")?/g;
+        let am;
+        while ((am = re.exec(attrStr)) !== null) {
+          el.setAttribute(am[1], am[2] !== undefined ? am[2] : "");
+        }
+        const top = stack[stack.length - 1];
+        if (top.appendChild) top.appendChild(el);
+        if (!selfClose && !VOID_TAGS.has(el.tagName)) stack.push(el);
+        i = end + 1;
+      }
+    } else {
+      const next = html.indexOf("<", i);
+      const text = next < 0 ? html.slice(i) : html.slice(i, next);
+      if (text.length > 0) stack[stack.length - 1].appendChild(new TextNode(text, doc));
+      i = next < 0 ? html.length : next;
+    }
+  }
+  return stack[0].childNodes;
+}
+
+const doc = {
+  activeElement: null,
+  root: null,
+  createElement(tag) { return new Element(tag, doc); },
+  querySelector(sel) { return doc.root.querySelector(sel); },
+  getElementById(id) { return doc.root.querySelector("#" + id); },
+};
+const root = new Element("div", doc);
+doc.root = root;
+globalThis.document = doc;
+
+// Fake window with history + location + popstate listeners
+const winListeners = new Map();
+const historyLog = [];
+const fakeWin = {
+  location: { pathname: "/inbox", search: "" },
+  history: {
+    pushState(_s, _t, url) {
+      historyLog.push(["push", url]);
+      const q = url.indexOf("?");
+      fakeWin.location.pathname = q >= 0 ? url.slice(0, q) : url;
+      fakeWin.location.search = q >= 0 ? url.slice(q) : "";
+    },
+    replaceState(_s, _t, url) {
+      historyLog.push(["replace", url]);
+      const q = url.indexOf("?");
+      fakeWin.location.pathname = q >= 0 ? url.slice(0, q) : url;
+      fakeWin.location.search = q >= 0 ? url.slice(q) : "";
+    },
+  },
+  addEventListener(type, fn) {
+    if (!winListeners.has(type)) winListeners.set(type, []);
+    winListeners.get(type).push(fn);
+  },
+  firePopstate(pathname, search) {
+    fakeWin.location.pathname = pathname;
+    fakeWin.location.search = search || "";
+    const fns = winListeners.get("popstate") || [];
+    for (const fn of fns) fn({ type: "popstate" });
+  },
+};
+
+new Function(fs.readFileSync("smith_ui.js", "utf8"))();
+const SmithUi = globalThis.SmithUi;
+
+// 1. Test popstate, non-bubbling toggle, and non-bubbling cancel in attachRuntime
+const events = [];
+SmithUi.attachRuntime(root, (a, p) => events.push([a, p]), { window: fakeWin });
+
+root.innerHTML =
+  '<div id="shell" data-smith-popstate="on_route">' +
+    '<input id="q" type="text">' +
+    '<div id="msg">Hello</div>' +
+    '<dialog id="dlg" data-smith-cancel="on_cancel"><p>Modal</p></dialog>' +
+    '<div id="menu" popover="" data-smith-toggle="on_menu_toggle">Menu</div>' +
+    '<ul id="list"><li id="a">Old</li></ul>' +
+    '<span id="count">0</span>' +
+    '<span id="badge" data-k="1">0</span>' +
+    '<ul id="log"><li>Init</li></ul>' +
+    '<div id="banner">Notice</div>' +
+  '</div>';
+
+fakeWin.firePopstate("/tasks", "?filter=open");
+assert.strictEqual(events[0][0], "on_route");
+assert.deepStrictEqual(JSON.parse(events[0][1]), { url: "/tasks?filter=open" });
+
+// Non-bubbling toggle event (bubbles: false) MUST still be caught via capture phase!
+root.querySelector("#menu").dispatchEvent({ type: "toggle", bubbles: false, newState: "open", oldState: "closed" });
+assert.strictEqual(events[1][0], "on_menu_toggle");
+assert.deepStrictEqual(JSON.parse(events[1][1]), { new_state: "open", old_state: "closed", open: true });
+
+// Non-bubbling cancel event (bubbles: false) MUST still be caught via capture phase!
+root.querySelector("#dlg").dispatchEvent({ type: "cancel", bubbles: false });
+assert.strictEqual(events[2][0], "on_cancel");
+
+// 2. Test createUiImports for history, focus, blur, scroll, dialog, popover
+const mem = new WebAssembly.Memory({ initial: 1 });
+let bump = 1024;
+const fakeExports = {
+  memory: mem,
+  cabi_realloc(_oldP, _oldL, _align, newL) {
+    const p = bump;
+    bump += (newL + 7) & ~7;
+    return p;
+  },
+};
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+function allocStr(s) {
+  const b = enc.encode(s);
+  const p = fakeExports.cabi_realloc(0, 0, 1, b.length);
+  new Uint8Array(mem.buffer, p, b.length).set(b);
+  return [p, b.length];
+}
+const ui = SmithUi.createUiImports(root, () => fakeExports, { window: fakeWin });
+
+ui["push-url"](...allocStr("/projects?tab=active"));
+ui["replace-url"](...allocStr("/projects?tab=done"));
+assert.deepStrictEqual(historyLog, [
+  ["push", "/projects?tab=active"],
+  ["replace", "/projects?tab=done"],
+]);
+const retLoc = 64;
+ui.location(retLoc);
+const dv = new DataView(mem.buffer);
+const locStr = dec.decode(new Uint8Array(mem.buffer, dv.getUint32(retLoc, true), dv.getUint32(retLoc + 4, true)));
+assert.strictEqual(locStr, "/projects?tab=done");
+
+const qEl = root.querySelector("#q");
+ui.focus(...allocStr("#q"));
+assert.strictEqual(doc.activeElement, qEl);
+ui.blur(...allocStr("#q"));
+assert.strictEqual(doc.activeElement, null);
+assert.strictEqual(qEl.blurredCount, 1);
+
+const msgEl = root.querySelector("#msg");
+ui["scroll-into-view"](...allocStr("#msg"));
+assert.deepStrictEqual(msgEl.scrolledWith, { block: "nearest" });
+
+const dlgEl = root.querySelector("#dlg");
+ui["show-modal"](...allocStr("#dlg"));
+assert.strictEqual(dlgEl.open, true);
+ui["close-dialog"](...allocStr("#dlg"));
+assert.strictEqual(dlgEl.open, false);
+
+const menuEl = root.querySelector("#menu");
+ui["show-popover"](...allocStr("#menu"));
+assert.strictEqual(menuEl.popoverOpen, true);
+ui["hide-popover"](...allocStr("#menu"));
+assert.strictEqual(menuEl.popoverOpen, false);
+ui["toggle-popover"](...allocStr("#menu"));
+assert.strictEqual(menuEl.popoverOpen, true);
+
+// Calling on missing selectors must be safe no-ops
+ui.focus(...allocStr("#missing"));
+ui.blur(...allocStr("#missing"));
+ui["scroll-into-view"](...allocStr("#missing"));
+ui["show-modal"](...allocStr("#missing"));
+ui["close-dialog"](...allocStr("#missing"));
+ui["show-popover"](...allocStr("#missing"));
+ui["hide-popover"](...allocStr("#missing"));
+ui["toggle-popover"](...allocStr("#missing"));
+
+// 3. Test OOB multi-target fragment updates via applySwap
+const badgeEl = root.querySelector("#badge");
+SmithUi.applySwap(
+  root,
+  "#list",
+  "morph",
+  '<li id="b">Primary</li>' +
+  '<span id="count" data-smith-oob="inner:#count">42</span>' +
+  '<span id="badge" data-k="2" data-smith-oob="outer_morph">9</span>' +
+  '<li data-smith-oob="before_end:#log">Appended</li>' +
+  '<div data-smith-oob="delete:#banner"></div>'
+);
+
+const listEl = root.querySelector("#list");
+assert.strictEqual(listEl.childNodes.length, 1, "OOB elements must NOT duplicate into primary target");
+assert.strictEqual(listEl.childNodes[0].id, "b");
+assert.strictEqual(listEl.childNodes[0].textContent, "Primary");
+
+assert.strictEqual(root.querySelector("#count").textContent, "42");
+assert.strictEqual(root.querySelector("#badge"), badgeEl, "outer_morph OOB preserves element identity");
+assert.strictEqual(badgeEl.textContent, "9");
+assert.strictEqual(badgeEl.getAttribute("data-k"), "2");
+assert.strictEqual(badgeEl.hasAttribute("data-smith-oob"), false, "data-smith-oob stripped");
+
+const logEl = root.querySelector("#log");
+assert.strictEqual(logEl.childNodes.length, 2);
+assert.strictEqual(logEl.childNodes[1].textContent, "Appended");
+assert.strictEqual(logEl.childNodes[1].hasAttribute("data-smith-oob"), false);
+
+assert.strictEqual(root.querySelector("#banner"), null, "delete OOB removes target");
+
+console.log("ALL_SHELL_RUNTIME_OK");
+"##;
+
+    let script_path = dir.join("test_shell_runtime.js");
+    std::fs::write(&script_path, script).unwrap();
+    let output = crate::clock::output_within(
+        Command::new("node").arg(&script_path).current_dir(&dir),
+        true,
+    )
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "node shell runtime_js test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr(&output)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "ALL_SHELL_RUNTIME_OK"
+    );
+}
+
 
