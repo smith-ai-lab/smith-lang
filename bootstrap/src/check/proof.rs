@@ -516,6 +516,18 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// The linear sum for top-level integer value `f`: an exact constant when
+    /// its proven bounds are a singleton, or a shared variable with its proven
+    /// bounds otherwise.
+    fn top_value_lin(&mut self, f: usize) -> Option<Lin> {
+        let (lo, hi) = self.checker.defs.top_value_bounds(f)?;
+        if lo == hi {
+            Some(constant(lo))
+        } else {
+            Some(self.variable(Key::Field(format!("^{f}"), lo, hi)))
+        }
+    }
+
     /// What `old(n)` stands for, where `n` is a parameter marked `mut` that
     /// is a whole number: what the call gave it, which is what the name held
     /// when the body began.
@@ -686,24 +698,31 @@ impl Builder<'_, '_> {
                 });
                 Some(constant(if *negative { -n } else { n }))
             }
-            Expr::Name { name, .. } if self.facts.subst.is_some() => {
-                self.facts.subst.as_ref()?.get(name).cloned()
+            Expr::Name { name, pos } if self.facts.subst.is_some() => {
+                if let Some(lin) = self.facts.subst.as_ref().and_then(|s| s.get(name)) {
+                    return Some(lin.clone());
+                }
+                let f = self.checker.defs.top_value_at(*pos, name)?;
+                self.top_value_lin(f)
             }
-            Expr::Name { name, .. } => {
-                let at = self.body.names.iter().rposition(|(n, _)| n == name)?;
-                let Ty::Int(t) = &self.body.names[at].1 else {
-                    return None;
-                };
-                if self.body.vars.contains(name) {
-                    if let Some(Some(held)) = self.facts.holds(at) {
-                        return Some(held.clone());
+            Expr::Name { name, pos } => {
+                if let Some(at) = self.body.names.iter().rposition(|(n, _)| n == name) {
+                    let Ty::Int(t) = &self.body.names[at].1 else {
+                        return None;
+                    };
+                    if self.body.vars.contains(name) {
+                        if let Some(Some(held)) = self.facts.holds(at) {
+                            return Some(held.clone());
+                        }
+                        return self.goal.then(|| self.fresh(e));
                     }
-                    return self.goal.then(|| self.fresh(e));
+                    if let Some((_, n)) = self.facts.constants.iter().rfind(|(k, _)| *k == at) {
+                        return Some(constant(*n));
+                    }
+                    return Some(self.variable(Key::Name(at, t.min(), t.max())));
                 }
-                if let Some((_, n)) = self.facts.constants.iter().rfind(|(k, _)| *k == at) {
-                    return Some(constant(*n));
-                }
-                Some(self.variable(Key::Name(at, t.min(), t.max())))
+                let f = self.checker.defs.top_value_at(*pos, name)?;
+                self.top_value_lin(f)
             }
             Expr::Field { of, name, .. } if name == "size" && self.facts.subst.is_some() => {
                 let list = match &**of {
@@ -802,14 +821,19 @@ impl Builder<'_, '_> {
                     ArithOp::Sub => self.combine(&l, -1, &r),
                     ArithOp::Mul => {
                         let wide = matches!(self.checker.expr_type(addr(e)), Some(Ty::Int(t)) if t.ends().is_none());
-                        if (l.terms.is_empty() || r.terms.is_empty()) && wide {
-                            self.overflow = true;
-                            return None;
-                        }
-                        if l.terms.is_empty() {
-                            self.scaled(l.constant, &r)
+                        let scaled = if l.terms.is_empty() {
+                            Some(self.scaled(l.constant, &r))
                         } else if r.terms.is_empty() {
-                            self.scaled(r.constant, &l)
+                            Some(self.scaled(r.constant, &l))
+                        } else {
+                            None
+                        };
+                        if let Some(scaled) = scaled {
+                            if wide && known_bounds(self.facts, &scaled).is_none() {
+                                self.overflow = true;
+                                return None;
+                            }
+                            scaled
                         } else {
                             let (a, b) = (self.show(&l), self.show(&r));
                             let key = if a <= b {
@@ -824,6 +848,14 @@ impl Builder<'_, '_> {
             }
             Expr::Call(call) if super::mut_parameters::is_old(self.checker.defs, call) => {
                 self.old_value(e, call)
+            }
+            Expr::Call(call)
+                if call.qualifier.is_none()
+                    && call.args.is_empty()
+                    && crate::parser::value_name(&call.callee).is_some() =>
+            {
+                let f = self.checker.defs.function(call.name_pos, &call.callee)?;
+                self.top_value_lin(f)
             }
             Expr::Call(call)
                 if self.facts.subst.is_none() && self.facts.bits.contains_key(&addr(call)) =>
@@ -1194,7 +1226,18 @@ impl Builder<'_, '_> {
     fn path(&self, e: &Expr) -> Option<String> {
         if let Some(places) = &self.facts.places {
             return match e {
-                Expr::Name { name, .. } => places.get(name).cloned(),
+                Expr::Name { name, pos } => places.get(name).cloned().or_else(|| {
+                    let f = self.checker.defs.top_value_at(*pos, name)?;
+                    Some(format!("^{f}"))
+                }),
+                Expr::Call(call)
+                    if call.qualifier.is_none()
+                        && call.args.is_empty()
+                        && crate::parser::value_name(&call.callee).is_some() =>
+                {
+                    let f = self.checker.defs.function(call.name_pos, &call.callee)?;
+                    Some(format!("^{f}"))
+                }
                 Expr::Call(call) => places.get(&old_of(self.checker.defs, call)?).cloned(),
                 Expr::Field { of, name, .. } => Some(format!("{}.{name}", self.path(of)?)),
                 Expr::Index { of, index, .. } => {
@@ -1217,13 +1260,24 @@ impl Builder<'_, '_> {
             return None;
         }
         match e {
-            Expr::Name { name, .. } => {
-                let at = self.body.names.iter().rposition(|(n, _)| n == name)?;
-                Some(root(self.body, self.facts, at))
+            Expr::Name { name, pos } => {
+                if let Some(at) = self.body.names.iter().rposition(|(n, _)| n == name) {
+                    Some(root(self.body, self.facts, at))
+                } else {
+                    self.checker
+                        .defs
+                        .top_value_at(*pos, name)
+                        .map(|f| format!("^{f}"))
+                }
             }
             // A value at the top level is one value wherever it is read.
-            Expr::Call(call) if let Some(name) = crate::parser::value_name(&call.callee) => {
-                Some(format!("^{name}"))
+            Expr::Call(call)
+                if call.qualifier.is_none()
+                    && call.args.is_empty()
+                    && crate::parser::value_name(&call.callee).is_some() =>
+            {
+                let f = self.checker.defs.function(call.name_pos, &call.callee)?;
+                Some(format!("^{f}"))
             }
             // What a parameter marked `mut` was given is its first version.
             Expr::Call(call) => {

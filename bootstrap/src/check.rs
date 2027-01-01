@@ -1869,6 +1869,10 @@ struct Defs<'a> {
     /// enum's type parameters.
     cases: Vec<Vec<Option<Ty>>>,
     signatures: Vec<Signature>,
+    /// Proven `(min, max)` integer bounds for top-level whole-number value
+    /// functions, computed from their declared/inferred range and pure constant
+    /// initializer expressions so `arith` can use them within and across modules.
+    top_value_bounds: Map<usize, (i128, i128)>,
     /// The signature of each function of each trait, among the trait's
     /// types.
     trait_sigs: Vec<Vec<Signature>>,
@@ -2219,6 +2223,21 @@ impl<'a> Defs<'a> {
             return Some(f);
         }
         None
+    }
+
+    /// The top-level value function `name` written at `pos` refers to, whether
+    /// imported from another module or defined in `pos`'s own module.
+    pub(super) fn top_value_at(&self, pos: Pos, name: &str) -> Option<usize> {
+        if let Some(f) = self.imported_top_value(pos, name) {
+            return Some(f);
+        }
+        self.function_names
+            .get_in(module_of(pos), &crate::parser::top_value_fn_name(name))
+    }
+
+    /// Proven `(min, max)` integer bounds for top-level value function `f`.
+    pub(super) fn top_value_bounds(&self, f: usize) -> Option<(i128, i128)> {
+        self.top_value_bounds.get(&f).copied()
     }
 
     /// The signature of a function, with the types of the names its lambdas read
@@ -5260,6 +5279,7 @@ fn build_defs<'a>(
         enum_scopes: Vec::new(),
         cases: Vec::new(),
         signatures: Vec::new(),
+        top_value_bounds: Map::default(),
         trait_sigs: Vec::new(),
         outs: (file.traits.iter())
             .map(|t| t.generics.iter().map(|g| g.out.is_some()).collect())
@@ -5505,6 +5525,7 @@ fn build_defs<'a>(
         .collect();
     defs.cache_ready = true;
     settle_top_values(&mut defs);
+    settle_top_value_bounds(&mut defs);
     settle_env_types(&mut defs);
     defs
 }
@@ -13739,6 +13760,125 @@ fn settle_top_values(defs: &mut Defs) {
         if !changed {
             break;
         }
+    }
+}
+
+/// Computes proven `(min, max)` integer bounds for every top-level whole-number
+/// value function from its declared/inferred range and pure constant initializer
+/// expressions, so `arith` can reason about both local and imported `pub`
+/// constants without requiring singleton range annotations.
+fn settle_top_value_bounds(defs: &mut Defs) {
+    let mut cache: Map<usize, Option<(i128, i128)>> = Map::default();
+    let mut visiting: Set<usize> = Set::default();
+    for f in 0..defs.file.functions.len() {
+        if crate::parser::value_name(&defs.file.functions[f].name).is_some()
+            && let Some(bounds) = compute_top_value_bounds(defs, f, &mut cache, &mut visiting)
+        {
+            defs.top_value_bounds.insert(f, bounds);
+        }
+    }
+}
+
+fn compute_top_value_bounds(
+    defs: &Defs,
+    f: usize,
+    cache: &mut Map<usize, Option<(i128, i128)>>,
+    visiting: &mut Set<usize>,
+) -> Option<(i128, i128)> {
+    if let Some(&cached) = cache.get(&f) {
+        return cached;
+    }
+    if !visiting.insert(f) {
+        return None;
+    }
+    let result = (|| {
+        let Ty::Int(t) = defs.signatures[f].gives else {
+            return None;
+        };
+        let (ty_lo, ty_hi) = t.ends()?;
+        if ty_lo == ty_hi {
+            return Some((ty_lo, ty_hi));
+        }
+        let init = match defs.file.functions[f].body.as_slice() {
+            [Stmt::Expr(e)] => Some(e),
+            [Stmt::Define { value, .. }, Stmt::Expr(_)] => Some(value),
+            _ => None,
+        };
+        let bounds = match init.and_then(|e| eval_top_value_expr_bounds(defs, e, cache, visiting)) {
+            Some((e_lo, e_hi)) if e_lo >= ty_lo && e_hi <= ty_hi => (e_lo, e_hi),
+            _ => (ty_lo, ty_hi),
+        };
+        Some(bounds)
+    })();
+    visiting.remove(&f);
+    cache.insert(f, result);
+    result
+}
+
+fn eval_top_value_expr_bounds(
+    defs: &Defs,
+    e: &Expr,
+    cache: &mut Map<usize, Option<(i128, i128)>>,
+    visiting: &mut Set<usize>,
+) -> Option<(i128, i128)> {
+    match e {
+        Expr::Number {
+            magnitude,
+            negative,
+            ..
+        } => {
+            let n = i128::try_from(*magnitude).ok()?;
+            let v = if *negative { n.checked_neg()? } else { n };
+            Some((v, v))
+        }
+        Expr::Name { name, pos } => {
+            let target = defs.top_value_at(*pos, name)?;
+            compute_top_value_bounds(defs, target, cache, visiting)
+        }
+        Expr::Call(call)
+            if call.qualifier.is_none()
+                && call.args.is_empty()
+                && crate::parser::value_name(&call.callee).is_some() =>
+        {
+            let target = defs.function(call.name_pos, &call.callee)?;
+            compute_top_value_bounds(defs, target, cache, visiting)
+        }
+        Expr::Arith {
+            op, left, right, ..
+        } => {
+            let (a_lo, a_hi) = eval_top_value_expr_bounds(defs, left, cache, visiting)?;
+            let (b_lo, b_hi) = eval_top_value_expr_bounds(defs, right, cache, visiting)?;
+            match op {
+                ArithOp::Add => Some((a_lo.checked_add(b_lo)?, a_hi.checked_add(b_hi)?)),
+                ArithOp::Sub => Some((a_lo.checked_sub(b_hi)?, a_hi.checked_sub(b_lo)?)),
+                ArithOp::Mul => {
+                    let p1 = a_lo.checked_mul(b_lo)?;
+                    let p2 = a_lo.checked_mul(b_hi)?;
+                    let p3 = a_hi.checked_mul(b_lo)?;
+                    let p4 = a_hi.checked_mul(b_hi)?;
+                    Some((p1.min(p2).min(p3).min(p4), p1.max(p2).max(p3).max(p4)))
+                }
+                ArithOp::Div => {
+                    if b_lo == b_hi && b_lo != 0 {
+                        let q1 = a_lo.checked_div(b_lo)?;
+                        let q2 = a_hi.checked_div(b_lo)?;
+                        Some((q1.min(q2), q1.max(q2)))
+                    } else {
+                        None
+                    }
+                }
+                ArithOp::Rem => {
+                    if a_lo == a_hi && b_lo == b_hi && b_lo != 0 {
+                        let r = a_lo.checked_rem(b_lo)?;
+                        Some((r, r))
+                    } else {
+                        None
+                    }
+                }
+                ArithOp::Pow => None,
+            }
+        }
+        _ => None,
     }
 }
 
