@@ -1,5 +1,5 @@
 use std.bits (bit_and, bit_not, bit_or, shift_left, shift_right)
-use std.deserialize (Deserialize, Problem, ProvenRaw, ReadError, Reader, fail, read)
+use std.deserialize (Deserialize, MapReader, Problem, ProvenRaw, ReadError, Reader, fail, read)
 use std.int (saturating_add, saturating_sub, wrapping_add, wrapping_mul, wrapping_shift_left, wrapping_sub)
 use std.list (freeze, push)
 use std.serialize (Serialize, Writer, write)
@@ -38,6 +38,14 @@ struct Open {
   below: Nat
 }
 
+// A map whose entries are being written: the depth its entries are at,
+// whether the next value at that depth is a key, and the map below it.
+struct MapFrame {
+  depth: Nat
+  expect_key: bool
+  below: Nat
+}
+
 struct Out {
   settings: Json
   bytes: Text
@@ -46,6 +54,8 @@ struct Out {
   tagged: bool
   opens: List[Open]
   top: Nat
+  maps: List[MapFrame]
+  map_top: Nat
 }
 
 // A hexadecimal digit, in lower case, of a number below 16.
@@ -205,6 +215,37 @@ fn text_of(bytes: Slice[Byte]) -> str <Alloc> {
   finish(take acc)
 }
 
+fn at_map_key(w: Out) -> bool {
+  if w.map_top > 0 and w.map_top <= w.maps.size {
+    frame = w.maps[w.map_top - 1]
+    frame.depth == w.depth and frame.expect_key
+  } else {
+    false
+  }
+}
+
+fn mark_map_value(w: mut Out) {
+  if w.map_top > 0 and w.map_top <= w.maps.size {
+    idx = w.map_top - 1
+    frame = w.maps[idx]
+    if frame.depth == w.depth {
+      w.maps[idx] = MapFrame(depth: frame.depth, expect_key: false, below: frame.below)
+    }
+  }
+}
+
+fn finish_value(w: mut Out) <Alloc> {
+  w.comma = true
+  if w.top > 0 { close_opens(mut w) }
+  if w.map_top > 0 and w.map_top <= w.maps.size {
+    idx = w.map_top - 1
+    frame = w.maps[idx]
+    if frame.depth == w.depth and not frame.expect_key {
+      w.maps[idx] = MapFrame(depth: frame.depth, expect_key: true, below: frame.below)
+    }
+  }
+}
+
 impl Writer[Out] {
   fn boolean(w: mut Out, value: bool) <Alloc> {
     if w.tagged {
@@ -213,8 +254,7 @@ impl Writer[Out] {
       append_ascii(mut w.bytes, ',')
     }
     if value { append(mut w.bytes, "true") } else { append(mut w.bytes, "false") }
-    w.comma = true
-    if w.top > 0 { close_opens(mut w) }
+    finish_value(mut w)
   }
   fn signed(w: mut Out, value: Int) <Alloc> {
     if w.tagged {
@@ -230,8 +270,7 @@ impl Writer[Out] {
     } else {
       append(mut w.bytes, Fmt.fmt(value))
     }
-    w.comma = true
-    if w.top > 0 { close_opens(mut w) }
+    finish_value(mut w)
   }
   fn unsigned(w: mut Out, value: u64) <Alloc> {
     if w.tagged {
@@ -244,18 +283,26 @@ impl Writer[Out] {
     } else {
       append(mut w.bytes, Fmt.fmt(value))
     }
-    w.comma = true
-    if w.top > 0 { close_opens(mut w) }
+    finish_value(mut w)
   }
   fn text(w: mut Out, value: str) <Alloc> {
-    if w.tagged {
-      start_tagged(mut w)
-    } else if w.comma {
-      append_ascii(mut w.bytes, ',')
+    if at_map_key(w) {
+      if w.comma {
+        append_ascii(mut w.bytes, ',')
+      }
+      quote(mut w, value)
+      append_ascii(mut w.bytes, ':')
+      w.comma = false
+      mark_map_value(mut w)
+    } else {
+      if w.tagged {
+        start_tagged(mut w)
+      } else if w.comma {
+        append_ascii(mut w.bytes, ',')
+      }
+      quote(mut w, value)
+      finish_value(mut w)
     }
-    quote(mut w, value)
-    w.comma = true
-    if w.top > 0 { close_opens(mut w) }
   }
   fn nothing(w: mut Out) <Alloc> {
     if w.tagged {
@@ -264,8 +311,7 @@ impl Writer[Out] {
       append_ascii(mut w.bytes, ',')
     }
     append(mut w.bytes, "null")
-    w.comma = true
-    if w.top > 0 { close_opens(mut w) }
+    finish_value(mut w)
   }
   fn absent(w: mut Out) <Alloc> {
     if w.tagged {
@@ -274,8 +320,7 @@ impl Writer[Out] {
       append_ascii(mut w.bytes, ',')
     }
     append(mut w.bytes, "null")
-    w.comma = true
-    if w.top > 0 { close_opens(mut w) }
+    finish_value(mut w)
   }
   fn present(w: mut Out) <Alloc> {
     if w.tagged {
@@ -296,8 +341,7 @@ impl Writer[Out] {
   fn end_sequence(w: mut Out) <Alloc> {
     append_ascii(mut w.bytes, ']')
     w.depth = saturating_sub(w.depth, 1)
-    w.comma = true
-    if w.top > 0 { close_opens(mut w) }
+    finish_value(mut w)
   }
   fn tuple(w: mut Out, size: Nat) <Alloc> {
     if w.tagged {
@@ -312,8 +356,7 @@ impl Writer[Out] {
   fn end_tuple(w: mut Out) <Alloc> {
     append_ascii(mut w.bytes, ']')
     w.depth = saturating_sub(w.depth, 1)
-    w.comma = true
-    if w.top > 0 { close_opens(mut w) }
+    finish_value(mut w)
   }
   fn structure(w: mut Out, name: str, fields: Nat) <Alloc> {
     if w.tagged {
@@ -357,8 +400,7 @@ impl Writer[Out] {
   fn end_structure(w: mut Out) <Alloc> {
     append_ascii(mut w.bytes, '}')
     w.depth = saturating_sub(w.depth, 1)
-    w.comma = true
-    if w.top > 0 { close_opens(mut w) }
+    finish_value(mut w)
   }
   fn case(w: mut Out, of: str, name: str, holds: bool) <Alloc> {
     match w.settings.cases {
@@ -377,8 +419,7 @@ impl Writer[Out] {
           w.top = w.opens.size
         } else {
           quote(mut w, name)
-          w.comma = true
-          if w.top > 0 { close_opens(mut w) }
+          finish_value(mut w)
         }
       }
       .tag(t) {
@@ -397,8 +438,7 @@ impl Writer[Out] {
           w.comma = true
         } else {
           append_ascii(mut w.bytes, '}')
-          w.comma = true
-          if w.top > 0 { close_opens(mut w) }
+          finish_value(mut w)
         }
       }
     }
@@ -410,14 +450,21 @@ impl Writer[Out] {
       append_ascii(mut w.bytes, ',')
     }
     w.comma = false
-    append_ascii(mut w.bytes, '[')
+    append_ascii(mut w.bytes, '{')
     w.depth = saturating_add(w.depth, 1)
+    push(mut w.maps, MapFrame(depth: w.depth, expect_key: true, below: w.map_top))
+    w.map_top = w.maps.size
   }
   fn end_map(w: mut Out) <Alloc> {
-    append_ascii(mut w.bytes, ']')
+    if w.map_top > 0 and w.map_top <= w.maps.size {
+      frame = w.maps[w.map_top - 1]
+      if frame.depth == w.depth {
+        w.map_top = frame.below
+      }
+    }
+    append_ascii(mut w.bytes, '}')
     w.depth = saturating_sub(w.depth, 1)
-    w.comma = true
-    if w.top > 0 { close_opens(mut w) }
+    finish_value(mut w)
   }
   fn raw(w: mut Out, of: str, bytes: Slice[Byte]) <Alloc> {
     if w.tagged {
@@ -435,8 +482,7 @@ impl Writer[Out] {
       // Bytes of another format are a text.
       quote(mut w, text_of(bytes))
     }
-    w.comma = true
-    if w.top > 0 { close_opens(mut w) }
+    finish_value(mut w)
   }
 }
 
@@ -507,7 +553,7 @@ fn same_bytes(bytes: List[Byte], t: str) -> bool {
 
 // The name of a field as `Out` writes it.
 fn written_name(name: str, camel: bool) -> str <Alloc> {
-  mut w = Out(settings: Json(cases: .key, names: .camel), bytes: new(), depth: 0, comma: false, tagged: false, opens: [], top: 0)
+  mut w = Out(settings: Json(cases: .key, names: .camel), bytes: new(), depth: 0, comma: false, tagged: false, opens: [], top: 0, maps: [], map_top: 0)
   if camel {
     camel_case(mut w, name)
   } else {
@@ -585,7 +631,7 @@ fn clash_in[T: Serialize](value: T, json: Json) -> Option[Clash] <Alloc> {
 }
 
 fn render[T: Serialize](value: T, json: Json) -> str <Alloc> {
-  mut w = Out(settings: json, bytes: new(), depth: 0, comma: false, tagged: false, opens: [], top: 0)
+  mut w = Out(settings: json, bytes: new(), depth: 0, comma: false, tagged: false, opens: [], top: 0, maps: [], map_top: 0)
   write(value, mut w)
   finish(take w.bytes)
 }
@@ -603,7 +649,7 @@ pub fn encode[T: Serialize](value: T) -> str <Alloc> {
 
 // A text as a string of JSON, between its quotes.
 pub fn string(s: str) -> str <Alloc> {
-  mut w = Out(settings: Json(cases: .key, names: .written), bytes: new(), depth: 0, comma: false, tagged: false, opens: [], top: 0)
+  mut w = Out(settings: Json(cases: .key, names: .written), bytes: new(), depth: 0, comma: false, tagged: false, opens: [], top: 0, maps: [], map_top: 0)
   quote(mut w, s)
   finish(take w.bytes)
 }
@@ -2440,6 +2486,113 @@ impl Reader[In] {
   }
   fn fail(r: mut In, problem: Problem) -> ReadError <Alloc> {
     read_error(r.text.bytes, Bad(at: r.mark, problem: problem))
+  }
+}
+
+fn map_key_slow(r: mut In) -> Result[Option[str], ReadError] <Alloc> {
+  b = r.text.bytes
+  mut a = skip_space(b, r.at)
+  c = byte(b, a)
+  if c == '}' {
+    moved(mut r, saturating_add(a, 1), a)
+    return Result.ok(Option.none)
+  }
+  if last_before(b, a) != '{' {
+    if c != ',' {
+      moved(mut r, r.at, a)
+      return failed_name(r, malformed(a))
+    }
+    a = skip_space(b, saturating_add(a, 1))
+  }
+  if byte(b, a) != '"' {
+    moved(mut r, r.at, a)
+    return failed_name(r, malformed(a))
+  }
+  match quoted(b, a) {
+    .err(e) {
+      moved(mut r, r.at, a)
+      failed_name(r, e)
+    }
+    .ok(q) {
+      colon = skip_space(b, q.end)
+      if byte(b, colon) != ':' {
+        moved(mut r, r.at, a)
+        failed_name(r, malformed(colon))
+      } else {
+        name = text_at(b, q, a)
+        moved(mut r, saturating_add(colon, 1), a)
+        Result.ok(Option.some(name))
+      }
+    }
+  }
+}
+
+impl MapReader[In] {
+  fn map(r: mut In) -> Result[(), ReadError] <Alloc> {
+    t = r.text
+    at0 = r.at
+    if not r.pending and at0 > 0 and at0 < t.size {
+      prev = t[at0 - 1]
+      if (prev == ':' or prev == ',' or prev == '[') and t[at0] == '{' {
+        r.mark = at0
+        r.at = at0 + 1
+        return Result.ok(())
+      }
+    }
+    match value_start(r) {
+      .err(e) { failed_unit(r, e) }
+      .ok(a) {
+        if byte(t.bytes, a) == '{' {
+          moved(mut r, saturating_add(a, 1), a)
+          Result.ok(())
+        } else {
+          moved(mut r, r.at, a)
+          failed_unit(r, wrong(t.bytes, a, "an object"))
+        }
+      }
+    }
+  }
+  fn map_key(r: mut In) -> Result[Option[str], ReadError] <Alloc> {
+    t = r.text
+    at0 = r.at
+    if at0 > 0 and at0 < t.size {
+      c = t[at0]
+      if c == '}' {
+        r.at = at0 + 1
+        r.mark = at0
+        r.pending = false
+        return Result.ok(Option.none)
+      }
+      mut a = at0
+      prev = t[at0 - 1]
+      mut ok_sep = false
+      if prev == '{' {
+        ok_sep = true
+      } else if prev > ' ' and c == ',' {
+        a = at0 + 1
+        ok_sep = true
+      }
+      if ok_sep and a < t.size and t[a] == '"' {
+        start = a + 1
+        loop i in start..t.size {
+          ch = t[i]
+          if ch > '\\' {
+          } else if ch == '"' {
+            colon = i + 1
+            if colon < t.size and t[colon] == ':' {
+              r.at = colon + 1
+              r.mark = a
+              r.pending = false
+              return Result.ok(Option.some(t[start..i]))
+            }
+            break
+          } else {
+            break
+          }
+        }
+      }
+    }
+    map_key_slow(mut r)
   }
 }
 

@@ -41,6 +41,11 @@ pub trait ProvenRaw[R, T] {
   fn raw_proven(r: mut R) -> Result[T, ReadError] <Alloc>
 }
 
+pub trait MapReader[R] {
+  fn map(r: mut R) -> Result[(), ReadError] <Alloc>
+  fn map_key(r: mut R) -> Result[Option[str], ReadError] <Alloc>
+}
+
 pub trait Deserialize[T] {
   fn read[R: Reader](from: mut R) -> Result[T, ReadError] <Alloc>
 }
