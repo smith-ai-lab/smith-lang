@@ -65,7 +65,7 @@ pub trait Gen[G, out T] {
 }
 ```
 
-Custom generators draw bounded `u64` choices from `ChoiceTape` with `draw_u64` or `draw_biased` (where `0` is the simplest choice) and mark removable variable-length items with `begin_span` and `end_span`. Shrinking deletes recorded spans and minimizes remaining choices toward `0` by binary search, preserving generator invariants (including `filter`, `map`, and `flat_map`).
+Custom generators draw bounded `u64` choices from a `ChoiceTape` (constructed with `choice_tape(seed)`) using `draw_u64` or `draw_biased` (where `0` is the simplest choice) and mark removable variable-length items with `begin_span` and `end_span`. Shrinking deletes recorded spans and minimizes remaining choices toward `0` by binary search, preserving generator invariants (including `filter`, `map`, and `flat_map`).
 
 | Function | Signature | Behaviour |
 | --- | --- | --- |

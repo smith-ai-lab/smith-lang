@@ -386,6 +386,41 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
 }
 ",
         ),
+        ("test", "ChoiceTape") => (
+            "ChoiceTape, choice_tape",
+            "fn main() {
+  f(choice_tape(1))
+}
+",
+        ),
+        ("test", "IntRange") => (
+            "IntRange, int_range",
+            "fn main() {
+  f(int_range(0, 10))
+}
+",
+        ),
+        ("test", "NatRange") => (
+            "NatRange, nat_range",
+            "fn main() {
+  f(nat_range(0, 10))
+}
+",
+        ),
+        ("test", "AsciiTextGen") => (
+            "AsciiTextGen, ascii_text",
+            "fn main() {
+  f(ascii_text(10))
+}
+",
+        ),
+        ("test", "TextGen") => (
+            "TextGen, text_gen",
+            "fn main() {
+  f(text_gen(10))
+}
+",
+        ),
         (_, other) => panic!("the test makes no `{other}`, so it needs a way to"),
     };
     let main = if takes {

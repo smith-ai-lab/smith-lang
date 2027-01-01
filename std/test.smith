@@ -781,19 +781,25 @@ pub fn end_span(tape: mut ChoiceTape, start: Nat) <Alloc> {
   }
 }
 
+// Creates a seeded `ChoiceTape` for driving `Gen` generators directly.
+pub fn choice_tape(seed: u64) -> ChoiceTape {
+  w = threefry(Words(first: 3, second: 0), Words(first: seed, second: 0))
+  new_tape(w.first, w.second)
+}
+
 fn truncate_u64(xs: List[u64], len: Nat) -> List[u64] <Alloc> {
-  limit = if len < xs.size { len } else { xs.size }
   mut made: List[u64] = []
-  loop i in 0..limit {
+  loop i in 0..xs.size {
+    if i >= len { break }
     push(mut made, xs[i])
   }
   made
 }
 
 fn truncate_spans(xs: List[ChoiceSpan], len: Nat) -> List[ChoiceSpan] <Alloc> {
-  limit = if len < xs.size { len } else { xs.size }
   mut made: List[ChoiceSpan] = []
-  loop i in 0..limit {
+  loop i in 0..xs.size {
+    if i >= len { break }
     push(mut made, xs[i])
   }
   made
@@ -817,18 +823,23 @@ fn decode_int_range(lo: Int, hi: Int, c: u64) -> Int
   requires lo <= hi
 {
   if lo >= 0 {
-    span: u64 = hi - lo
-    off: u64 = if c <= span { c } else { span }
-    return lo + off
+    if c <= hi - lo {
+      return lo + c
+    }
+    return hi
   }
   if hi <= 0 {
-    span: u64 = hi - lo
-    off: u64 = if c <= span { c } else { span }
-    return hi - off
+    if c <= hi - lo {
+      return hi - c
+    }
+    return lo
   }
   down: u64 = -lo
   up: u64 = hi
   small: u64 = if down < up { down } else { up }
+  if small > 9223372036854775807 {
+    return 0
+  }
   both_end: u64 = small * 2
   if c == 0 {
     return 0
@@ -843,13 +854,21 @@ fn decode_int_range(lo: Int, hi: Int, c: u64) -> Int
   }
   extra: u64 = c - both_end
   if up > down {
-    limit: u64 = up - small
-    step: u64 = if extra <= limit { extra } else { limit }
-    return small + step
+    if small <= up {
+      step: u64 = if extra <= up - small { extra } else { up - small }
+      if small + step <= 9223372036854775807 {
+        return small + step
+      }
+    }
+    return hi
   }
-  limit: u64 = down - small
-  step: u64 = if extra <= limit { extra } else { limit }
-  -(small + step)
+  if small <= down {
+    step: u64 = if extra <= down - small { extra } else { down - small }
+    if small + step <= 9223372036854775808 {
+      return -(small + step)
+    }
+  }
+  lo
 }
 
 impl Gen[IntRange, Int] {
@@ -877,8 +896,10 @@ impl Gen[NatRange, Nat] {
     if g.lo > g.hi { return .none }
     span: u64 = g.hi - g.lo
     c = draw_biased(mut tape, span)
-    off: u64 = if c <= span { c } else { span }
-    .some(g.lo + off)
+    if c <= g.hi - g.lo {
+      return .some(g.lo + c)
+    }
+    .some(g.hi)
   }
 }
 
@@ -1189,15 +1210,16 @@ struct CandidateHit {
 }
 
 fn delete_spans(choices: List[u64], spans: List[ChoiceSpan], from: Nat, to: Nat) -> List[u64] <Alloc> {
-  end = if to < spans.size { to } else { spans.size }
   mut made: List[u64] = []
   loop k in 0..choices.size {
     mut drop = false
-    loop s_idx in from..end {
-      sp = spans[s_idx]
-      if k >= sp.start and k < sp.end {
-        drop = true
-        break
+    loop s_idx in 0..spans.size {
+      if s_idx >= from and s_idx < to {
+        sp = spans[s_idx]
+        if k >= sp.start and k < sp.end {
+          drop = true
+          break
+        }
       }
     }
     if not drop {
