@@ -1826,6 +1826,137 @@ assert.strictEqual(logEl.childNodes[1].hasAttribute("data-smith-oob"), false);
 
 assert.strictEqual(root.querySelector("#banner"), null, "delete OOB removes target");
 
+// 4. Test URL validation in push-url / replace-url (mock without origin + real origin)
+const beforeBadLen = historyLog.length;
+for (const bad of [
+  "",
+  "   ",
+  "javascript:alert(1)",
+  "JAVASCRIPT:alert(1)",
+  "data:text/html,<h1>x</h1>",
+  "vbscript:msgbox(1)",
+  "//evil.com/path",
+  "\\\\evil.com/path",
+  "/bad\nheader",
+  "https://evil.com/phish",
+]) {
+  ui["push-url"](...allocStr(bad));
+  ui["replace-url"](...allocStr(bad));
+}
+assert.strictEqual(historyLog.length, beforeBadLen, "unsafe URLs must be ignored");
+
+// With origin/href present: same-origin allowed, cross-origin and schemes rejected
+const originLog = [];
+const originWin = {
+  location: { origin: "https://app.example", href: "https://app.example/inbox", pathname: "/inbox", search: "" },
+  history: {
+    pushState(_s, _t, u) { originLog.push(["push", u]); },
+    replaceState(_s, _t, u) { originLog.push(["replace", u]); },
+  },
+};
+const originUi = SmithUi.createUiImports(root, () => fakeExports, { window: originWin });
+originUi["push-url"](...allocStr("https://app.example/tasks?a=1"));
+originUi["replace-url"](...allocStr("/tasks?a=2"));
+originUi["push-url"](...allocStr("https://evil.com/steal"));
+originUi["push-url"](...allocStr("javascript:alert(1)"));
+originUi["push-url"](...allocStr("data:text/plain,hi"));
+originUi["push-url"](...allocStr("//evil.com/path"));
+assert.deepStrictEqual(originLog, [
+  ["push", "https://app.example/tasks?a=1"],
+  ["replace", "/tasks?a=2"],
+]);
+
+// Throwing pushState / replaceState must not throw into Wasm
+const throwingWin = {
+  location: { pathname: "/", search: "" },
+  history: {
+    pushState() { throw new Error("SecurityError"); },
+    replaceState() { throw new Error("SecurityError"); },
+  },
+};
+const throwingUi = SmithUi.createUiImports(root, () => fakeExports, { window: throwingWin });
+throwingUi["push-url"](...allocStr("/safe"));
+throwingUi["replace-url"](...allocStr("/safe"));
+
+// 5. Test safe CSS selector handling, OOB target scoping, sensitive tags, and parseOobSpec
+// Make querySelector throw SyntaxError on invalid selectors like "[bad" or "#123"
+const origQs = Element.prototype.querySelector;
+Element.prototype.querySelector = function(sel) {
+  if (sel.startsWith("[") && !sel.endsWith("]")) throw new SyntaxError("invalid selector");
+  if (/^#\d/.test(sel)) throw new SyntaxError("invalid id selector");
+  return origQs.call(this, sel);
+};
+const numericEl = new Element("span", doc);
+numericEl.setAttribute("id", "123");
+numericEl.textContent = "orig-123";
+root.appendChild(numericEl);
+
+// Outside-root element and sensitive tags (<head>, <script>)
+const outsideEl = new Element("div", doc);
+outsideEl.setAttribute("id", "outside");
+outsideEl.textContent = "safe-outside";
+const headEl = new Element("head", doc);
+headEl.setAttribute("id", "head-el");
+headEl.textContent = "orig-head";
+const scriptEl = new Element("script", doc);
+scriptEl.setAttribute("id", "script-el");
+scriptEl.textContent = "orig-script";
+root.appendChild(scriptEl);
+const origDocQs = doc.querySelector;
+const origDocById = doc.getElementById;
+doc.querySelector = (sel) => {
+  if (sel === "#outside") return outsideEl;
+  if (sel === "head" || sel === "#head-el") return headEl;
+  return origDocQs(sel);
+};
+doc.getElementById = (id) => {
+  if (id === "123") return numericEl;
+  if (id === "outside") return outsideEl;
+  if (id === "head-el") return headEl;
+  if (id === "script-el") return scriptEl;
+  return origDocById(id);
+};
+
+// Malformed OOB selector must not throw; #123 falls back to getElementById within root;
+// #outside, head, and script must NOT be mutated by OOB swaps
+SmithUi.applySwap(
+  root,
+  "#list",
+  "inner",
+  '<li>Safe</li>' +
+  '<span data-smith-oob="inner:[bad">Nope</span>' +
+  '<span id="123" data-smith-oob="inner:#123">patched-123</span>' +
+  '<div data-smith-oob="inner:#outside">Hacked</div>' +
+  '<head data-smith-oob="inner:head">HackedHead</head>' +
+  '<div data-smith-oob="inner:#head-el">HackedHeadId</div>' +
+  '<script data-smith-oob="inner:#script-el">alert(1)</script>'
+);
+assert.strictEqual(numericEl.textContent, "patched-123", "#123 falls back to getElementById within root");
+assert.strictEqual(outsideEl.textContent, "safe-outside", "OOB must not escape root");
+assert.strictEqual(headEl.textContent, "orig-head", "OOB must not mutate <head>");
+assert.strictEqual(scriptEl.textContent, "orig-script", "OOB must not mutate <script>");
+
+// parseOobSpec with non-mode colons (e.g. CSS pseudo-classes)
+assert.deepStrictEqual(SmithUi.parseOobSpec("li:first-child", {}), { mode: 6, target: "li:first-child" });
+assert.deepStrictEqual(SmithUi.parseOobSpec("inner:li:first-child", {}), { mode: 0, target: "li:first-child" });
+assert.deepStrictEqual(SmithUi.parseOobSpec(":#badge", {}), { mode: 6, target: "#badge" });
+
+// 6. Test defensive try/catch on <dialog> / popover methods
+const brokenOverlay = new Element("dialog", doc);
+brokenOverlay.setAttribute("id", "broken-overlay");
+brokenOverlay.showModal = () => { throw new Error("InvalidStateError"); };
+brokenOverlay.close = () => { throw new Error("InvalidStateError"); };
+brokenOverlay.showPopover = () => { throw new Error("InvalidStateError"); };
+brokenOverlay.hidePopover = () => { throw new Error("InvalidStateError"); };
+brokenOverlay.togglePopover = () => { throw new Error("InvalidStateError"); };
+root.appendChild(brokenOverlay);
+
+ui["show-modal"](...allocStr("#broken-overlay"));
+ui["close-dialog"](...allocStr("#broken-overlay"));
+ui["show-popover"](...allocStr("#broken-overlay"));
+ui["hide-popover"](...allocStr("#broken-overlay"));
+ui["toggle-popover"](...allocStr("#broken-overlay"));
+
 console.log("ALL_SHELL_RUNTIME_OK");
 "##;
 
