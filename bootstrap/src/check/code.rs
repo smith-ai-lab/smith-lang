@@ -109,6 +109,7 @@ pub(super) fn check_intrinsic<'a>(
         | "__code_fn_body"
         | "__code_has_fn_body"
         | "__code_match_bodies"
+        | "__code_match_patterns"
         | "__code_lit_float"
         | "__code_lit_int"
         | "__code_lit_str"
@@ -205,7 +206,10 @@ pub(super) fn check_intrinsic<'a>(
         "__code_destructure_names" => Ty::List(vec![Ty::Text]),
         "__code_type_dims" => nat_list(),
         "__code_for_indices" => str_nat_pair_list(),
-        "__code_type_fields" | "__code_fn_params" | "__code_destructure_leaves" => str_pair_list(),
+        "__code_type_fields"
+        | "__code_fn_params"
+        | "__code_destructure_leaves"
+        | "__code_match_patterns" => str_pair_list(),
         "__code_args" | "__code_match_bodies" => code_list(),
         "__code_make_fields" => named_code_list(),
         _ => code_wanted(),
@@ -4443,6 +4447,60 @@ impl<'a> Evaluator<'a> {
                             self.defs,
                             self.value_calls,
                         )));
+                    }
+                }
+                Ok(Val::List(out))
+            }
+            "__code_match_patterns" => {
+                let cv = self.expect_code(&c.args[0].value, env)?;
+                let mut out = Vec::new();
+                if let Some(Expr::Match(m)) = cv.as_expr() {
+                    for arm in &m.arms {
+                        let (kind, val) = match &arm.pattern {
+                            Pattern::Bind { name, .. } if name == "_" => {
+                                ("wildcard", String::from("_"))
+                            }
+                            Pattern::Bind { name, .. } if name == "true" || name == "false" => {
+                                ("bool", name.clone())
+                            }
+                            Pattern::Bind { name, .. } => ("bind", name.clone()),
+                            Pattern::Case {
+                                name, inner: None, ..
+                            } if name == "true" || name == "false" => ("bool", name.clone()),
+                            Pattern::Case {
+                                name, inner: None, ..
+                            } => ("case", format!(".{name}")),
+                            Pattern::Case {
+                                name,
+                                inner: Some(inner),
+                                ..
+                            } => match inner.as_ref() {
+                                Pattern::Bind { name: b, .. } if name == "some" => {
+                                    ("case_some", b.clone())
+                                }
+                                Pattern::Bind { name: b, .. } => {
+                                    ("case_bind", format!(".{name}:{b}"))
+                                }
+                                _ => ("other", String::new()),
+                            },
+                            Pattern::Number {
+                                magnitude,
+                                negative,
+                                ..
+                            } => (
+                                "int",
+                                if *negative {
+                                    format!("-{magnitude}")
+                                } else {
+                                    magnitude.to_string()
+                                },
+                            ),
+                            Pattern::Text { text, .. } => {
+                                ("str", String::from_utf8_lossy(text).into_owned())
+                            }
+                            _ => ("other", String::new()),
+                        };
+                        out.push(Val::Tuple(vec![Val::Str(kind.to_string()), Val::Str(val)]));
                     }
                 }
                 Ok(Val::List(out))
