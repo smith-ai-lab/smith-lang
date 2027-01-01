@@ -1,4 +1,4 @@
-use std.bits (bit_and, bit_or, shift_left)
+use std.bits (bit_and, shift_left)
 use std.float (abs, is_nan)
 use std.int (wrapping_add)
 use std.list (copy, freeze, push)

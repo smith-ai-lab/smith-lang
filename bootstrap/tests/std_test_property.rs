@@ -58,7 +58,6 @@ fn run_smith(source: &str) -> String {
 fn property_generators_and_combinators_pass_over_all_primitives() {
     let source = r#"use std.console (Console, print)
 use std.int (wrapping_mul)
-use std.list (contains)
 use std.test (
   Failed,
   ascii_text,
