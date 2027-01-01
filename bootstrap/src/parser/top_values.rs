@@ -95,10 +95,27 @@ pub(super) fn read_as_calls(functions: &mut [Function], errors: &mut Vec<Error>)
     named_twice(functions, &values, errors);
     let names: HashSet<&str> = values.iter().map(|(n, _)| n.as_str()).collect();
     for f in functions.iter_mut() {
-        for p in &f.params {
+        for p in &mut f.params {
             if names.contains(p.name.as_str()) {
                 errors.push(defined_again(&p.name, p.pos));
             }
+            if let Some(default) = &mut p.default {
+                rewrite(default, &names, errors);
+            }
+        }
+        if let Some((name, pos)) = &f.result_name
+            && names.contains(name.as_str())
+        {
+            errors.push(defined_again(name, *pos));
+        }
+        for e in &mut f.requires {
+            rewrite(e, &names, errors);
+        }
+        for e in &mut f.ensures {
+            rewrite(e, &names, errors);
+        }
+        for e in &mut f.decreases {
+            rewrite(e, &names, errors);
         }
         rewrite_block(&mut f.body, &names, errors);
     }

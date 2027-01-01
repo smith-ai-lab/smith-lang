@@ -66,6 +66,14 @@ pub const ONCE: &[Test] = &[
         "a_value_at_the_top_level_that_needs_an_effect_or_is_defined_by_itself_is_one_error_at_its_name",
         a_value_at_the_top_level_that_needs_an_effect_or_is_defined_by_itself_is_one_error_at_its_name,
     ),
+    (
+        "top_level_constant_bounds_propagate_locally_into_arith_and_requires",
+        top_level_constant_bounds_propagate_locally_into_arith_and_requires,
+    ),
+    (
+        "pub_constant_bounds_propagate_across_module_boundaries",
+        pub_constant_bounds_propagate_across_module_boundaries,
+    ),
 ];
 
 /// The executables of the programs are checked against the evaluator.
@@ -754,3 +762,360 @@ fn a_value_at_the_top_level_that_needs_an_effect_or_is_defined_by_itself_is_one_
         },
     );
 }
+
+/// Top-level integer constants propagate their proven literal and range bounds
+/// locally into `arith`, `requires`, overflow, and indexing checks, while
+/// non-literal values only propagate their declared/proven range.
+fn top_level_constant_bounds_propagate_locally_into_arith_and_requires() {
+    let valid = "\
+use std.console (Console, print)
+
+LIMIT: Nat = 200
+OFFSET: Int = -5
+DOUBLE: Nat = LIMIT * 2
+UNANNOTATED = 150
+SINGLE: 200..201 = 200
+
+fn compute_bounded() -> 10..201 { 50 }
+BOUNDED: 10..201 = compute_bounded()
+
+fn need_at_least(x: Nat) -> Nat
+  requires x >= 100
+{
+  x
+}
+
+fn need_bounded(x: Nat) -> Nat
+  requires x >= 10 and x <= 200
+{
+  x
+}
+
+fn to_byte() -> 0..256 { LIMIT }
+
+fn add_below(x: Nat) -> Nat
+  requires x < LIMIT
+{
+  x + 1
+}
+
+fn mul_by_limit(x: Nat) -> Nat
+  requires x < 100
+{
+  x * LIMIT
+}
+
+fn sub_offset(x: 0..100) -> 0..106 { x - OFFSET }
+
+fn under_limit(x: Nat) -> 0..200
+  requires x < LIMIT
+{
+  x
+}
+
+fn at_limit(xs: List[Nat]) -> Nat
+  requires xs.size > LIMIT
+{
+  xs[LIMIT]
+}
+
+fn main() <Console, Alloc> {
+  a = need_at_least(LIMIT)
+  b = need_at_least(DOUBLE)
+  c = need_at_least(UNANNOTATED)
+  d = need_at_least(SINGLE)
+  e = need_bounded(BOUNDED)
+  print(\"{a} {b} {c} {d} {e} {to_byte()} {add_below(199)} {mul_by_limit(5)} {sub_offset(10)} {under_limit(42)}\")
+}
+";
+    assert_eq!(
+        printed(valid),
+        "200 400 150 200 50 200 200 1000 15 42\n"
+    );
+
+    // Soundness: a small constant still fails a stricter `requires`.
+    let too_small = "\
+SMALL: Nat = 2
+
+fn need_four(x: Nat) -> Nat
+  requires x >= 4
+{
+  x
+}
+
+fn main() {
+  _ = need_four(SMALL)
+}
+";
+    assert!(
+        !errors(too_small).is_empty(),
+        "expected SMALL = 2 to be rejected by requires x >= 4"
+    );
+
+    // Soundness: a non-literal `Nat` constant does not assume its runtime value.
+    let dynamic_nat = "\
+fn compute() -> Nat { 200 }
+DYNAMIC: Nat = compute()
+
+fn need_four(x: Nat) -> Nat
+  requires x >= 4
+{
+  x
+}
+
+fn main() {
+  _ = need_four(DYNAMIC)
+}
+";
+    assert!(
+        !errors(dynamic_nat).is_empty(),
+        "expected non-literal DYNAMIC: Nat = compute() to be rejected by requires x >= 4"
+    );
+
+    // Soundness: a non-literal ranged constant cannot exceed its declared range proof.
+    let dynamic_range_too_tight = "\
+fn compute() -> 10..201 { 50 }
+BOUNDED: 10..201 = compute()
+
+fn need_eleven(x: Nat) -> Nat
+  requires x >= 11
+{
+  x
+}
+
+fn main() {
+  _ = need_eleven(BOUNDED)
+}
+";
+    assert!(
+        !errors(dynamic_range_too_tight).is_empty(),
+        "expected BOUNDED: 10..201 to be rejected by requires x >= 11"
+    );
+}
+
+/// Exported `pub` integer constants (both plain typed like `Nat`/`Int`,
+/// derived constant expressions, and explicit singleton/interval ranges)
+/// propagate their proven bounds across module boundaries via both `use`
+/// imports and qualified `mod.CONST` access, including with warm module cache.
+fn pub_constant_bounds_propagate_across_module_boundaries() {
+    let limits = "\
+pub MAX_ITEMS: Nat = 200
+pub SINGLE_MAX: 200..201 = 200
+pub DERIVED: Nat = MAX_ITEMS + 50
+pub SMALL: Nat = 2
+pub SIGNED_BASE: Int = -10
+
+fn compute_range() -> 10..201 { 50 }
+pub RANGE_CONST: 10..201 = compute_range()
+
+fn compute_nat() -> Nat { 200 }
+pub DYNAMIC_NAT: Nat = compute_nat()
+
+pub fn check_under(x: Nat) -> Nat
+  requires x <= MAX_ITEMS
+{
+  x + 1
+}
+";
+
+    let valid_main = "\
+use limits
+use limits (MAX_ITEMS, SINGLE_MAX, DERIVED, SMALL, SIGNED_BASE, RANGE_CONST, check_under)
+use std.console (Console, print)
+
+fn need_at_least(x: Nat) -> Nat
+  requires x >= 100
+{
+  x
+}
+
+fn need_range(x: Nat) -> Nat
+  requires x >= 10 and x <= 200
+{
+  x
+}
+
+fn to_byte_plain() -> 0..256 { MAX_ITEMS }
+fn to_byte_qual() -> 0..256 { limits.SINGLE_MAX }
+
+fn add_under_max(x: Nat) -> Nat
+  requires x < MAX_ITEMS
+{
+  x + 1
+}
+
+fn mul_by_max(x: Nat) -> Nat
+  requires x < 100
+{
+  x * limits.MAX_ITEMS
+}
+
+fn add_into_byte(x: Nat) -> 0..256
+  requires x < 50
+{
+  x + limits.MAX_ITEMS
+}
+
+fn pick_list(xs: List[Nat]) -> Nat
+  requires xs.size > MAX_ITEMS
+{
+  xs[MAX_ITEMS]
+}
+
+fn pick_array(arr: [4]0..1000) -> Nat {
+  arr[SMALL] + arr[limits.SMALL]
+}
+
+fn shift_signed(x: 0..50) -> 0..61 { x - SIGNED_BASE }
+
+fn main() <Console, Alloc> {
+  a = need_at_least(MAX_ITEMS)
+  b = need_at_least(limits.MAX_ITEMS)
+  c = need_at_least(SINGLE_MAX)
+  d = need_at_least(limits.SINGLE_MAX)
+  e = need_at_least(DERIVED)
+  r = need_range(RANGE_CONST)
+  arr: [4]0..1000 = [10, 20, 30, 40]
+  print(\"{a} {b} {c} {d} {e} {r} {to_byte_plain()} {to_byte_qual()} {add_under_max(10)} {mul_by_max(3)} {add_into_byte(5)} {pick_array(arr)} {shift_signed(5)} {check_under(199)}\")
+}
+";
+
+    let program = lower_project(valid_main.as_bytes(), &[("limits", limits)])
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let out = String::from_utf8(scalar::run(&program).stdout).unwrap();
+    assert_eq!(
+        out,
+        "200 200 200 200 250 50 200 200 11 600 205 60 15 200\n"
+    );
+
+    // Warm module cache: a second compilation reusing cached `limits` must still
+    // propagate `pub` constant bounds cleanly.
+    let cache_dir = std::env::temp_dir().join(format!(
+        "smith-const-bounds-cache-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    smith::cache::with_dir(cache_dir.clone(), || {
+        let p1 = lower_project(valid_main.as_bytes(), &[("limits", limits)])
+            .unwrap_or_else(|e| panic!("cold cache: {e:?}"));
+        let p2 = lower_project(valid_main.as_bytes(), &[("limits", limits)])
+            .unwrap_or_else(|e| panic!("warm cache: {e:?}"));
+        assert_eq!(
+            scalar::run(&p1).stdout,
+            scalar::run(&p2).stdout,
+            "warm cache output mismatch"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&cache_dir);
+
+    // Negative test: imported `pub SMALL: Nat = 2` is rejected when `requires x >= 4`.
+    let reject_small_imported = "\
+use limits (SMALL)
+
+fn need_four(x: Nat) -> Nat
+  requires x >= 4
+{
+  x
+}
+
+fn main() {
+  _ = need_four(SMALL)
+}
+";
+    assert!(
+        lower_project(reject_small_imported.as_bytes(), &[("limits", limits)]).is_err(),
+        "expected imported SMALL = 2 to fail requires x >= 4"
+    );
+
+    // Negative test: qualified `limits.SMALL` is also rejected when `requires x >= 4`.
+    let reject_small_qualified = "\
+use limits
+
+fn need_four(x: Nat) -> Nat
+  requires x >= 4
+{
+  x
+}
+
+fn main() {
+  _ = need_four(limits.SMALL)
+}
+";
+    assert!(
+        lower_project(reject_small_qualified.as_bytes(), &[("limits", limits)]).is_err(),
+        "expected qualified limits.SMALL = 2 to fail requires x >= 4"
+    );
+
+    // Negative test: callee's own `requires x <= MAX_ITEMS` still rejects `201`.
+    let reject_callee_requires = "\
+use limits (check_under)
+
+fn main() {
+  _ = check_under(201)
+}
+";
+    assert!(
+        lower_project(reject_callee_requires.as_bytes(), &[("limits", limits)]).is_err(),
+        "expected check_under(201) to fail requires x <= MAX_ITEMS"
+    );
+
+    // Soundness: imported non-literal `DYNAMIC_NAT` is rejected by `requires x >= 4`.
+    let reject_dynamic = "\
+use limits (DYNAMIC_NAT)
+
+fn need_four(x: Nat) -> Nat
+  requires x >= 4
+{
+  x
+}
+
+fn main() {
+  _ = need_four(DYNAMIC_NAT)
+}
+";
+    assert!(
+        lower_project(reject_dynamic.as_bytes(), &[("limits", limits)]).is_err(),
+        "expected imported non-literal DYNAMIC_NAT to fail requires x >= 4"
+    );
+
+    // Soundness: imported non-literal `RANGE_CONST: 10..201` is rejected by `requires x >= 11`.
+    let reject_range_too_tight = "\
+use limits (RANGE_CONST)
+
+fn need_eleven(x: Nat) -> Nat
+  requires x >= 11
+{
+  x
+}
+
+fn main() {
+  _ = need_eleven(RANGE_CONST)
+}
+";
+    assert!(
+        lower_project(reject_range_too_tight.as_bytes(), &[("limits", limits)]).is_err(),
+        "expected imported RANGE_CONST: 10..201 to fail requires x >= 11"
+    );
+
+    // Soundness: a parameter shadowing an imported `pub` constant must never
+    // fall through to the imported constant when the call argument has no `Lin`.
+    let shadow_mod = "pub x: Nat = 100\n";
+    let reject_shadow_param = "\
+use m (x)
+
+fn f(x: Nat) -> Nat
+  requires x >= 50
+{
+  x
+}
+
+fn main() {
+  _ = f(0 ^ 1)
+}
+";
+    assert!(
+        lower_project(reject_shadow_param.as_bytes(), &[("m", shadow_mod)]).is_err(),
+        "expected parameter `x` shadowing imported `m.x = 100` to reject `f(0 ^ 1)`"
+    );
+}
+
