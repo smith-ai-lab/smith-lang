@@ -4340,12 +4340,19 @@ fn remove_node_attr_rec(node: Node, target_id: str, name: str, depth: Nat) -> No
 // Handles `std.ui.Ui` (`render`, `swap`, `set_attr`, `measure`, `get_value`,
 // `set_value`, `get_checked`, `set_checked`, `push_url`, `replace_url`,
 // `location`, `focus`, `blur`, `scroll_into_view`, `show_modal`,
-// `close_dialog`, `show_popover`, `hide_popover`, `toggle_popover`) directly
-// against a live `std.view.Node` tree, returning `(updated_root, result)` with
-// zero web browser and zero JavaScript.
+// `close_dialog`, `show_popover`, `hide_popover`, `toggle_popover`,
+// `set_timeout`, `clear_timeout`, `request_animation_frame`,
+// `cancel_animation_frame`, `storage_get`, `storage_set`, `storage_remove`,
+// `idb_get`, `idb_set`, `idb_delete`, `idb_list`, `webauthn_create`,
+// `webauthn_get`, `clipboard_write`, `is_online`) directly against a live
+// `std.view.Node` tree, returning `(updated_root, result)` with zero web
+// browser and zero JavaScript.
 pub fn with_ui[R](root: Node, body: fn() -> R <Ui, Alloc>) -> (Node, R) <Alloc> {
   mut cur = clone_node(root)
   mut cur_location = "/"
+  mut cur_storage: List[(str, Option[str])] = []
+  mut next_timer_id: u32 = 1
+  mut next_raf_id: u32 = 1
   res = Ui(
     render: fn(html) {
       match parse(html) {
@@ -4445,6 +4452,46 @@ pub fn with_ui[R](root: Node, body: fn() -> R <Ui, Alloc>) -> (Node, R) <Alloc> 
         }
       }
     },
+    set_timeout: fn(_ms, _action, _payload) {
+      id = next_timer_id
+      if id < 4294967295 {
+        next_timer_id = id + 1
+      }
+      id
+    },
+    clear_timeout: fn(_id) { },
+    request_animation_frame: fn(_action, _payload) {
+      id = next_raf_id
+      if id < 4294967295 {
+        next_raf_id = id + 1
+      }
+      id
+    },
+    cancel_animation_frame: fn(_id) { },
+    storage_get: fn(key) {
+      mut found: Option[str] = .none
+      loop entry in cur_storage {
+        (k, v) = entry
+        if k == key {
+          found = v
+        }
+      }
+      found
+    },
+    storage_set: fn(key, value) {
+      push(mut cur_storage, (key, .some(value)))
+    },
+    storage_remove: fn(key) {
+      push(mut cur_storage, (key, .none))
+    },
+    idb_get: fn(_store, _key, _on_result) { },
+    idb_set: fn(_store, _key, _value, _on_result) { },
+    idb_delete: fn(_store, _key, _on_result) { },
+    idb_list: fn(_store, _on_result) { },
+    webauthn_create: fn(_options_json, _on_result) { },
+    webauthn_get: fn(_options_json, _on_result) { },
+    clipboard_write: fn(_text) { },
+    is_online: { true },
     body: body,
   )
   (cur, res)

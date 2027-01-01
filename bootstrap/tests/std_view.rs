@@ -69,6 +69,10 @@ pub const ONCE: &[Test] = &[
         "view_with_ui_handles_history_dialog_and_popover_ops",
         view_with_ui_handles_history_dialog_and_popover_ops,
     ),
+    (
+        "view_with_ui_handles_timers_storage_and_browser_ops",
+        view_with_ui_handles_timers_storage_and_browser_ops,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -1105,6 +1109,55 @@ fn main() <Console, Alloc> {
         eval_stdout(source),
         "/|/tasks|/tasks?filter=open:true:true:false:false\n"
     );
+}
+
+fn view_with_ui_handles_timers_storage_and_browser_ops() {
+    let source = r##"use std.console (Console, print)
+use std.ui (Ui)
+use std.ui
+use std.view
+
+fn run_browser_ops() -> str <Ui, Alloc> {
+  t1 = ui.set_timeout(250, "dismiss_toast", "")
+  t2 = ui.set_timeout(500, "reconnect", "\{\}")
+  ui.clear_timeout(t1)
+  f1 = ui.request_animation_frame("tick", "")
+  ui.cancel_animation_frame(f1)
+  s0 = match ui.storage_get("theme") {
+    .some(v) { v }
+    .none { "none" }
+  }
+  ui.storage_set("theme", "dark")
+  s1 = match ui.storage_get("theme") {
+    .some(v) { v }
+    .none { "none" }
+  }
+  ui.storage_remove("theme")
+  s2 = match ui.storage_get("theme") {
+    .some(v) { v }
+    .none { "none" }
+  }
+  ui.idb_set("queue", "k1", "v1", "on_idb")
+  ui.idb_get("queue", "k1", "on_idb")
+  ui.idb_list("queue", "on_idb")
+  ui.idb_delete("queue", "k1", "on_idb")
+  ui.webauthn_create("\{\}", "on_reg")
+  ui.webauthn_get("\{\}", "on_auth")
+  ui.clipboard_write("copied")
+  online = ui.is_online()
+  "{t1},{t2},{f1}|{s0}|{s1}|{s2}|{online}"
+}
+
+fn main() <Console, Alloc> {
+  seed = match view.parse("<div></div>") {
+    .ok(n) { n }
+    .err(_) { .text("") }
+  }
+  (_, summary) = view.with_ui(seed) { run_browser_ops() }
+  print("{summary}")
+}
+"##;
+    assert_eq!(eval_stdout(source), "1,2,1|none|dark|none|true\n");
 }
 
 

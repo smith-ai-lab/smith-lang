@@ -95,7 +95,7 @@ fn main() <Console, Alloc> {
 
 ## Native `std.ui.Ui` effect handler
 
-`with_ui[R](root: Node, body: fn() -> R <Ui, Alloc>) -> (Node, R) <Alloc>` handles [`std.ui`](ui.md)'s `Ui` effect (`render`, `swap`, `set_attr`, `measure`, `get_value`, `set_value`, `get_checked`, `set_checked`, `push_url`, `replace_url`, `location`, `focus`, `blur`, `scroll_into_view`, `show_modal`, `close_dialog`, `show_popover`, `hide_popover`, `toggle_popover`) directly against a `std.view.Node` tree and returns `(updated_root, result)` with zero web browser and zero JavaScript.
+`with_ui[R](root: Node, body: fn() -> R <Ui, Alloc>) -> (Node, R) <Alloc>` handles [`std.ui`](ui.md)'s `Ui` effect (`render`, `swap`, `set_attr`, `measure`, `get_value`, `set_value`, `get_checked`, `set_checked`, `push_url`, `replace_url`, `location`, `focus`, `blur`, `scroll_into_view`, `show_modal`, `close_dialog`, `show_popover`, `hide_popover`, `toggle_popover`, `set_timeout`, `clear_timeout`, `request_animation_frame`, `cancel_animation_frame`, `storage_get`, `storage_set`, `storage_remove`, `idb_get`, `idb_set`, `idb_delete`, `idb_list`, `webauthn_create`, `webauthn_get`, `clipboard_write`, `is_online`) directly against a `std.view.Node` tree and returns `(updated_root, result)` with zero web browser and zero JavaScript.
 
 ## The forms
 

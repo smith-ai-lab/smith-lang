@@ -28,6 +28,10 @@ pub const ONCE: &[Test] = &[
         ui_capture_history_focus_scroll_dialog_and_popover_ops,
     ),
     (
+        "ui_capture_timers_storage_idb_webauthn_clipboard_and_online_ops",
+        ui_capture_timers_storage_idb_webauthn_clipboard_and_online_ops,
+    ),
+    (
         "ui_hypermedia_helpers_emit_expected_data_attributes",
         ui_hypermedia_helpers_emit_expected_data_attributes,
     ),
@@ -42,6 +46,10 @@ pub const ONCE: &[Test] = &[
     (
         "ui_popstate_toggle_cancel_and_oob_helpers_emit_strict_csp_attributes",
         ui_popstate_toggle_cancel_and_oob_helpers_emit_strict_csp_attributes,
+    ),
+    (
+        "ui_online_offline_helpers_and_event_dispatch",
+        ui_online_offline_helpers_and_event_dispatch,
     ),
     (
         "ui_lifecycle_helpers_reject_non_serializable_payloads_at_compile_time",
@@ -66,6 +74,10 @@ pub const ONCE: &[Test] = &[
     (
         "ui_runtime_js_history_focus_dialog_popover_and_oob_in_node",
         ui_runtime_js_history_focus_dialog_popover_and_oob_in_node,
+    ),
+    (
+        "ui_runtime_js_timers_storage_idb_webauthn_clipboard_and_online_in_node",
+        ui_runtime_js_timers_storage_idb_webauthn_clipboard_and_online_in_node,
     ),
     (
         "ui_helpers_escape_attribute_values_and_ignore_calls_after_children",
@@ -148,6 +160,7 @@ fn main() <Console, Alloc> {
       .show_popover(t) { print("show_popover:{t}") }
       .hide_popover(t) { print("hide_popover:{t}") }
       .toggle_popover(t) { print("toggle_popover:{t}") }
+      _ { }
     }
   }
   if ops.size == 10 {
@@ -1976,6 +1989,651 @@ console.log("ALL_SHELL_RUNTIME_OK");
     assert_eq!(
         String::from_utf8(output.stdout).unwrap().trim(),
         "ALL_SHELL_RUNTIME_OK"
+    );
+}
+
+fn ui_capture_timers_storage_idb_webauthn_clipboard_and_online_ops() {
+    let source = r##"use std.console (Console, print)
+use std.ui (
+  IdbDeleteOp,
+  IdbGetOp,
+  IdbListOp,
+  IdbSetOp,
+  RequestAnimationFrameOp,
+  SetTimeoutOp,
+  StorageSetOp,
+  Ui,
+  UiOp,
+  WebAuthnOp,
+  cancel_animation_frame,
+  capture,
+  clear_timeout,
+  clipboard_write,
+  idb_delete,
+  idb_get,
+  idb_list,
+  idb_set,
+  is_online,
+  request_animation_frame,
+  set_attr,
+  set_timeout,
+  storage_get,
+  storage_remove,
+  storage_set,
+  webauthn_create,
+  webauthn_get,
+)
+
+fn run_ops() <Ui, Alloc> {
+  t1 = set_timeout(300, "dismiss_toast", "\{\"id\":1\}")
+  t2 = set_timeout(1000, "reconnect", "")
+  clear_timeout(t1)
+  f1 = request_animation_frame("animate", "")
+  cancel_animation_frame(f1)
+  s0 = match storage_get("theme") {
+    .some(v) { v }
+    .none { "none" }
+  }
+  s_miss = match storage_get("missing") {
+    .some(v) { v }
+    .none { "none" }
+  }
+  storage_set("theme", "dark")
+  s1 = match storage_get("theme") {
+    .some(v) { v }
+    .none { "none" }
+  }
+  storage_remove("theme")
+  s2 = match storage_get("theme") {
+    .some(v) { v }
+    .none { "none" }
+  }
+  idb_set("groceries", "k1", "milk", "on_idb")
+  idb_get("groceries", "k1", "on_idb")
+  idb_list("groceries", "on_idb")
+  idb_delete("groceries", "k1", "on_idb")
+  webauthn_create("\{\"challenge\":\"abc\"\}", "on_reg")
+  webauthn_get("\{\"challenge\":\"def\"\}", "on_auth")
+  clipboard_write("https://smith.example/share")
+  net = is_online()
+  set_attr("#out", "data-res", "{t1},{t2},{f1}|{s0}|{s_miss}|{s1}|{s2}|{net}")
+}
+
+fn main() <Console, Alloc> {
+  ops = capture(storage: [("theme", "light")], online: false) {
+    run_ops()
+  }
+  print("{ops.size}")
+  loop op in ops {
+    match op {
+      .set_timeout(t) { print("set_timeout:{t.ms}:{t.action}:{t.payload}") }
+      .clear_timeout(id) { print("clear_timeout:{id}") }
+      .request_animation_frame(f) { print("raf:{f.action}:{f.payload}") }
+      .cancel_animation_frame(id) { print("cancel_raf:{id}") }
+      .storage_get(k) { print("storage_get:{k}") }
+      .storage_set(s) { print("storage_set:{s.key}:{s.value}") }
+      .storage_remove(k) { print("storage_remove:{k}") }
+      .idb_get(g) { print("idb_get:{g.store}:{g.key}:{g.on_result}") }
+      .idb_set(s) { print("idb_set:{s.store}:{s.key}:{s.value}:{s.on_result}") }
+      .idb_delete(d) { print("idb_delete:{d.store}:{d.key}:{d.on_result}") }
+      .idb_list(l) { print("idb_list:{l.store}:{l.on_result}") }
+      .webauthn_create(w) { print("webauthn_create:{w.options_json}:{w.on_result}") }
+      .webauthn_get(w) { print("webauthn_get:{w.options_json}:{w.on_result}") }
+      .clipboard_write(t) { print("clipboard_write:{t}") }
+      .is_online { print("is_online") }
+      .set_attr(a) { print("attr:{a.target}:{a.name}:{a.value}") }
+      _ { }
+    }
+  }
+  if ops.size == 20 {
+    e0 = ops[0] == UiOp.set_timeout(SetTimeoutOp(ms: 300, action: "dismiss_toast", payload: "\{\"id\":1\}"))
+    e3 = ops[3] == UiOp.request_animation_frame(RequestAnimationFrameOp(action: "animate", payload: ""))
+    e7 = ops[7] == UiOp.storage_set(StorageSetOp(key: "theme", value: "dark"))
+    e11 = ops[11] == UiOp.idb_set(IdbSetOp(store: "groceries", key: "k1", value: "milk", on_result: "on_idb"))
+    e12 = ops[12] == UiOp.idb_get(IdbGetOp(store: "groceries", key: "k1", on_result: "on_idb"))
+    e13 = ops[13] == UiOp.idb_list(IdbListOp(store: "groceries", on_result: "on_idb"))
+    e14 = ops[14] == UiOp.idb_delete(IdbDeleteOp(store: "groceries", key: "k1", on_result: "on_idb"))
+    e15 = ops[15] == UiOp.webauthn_create(WebAuthnOp(options_json: "\{\"challenge\":\"abc\"\}", on_result: "on_reg"))
+    e16 = ops[16] == UiOp.webauthn_get(WebAuthnOp(options_json: "\{\"challenge\":\"def\"\}", on_result: "on_auth"))
+    e17 = ops[17] == UiOp.clipboard_write("https://smith.example/share")
+    e18 = ops[18] == UiOp.is_online
+    print("{e0},{e3},{e7},{e11},{e12},{e13},{e14},{e15},{e16},{e17},{e18}")
+  }
+}
+"##;
+    let out = run_stdout(source);
+    assert_eq!(
+        out,
+        concat!(
+            "20\n",
+            "set_timeout:300:dismiss_toast:{\"id\":1}\n",
+            "set_timeout:1000:reconnect:\n",
+            "clear_timeout:1\n",
+            "raf:animate:\n",
+            "cancel_raf:1\n",
+            "storage_get:theme\n",
+            "storage_get:missing\n",
+            "storage_set:theme:dark\n",
+            "storage_get:theme\n",
+            "storage_remove:theme\n",
+            "storage_get:theme\n",
+            "idb_set:groceries:k1:milk:on_idb\n",
+            "idb_get:groceries:k1:on_idb\n",
+            "idb_list:groceries:on_idb\n",
+            "idb_delete:groceries:k1:on_idb\n",
+            "webauthn_create:{\"challenge\":\"abc\"}:on_reg\n",
+            "webauthn_get:{\"challenge\":\"def\"}:on_auth\n",
+            "clipboard_write:https://smith.example/share\n",
+            "is_online\n",
+            "attr:#out:data-res:1,2,1|light|none|dark|none|false\n",
+            "true,true,true,true,true,true,true,true,true,true,true\n",
+        )
+    );
+}
+
+fn ui_online_offline_helpers_and_event_dispatch() {
+    let source = r##"use std.console (Console, print)
+use std.deserialize (ReadError)
+use std.html (div, render)
+use std.json (encode)
+use std.ui (
+  FrameEvent,
+  IdbEntry,
+  IdbEvent,
+  OnlineEvent,
+  TimerEvent,
+  Ui,
+  WebAuthnEvent,
+  capture,
+  dispatch_event,
+  on_offline,
+  on_offline_with,
+  on_online,
+  on_online_with,
+  swap,
+)
+
+struct NetArg {
+  channel: str
+}
+
+fn on_event(id: str, payload: str) -> Result[(), ReadError] <Ui, Alloc> {
+  match id {
+    "timer" {
+      dispatch_event(payload) { ev: TimerEvent ->
+        swap("#t", .inner, "{ev.id}")
+      }
+    }
+    "frame" {
+      dispatch_event(payload) { ev: FrameEvent ->
+        swap("#f", .inner, "{ev.id}:{ev.timestamp}")
+      }
+    }
+    "idb" {
+      dispatch_event(payload) { ev: IdbEvent ->
+        first = if ev.entries.size > 0 { "{ev.entries[0].key}={ev.entries[0].value}" } else { "" }
+        swap("#i", .inner, "{ev.ok}:{ev.store}:{ev.found}:{first}")
+      }
+    }
+    "webauthn" {
+      dispatch_event(payload) { ev: WebAuthnEvent ->
+        swap("#w", .inner, "{ev.ok}:{ev.id}:{ev.client_data_json}:{ev.attestation_object}:{ev.signature}")
+      }
+    }
+    "net" {
+      dispatch_event(payload) { ev: OnlineEvent ->
+        swap("#n", .inner, "{ev.online}")
+      }
+    }
+    _ { .ok(()) }
+  }
+}
+
+fn main() <Console, Alloc> {
+  markup = render() {
+    div(id: "app") {
+      on_online("sync_queue")
+      on_offline("show_offline_banner")
+    }
+    div(id: "with") {
+      on_online_with("sync_queue", NetArg(channel: "groceries"))
+      on_offline_with("pause_sync", NetArg(channel: "groceries"))
+    }
+  }
+  print("{markup}")
+  ops = capture {
+    _ = on_event("timer", encode(TimerEvent(id: 4)))
+    _ = on_event("frame", encode(FrameEvent(id: 2, timestamp: 16)))
+    _ = on_event("idb", encode(IdbEvent(
+      ok: true,
+      store: "queue",
+      key: "",
+      value: "",
+      found: true,
+      entries: [IdbEntry(key: "m1", value: "buy milk")],
+      error: "",
+    )))
+    _ = on_event("webauthn", encode(WebAuthnEvent(
+      ok: true,
+      id: "cred-1",
+      raw_id: "AQID",
+      client_data_json: "e30",
+      attestation_object: "oA",
+      authenticator_data: "",
+      signature: "sig",
+      user_handle: "",
+      error: "",
+    )))
+    _ = on_event("net", encode(OnlineEvent(online: false)))
+  }
+  loop op in ops {
+    match op {
+      .swap(s) { print("{s.target}:{s.html}") }
+      _ { }
+    }
+  }
+}
+"##;
+    let out = run_stdout(source);
+    assert!(
+        !out.contains("ononline=") && !out.contains("onoffline=") && !out.contains("<script"),
+        "must emit strict-CSP data attributes only, got:\n{out}"
+    );
+    assert_eq!(
+        out,
+        concat!(
+            "<div id=\"app\" data-smith-online=\"sync_queue\" data-smith-offline=\"show_offline_banner\"></div>",
+            "<div id=\"with\" data-smith-online=\"sync_queue\" data-smith-arg=\"{&quot;channel&quot;:&quot;groceries&quot;}\" data-smith-offline=\"pause_sync\" data-smith-arg=\"{&quot;channel&quot;:&quot;groceries&quot;}\"></div>\n",
+            "#t:4\n",
+            "#f:2:16\n",
+            "#i:true:queue:true:m1=buy milk\n",
+            "#w:true:cred-1:e30:oA:sig\n",
+            "#n:false\n",
+        )
+    );
+}
+
+fn ui_runtime_js_timers_storage_idb_webauthn_clipboard_and_online_in_node() {
+    let source = r##"use std.console (Console, print)
+use std.ui (runtime_js)
+
+fn main() <Console> {
+  print("{runtime_js()}")
+}
+"##;
+    let js = run_stdout(source);
+    assert!(
+        !js.contains("eval(") && !js.contains("new Function"),
+        "runtime_js must remain 100% strict-CSP compliant (no eval / new Function)"
+    );
+    if !node() {
+        return;
+    }
+
+    let dir = folder("std_ui_runtime_js_browser_apis");
+    let runtime_path = dir.join("smith_ui.js");
+    std::fs::write(&runtime_path, &js).unwrap();
+
+    let script = r##"
+const fs = require("fs");
+const assert = require("assert");
+
+// Load runtime script (in test harness only; runtime_js itself has zero eval/new Function)
+new Function(fs.readFileSync("smith_ui.js", "utf8"))();
+const SmithUi = globalThis.SmithUi;
+
+// Minimal DOM root for attachRuntime online/offline test
+class MiniEl {
+  constructor(tag) {
+    this.nodeType = 1;
+    this.tagName = tag.toUpperCase();
+    this._attrs = new Map();
+    this.childNodes = [];
+  }
+  setAttribute(k, v) { this._attrs.set(k, String(v)); }
+  getAttribute(k) { return this._attrs.has(k) ? this._attrs.get(k) : null; }
+  hasAttribute(k) { return this._attrs.has(k); }
+  addEventListener() {}
+  querySelectorAll(sel) {
+    const attr = sel.slice(1, -1);
+    return this.childNodes.filter(c => c.hasAttribute(attr));
+  }
+}
+
+const mem = new WebAssembly.Memory({ initial: 1 });
+let bump = 1024;
+const fakeExports = {
+  memory: mem,
+  cabi_realloc(_oldP, _oldL, _align, newL) {
+    const p = bump;
+    bump += (newL + 7) & ~7;
+    return p;
+  },
+};
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+function allocStr(s) {
+  const b = enc.encode(s);
+  const p = fakeExports.cabi_realloc(0, 0, 1, b.length);
+  if (b.length > 0) new Uint8Array(mem.buffer, p, b.length).set(b);
+  return [p, b.length];
+}
+function readOptionStr(retP) {
+  const dv = new DataView(mem.buffer);
+  const disc = dv.getUint8(retP);
+  if (disc === 0) return null;
+  const p = dv.getUint32(retP + 4, true);
+  const l = dv.getUint32(retP + 8, true);
+  return dec.decode(new Uint8Array(mem.buffer, p, l));
+}
+
+// Controllable timers & rAF (no wall-clock sleeps!)
+const scheduledTimers = new Map();
+let hostTimerSeq = 100;
+const fakeSetTimeout = (fn, ms) => {
+  const h = hostTimerSeq++;
+  scheduledTimers.set(h, { fn, ms });
+  return h;
+};
+const fakeClearTimeout = (h) => { scheduledTimers.delete(h); };
+
+const scheduledRafs = new Map();
+let hostRafSeq = 200;
+const fakeReqRaf = (fn) => {
+  const h = hostRafSeq++;
+  scheduledRafs.set(h, fn);
+  return h;
+};
+const fakeCancelRaf = (h) => { scheduledRafs.delete(h); };
+
+// Mock localStorage
+const lsMap = new Map();
+const fakeLS = {
+  getItem: (k) => lsMap.has(k) ? lsMap.get(k) : null,
+  setItem: (k, v) => { lsMap.set(k, String(v)); },
+  removeItem: (k) => { lsMap.delete(k); },
+};
+
+// Mock IndexedDB
+const idbStores = new Map();
+function makeReq(executor) {
+  const req = { result: undefined, error: null, onsuccess: null, onerror: null, onupgradeneeded: null };
+  queueMicrotask(() => executor(req));
+  return req;
+}
+const fakeIndexedDB = {
+  open(_name, _ver) {
+    return makeReq((req) => {
+      const db = {
+        objectStoreNames: { contains: (n) => idbStores.has(n) },
+        createObjectStore: (n) => { idbStores.set(n, new Map()); },
+        transaction(storeName, _mode) {
+          return {
+            objectStore(n) {
+              const map = idbStores.get(n || storeName);
+              return {
+                put(val, key) { return makeReq((r) => { map.set(key, val); r.result = key; if (r.onsuccess) r.onsuccess(); }); },
+                get(key) { return makeReq((r) => { r.result = map.get(key); if (r.onsuccess) r.onsuccess(); }); },
+                delete(key) { return makeReq((r) => { map.delete(key); if (r.onsuccess) r.onsuccess(); }); },
+                getAll() { return makeReq((r) => { r.result = Array.from(map.values()); if (r.onsuccess) r.onsuccess(); }); },
+              };
+            },
+          };
+        },
+      };
+      req.result = db;
+      if (req.onupgradeneeded) req.onupgradeneeded();
+      if (req.onsuccess) req.onsuccess();
+    });
+  },
+};
+
+// Mock WebAuthn credentials
+const seenWebAuthn = [];
+const fakeCredentials = {
+  async create(opts) {
+    seenWebAuthn.push(["create", opts]);
+    return {
+      id: "cred-id-1",
+      rawId: new Uint8Array([0xfb, 0xff, 0x01, 0x02]).buffer,
+      response: {
+        clientDataJSON: enc.encode('{"type":"webauthn.create"}').buffer,
+        attestationObject: new Uint8Array([0xa1, 0x63, 0x66, 0x6d, 0x74]).buffer,
+      },
+    };
+  },
+  async get(opts) {
+    seenWebAuthn.push(["get", opts]);
+    return {
+      id: "cred-id-1",
+      rawId: new Uint8Array([0xfb, 0xff, 0x01, 0x02]).buffer,
+      response: {
+        clientDataJSON: enc.encode('{"type":"webauthn.get"}').buffer,
+        authenticatorData: new Uint8Array([1, 2, 3, 4]).buffer,
+        signature: new Uint8Array([0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02]).buffer,
+        userHandle: new Uint8Array([9, 8, 7]).buffer,
+      },
+    };
+  },
+};
+
+// Mock clipboard & window
+const clipboardLog = [];
+const winListeners = new Map();
+const fakeWin = {
+  navigator: {
+    onLine: true,
+    clipboard: {
+      writeText: (t) => { clipboardLog.push(t); return Promise.resolve(); },
+    },
+    credentials: fakeCredentials,
+  },
+  localStorage: fakeLS,
+  indexedDB: fakeIndexedDB,
+  addEventListener(type, fn) {
+    if (!winListeners.has(type)) winListeners.set(type, []);
+    winListeners.get(type).push(fn);
+  },
+  fire(type) {
+    for (const fn of (winListeners.get(type) || [])) fn({ type });
+  },
+};
+
+const dispatched = [];
+const root = new MiniEl("div");
+const ui = SmithUi.createUiImports(root, () => fakeExports, {
+  window: fakeWin,
+  setTimeout: fakeSetTimeout,
+  clearTimeout: fakeClearTimeout,
+  requestAnimationFrame: fakeReqRaf,
+  cancelAnimationFrame: fakeCancelRaf,
+  dispatch: (a, p) => dispatched.push([a, p]),
+});
+
+(async () => {
+  // 1. Base64url round-trip (bytes that produce '-' and '_', plus lengths 0, 1, 2, 3, 4)
+  for (const arr of [[], [0], [251, 255], [251, 255, 254], [1, 2, 3, 4]]) {
+    const u8 = new Uint8Array(arr);
+    const b64 = SmithUi.bytesToBase64Url(u8);
+    assert.strictEqual(b64.includes("+"), false);
+    assert.strictEqual(b64.includes("/"), false);
+    assert.strictEqual(b64.includes("="), false);
+    assert.deepStrictEqual(Array.from(SmithUi.base64UrlToBytes(b64)), arr);
+  }
+
+  // 2. Timers & rAF
+  const t1 = ui["set-timeout"](250, ...allocStr("toast_hide"), ...allocStr('{"n":1}'));
+  const t2 = ui["set-timeout"](500, ...allocStr("tick"), ...allocStr(""));
+  const t3 = ui["set-timeout"](100, ...allocStr("cancelled"), ...allocStr(""));
+  ui["clear-timeout"](t3);
+  assert.strictEqual(scheduledTimers.size, 2);
+  for (const entry of Array.from(scheduledTimers.values())) entry.fn();
+  assert.deepStrictEqual(dispatched[0], ["toast_hide", '{"n":1}']);
+  assert.strictEqual(dispatched[1][0], "tick");
+  assert.deepStrictEqual(JSON.parse(dispatched[1][1]), { id: t2 });
+
+  const f1 = ui["request-animation-frame"](...allocStr("raf_step"), ...allocStr(""));
+  const f2 = ui["request-animation-frame"](...allocStr("raf_cancelled"), ...allocStr(""));
+  ui["cancel-animation-frame"](f2);
+  assert.strictEqual(scheduledRafs.size, 1);
+  for (const fn of Array.from(scheduledRafs.values())) fn(42.5);
+  assert.strictEqual(dispatched[2][0], "raf_step");
+  assert.deepStrictEqual(JSON.parse(dispatched[2][1]), { id: f1, timestamp: 43 });
+
+  // 3. localStorage
+  const retP = 64;
+  ui["storage-get"](...allocStr("theme"), retP);
+  assert.strictEqual(readOptionStr(retP), null);
+  ui["storage-set"](...allocStr("theme"), ...allocStr("dark"));
+  ui["storage-get"](...allocStr("theme"), retP);
+  assert.strictEqual(readOptionStr(retP), "dark");
+  ui["storage-remove"](...allocStr("theme"));
+  ui["storage-get"](...allocStr("theme"), retP);
+  assert.strictEqual(readOptionStr(retP), null);
+
+  // 4. IndexedDB (set, get hit/miss, store isolation in list, delete)
+  dispatched.length = 0;
+  ui["idb-set"](...allocStr("groceries"), ...allocStr("k1"), ...allocStr("milk"), ...allocStr("idb_res"));
+  ui["idb-set"](...allocStr("other"), ...allocStr("k2"), ...allocStr("bread"), ...allocStr("idb_res"));
+  await new Promise(r => setImmediate(r));
+  ui["idb-get"](...allocStr("groceries"), ...allocStr("k1"), ...allocStr("idb_res"));
+  ui["idb-get"](...allocStr("groceries"), ...allocStr("missing"), ...allocStr("idb_res"));
+  ui["idb-list"](...allocStr("groceries"), ...allocStr("idb_res"));
+  await new Promise(r => setImmediate(r));
+  ui["idb-delete"](...allocStr("groceries"), ...allocStr("k1"), ...allocStr("idb_res"));
+  await new Promise(r => setImmediate(r));
+  ui["idb-get"](...allocStr("groceries"), ...allocStr("k1"), ...allocStr("idb_res"));
+  await new Promise(r => setImmediate(r));
+
+  const idbEvs = dispatched.filter(d => d[0] === "idb_res").map(d => JSON.parse(d[1]));
+  assert.strictEqual(idbEvs.length, 7);
+  assert.strictEqual(idbEvs[2].ok, true);
+  assert.strictEqual(idbEvs[2].found, true);
+  assert.strictEqual(idbEvs[2].value, "milk");
+  assert.strictEqual(idbEvs[3].ok, true);
+  assert.strictEqual(idbEvs[3].found, false);
+  assert.deepStrictEqual(idbEvs[4].entries, [{ key: "k1", value: "milk" }], "idb-list must scope to store");
+  assert.strictEqual(idbEvs[5].ok, true);
+  assert.strictEqual(idbEvs[6].found, false, "deleted key must not be found");
+
+  // 5. WebAuthn create & get (base64url <-> Uint8Array)
+  dispatched.length = 0;
+  const createOpts = JSON.stringify({
+    challenge: SmithUi.bytesToBase64Url(new Uint8Array([10, 20, 30])),
+    user: { id: SmithUi.bytesToBase64Url(new Uint8Array([40, 50])), name: "ada" },
+    excludeCredentials: [{ type: "public-key", id: SmithUi.bytesToBase64Url(new Uint8Array([60, 70])) }],
+  });
+  ui["webauthn-create"](...allocStr(createOpts), ...allocStr("pk_reg"));
+  const getOpts = JSON.stringify({
+    publicKey: {
+      challenge: SmithUi.bytesToBase64Url(new Uint8Array([80, 90])),
+      allowCredentials: [{ type: "public-key", id: SmithUi.bytesToBase64Url(new Uint8Array([100, 110])) }],
+    },
+  });
+  ui["webauthn-get"](...allocStr(getOpts), ...allocStr("pk_auth"));
+  await new Promise(r => setImmediate(r));
+
+  assert.strictEqual(seenWebAuthn.length, 2);
+  assert.deepStrictEqual(Array.from(seenWebAuthn[0][1].publicKey.challenge), [10, 20, 30]);
+  assert.deepStrictEqual(Array.from(seenWebAuthn[0][1].publicKey.user.id), [40, 50]);
+  assert.deepStrictEqual(Array.from(seenWebAuthn[0][1].publicKey.excludeCredentials[0].id), [60, 70]);
+  assert.deepStrictEqual(Array.from(seenWebAuthn[1][1].publicKey.challenge), [80, 90]);
+  assert.deepStrictEqual(Array.from(seenWebAuthn[1][1].publicKey.allowCredentials[0].id), [100, 110]);
+
+  const regEv = JSON.parse(dispatched.find(d => d[0] === "pk_reg")[1]);
+  assert.strictEqual(regEv.ok, true);
+  assert.strictEqual(regEv.id, "cred-id-1");
+  assert.deepStrictEqual(Array.from(SmithUi.base64UrlToBytes(regEv.raw_id)), [0xfb, 0xff, 0x01, 0x02]);
+  assert.strictEqual(dec.decode(SmithUi.base64UrlToBytes(regEv.client_data_json)), '{"type":"webauthn.create"}');
+  assert.deepStrictEqual(Array.from(SmithUi.base64UrlToBytes(regEv.attestation_object)), [0xa1, 0x63, 0x66, 0x6d, 0x74]);
+
+  const authEv = JSON.parse(dispatched.find(d => d[0] === "pk_auth")[1]);
+  assert.strictEqual(authEv.ok, true);
+  assert.strictEqual(dec.decode(SmithUi.base64UrlToBytes(authEv.client_data_json)), '{"type":"webauthn.get"}');
+  assert.deepStrictEqual(Array.from(SmithUi.base64UrlToBytes(authEv.authenticator_data)), [1, 2, 3, 4]);
+  assert.deepStrictEqual(Array.from(SmithUi.base64UrlToBytes(authEv.signature)), [0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02]);
+  assert.deepStrictEqual(Array.from(SmithUi.base64UrlToBytes(authEv.user_handle)), [9, 8, 7]);
+
+  // 6. Clipboard & online/offline status + window listeners
+  ui["clipboard-write"](...allocStr("hello clipboard"));
+  assert.deepStrictEqual(clipboardLog, ["hello clipboard"]);
+  assert.strictEqual(ui["is-online"](), 1);
+  fakeWin.navigator.onLine = false;
+  assert.strictEqual(ui["is-online"](), 0);
+
+  const netEvents = [];
+  const child = new MiniEl("div");
+  child.setAttribute("data-smith-online", "went_online");
+  child.setAttribute("data-smith-offline", "went_offline");
+  root.childNodes.push(child);
+  SmithUi.attachRuntime(root, (a, p) => netEvents.push([a, p]), { window: fakeWin });
+  fakeWin.fire("offline");
+  fakeWin.fire("online");
+  assert.deepStrictEqual(netEvents, [
+    ["went_offline", '{"online":false}'],
+    ["went_online", '{"online":true}'],
+  ]);
+
+  // 7. Defensive error handling when APIs throw or are denied/missing
+  const errEvents = [];
+  const hostileWin = {
+    get localStorage() { throw new Error("SecurityError"); },
+    indexedDB: { open() { throw new Error("QuotaExceededError"); } },
+    navigator: {
+      onLine: false,
+      clipboard: { writeText() { return Promise.reject(new Error("NotAllowedError")); } },
+      credentials: {
+        create() { return Promise.reject(new Error("NotAllowedError")); },
+        get() { return Promise.reject(new Error("AbortError")); },
+      },
+    },
+  };
+  const hostileUi = SmithUi.createUiImports(root, () => fakeExports, {
+    window: hostileWin,
+    dispatch: (a, p) => errEvents.push([a, p]),
+  });
+  hostileUi["storage-get"](...allocStr("k"), retP);
+  assert.strictEqual(readOptionStr(retP), null);
+  hostileUi["storage-set"](...allocStr("k"), ...allocStr("v"));
+  hostileUi["storage-remove"](...allocStr("k"));
+  hostileUi["clipboard-write"](...allocStr("denied"));
+  hostileUi["idb-get"](...allocStr("s"), ...allocStr("k"), ...allocStr("idb_err"));
+  hostileUi["webauthn-create"](...allocStr('{"challenge":"AA"}'), ...allocStr("pk_err1"));
+  hostileUi["webauthn-get"](...allocStr("{bad json"), ...allocStr("pk_err2"));
+  await new Promise(r => setImmediate(r));
+
+  const idbErr = JSON.parse(errEvents.find(d => d[0] === "idb_err")[1]);
+  assert.strictEqual(idbErr.ok, false);
+  assert.ok(idbErr.error.includes("QuotaExceededError"));
+
+  const pkErr1 = JSON.parse(errEvents.find(d => d[0] === "pk_err1")[1]);
+  assert.strictEqual(pkErr1.ok, false);
+  assert.ok(pkErr1.error.includes("NotAllowedError"));
+
+  const pkErr2 = JSON.parse(errEvents.find(d => d[0] === "pk_err2")[1]);
+  assert.strictEqual(pkErr2.ok, false);
+  assert.ok(pkErr2.error.length > 0);
+
+  console.log("ALL_BROWSER_APIS_RUNTIME_OK");
+})();
+"##;
+
+    let script_path = dir.join("test_browser_apis.js");
+    std::fs::write(&script_path, script).unwrap();
+    let output = crate::clock::output_within(
+        Command::new("node").arg(&script_path).current_dir(&dir),
+        true,
+    )
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "node browser APIs runtime_js test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr(&output)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "ALL_BROWSER_APIS_RUNTIME_OK"
     );
 }
 
