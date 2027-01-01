@@ -218,10 +218,49 @@ fn standard_library(root: &Path, numeric: &[Vec<String>]) {
         flags[idx] = mask;
     }
 
+    // Precompute value-parameterized template names (`fn`/`struct` with `: Nat`
+    // or `: Pos`) per built-in `std/` module so `values.rs` never line-scans
+    // hundreds of KB of embedded stdlib source at runtime.
+    let mut tmpl_blob = String::new();
+    let mut tmpl_items: Vec<(u32, u32)> = Vec::new();
+    let mut tmpl_ranges: Vec<(u32, u32)> = Vec::with_capacity(modules.len());
+    for text in &texts {
+        let start_item = u32::try_from(tmpl_items.len()).unwrap();
+        let mut names = std::collections::BTreeSet::new();
+        for line in text.lines() {
+            let line = line.strip_prefix("pub ").unwrap_or(line);
+            let Some(rest) = line
+                .strip_prefix("fn ")
+                .or_else(|| line.strip_prefix("struct "))
+            else {
+                continue;
+            };
+            let end = rest
+                .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            let Some(inside) = rest[end..].strip_prefix('[') else {
+                continue;
+            };
+            let inside = inside.split(']').next().unwrap_or(inside);
+            if inside.contains(": Nat") || inside.contains(": Pos") {
+                names.insert(&rest[..end]);
+            }
+        }
+        for name in names {
+            let ts = u32::try_from(tmpl_blob.len()).unwrap();
+            tmpl_blob.push_str(name);
+            let te = u32::try_from(tmpl_blob.len()).unwrap();
+            tmpl_items.push((ts, te));
+        }
+        let end_item = u32::try_from(tmpl_items.len()).unwrap();
+        tmpl_ranges.push((start_item, end_item));
+    }
+
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(out_dir.join("std_names.txt"), &names_blob).unwrap();
     std::fs::write(out_dir.join("std_sources.txt"), &sources_blob).unwrap();
     std::fs::write(out_dir.join("std_export_names.txt"), &export_names_blob).unwrap();
+    std::fs::write(out_dir.join("std_template_names.txt"), &tmpl_blob).unwrap();
 
     let mut out = String::new();
     writeln!(
@@ -229,6 +268,7 @@ fn standard_library(root: &Path, numeric: &[Vec<String>]) {
         "const STD_NAMES: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/std_names.txt\"));\n\
          const STD_SOURCES: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/std_sources.txt\"));\n\
          const STD_EXPORT_NAMES: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/std_export_names.txt\"));\n\
+         const STD_TEMPLATE_NAMES: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/std_template_names.txt\"));\n\
          const STD_MODULE_COUNT: usize = {};\n\
          const STD_FLAG_FUNCTION: u32 = 1 << 31;\n",
         modules.len()
@@ -277,6 +317,18 @@ fn standard_library(root: &Path, numeric: &[Vec<String>]) {
     }
     out.push_str("];\n\n");
 
+    out.push_str("const STD_TEMPLATE_ITEMS: &[(u32, u32)] = &[\n");
+    for (ts, te) in &tmpl_items {
+        writeln!(out, "    ({ts}, {te}),").unwrap();
+    }
+    out.push_str("];\n\n");
+
+    out.push_str("const STD_TEMPLATE_RANGES: &[(u32, u32)] = &[\n");
+    for (s, e) in &tmpl_ranges {
+        writeln!(out, "    ({s}, {e}),").unwrap();
+    }
+    out.push_str("];\n\n");
+
     out.push_str(
         "fn fnv1a_32(bytes: &[u8]) -> u32 {\n\
              let mut h: u32 = 0x811c_9dc5;\n\
@@ -290,6 +342,13 @@ fn standard_library(root: &Path, numeric: &[Vec<String>]) {
          fn library_name(idx: usize) -> &'static str {\n\
              let (ns, ne, _, _) = STD_MODULES[idx];\n\
              &STD_NAMES[ns as usize..ne as usize]\n\
+         }\n\n\
+         /// The precomputed value-parameterized template names of built-in `std/` module `idx`.\n\
+         pub(crate) fn builtin_std_template_names(idx: usize) -> impl Iterator<Item = &'static str> {\n\
+             let (s, e) = STD_TEMPLATE_RANGES[idx];\n\
+             STD_TEMPLATE_ITEMS[s as usize..e as usize]\n\
+                 .iter()\n\
+                 .map(|&(ts, te)| &STD_TEMPLATE_NAMES[ts as usize..te as usize])\n\
          }\n\n\
          /// The source of the standard library module at `idx`.\n\
          fn library_source_at(idx: usize) -> &'static str {\n\

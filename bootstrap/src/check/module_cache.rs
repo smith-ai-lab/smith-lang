@@ -92,14 +92,16 @@ impl MerkleGraph {
     }
 
     /// Computes the entry-level Merkle key for a compilation of `entry_source`
-    /// with `entry_uses`, `entry_path`, and `build` mode. Returns `None` if any
-    /// dependency is missing, cyclic, or has an ambiguous/malformed `use`.
+    /// with `entry_uses`, `entry_path`, `build`, and `want_component` mode.
+    /// Returns `None` if any dependency is missing, cyclic, or has an
+    /// ambiguous/malformed `use`.
     pub(super) fn entry_key(
         &mut self,
         entry_source: &str,
         entry_uses: &[Use],
         entry_path: &str,
         build: bool,
+        want_component: bool,
         library: &Library<'_>,
     ) -> Option<[u8; 32]> {
         let deps = direct_deps(entry_uses, library)?;
@@ -111,9 +113,9 @@ impl MerkleGraph {
         dep_keys.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut h = Sha256::new();
-        h.update(b"smith-chk-v1");
+        h.update(b"smith-chk-v2");
         h.update_len_prefixed(cache::BUILD_ID.as_bytes());
-        h.update(&[u8::from(build)]);
+        h.update(&[u8::from(build), u8::from(want_component)]);
         h.update_len_prefixed(entry_path.as_bytes());
         h.update_len_prefixed(entry_source.as_bytes());
         for (dep_name, dep_key) in &dep_keys {
@@ -140,6 +142,19 @@ impl MerkleGraph {
     }
 
     fn compute_module_key(&mut self, name: &str, library: &Library<'_>) -> Option<[u8; 32]> {
+        // When no `std/` module is overridden in `library`, every transitive
+        // dependency of a built-in `std/` module is also an unmodified built-in
+        // `std/` module already hashed into `BUILD_ID`. Return an O(1) key
+        // without lexing or parsing leading `use` lines across 20+ std modules.
+        if library.has_no_std_overrides()
+            && let Some(std_idx) = library.builtin_std_index(name)
+        {
+            let mut h = Sha256::new();
+            h.update(b"smith-builtin-std-mod-v1");
+            h.update_len_prefixed(cache::BUILD_ID.as_bytes());
+            h.update(&(std_idx as u64).to_le_bytes());
+            return Some(h.finalize());
+        }
         let (source_hash, uses_owned, uses_ref): ([u8; 32], Option<Vec<Use>>, Option<&[Use]>) =
             if let Some(std_idx) = library.builtin_std_index(name)
                 && let Some(meta) = builtin_std_meta(std_idx)
