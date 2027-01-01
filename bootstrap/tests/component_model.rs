@@ -71,6 +71,10 @@ pub const ONCE: &[Test] = &[
         component_std_ui_history_focus_dialog_and_oob_run_in_node,
     ),
     (
+        "component_std_ui_timers_storage_webauthn_and_clipboard_run_in_node",
+        component_std_ui_timers_storage_webauthn_and_clipboard_run_in_node,
+    ),
+    (
         "component_trait_method_with_handled_and_imported_effects",
         component_trait_method_with_handled_and_imported_effects,
     ),
@@ -1694,6 +1698,213 @@ console.log(JSON.stringify(calls));
                 r##"["close-dialog","#dlg"],"##,
                 r##"["hide-popover","#tip"],"##,
                 r##"["toggle-popover","#tip"]]"##,
+            )
+        );
+    }
+}
+
+fn component_std_ui_timers_storage_webauthn_and_clipboard_run_in_node() {
+    let source = br##"use std.ui (
+  IdbEvent,
+  OnlineEvent,
+  TimerEvent,
+  Ui,
+  WebAuthnEvent,
+  cancel_animation_frame,
+  clear_timeout,
+  clipboard_write,
+  dispatch_event,
+  idb_delete,
+  idb_get,
+  idb_list,
+  idb_set,
+  is_online,
+  request_animation_frame,
+  set_timeout,
+  storage_get,
+  storage_remove,
+  storage_set,
+  swap,
+  webauthn_create,
+  webauthn_get,
+)
+
+pub fn on_event(id: str, payload: str) <Ui, Alloc> {
+  match id {
+    "boot" {
+      tid = set_timeout(150, "on_timer", "")
+      clear_timeout(tid)
+      fid = request_animation_frame("on_frame", "")
+      cancel_animation_frame(fid)
+      prev = match storage_get("theme") {
+        .some(v) { v }
+        .none { "unset" }
+      }
+      storage_set("theme", "dark")
+      cur = match storage_get("theme") {
+        .some(v) { v }
+        .none { "unset" }
+      }
+      storage_remove("theme")
+      after = match storage_get("theme") {
+        .some(v) { v }
+        .none { "unset" }
+      }
+      idb_set("queue", "op1", "add:milk", "on_idb")
+      idb_get("queue", "op1", "on_idb")
+      idb_list("queue", "on_idb")
+      idb_delete("queue", "op1", "on_idb")
+      webauthn_create("\{\"challenge\":\"AQID\"\}", "on_passkey")
+      webauthn_get("\{\"challenge\":\"BAUG\"\}", "on_passkey")
+      clipboard_write("share-link")
+      online = is_online()
+      swap("#status", .inner, "{tid}:{fid}:{prev}->{cur}->{after}:{online}")
+    }
+    "on_timer" {
+      _ = dispatch_event(payload) { ev: TimerEvent ->
+        swap("#timer", .inner, "{ev.id}")
+      }
+    }
+    "on_idb" {
+      _ = dispatch_event(payload) { ev: IdbEvent ->
+        swap("#idb", .inner, "{ev.ok}:{ev.store}:{ev.key}:{ev.value}:{ev.entries.size}")
+      }
+    }
+    "on_passkey" {
+      _ = dispatch_event(payload) { ev: WebAuthnEvent ->
+        swap("#pk", .inner, "{ev.ok}:{ev.id}:{ev.client_data_json}:{ev.error}")
+      }
+    }
+    "on_net" {
+      _ = dispatch_event(payload) { ev: OnlineEvent ->
+        swap("#net", .inner, "{ev.online}")
+      }
+    }
+    _ { }
+  }
+}
+"##;
+    let compiled = compile_component(source).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(compiled.bytes.starts_with(&COMPONENT_HEADER));
+    for expected in [
+        "set-timeout: func(ms: u32, action: string, payload: string) -> u32;",
+        "clear-timeout: func(id: u32);",
+        "request-animation-frame: func(action: string, payload: string) -> u32;",
+        "cancel-animation-frame: func(id: u32);",
+        "storage-get: func(key: string) -> option<string>;",
+        "storage-set: func(key: string, value: string);",
+        "storage-remove: func(key: string);",
+        "idb-get: func(store: string, key: string, on-result: string);",
+        "idb-set: func(store: string, key: string, value: string, on-result: string);",
+        "idb-delete: func(store: string, key: string, on-result: string);",
+        "idb-list: func(store: string, on-result: string);",
+        "webauthn-create: func(options-json: string, on-result: string);",
+        "webauthn-get: func(options-json: string, on-result: string);",
+        "clipboard-write: func(text: string);",
+        "is-online: func() -> bool;",
+    ] {
+        assert!(
+            compiled.wit.contains(expected),
+            "WIT missing `{expected}`:\n{}",
+            compiled.wit
+        );
+    }
+
+    let validated = validate_component(&compiled.bytes).expect("valid component binary");
+    assert_eq!(validated.imports, vec!["ui"]);
+    assert_eq!(validated.exports, vec!["on-event"]);
+
+    if node() {
+        let dir = folder("component_std_ui_browser_apis");
+        for (i, core) in validated.core_modules.iter().enumerate() {
+            std::fs::write(dir.join(format!("core_{i}.bin")), core).unwrap();
+        }
+        let out = run_node_script(
+            &dir,
+            r##"
+const fs = require("fs");
+const mainMod = new WebAssembly.Module(fs.readFileSync("core_0.bin"));
+let inst;
+const calls = [];
+const ls = new Map();
+let nextT = 10, nextF = 20;
+const dec = new TextDecoder("utf-8");
+const enc = new TextEncoder();
+function readStr(p, l) {
+  return dec.decode(new Uint8Array(inst.exports.memory.buffer, p, l));
+}
+function writeStr(s) {
+  const bytes = enc.encode(s);
+  const ptr = inst.exports.cabi_realloc(0, 0, 1, bytes.length);
+  if (bytes.length > 0) new Uint8Array(inst.exports.memory.buffer, ptr, bytes.length).set(bytes);
+  return [ptr, bytes.length];
+}
+inst = new WebAssembly.Instance(mainMod, {
+  ui: {
+    "set-timeout"(ms, aP, aL, pP, pL) { calls.push(["set-timeout", ms, readStr(aP, aL), readStr(pP, pL)]); return nextT++; },
+    "clear-timeout"(id) { calls.push(["clear-timeout", id]); },
+    "request-animation-frame"(aP, aL, pP, pL) { calls.push(["raf", readStr(aP, aL), readStr(pP, pL)]); return nextF++; },
+    "cancel-animation-frame"(id) { calls.push(["cancel-raf", id]); },
+    "storage-get"(kP, kL, retP) {
+      const k = readStr(kP, kL);
+      if (ls.has(k)) {
+        const [p, l] = writeStr(ls.get(k));
+        const dv = new DataView(inst.exports.memory.buffer);
+        dv.setUint8(retP, 1);
+        dv.setUint32(retP + 4, p, true);
+        dv.setUint32(retP + 8, l, true);
+      } else {
+        const dv = new DataView(inst.exports.memory.buffer);
+        dv.setUint8(retP, 0);
+        dv.setUint32(retP + 4, 0, true);
+        dv.setUint32(retP + 8, 0, true);
+      }
+    },
+    "storage-set"(kP, kL, vP, vL) { ls.set(readStr(kP, kL), readStr(vP, vL)); },
+    "storage-remove"(kP, kL) { ls.delete(readStr(kP, kL)); },
+    "idb-get"(sP, sL, kP, kL, rP, rL) { calls.push(["idb-get", readStr(sP, sL), readStr(kP, kL), readStr(rP, rL)]); },
+    "idb-set"(sP, sL, kP, kL, vP, vL, rP, rL) { calls.push(["idb-set", readStr(sP, sL), readStr(kP, kL), readStr(vP, vL), readStr(rP, rL)]); },
+    "idb-delete"(sP, sL, kP, kL, rP, rL) { calls.push(["idb-delete", readStr(sP, sL), readStr(kP, kL), readStr(rP, rL)]); },
+    "idb-list"(sP, sL, rP, rL) { calls.push(["idb-list", readStr(sP, sL), readStr(rP, rL)]); },
+    "webauthn-create"(oP, oL, rP, rL) { calls.push(["webauthn-create", readStr(oP, oL), readStr(rP, rL)]); },
+    "webauthn-get"(oP, oL, rP, rL) { calls.push(["webauthn-get", readStr(oP, oL), readStr(rP, rL)]); },
+    "clipboard-write"(tP, tL) { calls.push(["clipboard-write", readStr(tP, tL)]); },
+    "is-online"() { return 1; },
+    swap(tP, tL, mode, hP, hL) { calls.push(["swap", readStr(tP, tL), mode, readStr(hP, hL)]); },
+  },
+});
+function callEvent(id, payload) {
+  const [iP, iL] = writeStr(id);
+  const [pP, pL] = writeStr(payload);
+  inst.exports["on-event"](iP, iL, pP, pL);
+}
+callEvent("boot", "");
+callEvent("on_timer", JSON.stringify({ id: 10 }));
+callEvent("on_idb", JSON.stringify({ ok: true, store: "queue", key: "op1", value: "add:milk", found: true, entries: [{ key: "op1", value: "add:milk" }], error: "" }));
+callEvent("on_passkey", JSON.stringify({ ok: true, id: "cred1", raw_id: "AQ", client_data_json: "e30", attestation_object: "", authenticator_data: "", signature: "", user_handle: "", error: "" }));
+callEvent("on_net", JSON.stringify({ online: false }));
+console.log(JSON.stringify(calls));
+"##,
+        );
+        assert_eq!(
+            out.trim(),
+            concat!(
+                r##"[["set-timeout",150,"on_timer",""],"##,
+                r##"["clear-timeout",10],"##,
+                r##"["raf","on_frame",""],"##,
+                r##"["cancel-raf",20],"##,
+                r##"["idb-set","queue","op1","add:milk","on_idb"],"##,
+                r##"["idb-get","queue","op1","on_idb"],"##,
+                r##"["idb-list","queue","on_idb"],"##,
+                r##"["idb-delete","queue","op1","on_idb"],"##,
+                r##"["webauthn-create","{\"challenge\":\"AQID\"}","on_passkey"],"##,
+                r##"["webauthn-get","{\"challenge\":\"BAUG\"}","on_passkey"],"##,
+                r##"["clipboard-write","share-link"],"##,
+                r##"["swap","#status",0,"10:20:unset->dark->unset:true"],"##,
+                r##"["swap","#timer",0,"10"],"##,
+                r##"["swap","#idb",0,"true:queue:op1:add:milk:1"],"##,
+                r##"["swap","#pk",0,"true:cred1:e30:"],"##,
+                r##"["swap","#net",0,"false"]]"##,
             )
         );
     }

@@ -1,7 +1,7 @@
 ---
 type: specification
 title: UI
-description: std.ui, with the client Ui effect (render, swap, set_attr, measure, get_value, set_value, get_checked, set_checked, push_url, replace_url, location, focus, blur, scroll_into_view, show_modal, close_dialog, show_popover, hide_popover, toggle_popover), Rect, SwapMode (including morph and outer_morph), the in-memory capture handler, declarative hypermedia, OOB, and client event helpers built on std.html, typed event dispatch, and the strict-CSP browser runtime script.
+description: std.ui, with the client Ui effect (render, swap, set_attr, measure, get_value, set_value, get_checked, set_checked, push_url, replace_url, location, focus, blur, scroll_into_view, show_modal, close_dialog, show_popover, hide_popover, toggle_popover, set_timeout, clear_timeout, request_animation_frame, cancel_animation_frame, storage_get, storage_set, storage_remove, idb_get, idb_set, idb_delete, idb_list, webauthn_create, webauthn_get, clipboard_write, is_online), Rect, SwapMode (including morph and outer_morph), the in-memory capture handler, declarative hypermedia, OOB, and client event helpers built on std.html, typed event dispatch, and the strict-CSP browser runtime script.
 status: built
 ---
 
@@ -51,6 +51,51 @@ struct SetCheckedOp {
   checked: bool
 }
 
+struct SetTimeoutOp {
+  ms: u32
+  action: str
+  payload: str
+}
+
+struct RequestAnimationFrameOp {
+  action: str
+  payload: str
+}
+
+struct StorageSetOp {
+  key: str
+  value: str
+}
+
+struct IdbGetOp {
+  store: str
+  key: str
+  on_result: str
+}
+
+struct IdbSetOp {
+  store: str
+  key: str
+  value: str
+  on_result: str
+}
+
+struct IdbDeleteOp {
+  store: str
+  key: str
+  on_result: str
+}
+
+struct IdbListOp {
+  store: str
+  on_result: str
+}
+
+struct WebAuthnOp {
+  options_json: str
+  on_result: str
+}
+
 enum UiOp {
   render: str
   swap: SwapOp
@@ -71,6 +116,21 @@ enum UiOp {
   show_popover: str
   hide_popover: str
   toggle_popover: str
+  set_timeout: SetTimeoutOp
+  clear_timeout: u32
+  request_animation_frame: RequestAnimationFrameOp
+  cancel_animation_frame: u32
+  storage_get: str
+  storage_set: StorageSetOp
+  storage_remove: str
+  idb_get: IdbGetOp
+  idb_set: IdbSetOp
+  idb_delete: IdbDeleteOp
+  idb_list: IdbListOp
+  webauthn_create: WebAuthnOp
+  webauthn_get: WebAuthnOp
+  clipboard_write: str
+  is_online
 }
 
 struct KeyEvent {
@@ -107,13 +167,53 @@ struct ToggleEvent {
   old_state: str
   open: bool
 }
+
+struct TimerEvent {
+  id: u32
+}
+
+struct FrameEvent {
+  id: u32
+  timestamp: u64
+}
+
+struct IdbEntry {
+  key: str
+  value: str
+}
+
+struct IdbEvent {
+  ok: bool
+  store: str
+  key: str
+  value: str
+  found: bool
+  entries: List[IdbEntry]
+  error: str
+}
+
+struct WebAuthnEvent {
+  ok: bool
+  id: str
+  raw_id: str
+  client_data_json: str
+  attestation_object: str
+  authenticator_data: str
+  signature: str
+  user_handle: str
+  error: str
+}
+
+struct OnlineEvent {
+  online: bool
+}
 ```
 
 `form_field(ev: SubmitEvent, name: str) -> Option[str]` returns the first field value matching `name` in a `SubmitEvent`.
 
 ## The `Ui` effect
 
-`Ui` represents client-side DOM or shell mutations, layout measurements, live form control state, browser history navigation, focus and scroll control, and native `<dialog>` and `popover` control: full renders, targeted fragment swaps (including Idiomorph-style DOM morphing and out-of-band updates), attribute updates, bounding-box reads, live `value`/`checked` properties, URL history (`push_url`, `replace_url`, `location`), focus/blur/scroll, and modal/popover triggers. Under `--target wasm_component`, unhandled `Ui` operations lower 1:1 to typed WIT imports on `interface ui`.
+`Ui` represents client-side DOM or shell mutations, layout measurements, live form control state, browser history navigation, focus and scroll control, native `<dialog>` and `popover` control, timers and animation frames, `localStorage` and IndexedDB storage, WebAuthn ceremonies, clipboard writes, and online/offline status. Under `--target wasm_component`, unhandled `Ui` operations lower 1:1 to typed WIT imports on `interface ui`.
 
 ```
 effect Ui {
@@ -136,6 +236,21 @@ effect Ui {
   fn show_popover(target: str)
   fn hide_popover(target: str)
   fn toggle_popover(target: str)
+  fn set_timeout(ms: u32, action: str, payload: str) -> u32
+  fn clear_timeout(id: u32)
+  fn request_animation_frame(action: str, payload: str) -> u32
+  fn cancel_animation_frame(id: u32)
+  fn storage_get(key: str) -> Option[str]
+  fn storage_set(key: str, value: str)
+  fn storage_remove(key: str)
+  fn idb_get(store: str, key: str, on_result: str)
+  fn idb_set(store: str, key: str, value: str, on_result: str)
+  fn idb_delete(store: str, key: str, on_result: str)
+  fn idb_list(store: str, on_result: str)
+  fn webauthn_create(options_json: str, on_result: str)
+  fn webauthn_get(options_json: str, on_result: str)
+  fn clipboard_write(text: str)
+  fn is_online() -> bool
 }
 ```
 
@@ -160,10 +275,25 @@ effect Ui {
 | `show_popover(target)` | Shows a `[popover]` element matching `target` (`showPopover()`) |
 | `hide_popover(target)` | Hides a `[popover]` element matching `target` (`hidePopover()`) |
 | `toggle_popover(target)` | Toggles a `[popover]` element matching `target` (`togglePopover()`) |
+| `set_timeout(ms, action, payload)` | Schedules `action` after `ms` milliseconds and returns a `u32` timer id (dispatches `payload` when non-empty, or `TimerEvent` JSON when empty) |
+| `clear_timeout(id)` | Cancels a pending timeout scheduled by `set_timeout` |
+| `request_animation_frame(action, payload)` | Schedules `action` for the next animation frame and returns a `u32` frame id (dispatches `payload` when non-empty, or `FrameEvent` JSON when empty) |
+| `cancel_animation_frame(id)` | Cancels a pending animation frame scheduled by `request_animation_frame` |
+| `storage_get(key)` | Reads `key` from `localStorage`, returning `.some(value)` or `.none` |
+| `storage_set(key, value)` | Writes `value` under `key` in `localStorage` |
+| `storage_remove(key)` | Removes `key` from `localStorage` |
+| `idb_get(store, key, on_result)` | Reads `(store, key)` from IndexedDB asynchronously and dispatches an `IdbEvent` JSON payload to `on_result` |
+| `idb_set(store, key, value, on_result)` | Writes `(store, key, value)` to IndexedDB asynchronously and dispatches an `IdbEvent` JSON payload to `on_result` |
+| `idb_delete(store, key, on_result)` | Deletes `(store, key)` from IndexedDB asynchronously and dispatches an `IdbEvent` JSON payload to `on_result` |
+| `idb_list(store, on_result)` | Lists all `{ key, value }` entries in `store` from IndexedDB asynchronously and dispatches an `IdbEvent` JSON payload to `on_result` |
+| `webauthn_create(options_json, on_result)` | Runs `navigator.credentials.create` (decoding base64url challenge/user.id/excludeCredentials) and dispatches a `WebAuthnEvent` JSON payload to `on_result` matching [`std.passkey`](passkey.md) |
+| `webauthn_get(options_json, on_result)` | Runs `navigator.credentials.get` (decoding base64url challenge/allowCredentials) and dispatches a `WebAuthnEvent` JSON payload to `on_result` matching [`std.passkey`](passkey.md) |
+| `clipboard_write(text)` | Writes `text` to `navigator.clipboard.writeText` |
+| `is_online()` | Returns `navigator.onLine` |
 
 ### Testing with `capture`
 
-`capture` handles `Ui` in memory and returns every `UiOp` recorded in order, so client UI logic can be tested with `smith test` without a host runtime. Optional `rects`, `values`, `checked`, and `location` seed initial state for `measure`, `get_value`, `get_checked`, and `location`; `set_value`, `set_checked`, `push_url`, and `replace_url` update the in-memory state for subsequent reads.
+`capture` handles `Ui` in memory and returns every `UiOp` recorded in order, so client UI logic can be tested with `smith test` without a host runtime. Optional `rects`, `values`, `checked`, `location`, `storage`, and `online` seed initial state for `measure`, `get_value`, `get_checked`, `location`, `storage_get`, and `is_online`; writes update the in-memory state for subsequent reads.
 
 ```
 fn capture(
@@ -172,6 +302,8 @@ fn capture(
   values: List[(str, str)] = [],
   checked: List[(str, bool)] = [],
   location: str = "/",
+  storage: List[(str, str)] = [],
+  online: bool = true,
 ) -> List[UiOp] <Alloc>
 ```
 
@@ -280,6 +412,18 @@ fn on_cancel_with[T](action: str, payload: T) <Markup, Alloc>
   requires Deserialize[T]
   requires Discard[T]
 
+fn on_online(action: str) <Markup>
+fn on_online_with[T](action: str, payload: T) <Markup, Alloc>
+  requires Serialize[T]
+  requires Deserialize[T]
+  requires Discard[T]
+
+fn on_offline(action: str) <Markup>
+fn on_offline_with[T](action: str, payload: T) <Markup, Alloc>
+  requires Serialize[T]
+  requires Deserialize[T]
+  requires Discard[T]
+
 fn oob(target: str = ""; mode: SwapMode = .outer_morph) <Markup, Alloc>
 
 fn post(url: str; swap: str = "", target: str = "", on: str = "click") <Markup, Alloc>
@@ -310,6 +454,8 @@ fn sse(url: str; on: str = "", swap: str = "") <Markup>
 | `on_popstate(action)` / `on_popstate_with(action, payload)` | `data-smith-popstate="<action>"` (and optional `data-smith-arg`) |
 | `on_toggle(action)` / `on_toggle_with(action, payload)` | `data-smith-toggle="<action>"` (and optional `data-smith-arg`) |
 | `on_cancel(action)` / `on_cancel_with(action, payload)` | `data-smith-cancel="<action>"` (and optional `data-smith-arg`) |
+| `on_online(action)` / `on_online_with(action, payload)` | `data-smith-online="<action>"` (and optional `data-smith-arg`) |
+| `on_offline(action)` / `on_offline_with(action, payload)` | `data-smith-offline="<action>"` (and optional `data-smith-arg`) |
 | `oob(target; mode)` | `data-smith-oob="<mode>:<target>"` (or `data-smith-oob="<mode>"` when `target` is empty, matching by element `id`) |
 | `post(url; swap, target, on)` | `data-on-<on>="post:<url>"` (`click`, `submit`, `change`, or `input`), and `data-swap` / `data-target` when non-empty |
 | `get(url; swap, target, on)` | `data-on-<on>="get:<url>"` (`click`, `submit`, `change`, or `input`), and `data-swap` / `data-target` when non-empty |
@@ -317,9 +463,9 @@ fn sse(url: str; on: str = "", swap: str = "") <Markup>
 
 ## Dispatching client events and browser runtime
 
-`dispatch_event` decodes a JSON `data-smith-arg` or event payload string (`SubmitEvent`, `InputEvent`, `KeyEvent`, `PopstateEvent`, `ToggleEvent`, or any `Deserialize` struct) into `T` and invokes `handler`. Inside a `--target wasm_component` module, an exported `pub fn on_event(id: str, payload: str) <Ui, Alloc>` matches on `id` and delegates each case to `dispatch_event`.
+`dispatch_event` decodes a JSON `data-smith-arg` or event payload string (`SubmitEvent`, `InputEvent`, `KeyEvent`, `PopstateEvent`, `ToggleEvent`, `TimerEvent`, `FrameEvent`, `IdbEvent`, `WebAuthnEvent`, `OnlineEvent`, or any `Deserialize` struct) into `T` and invokes `handler`. Inside a `--target wasm_component` module, an exported `pub fn on_event(id: str, payload: str) <Ui, Alloc>` matches on `id` and delegates each case to `dispatch_event`.
 
-`runtime_js() -> str` returns the self-contained strict-CSP browser script exposing `globalThis.SmithUi` (`morphInner`, `morphOuter`, `applySwap`, `createUiImports`, `attachRuntime`, `currentLocation`, `serializeForm`, `serializeInput`, `serializeKey`, `serializeToggle`, `matchesPreventKeys`). It intercepts `<form>` submit (`preventDefault()`), debounces `on_input`, checks `data-smith-prevent-default` / `data-smith-prevent-keys` on `on_keydown`, delegates `focusin`/`focusout` for `on_focus`/`on_blur`, captures non-bubbling `toggle` and `cancel` events for `<details>`/`[popover]`/`<dialog>`, listens for `window` `popstate` to dispatch `data-smith-popstate` with `{ url }`, extracts and applies `data-smith-oob` out-of-band elements during `applySwap`, bridges all `Ui` WIT imports (`render`, `swap`, `set-attr`, `measure`, `get-value`, `set-value`, `get-checked`, `set-checked`, `push-url`, `replace-url`, `location`, `focus`, `blur`, `scroll-into-view`, `show-modal`, `close-dialog`, `show-popover`, `hide-popover`, `toggle-popover`), and implements Idiomorph-style `morph` / `outer_morph` preserving active input focus and caret selection, scroll position, `<details>`/`<dialog>` `open` state, and keyed `id` elements.
+`runtime_js() -> str` returns the self-contained strict-CSP browser script exposing `globalThis.SmithUi` (`morphInner`, `morphOuter`, `applySwap`, `createUiImports`, `attachRuntime`, `currentLocation`, `isSafeHistoryUrl`, `parseOobSpec`, `base64UrlToBytes`, `bytesToBase64Url`, `decodeCreationOptions`, `decodeRequestOptions`, `serializeForm`, `serializeInput`, `serializeKey`, `serializeToggle`, `matchesPreventKeys`). It intercepts `<form>` submit (`preventDefault()`), debounces `on_input`, checks `data-smith-prevent-default` / `data-smith-prevent-keys` on `on_keydown`, delegates `focusin`/`focusout` for `on_focus`/`on_blur`, captures non-bubbling `toggle` and `cancel` events for `<details>`/`[popover]`/`<dialog>`, listens for `window` `popstate`, `online`, and `offline` events, extracts and applies `data-smith-oob` out-of-band elements during `applySwap`, bridges all `Ui` WIT imports (`render`, `swap`, `set-attr`, `measure`, `get-value`, `set-value`, `get-checked`, `set-checked`, `push-url`, `replace-url`, `location`, `focus`, `blur`, `scroll-into-view`, `show-modal`, `close-dialog`, `show-popover`, `hide-popover`, `toggle-popover`, `set-timeout`, `clear-timeout`, `request-animation-frame`, `cancel-animation-frame`, `storage-get`, `storage-set`, `storage-remove`, `idb-get`, `idb-set`, `idb-delete`, `idb-list`, `webauthn-create`, `webauthn-get`, `clipboard-write`, `is-online`), and implements Idiomorph-style `morph` / `outer_morph` preserving active input focus and caret selection, scroll position, `<details>`/`<dialog>` `open` state, and keyed `id` elements. All browser APIs are wrapped in defensive `try`/`catch` so unavailable or denied permissions report clean error events or no-ops without crashing WebAssembly.
 
 ```
 fn dispatch_event[T](payload: str, handler: fn(T) <Ui, Alloc>) -> Result[(), ReadError] <Alloc>
@@ -374,10 +520,16 @@ pub fn on_event(id: str, payload: str) <Ui, Alloc> {
 | `focus(target)` / `blur(target)` / `scroll_into_view(target)` | Focus and scroll management on `Ui` |
 | `show_modal(target)` / `close_dialog(target)` | Native `<dialog>` modal open and close on `Ui` |
 | `show_popover(target)` / `hide_popover(target)` / `toggle_popover(target)` | Native `[popover]` show, hide, and toggle on `Ui` |
-| `capture(rects: [...], values: [...], checked: [...], location: "...") { ... }` | Runs `Ui` in memory, returning recorded `UiOp`s |
-| `on_mount` / `on_click` / `on_unmount` / `on_pointer_move` / `on_submit` / `on_input` / `on_change` / `on_keydown` / `on_focus` / `on_blur` / `on_popstate` / `on_toggle` / `on_cancel` | Strict-CSP `data-smith-*` event and lifecycle attributes |
+| `set_timeout(ms, action, payload)` / `clear_timeout(id)` | Timers dispatching `action` through the `Ui` event bus |
+| `request_animation_frame(action, payload)` / `cancel_animation_frame(id)` | Animation frame callbacks dispatching `action` through the `Ui` event bus |
+| `storage_get(key)` / `storage_set(key, value)` / `storage_remove(key)` | Synchronous `localStorage` reads, writes, and removals on `Ui` |
+| `idb_get` / `idb_set` / `idb_delete` / `idb_list` | Asynchronous IndexedDB key-value operations dispatching `IdbEvent` to `on_result` |
+| `webauthn_create(options_json, on_result)` / `webauthn_get(options_json, on_result)` | Browser WebAuthn passkey registration and sign-in dispatching `WebAuthnEvent` matching `std.passkey` |
+| `clipboard_write(text)` / `is_online()` | Clipboard write (`navigator.clipboard.writeText`) and online status (`navigator.onLine`) on `Ui` |
+| `capture(rects: [...], values: [...], checked: [...], location: "...", storage: [...], online: true) { ... }` | Runs `Ui` in memory, returning recorded `UiOp`s |
+| `on_mount` / `on_click` / `on_unmount` / `on_pointer_move` / `on_submit` / `on_input` / `on_change` / `on_keydown` / `on_focus` / `on_blur` / `on_popstate` / `on_toggle` / `on_cancel` / `on_online` / `on_offline` | Strict-CSP `data-smith-*` event and lifecycle attributes |
 | `on_*_with(action, payload)` | Strict-CSP `data-smith-*` plus JSON `data-smith-arg` checked for `Serialize` + `Deserialize` |
 | `oob(target; mode)` | Out-of-band `data-smith-oob` swap attribute for multi-target fragment responses |
-| `dispatch_event(payload) { arg: T -> ... }` | Decodes a JSON payload (`SubmitEvent`, `InputEvent`, `KeyEvent`, `PopstateEvent`, `ToggleEvent`, or custom struct) and runs a `Ui` handler |
+| `dispatch_event(payload) { arg: T -> ... }` | Decodes a JSON payload (`SubmitEvent`, `InputEvent`, `KeyEvent`, `PopstateEvent`, `ToggleEvent`, `TimerEvent`, `FrameEvent`, `IdbEvent`, `WebAuthnEvent`, `OnlineEvent`, or custom struct) and runs a `Ui` handler |
 | `post(url; swap, target, on)` / `get(url; swap, target, on)` / `sse(url; on, swap)` | Declarative hypermedia attributes on `Markup` |
 | `runtime_js()` | Self-contained strict-CSP browser runtime script for `std.ui` components |
