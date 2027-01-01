@@ -56,6 +56,10 @@ pub const ONCE: &[Test] = &[
         "conditional_carry_ring_with_entry_root_and_struct_array_index_reclaims",
         conditional_carry_ring_with_entry_root_and_struct_array_index_reclaims,
     ),
+    (
+        "transitive_store_through_callee_into_outer_container_does_not_uaf",
+        transitive_store_through_callee_into_outer_container_does_not_uaf,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -613,4 +617,57 @@ fn main() <Console, Alloc> {{
         "peak memory grew with untouched entry root: 10 rounds = {peak_small} B, 80 rounds = {peak_large} B"
     );
 }
+
+/// Regression test for soundness of `mutated_values` and `is_write_only_frame`:
+/// storing an iteration-local string into an outer container transitively
+/// through a callee (both directly via a helper and through an intermediate
+/// local container/struct) must keep the stored string alive past loop
+/// reclamation under poisoned-frame checking (`run_checked`).
+fn transitive_store_through_callee_into_outer_container_does_not_uaf() {
+    let source = r#"use std.console (Console, print)
+use std.list (push)
+
+struct BoxStr {
+  val: str
+}
+
+fn push_into(dst: mut List[str], item: str) <Alloc> {
+  push(mut dst, item)
+}
+
+fn relay_push(dst: mut List[str], boxed: BoxStr) <Alloc> {
+  push_into(mut dst, boxed.val)
+}
+
+fn relay_from_list(dst: mut List[str], src: List[str]) <Alloc> {
+  if src.size > 0 {
+    push_into(mut dst, src[0])
+  }
+}
+
+fn main() <Console, Alloc> {
+  mut kept: List[str] = []
+  mut kept2: List[str] = []
+  loop i in 0..16 {
+    _scratch = "scratch_{i}_0123456789_padding"
+    s1 = "item_{i}_payload_abcdef"
+    b = BoxStr(val: s1)
+    relay_push(mut kept, b)
+
+    mut local_src: List[str] = []
+    push(mut local_src, "list_{i}_payload_xyz")
+    relay_from_list(mut kept2, local_src)
+  }
+  if kept.size == 16 and kept2.size == 16 {
+    print("{kept[0]}|{kept[15]}|{kept2[0]}|{kept2[15]}")
+  }
+}
+"#;
+    let (stdout, _) = run_checked(source);
+    assert_eq!(
+        String::from_utf8_lossy(&stdout),
+        "item_0_payload_abcdef|item_15_payload_abcdef|list_0_payload_xyz|list_15_payload_xyz\n"
+    );
+}
+
 

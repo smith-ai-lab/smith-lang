@@ -158,6 +158,7 @@ impl CallSummaries {
                 let r2r_off = summaries.meta[k].r2r_off;
                 let stored_off = summaries.meta[k].stored_off;
                 let params = &f.blocks[0].params;
+                let mut param_groups: Vec<(usize, usize, bool)> = Vec::new();
                 for (a, p) in params.iter().enumerate() {
                     if !holds_ty(f.types[p.0]) {
                         continue;
@@ -167,17 +168,7 @@ impl CallSummaries {
                         summaries.arg_stored[stored_off + a] = true;
                         fn_changed = true;
                     }
-                    if mutated[p.0] {
-                        for (b, pb) in params.iter().enumerate() {
-                            if b != a && holds_ty(f.types[pb.0]) && groups.find(pb.0) == ga {
-                                let pair = if a < b { (a, b) } else { (b, a) };
-                                if !summaries.mutated_arg_pairs[k].contains(&pair) {
-                                    summaries.mutated_arg_pairs[k].push(pair);
-                                    fn_changed = true;
-                                }
-                            }
-                        }
-                    }
+                    param_groups.push((ga, a, mutated[p.0]));
                     for block in &f.blocks {
                         if let End::Return(values) = &block.end {
                             for (r, rv) in values.iter().enumerate() {
@@ -193,6 +184,30 @@ impl CallSummaries {
                                 }
                             }
                         }
+                    }
+                }
+                if param_groups.len() > 1 {
+                    param_groups.sort_unstable();
+                    let mut new_pairs: Vec<(usize, usize)> = Vec::new();
+                    let mut start = 0;
+                    while start < param_groups.len() {
+                        let g = param_groups[start].0;
+                        let mut end = start + 1;
+                        while end < param_groups.len() && param_groups[end].0 == g {
+                            end += 1;
+                        }
+                        if end - start > 1 && param_groups[start..end].iter().any(|&(_, _, m)| m) {
+                            let first = param_groups[start].1;
+                            for &(_, other, _) in &param_groups[(start + 1)..end] {
+                                new_pairs.push((first, other));
+                            }
+                        }
+                        start = end;
+                    }
+                    new_pairs.sort_unstable();
+                    if new_pairs != summaries.mutated_arg_pairs[k] {
+                        summaries.mutated_arg_pairs[k] = new_pairs;
+                        fn_changed = true;
                     }
                 }
                 if m_nr > 1 {
@@ -984,18 +999,32 @@ fn grouped_with(f: &Function, summaries: Option<&CallSummaries>) -> (Groups, Vec
     let mut frame_bytes: Vec<u64> = vec![0; f.types.len()];
     let mut frame_loaded = vec![false; f.types.len()];
     let mut frame_addr_escapes = vec![false; f.types.len()];
-    for block in &f.blocks {
-        for i in &block.instructions {
-            match &i.op {
-                Op::Frame { bytes } => {
-                    frame_base[i.results[0].0] = Some(i.results[0].0);
-                    frame_bytes[i.results[0].0] = *bytes;
+    loop {
+        let mut changed = false;
+        for block in &f.blocks {
+            for i in &block.instructions {
+                match &i.op {
+                    Op::Frame { bytes } => {
+                        if frame_base[i.results[0].0] != Some(i.results[0].0) {
+                            frame_base[i.results[0].0] = Some(i.results[0].0);
+                            frame_bytes[i.results[0].0] = *bytes;
+                            changed = true;
+                        }
+                    }
+                    Op::Binary { a, .. } if f.types[i.results[0].0] == Type::Address => {
+                        if let Some(fb) = frame_base[a.0]
+                            && frame_base[i.results[0].0] != Some(fb)
+                        {
+                            frame_base[i.results[0].0] = Some(fb);
+                            changed = true;
+                        }
+                    }
+                    _ => {}
                 }
-                Op::Binary { a, .. } if f.types[i.results[0].0] == Type::Address => {
-                    frame_base[i.results[0].0] = frame_base[a.0];
-                }
-                _ => {}
             }
+        }
+        if !changed {
+            break;
         }
     }
     for block in &f.blocks {
@@ -1029,6 +1058,9 @@ fn grouped_with(f: &Function, summaries: Option<&CallSummaries>) -> (Groups, Vec
                                 Some(s) => {
                                     s.is_forced(*function)
                                         || s.arg_stored(*function, a)
+                                        || s.mutated_arg_pairs(*function)
+                                            .iter()
+                                            .any(|&(a1, a2)| a1 == a || a2 == a)
                                         || (0..i.results.len())
                                             .any(|r| s.arg_to_result(*function, a, r))
                                 }
@@ -1330,6 +1362,22 @@ fn mutated_values(
                                     if holds(arg) && summaries.arg_to_result(*function, a, r) {
                                         mark_val(&mut mutated, constant, &mut changed, *arg);
                                     }
+                                }
+                            }
+                        }
+                        for &(a1, a2) in summaries.mutated_arg_pairs(*function) {
+                            if a1 < args.len()
+                                && a2 < args.len()
+                                && holds(&args[a1])
+                                && holds(&args[a2])
+                            {
+                                let g1 = !constant[args[a1].0]
+                                    && loaded_mutated_group[groups.find(args[a1].0)];
+                                let g2 = !constant[args[a2].0]
+                                    && loaded_mutated_group[groups.find(args[a2].0)];
+                                if g1 || g2 {
+                                    mark_val(&mut mutated, constant, &mut changed, args[a1]);
+                                    mark_val(&mut mutated, constant, &mut changed, args[a2]);
                                 }
                             }
                         }
@@ -1650,170 +1698,167 @@ pub fn carry_rings(
         }
     }
 
+    /// Computes the exact least fixed point of `BackKind` for `root` inside the
+    /// natural loop `header` (`in_loop[b] == loop_stamp`).
+    ///
+    /// First collects the backward-reachable value subgraph from `root` in
+    /// O(|V_sub| + |E_sub|), then iterates the height-3 `Option<BackKind>`
+    /// lattice to a fixed point. Because each value can ascend the lattice at
+    /// most 3 times (`None` -> `Fresh`/`Same` -> `FreshOrSame`/`ShiftedOrSame`
+    /// -> `Unknown`), this runs in strictly linear time even on deeply nested
+    /// inner loops with sequential `if`/`match` diamonds.
     #[allow(clippy::too_many_arguments)]
     fn classify_arg(
         ctx: &ClassifyCtx<'_>,
-        v: Value,
+        root: Value,
         self_idx: usize,
         header: usize,
         in_loop: &[u32],
         loop_stamp: u32,
-        visiting: &mut Vec<usize>,
-        memo: &mut [(u32, BackKind)],
-        memo_stamp: u32,
-        hit_cycle: &mut bool,
-    ) -> Option<BackKind> {
-        if memo[v.0].0 == memo_stamp {
-            return Some(memo[v.0].1);
-        }
-        if visiting.contains(&v.0) {
-            // Back-edge of an inner phi cycle inside `l`: contributes lattice
-            // bottom so the least fixed point is determined by the non-cyclic
-            // incoming paths (e.g. an inner `while`/`for` loop that leaves an
-            // outer loop-carried variable unchanged or conditionally updates it).
-            *hit_cycle = true;
-            return None;
-        }
-        let Some(def) = ctx.def_of[v.0] else {
-            return Some(BackKind::Unknown);
-        };
-        let mut local_cycle = false;
-        let res = match def {
-            Def::Param(b, pi) => {
-                if b == header {
-                    Some(BackKind::Same(pi))
-                } else if in_loop[b] != loop_stamp {
-                    Some(BackKind::Unknown)
-                } else {
-                    visiting.push(v.0);
-                    let mut acc: Option<BackKind> = None;
+        seen_stamp: &mut [u32],
+        cur_stamp: u32,
+        kind_of: &mut [Option<BackKind>],
+        nodes: &mut Vec<usize>,
+    ) -> BackKind {
+        nodes.clear();
+        seen_stamp[root.0] = cur_stamp;
+        kind_of[root.0] = None;
+        nodes.push(root.0);
+        let mut cursor = 0;
+        while cursor < nodes.len() {
+            let v = nodes[cursor];
+            cursor += 1;
+            let Some(def) = ctx.def_of[v] else {
+                continue;
+            };
+            let mut push_dep = |u: Value| {
+                if seen_stamp[u.0] != cur_stamp {
+                    seen_stamp[u.0] = cur_stamp;
+                    kind_of[u.0] = None;
+                    nodes.push(u.0);
+                }
+            };
+            match def {
+                Def::Param(b, pi) if b != header && in_loop[b] == loop_stamp => {
                     for &(pred, j) in &ctx.incoming[b] {
-                        if in_loop[pred] != loop_stamp {
-                            acc = Some(BackKind::Unknown);
-                            break;
-                        }
-                        let jump = &jumps(&ctx.f.blocks[pred].end)[j];
-                        let k = classify_arg(
-                            ctx,
-                            jump.args[pi],
-                            self_idx,
-                            header,
-                            in_loop,
-                            loop_stamp,
-                            visiting,
-                            memo,
-                            memo_stamp,
-                            &mut local_cycle,
-                        );
-                        acc = combine_opt(acc, k, self_idx);
-                        if acc == Some(BackKind::Unknown) {
-                            break;
+                        if in_loop[pred] == loop_stamp {
+                            let jump = &jumps(&ctx.f.blocks[pred].end)[j];
+                            push_dep(jump.args[pi]);
                         }
                     }
-                    visiting.pop();
-                    acc
                 }
-            }
-            Def::Inst(b, ii, ri) => {
-                let inst = &ctx.f.blocks[b].instructions[ii];
-                match &inst.op {
-                    Op::Constant(Constant::Data(_) | Constant::Null) => Some(BackKind::Fresh),
-                    Op::System {
-                        call: System::Allocate | System::OwnedFreeze,
-                        ..
-                    } if in_loop[b] == loop_stamp => Some(BackKind::Fresh),
-                    Op::Call { function, args } if in_loop[b] == loop_stamp => {
-                        if ctx.summaries.result_is_fresh(*function, ri) {
-                            Some(BackKind::Fresh)
-                        } else if !ctx.summaries.is_forced(*function) {
-                            visiting.push(v.0);
-                            let mut acc = Some(BackKind::Fresh);
+                Def::Inst(b, ii, ri) if in_loop[b] == loop_stamp => {
+                    let inst = &ctx.f.blocks[b].instructions[ii];
+                    match &inst.op {
+                        Op::Call { function, args }
+                            if !ctx.summaries.result_is_fresh(*function, ri)
+                                && !ctx.summaries.is_forced(*function) =>
+                        {
                             for (a, arg) in args.iter().enumerate() {
                                 if ctx.summaries.arg_to_result(*function, a, ri) {
-                                    let k = classify_arg(
-                                        ctx,
-                                        *arg,
-                                        self_idx,
-                                        header,
-                                        in_loop,
-                                        loop_stamp,
-                                        visiting,
-                                        memo,
-                                        memo_stamp,
-                                        &mut local_cycle,
-                                    );
-                                    acc = combine_opt(acc, k, self_idx);
-                                    if acc == Some(BackKind::Unknown) {
-                                        break;
-                                    }
+                                    push_dep(*arg);
                                 }
                             }
-                            visiting.pop();
-                            acc
-                        } else {
+                        }
+                        Op::Binary { a, .. } if ctx.f.types[v] == Type::Address => {
+                            push_dep(*a);
+                        }
+                        Op::Choose {
+                            then, otherwise, ..
+                        } => {
+                            push_dep(*then);
+                            push_dep(*otherwise);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        loop {
+            let mut changed = false;
+            for &v in nodes.iter().rev() {
+                if kind_of[v] == Some(BackKind::Unknown) {
+                    continue;
+                }
+                let next = match ctx.def_of[v] {
+                    None => Some(BackKind::Unknown),
+                    Some(Def::Param(b, pi)) => {
+                        if b == header {
+                            Some(BackKind::Same(pi))
+                        } else if in_loop[b] != loop_stamp {
                             Some(BackKind::Unknown)
+                        } else {
+                            let mut acc: Option<BackKind> = None;
+                            for &(pred, j) in &ctx.incoming[b] {
+                                if in_loop[pred] != loop_stamp {
+                                    acc = Some(BackKind::Unknown);
+                                    break;
+                                }
+                                let jump = &jumps(&ctx.f.blocks[pred].end)[j];
+                                acc = combine_opt(acc, kind_of[jump.args[pi].0], self_idx);
+                                if acc == Some(BackKind::Unknown) {
+                                    break;
+                                }
+                            }
+                            acc
                         }
                     }
-                    Op::Binary { a, .. }
-                        if in_loop[b] == loop_stamp && ctx.f.types[v.0] == Type::Address =>
-                    {
-                        visiting.push(v.0);
-                        let k = classify_arg(
-                            ctx,
-                            *a,
-                            self_idx,
-                            header,
-                            in_loop,
-                            loop_stamp,
-                            visiting,
-                            memo,
-                            memo_stamp,
-                            &mut local_cycle,
-                        );
-                        visiting.pop();
-                        k
+                    Some(Def::Inst(b, ii, ri)) => {
+                        let inst = &ctx.f.blocks[b].instructions[ii];
+                        match &inst.op {
+                            Op::Constant(Constant::Data(_) | Constant::Null) => {
+                                Some(BackKind::Fresh)
+                            }
+                            Op::System {
+                                call: System::Allocate | System::OwnedFreeze,
+                                ..
+                            } if in_loop[b] == loop_stamp => Some(BackKind::Fresh),
+                            Op::Call { function, args } if in_loop[b] == loop_stamp => {
+                                if ctx.summaries.result_is_fresh(*function, ri) {
+                                    Some(BackKind::Fresh)
+                                } else if !ctx.summaries.is_forced(*function) {
+                                    let mut acc = Some(BackKind::Fresh);
+                                    for (a, arg) in args.iter().enumerate() {
+                                        if ctx.summaries.arg_to_result(*function, a, ri) {
+                                            acc = combine_opt(acc, kind_of[arg.0], self_idx);
+                                            if acc == Some(BackKind::Unknown) {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    acc
+                                } else {
+                                    Some(BackKind::Unknown)
+                                }
+                            }
+                            Op::Binary { a, .. }
+                                if in_loop[b] == loop_stamp && ctx.f.types[v] == Type::Address =>
+                            {
+                                kind_of[a.0]
+                            }
+                            Op::Choose {
+                                then, otherwise, ..
+                            } if in_loop[b] == loop_stamp => {
+                                combine_opt(kind_of[then.0], kind_of[otherwise.0], self_idx)
+                            }
+                            _ => Some(BackKind::Unknown),
+                        }
                     }
-                    Op::Choose {
-                        then, otherwise, ..
-                    } if in_loop[b] == loop_stamp => {
-                        visiting.push(v.0);
-                        let kt = classify_arg(
-                            ctx,
-                            *then,
-                            self_idx,
-                            header,
-                            in_loop,
-                            loop_stamp,
-                            visiting,
-                            memo,
-                            memo_stamp,
-                            &mut local_cycle,
-                        );
-                        let ko = classify_arg(
-                            ctx,
-                            *otherwise,
-                            self_idx,
-                            header,
-                            in_loop,
-                            loop_stamp,
-                            visiting,
-                            memo,
-                            memo_stamp,
-                            &mut local_cycle,
-                        );
-                        visiting.pop();
-                        combine_opt(kt, ko, self_idx)
-                    }
-                    _ => Some(BackKind::Unknown),
+                };
+                let merged = combine_opt(kind_of[v], next, self_idx);
+                if merged != kind_of[v] {
+                    kind_of[v] = merged;
+                    changed = true;
                 }
             }
-        };
-        if local_cycle {
-            *hit_cycle = true;
-        } else if let Some(k) = res {
-            memo[v.0] = (memo_stamp, k);
+            if !changed {
+                break;
+            }
         }
-        res
+
+        kind_of[root.0].unwrap_or(BackKind::Unknown)
     }
 
     let classify_ctx = ClassifyCtx {
@@ -1831,9 +1876,10 @@ pub fn carry_rings(
     let mut loop_stamp = 0u32;
     let mut forbid_stamp = vec![0u32; n];
     let mut alloc_stamp = vec![0u32; n];
-    let mut visiting = Vec::new();
-    let mut memo = vec![(0u32, BackKind::Unknown); n];
-    let mut memo_stamp = 0u32;
+    let mut seen_stamp = vec![0u32; n];
+    let mut cur_stamp = 0u32;
+    let mut kind_of: Vec<Option<BackKind>> = vec![None; n];
+    let mut nodes: Vec<usize> = Vec::new();
 
     for (li, l) in loops.iter().enumerate() {
         if l.entries.is_empty() || l.back_edges.is_empty() {
@@ -1964,12 +2010,10 @@ pub fn carry_rings(
             let mut per_param: Vec<Vec<BackKind>> = Vec::with_capacity(param_indices.len());
             let mut ok = true;
             for &pi in &param_indices {
-                memo_stamp += 1;
                 let mut kinds = Vec::with_capacity(l.back_edges.len());
                 for &(b, j) in &l.back_edges {
                     let jump = &jumps(&f.blocks[b].end)[j];
-                    visiting.clear();
-                    let mut hit_cycle = false;
+                    cur_stamp += 1;
                     let k = classify_arg(
                         &classify_ctx,
                         jump.args[pi],
@@ -1977,12 +2021,11 @@ pub fn carry_rings(
                         l.header,
                         &in_loop,
                         loop_stamp,
-                        &mut visiting,
-                        &mut memo,
-                        memo_stamp,
-                        &mut hit_cycle,
-                    )
-                    .unwrap_or(BackKind::Unknown);
+                        &mut seen_stamp,
+                        cur_stamp,
+                        &mut kind_of,
+                        &mut nodes,
+                    );
                     if k == BackKind::Unknown {
                         ok = false;
                         break;
