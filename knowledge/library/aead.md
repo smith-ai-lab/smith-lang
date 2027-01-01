@@ -28,6 +28,7 @@ enum Error {
   invalid_nonce_length: Nat
   invalid_prk_length: Nat
   output_too_long: Nat
+  input_too_long: Nat
   ciphertext_too_short: Nat
   authentication_failed
 }
