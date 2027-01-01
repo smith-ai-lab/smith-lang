@@ -1,17 +1,18 @@
 use cortex (AgentFastState, init_agent_fast_state, init_cortex, pixel_mse, pixel_mse_gpu, upsample_from_48x64, upsample_from_48x64_gpu)
-use flow (flow_train_step, init_flow_head, optical_flow_at, sample_flow_dream)
+use flow (flow_train_step, init_flow_head, optical_flow_at, sample_flow_dream, sample_flow_dream_into_buf)
 use policy (
   AgentPolicyTrace,
   fair_agent_budget_ms,
   init_agent_policy_trace,
   init_policy,
   multi_agent_step_48,
+  multi_agent_step_decoupled_48,
   multi_agent_step_framed_48,
   round_robin_agent_idx,
 )
 use std.console (capture)
 use std.float (abs, is_finite, is_nan)
-use std.gpu as gpu (Vec4, vec3)
+use std.gpu as gpu (Buffer, Vec4, vec3)
 use std.int (wrapping_add)
 use std.test (Failed, expect)
 use std.time (Time, instant, milliseconds)
@@ -55,6 +56,7 @@ use viz (
   run_agent_tick,
   run_window,
   run_window_agents,
+  should_rebuild_hud_mesh,
 )
 use world (WorldState, init_multi_world, init_world, make_obs, multi_set_phase, observe_agent, observe_agent_into_buf, res_160x120, set_phase, uniform_obs)
 
@@ -1454,6 +1456,144 @@ fn test_profile_frame_stages_rss_stays_bounded() -> Result[(), Failed] <Gpu, All
   try expect { rep.frames == 20 }
   expect { rss_after - rss_before < 30.0 }
 }
+
+fn test_hud_mesh_caching_cadence_and_dirty_invalidation() -> Result[(), Failed] {
+  // Initial build always fires even at 0 ms elapsed.
+  init_rebuild = Time(
+    now: { instant(100) },
+    sleep: fn(_d) {},
+    body: { should_rebuild_hud_mesh(false, false, instant(100), 50) },
+  )
+  // Within the 50 ms (20 Hz) window and clean, cached GPU mesh is reused.
+  cached_reuse = Time(
+    now: { instant(116) },
+    sleep: fn(_d) {},
+    body: { should_rebuild_hud_mesh(true, false, instant(100), 50) },
+  )
+  // Dirty UI state (e.g. key toggle / phase switch) forces immediate rebuild.
+  dirty_rebuild = Time(
+    now: { instant(108) },
+    sleep: fn(_d) {},
+    body: { should_rebuild_hud_mesh(true, true, instant(100), 50) },
+  )
+  // Reaching the 50 ms cadence triggers a 20 Hz HUD refresh.
+  cadence_rebuild = Time(
+    now: { instant(150) },
+    sleep: fn(_d) {},
+    body: { should_rebuild_hud_mesh(true, false, instant(100), 50) },
+  )
+  try expect { init_rebuild }
+  try expect { not cached_reuse }
+  try expect { dirty_rebuild }
+  expect { cadence_rebuild }
+}
+
+fn test_decoupled_multi_agent_step_round_robin_and_double_buffered_motors() -> Result[(), Failed] {
+  mut mw = init_multi_world(2, 42)
+  mut cx = init_cortex(143)
+  mut pol = init_policy(244)
+  mut fast: [4]AgentFastState = for _ { init_agent_fast_state(cx) }
+  mut traces: [4]AgentPolicyTrace = [
+    init_agent_policy_trace(244),
+    init_agent_policy_trace(255),
+    init_agent_policy_trace(266),
+    init_agent_policy_trace(277),
+  ]
+  mut planned: [4, 2]f32 = [[0.25, -0.1], [-0.2, 0.3], [0.0, 0.0], [0.0, 0.0]]
+  mut cached_pred = uniform_obs[48, 64](0.5)
+
+  mut order: [2]Nat = [9, 9]
+  mut off_frame_settle_zero = true
+  mut motors_preserved = true
+
+  loop step in 0..2 {
+    focal_obs = gpu.cpu { observe_agent[48, 64](mw, 0) }
+    prev_m0 = planned[0, 0]
+    prev_m1 = planned[1, 0]
+    tick = gpu.cpu {
+      Time(
+        now: { instant(100) },
+        sleep: fn(_d) {},
+        body: {
+          multi_agent_step_decoupled_48(mw, focal_obs, cx, pol, fast, traces, planned, cached_pred, 0, 2, 1, 1)
+        },
+      )
+    }
+    order[step] = tick.first_agent
+    if tick.first_agent == 0 {
+      // Agent 1 did not run AI on this frame and reused its double-buffered motor plan.
+      if tick.agent_settle_steps[1] != 0 {
+        off_frame_settle_zero = false
+      }
+      if abs(tick.motors[1, 0] - prev_m1) > 0.0001 {
+        motors_preserved = false
+      }
+    } else {
+      // Agent 0 did not run AI on this frame and reused its double-buffered motor plan.
+      if tick.agent_settle_steps[0] != 0 {
+        off_frame_settle_zero = false
+      }
+      if abs(tick.motors[0, 0] - prev_m0) > 0.0001 {
+        motors_preserved = false
+      }
+    }
+    mw = tick.world
+    cx = tick.cortex
+    pol = tick.policy
+    fast = tick.fast_states
+    traces = tick.policy_traces
+    planned = tick.motors
+    cached_pred = tick.focal_pred48
+  }
+
+  try expect { order[0] == 0 and order[1] == 1 }
+  try expect { off_frame_settle_zero }
+  try expect { motors_preserved }
+  expect { mw.step_count == 2 and is_finite(mw.agents[0].x) and is_finite(mw.agents[1].x) }
+}
+
+fn test_f16_half_buffer_flow_dream_into_buf_finite_and_bounded() -> Result[(), Failed] <Gpu> {
+  obs = gpu.cpu { observe_agent[48, 64](init_multi_world(1, 42), 0) }
+  pred = uniform_obs[48, 64](0.45)
+  motor: [2]f32 = [0.35, 0.15]
+  head = init_flow_head(345)
+
+  samp_f16 = Time(
+    now: { instant(100) },
+    sleep: fn(_d) {},
+    body: {
+      obs_buf: Buffer[[48, 64, 3]f32] = gpu.upload(obs.rgb)
+      mut dream_buf: Buffer[[48, 64, 3]f32] = gpu.upload(pred.rgb)
+      res = sample_flow_dream_into_buf[48, 64, 2](mut dream_buf, obs_buf, head, obs, motor, pred, 0.25, 2, 1)
+      res
+    },
+  )
+  samp_f32 = Time(
+    now: { instant(100) },
+    sleep: fn(_d) {},
+    body: {
+      sample_flow_dream[48, 64, 2](head, obs, motor, pred, 0.25, 2, 1)
+    },
+  )
+
+  mut ok = samp_f16.ode_steps >= 1
+  mut diff_sum: f32 = 0.0
+  loop r in 0..48 {
+    loop c in 0..64 {
+      loop ch in 0..3 {
+        v = samp_f16.rgb[r, c, ch]
+        if is_nan(v) or not is_finite(v) or v < 0.0 or v > 1.0 {
+          ok = false
+        }
+        diff_sum = diff_sum + abs(v - samp_f32.rgb[r, c, ch])
+      }
+    }
+  }
+  mean_diff = diff_sum / 9216.0
+  try expect { ok }
+  expect { mean_diff < 0.12 }
+}
+
 
 
 
