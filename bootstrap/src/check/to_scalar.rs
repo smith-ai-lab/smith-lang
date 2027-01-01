@@ -446,18 +446,25 @@ pub(super) fn lower_component(
         .any(|&f| defs.signatures[f].effects.iter().any(Effect::is_alloc));
     let mut lowering = Lowering::new(typed, false, allow_boxed_arrays);
     lowering.component_imports = Some(ComponentImportCollector::default());
-    fn collect_boundary_structs(defs: &Defs, ty: &Ty, out: &mut HashSet<usize>) {
+    fn collect_boundary_structs(
+        defs: &Defs,
+        ty: &Ty,
+        out: &mut HashSet<usize>,
+        seen_enums: &mut HashSet<usize>,
+    ) {
         match ty {
             Ty::Struct(s, args) => {
                 if out.insert(*s) {
                     for f in &defs.fields[*s] {
-                        collect_boundary_structs(defs, &f.subst(args), out);
+                        collect_boundary_structs(defs, &f.subst(args), out, seen_enums);
                     }
                 }
             }
             Ty::Enum(e, args) => {
-                for c in defs.cases[*e].iter().flatten() {
-                    collect_boundary_structs(defs, &c.subst(args), out);
+                if seen_enums.insert(*e) {
+                    for c in defs.cases[*e].iter().flatten() {
+                        collect_boundary_structs(defs, &c.subst(args), out, seen_enums);
+                    }
                 }
             }
             Ty::Tuple(items)
@@ -467,19 +474,49 @@ pub(super) fn lower_component(
             | Ty::Matrix(items, _)
             | Ty::DynArray(items, _) => {
                 for t in items {
-                    collect_boundary_structs(defs, t, out);
+                    collect_boundary_structs(defs, t, out, seen_enums);
                 }
             }
-            Ty::Unit(inner, _) => collect_boundary_structs(defs, inner, out),
+            Ty::Unit(inner, _) => collect_boundary_structs(defs, inner, out, seen_enums),
             _ => {}
         }
     }
+    let mut seen_enums = HashSet::new();
     for &f in entrypoints {
         let sig = &defs.signatures[f];
         for (_, pty) in &sig.params {
-            collect_boundary_structs(defs, pty, &mut lowering.component_boundary_structs);
+            collect_boundary_structs(
+                defs,
+                pty,
+                &mut lowering.component_boundary_structs,
+                &mut seen_enums,
+            );
         }
-        collect_boundary_structs(defs, &sig.gives, &mut lowering.component_boundary_structs);
+        collect_boundary_structs(
+            defs,
+            &sig.gives,
+            &mut lowering.component_boundary_structs,
+            &mut seen_enums,
+        );
+    }
+    for f in 0..defs.file.functions.len() {
+        if defs.is_operation(f) && defs.provided(f).is_none() {
+            let sig = &defs.signatures[f];
+            for (_, pty) in &sig.params {
+                collect_boundary_structs(
+                    defs,
+                    pty,
+                    &mut lowering.component_boundary_structs,
+                    &mut seen_enums,
+                );
+            }
+            collect_boundary_structs(
+                defs,
+                &sig.gives,
+                &mut lowering.component_boundary_structs,
+                &mut seen_enums,
+            );
+        }
     }
 
     let mut exports = Vec::with_capacity(entrypoints.len());
@@ -2335,9 +2372,9 @@ impl<'a> Lowering<'a> {
 
     /// Maximum scalar count kept unboxed as individual SSA values for a
     /// non-cyclic struct when `allow_boxed_arrays` is enabled. Larger structs
-    /// (such as `std.style.Edges`, `VariantStyle`, and `Style`) are kept in a
-    /// region node addressed by a single `Type::Address`.
-    pub(super) const BOXED_STRUCT_MAX_UNBOXED: usize = 48;
+    /// (such as `std.style.VariantStyle` and `Style`) that do not hold boxed
+    /// arrays are kept in a region node addressed by a single `Type::Address`.
+    pub(super) const BOXED_STRUCT_MAX_UNBOXED: usize = 128;
 
     /// Whether `ty` is a large fixed-size array or matrix represented as a
     /// single `Type::Address` pointer in the scalar form.
@@ -2354,6 +2391,57 @@ impl<'a> Lowering<'a> {
             _ => Self::BOXED_ARRAY_MAX_UNBOXED,
         };
         n > threshold && !self.contains_secret(elem) && self.size(elem) > 0
+    }
+
+    /// Whether `ty` contains any boxed fixed-size array or matrix (ignoring
+    /// large-struct boxing). Used to keep structs that wrap boxed arrays
+    /// unboxed so loop carry-rings and GPU buffer tracking see each array
+    /// pointer directly.
+    pub(super) fn contains_boxed_array_only(&self, ty: &Ty) -> bool {
+        self.contains_boxed_array_only_inner(ty, &mut Vec::new())
+    }
+
+    fn contains_boxed_array_only_inner(&self, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
+        if self.is_boxed_array(ty) {
+            return true;
+        }
+        if self.is_cyclic_boxed(ty) {
+            return false;
+        }
+        let defs = self.typed.defs;
+        match ty {
+            Ty::Array(..) | Ty::Matrix(..) => ty
+                .elements()
+                .is_some_and(|(elem, n)| n > 0 && self.contains_boxed_array_only_inner(elem, seen)),
+            Ty::Tuple(items) => items
+                .iter()
+                .any(|item| self.contains_boxed_array_only_inner(item, seen)),
+            Ty::Struct(s, _) if defs.secret == Some(*s) => false,
+            Ty::Struct(s, args) => {
+                if seen.contains(ty) {
+                    return false;
+                }
+                seen.push(ty.clone());
+                let found = defs.fields[*s]
+                    .iter()
+                    .any(|f| self.contains_boxed_array_only_inner(&f.subst(args), seen));
+                seen.pop();
+                found
+            }
+            Ty::Enum(e, args) => {
+                if seen.contains(ty) {
+                    return false;
+                }
+                seen.push(ty.clone());
+                let found = defs.cases[*e]
+                    .iter()
+                    .flatten()
+                    .any(|c| self.contains_boxed_array_only_inner(&c.subst(args), seen));
+                seen.pop();
+                found
+            }
+            _ => false,
+        }
     }
 
     /// Whether `ty` is or contains `std.secret.Secret`.
@@ -4201,9 +4289,19 @@ impl<'a> Lowering<'a> {
                         result = Vec::new();
                         continue;
                     }
-                    let (mut start, mut size) = self.offset(&ty, fields);
+                    let through_node = self.through_node(&ty, fields);
+                    let (mut start, mut size) = if through_node {
+                        (0, 0)
+                    } else {
+                        self.offset(&ty, fields)
+                    };
                     let mut value = value;
                     if let Some(element) = element {
+                        let old_field_vals = if through_node {
+                            Some(self.expr(out, &element.0, env).1)
+                        } else {
+                            None
+                        };
                         let (secret_struct, array) = match self.typed.type_of(&element.0, env) {
                             Ty::Struct(s, mut args)
                                 if self.typed.defs.secret == Some(s)
@@ -4214,7 +4312,10 @@ impl<'a> Lowering<'a> {
                             other => (None, other),
                         };
                         if let Ty::DynArray(of, dims) = &array {
-                            let old_ptr = out.names()[at].values[start];
+                            let old_ptr = match &old_field_vals {
+                                Some(v) => v[0],
+                                None => out.names()[at].values[start],
+                            };
                             let (new_ptr, total_elems, scalars, stride) =
                                 self.alloc_dyn_array(out, &of[0], dims);
                             let stride_val = out.int(form::Bits::B64, i128::from(stride));
@@ -4275,9 +4376,12 @@ impl<'a> Lowering<'a> {
                             if n == 0 || slice_elems == 0 {
                                 let _ = self.expr(out, &element.1, env);
                                 size = 0;
-                                value = Vec::new();
+                                value = old_field_vals.unwrap_or_default();
                             } else if secret_struct.is_none() && self.is_boxed_array(&array) {
-                                let old_ptr = out.names()[at].values[start];
+                                let old_ptr = match &old_field_vals {
+                                    Some(v) => v[0],
+                                    None => out.names()[at].values[start],
+                                };
                                 let (new_ptr, scalars, stride) = self.alloc_boxed_array(out, of, n);
                                 let byte_len = out.int(form::Bits::B64, i128::from(n * stride));
                                 let _ = self.call_runtime(
@@ -4305,17 +4409,34 @@ impl<'a> Lowering<'a> {
                                 );
                                 value = vec![new_ptr];
                             } else {
-                                let one = size / n as usize;
+                                let field_size = match &old_field_vals {
+                                    Some(v) => v.len(),
+                                    None => size,
+                                };
+                                let one = field_size / n as usize;
                                 match self.constant_index(&array, &element.1, env) {
                                     Some(place) => {
-                                        start += place * one;
-                                        size = slice_elems as usize * one;
+                                        if let Some(mut old) = old_field_vals {
+                                            old.splice(
+                                                place * one
+                                                    ..place * one + slice_elems as usize * one,
+                                                value,
+                                            );
+                                            value = old;
+                                        } else {
+                                            start += place * one;
+                                            size = slice_elems as usize * one;
+                                        }
                                     }
                                     None => {
                                         // The array is written to the frame, the element
                                         // or sub-array is stored in it, and the array is read back.
-                                        let held =
-                                            out.names()[at].values[start..start + size].to_vec();
+                                        let held = match old_field_vals {
+                                            Some(v) => v,
+                                            None => {
+                                                out.names()[at].values[start..start + size].to_vec()
+                                            }
+                                        };
                                         let elem_ty = match secret_struct {
                                             Some(s) => Ty::Struct(s, vec![of.clone()]),
                                             None => of.clone(),
@@ -4350,9 +4471,15 @@ impl<'a> Lowering<'a> {
                             }
                         }
                     }
-                    out.names_mut()[at]
-                        .values
-                        .splice(start..start + size, value);
+                    if through_node {
+                        let held = out.read(at);
+                        let changed = self.replaced(out, &ty, &held, fields, value);
+                        out.assign(at, changed);
+                    } else {
+                        out.names_mut()[at]
+                            .values
+                            .splice(start..start + size, value);
+                    }
                     out.gpu_downloaded.remove(name.as_str());
                     out.loop_gpu_aliases.remove(name.as_str());
                     if let Some(h) = assign_gpu_handle {

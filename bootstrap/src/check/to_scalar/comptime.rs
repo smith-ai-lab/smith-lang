@@ -42,6 +42,7 @@ impl<'a> Lowering<'a> {
         site: &ComptimeSite,
     ) -> (Ty, top_values::Fixed) {
         let mut mini = Lowering::new(self.typed, true, self.allow_boxed_arrays);
+        mini.component_boundary_structs = self.component_boundary_structs.clone();
         mini.bodies.push(Body::ComptimeRoot);
 
         let mut mini_out = Out::new();
