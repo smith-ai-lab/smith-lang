@@ -450,21 +450,28 @@ pub(super) fn lower_component(
         defs: &Defs,
         ty: &Ty,
         out: &mut HashSet<usize>,
-        seen_enums: &mut HashSet<usize>,
+        visiting: &mut Vec<Def>,
     ) {
         match ty {
             Ty::Struct(s, args) => {
-                if out.insert(*s) {
+                out.insert(*s);
+                let def = Def::Struct(*s);
+                if !visiting.contains(&def) {
+                    visiting.push(def);
                     for f in &defs.fields[*s] {
-                        collect_boundary_structs(defs, &f.subst(args), out, seen_enums);
+                        collect_boundary_structs(defs, &f.subst(args), out, visiting);
                     }
+                    visiting.pop();
                 }
             }
             Ty::Enum(e, args) => {
-                if seen_enums.insert(*e) {
+                let def = Def::Enum(*e);
+                if !visiting.contains(&def) {
+                    visiting.push(def);
                     for c in defs.cases[*e].iter().flatten() {
-                        collect_boundary_structs(defs, &c.subst(args), out, seen_enums);
+                        collect_boundary_structs(defs, &c.subst(args), out, visiting);
                     }
+                    visiting.pop();
                 }
             }
             Ty::Tuple(items)
@@ -474,14 +481,14 @@ pub(super) fn lower_component(
             | Ty::Matrix(items, _)
             | Ty::DynArray(items, _) => {
                 for t in items {
-                    collect_boundary_structs(defs, t, out, seen_enums);
+                    collect_boundary_structs(defs, t, out, visiting);
                 }
             }
-            Ty::Unit(inner, _) => collect_boundary_structs(defs, inner, out, seen_enums),
+            Ty::Unit(inner, _) => collect_boundary_structs(defs, inner, out, visiting),
             _ => {}
         }
     }
-    let mut seen_enums = HashSet::new();
+    let mut visiting = Vec::new();
     for &f in entrypoints {
         let sig = &defs.signatures[f];
         for (_, pty) in &sig.params {
@@ -489,14 +496,14 @@ pub(super) fn lower_component(
                 defs,
                 pty,
                 &mut lowering.component_boundary_structs,
-                &mut seen_enums,
+                &mut visiting,
             );
         }
         collect_boundary_structs(
             defs,
             &sig.gives,
             &mut lowering.component_boundary_structs,
-            &mut seen_enums,
+            &mut visiting,
         );
     }
     for f in 0..defs.file.functions.len() {
@@ -507,14 +514,14 @@ pub(super) fn lower_component(
                     defs,
                     pty,
                     &mut lowering.component_boundary_structs,
-                    &mut seen_enums,
+                    &mut visiting,
                 );
             }
             collect_boundary_structs(
                 defs,
                 &sig.gives,
                 &mut lowering.component_boundary_structs,
-                &mut seen_enums,
+                &mut visiting,
             );
         }
     }
