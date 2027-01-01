@@ -1977,7 +1977,7 @@ impl<'a> Lowering<'a> {
             }
             ArithOp::Pow => unreachable!("integer pow is refused"),
             ArithOp::Div | ArithOp::Rem => {
-                let Ty::Int(at) = &taken else {
+                let Ty::Int(at) = taken.strip_unit() else {
                     unreachable!("checked")
                 };
                 let power = match right {
@@ -1996,7 +1996,7 @@ impl<'a> Lowering<'a> {
                 };
                 // The result is kept at the size of its own range, which holds
                 // it: the low word is the number where it is smaller.
-                match &ty {
+                match ty.strip_unit() {
                     Ty::Int(result) if !result.wide() => {
                         vec![out.resize(result.signed(), both[0], bits_of(*result))]
                     }
