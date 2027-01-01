@@ -900,32 +900,92 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Writes a 64-bit Mach-O relocatable object file (`MH_OBJECT`, `.o`)
-/// containing `code` in `__TEXT,__text`, defined external C symbols `symbols`
-/// (with leading `_` automatically prepended), and relocations `relocs`.
-pub fn relocatable_object(
-    machine: &Machine,
-    code: &[u8],
-    symbols: &[super::archive::ObjectSymbol],
-    relocs: &[super::archive::ObjectReloc],
-) -> Vec<u8> {
+/// Writes a 64-bit Mach-O relocatable object file (`MH_OBJECT`, `.o`) from an
+/// [`ObjectModule`](super::archive::ObjectModule) with
+/// `MH_SUBSECTIONS_VIA_SYMBOLS`, strong exported C-ABI thunks in
+/// `__TEXT,__text`, and content-addressed `N_WEAK_DEF | N_PEXT` atoms for
+/// shared functions (`__TEXT,__text`) and read-only data (`__TEXT,__const`) so
+/// Apple `ld` coalesces identical units across separately built archives.
+pub fn relocatable_object(machine: &Machine, module: &super::archive::ObjectModule) -> Vec<u8> {
+    use std::collections::HashMap;
+
     use super::archive::ObjectReloc;
 
-    // Collect unique local targets (for arm64 PAGE21/PAGEOFF12) and external symbols.
-    let mut local_targets: Vec<usize> = Vec::new();
+    const MH_SUBSECTIONS_VIA_SYMBOLS: u32 = 0x0000_2000;
+    const LC_DYSYMTAB: u32 = 0x0b;
+    const N_WEAK_DEF: u16 = 0x0080;
+
+    // Pack __TEXT,__text: exports_code followed by each 16-byte-aligned SharedFuncUnit.
+    let mut text_bytes = module.exports_code.clone();
+    let mut func_offsets: Vec<usize> = Vec::with_capacity(module.shared_funcs.len());
+    for u in &module.shared_funcs {
+        let off = text_bytes.len().next_multiple_of(16);
+        text_bytes.resize(off, 0);
+        func_offsets.push(off);
+        if u.code.is_empty() {
+            // Every atom under MH_SUBSECTIONS_VIA_SYMBOLS must occupy >= 1 byte
+            // so adjacent symbols never alias the same address.
+            text_bytes.push(0);
+        } else {
+            text_bytes.extend_from_slice(&u.code);
+        }
+    }
+
+    // Pack __TEXT,__const (if any shared_data exists).
+    let has_const = !module.shared_data.is_empty();
+    let const_addr = text_bytes.len().next_multiple_of(16);
+    let mut const_bytes = Vec::new();
+    let mut data_offsets: Vec<usize> = Vec::with_capacity(module.shared_data.len());
+    for d in &module.shared_data {
+        let off = const_bytes.len().next_multiple_of(16);
+        const_bytes.resize(off, 0);
+        data_offsets.push(off);
+        if d.bytes.is_empty() {
+            const_bytes.push(0);
+        } else {
+            const_bytes.extend_from_slice(&d.bytes);
+        }
+    }
+
+    // Collect defined Mach-O symbol names (with leading `_`).
+    let mut defined_names: HashMap<String, ()> = HashMap::with_capacity(
+        module.exports_symbols.len() + module.shared_funcs.len() + module.shared_data.len(),
+    );
+    for s in &module.exports_symbols {
+        defined_names.insert(format!("_{}", s.name), ());
+    }
+    for u in &module.shared_funcs {
+        defined_names.insert(format!("_{}", u.symbol), ());
+    }
+    for d in &module.shared_data {
+        defined_names.insert(format!("_{}", d.symbol), ());
+    }
+
+    // Collect undefined external symbols referenced by relocations.
     let mut externs: Vec<String> = Vec::new();
-    for r in relocs {
-        match r {
-            ObjectReloc::Aarch64PageAndOff { target_offset, .. } => {
-                if !local_targets.contains(target_offset) {
-                    local_targets.push(*target_offset);
-                }
+    let mut collect_extern = |r: &ObjectReloc| {
+        if let ObjectReloc::Call {
+            symbol,
+            is_extern_raw,
+            ..
+        } = r
+        {
+            let macho_name = if *is_extern_raw {
+                symbol.clone()
+            } else {
+                format!("_{symbol}")
+            };
+            if !defined_names.contains_key(&macho_name) && !externs.contains(&macho_name) {
+                externs.push(macho_name);
             }
-            ObjectReloc::ExternCall { symbol, .. } => {
-                if !externs.contains(symbol) {
-                    externs.push(symbol.clone());
-                }
-            }
+        }
+    };
+    for r in &module.exports_relocs {
+        collect_extern(r);
+    }
+    for u in &module.shared_funcs {
+        for r in &u.relocs {
+            collect_extern(r);
         }
     }
 
@@ -939,27 +999,59 @@ pub fn relocatable_object(
     };
 
     // Build nlist_64 table:
-    //   [0..local_targets.len()]                   local N_SECT symbols
-    //   [local_targets.len()..+symbols.len()]      defined external N_SECT|N_EXT symbols (`_<name>`)
-    //   [..+externs.len()]                         undefined external N_UNDF|N_EXT symbols
+    //   [0..defined_count]             defined external / weak-def private-extern symbols
+    //   [defined_count..+externs.len()] undefined external symbols
     let mut nlists = Vec::new();
-    for (i, &target_off) in local_targets.iter().enumerate() {
-        let strx = push_str(&format!("l_text_{i}"));
+    let mut sym_by_name: HashMap<String, usize> = HashMap::with_capacity(
+        module.exports_symbols.len()
+            + module.shared_funcs.len()
+            + module.shared_data.len()
+            + externs.len(),
+    );
+    let mut cur_sym_idx = 0usize;
+
+    // Strong exported C-ABI thunks (N_SECT | N_EXT = 0x0f, section 1 = __text).
+    for s in &module.exports_symbols {
+        let name = format!("_{}", s.name);
+        let strx = push_str(&name);
         put32(&mut nlists, strx);
-        nlists.push(0x0e); // N_SECT (local)
-        nlists.push(1); // section 1 (__text)
-        nlists.extend_from_slice(&0u16.to_le_bytes()); // n_desc
-        nlists.extend_from_slice(&(target_off as u64).to_le_bytes());
-    }
-    for s in symbols {
-        let strx = push_str(&format!("_{}", s.name));
-        put32(&mut nlists, strx);
-        nlists.push(0x0f); // N_SECT | N_EXT
-        nlists.push(1); // section 1 (__text)
+        nlists.push(0x0f);
+        nlists.push(1);
         nlists.extend_from_slice(&0u16.to_le_bytes());
         nlists.extend_from_slice(&(s.offset as u64).to_le_bytes());
+        sym_by_name.insert(name, cur_sym_idx);
+        cur_sym_idx += 1;
     }
-    let ext_base_idx = local_targets.len() + symbols.len();
+
+    // Weak private-extern shared functions (N_SECT | N_EXT | N_PEXT = 0x1f, N_WEAK_DEF).
+    let mut func_sym_idxs: Vec<usize> = Vec::with_capacity(module.shared_funcs.len());
+    for (k, u) in module.shared_funcs.iter().enumerate() {
+        let name = format!("_{}", u.symbol);
+        let strx = push_str(&name);
+        put32(&mut nlists, strx);
+        nlists.push(0x1f); // N_SECT | N_EXT | N_PEXT
+        nlists.push(1); // section 1 (__text)
+        nlists.extend_from_slice(&N_WEAK_DEF.to_le_bytes());
+        nlists.extend_from_slice(&(func_offsets[k] as u64).to_le_bytes());
+        sym_by_name.insert(name, cur_sym_idx);
+        func_sym_idxs.push(cur_sym_idx);
+        cur_sym_idx += 1;
+    }
+
+    // Weak private-extern shared rodata (N_SECT | N_EXT | N_PEXT = 0x1f, N_WEAK_DEF, section 2).
+    for (k, d) in module.shared_data.iter().enumerate() {
+        let name = format!("_{}", d.symbol);
+        let strx = push_str(&name);
+        put32(&mut nlists, strx);
+        nlists.push(0x1f); // N_SECT | N_EXT | N_PEXT
+        nlists.push(2); // section 2 (__const)
+        nlists.extend_from_slice(&N_WEAK_DEF.to_le_bytes());
+        nlists.extend_from_slice(&((const_addr + data_offsets[k]) as u64).to_le_bytes());
+        sym_by_name.insert(name, cur_sym_idx);
+        cur_sym_idx += 1;
+    }
+
+    let defined_count = cur_sym_idx as u32;
     for name in &externs {
         let strx = push_str(name);
         put32(&mut nlists, strx);
@@ -967,88 +1059,206 @@ pub fn relocatable_object(
         nlists.push(0); // NO_SECT
         nlists.extend_from_slice(&0u16.to_le_bytes());
         nlists.extend_from_slice(&0u64.to_le_bytes());
+        sym_by_name.insert(name.clone(), cur_sym_idx);
+        cur_sym_idx += 1;
     }
-    let nsyms = (local_targets.len() + symbols.len() + externs.len()) as u32;
+    let nsyms = cur_sym_idx as u32;
     strtab.resize(strtab.len().next_multiple_of(8), 0);
 
-    // Build Mach-O relocation_info entries (8 bytes each).
+    // Build Mach-O relocation_info entries for __TEXT,__text (8 bytes each).
     let mut reloc_bytes = Vec::new();
-    let push_reloc =
-        |buf: &mut Vec<u8>, addr: usize, sym_idx: usize, pcrel: u32, len: u32, rtype: u32| {
-            put32(buf, addr as u32);
-            let packed = (sym_idx as u32 & 0x00ff_ffff)
-                | (pcrel << 24)
-                | (len << 25)
-                | (1u32 << 27) // r_extern = 1
-                | (rtype << 28);
-            put32(buf, packed);
-        };
     let mut nreloc: u32 = 0;
-    for r in relocs {
-        match r {
-            ObjectReloc::ExternCall { at, symbol } => {
-                let ext_i = externs.iter().position(|e| e == symbol).unwrap();
-                // Both X86_64_RELOC_BRANCH and ARM64_RELOC_BRANCH26 have r_type = 2, pcrel = 1, length = 2.
-                push_reloc(&mut reloc_bytes, *at, ext_base_idx + ext_i, 1, 2, 2);
-                nreloc += 1;
-            }
-            ObjectReloc::Aarch64PageAndOff { at, target_offset } => {
-                let loc_i = local_targets
-                    .iter()
-                    .position(|o| o == target_offset)
-                    .unwrap();
-                // ARM64_RELOC_PAGE21 (3): pcrel = 1, length = 2, extern = 1
-                push_reloc(&mut reloc_bytes, *at, loc_i, 1, 2, 3);
-                // ARM64_RELOC_PAGEOFF12 (4): pcrel = 0, length = 2, extern = 1
-                push_reloc(&mut reloc_bytes, *at + 4, loc_i, 0, 2, 4);
-                nreloc += 2;
+    let push_reloc = |buf: &mut Vec<u8>,
+                      count: &mut u32,
+                      addr: usize,
+                      sym_or_addend: u32,
+                      pcrel: u32,
+                      len: u32,
+                      extern_bit: u32,
+                      rtype: u32| {
+        put32(buf, addr as u32);
+        let packed = (sym_or_addend & 0x00ff_ffff)
+            | (pcrel << 24)
+            | (len << 25)
+            | (extern_bit << 27)
+            | (rtype << 28);
+        put32(buf, packed);
+        *count += 1;
+    };
+
+    let mut emit_relocs = |relocs: &[ObjectReloc], base: usize, self_sym: Option<usize>| {
+        for r in relocs {
+            match r {
+                ObjectReloc::Call {
+                    at,
+                    symbol,
+                    is_extern_raw,
+                    ..
+                } => {
+                    let macho_name = if *is_extern_raw {
+                        symbol.clone()
+                    } else {
+                        format!("_{symbol}")
+                    };
+                    let sym_idx = sym_by_name[&macho_name] as u32;
+                    // Both X86_64_RELOC_BRANCH and ARM64_RELOC_BRANCH26 have rtype = 2, pcrel = 1, len = 2.
+                    push_reloc(
+                        &mut reloc_bytes,
+                        &mut nreloc,
+                        base + *at,
+                        sym_idx,
+                        1,
+                        2,
+                        1,
+                        2,
+                    );
+                }
+                ObjectReloc::X64PcRel32 { at, symbol } => {
+                    let sym_idx = sym_by_name[&format!("_{symbol}")] as u32;
+                    // X86_64_RELOC_SIGNED: rtype = 1, pcrel = 1, len = 2, extern = 1
+                    push_reloc(
+                        &mut reloc_bytes,
+                        &mut nreloc,
+                        base + *at,
+                        sym_idx,
+                        1,
+                        2,
+                        1,
+                        1,
+                    );
+                }
+                ObjectReloc::Aarch64SymPageAndOff { at, symbol } => {
+                    let sym_idx = sym_by_name[&format!("_{symbol}")] as u32;
+                    // ARM64_RELOC_PAGE21 (3) + ARM64_RELOC_PAGEOFF12 (4)
+                    push_reloc(
+                        &mut reloc_bytes,
+                        &mut nreloc,
+                        base + *at,
+                        sym_idx,
+                        1,
+                        2,
+                        1,
+                        3,
+                    );
+                    push_reloc(
+                        &mut reloc_bytes,
+                        &mut nreloc,
+                        base + *at + 4,
+                        sym_idx,
+                        0,
+                        2,
+                        1,
+                        4,
+                    );
+                }
+                ObjectReloc::Aarch64LocalPageAndOff { at, target_offset } => {
+                    let sym_idx = self_sym.expect("unit self symbol") as u32;
+                    if *target_offset > 0 {
+                        // ARM64_RELOC_ADDEND (10): r_extern = 0, r_symbolnum = addend
+                        push_reloc(
+                            &mut reloc_bytes,
+                            &mut nreloc,
+                            base + *at,
+                            *target_offset as u32,
+                            0,
+                            2,
+                            0,
+                            10,
+                        );
+                    }
+                    push_reloc(
+                        &mut reloc_bytes,
+                        &mut nreloc,
+                        base + *at,
+                        sym_idx,
+                        1,
+                        2,
+                        1,
+                        3,
+                    );
+                    if *target_offset > 0 {
+                        push_reloc(
+                            &mut reloc_bytes,
+                            &mut nreloc,
+                            base + *at + 4,
+                            *target_offset as u32,
+                            0,
+                            2,
+                            0,
+                            10,
+                        );
+                    }
+                    push_reloc(
+                        &mut reloc_bytes,
+                        &mut nreloc,
+                        base + *at + 4,
+                        sym_idx,
+                        0,
+                        2,
+                        1,
+                        4,
+                    );
+                }
             }
         }
+    };
+
+    emit_relocs(&module.exports_relocs, 0, None);
+    for (k, u) in module.shared_funcs.iter().enumerate() {
+        emit_relocs(&u.relocs, func_offsets[k], Some(func_sym_idxs[k]));
     }
 
-    const OBJ_CMDS: u32 = 3;
-    const OBJ_CMDS_SIZE: u32 = (SEGMENT_SIZE + SECTION_SIZE) + 24 + 24;
-    let text_off = ((MACH_HEADER_SIZE as usize) + OBJ_CMDS_SIZE as usize).next_multiple_of(16);
+    let nsects: u32 = if has_const { 2 } else { 1 };
+    const OBJ_CMDS: u32 = 4;
+    let obj_cmds_size: u32 = (SEGMENT_SIZE + nsects * SECTION_SIZE) + 24 + 24 + 80;
+    let text_off = ((MACH_HEADER_SIZE as usize) + obj_cmds_size as usize).next_multiple_of(16);
+    let const_off = text_off + const_addr;
+    let seg_size = if has_const {
+        const_addr + const_bytes.len()
+    } else {
+        text_bytes.len()
+    };
     let reloff = if nreloc > 0 {
-        (text_off + code.len()).next_multiple_of(8)
+        (text_off + seg_size).next_multiple_of(8)
     } else {
         0
     };
     let after_relocs = if nreloc > 0 {
         reloff + reloc_bytes.len()
     } else {
-        text_off + code.len()
+        text_off + seg_size
     };
     let symoff = after_relocs.next_multiple_of(8);
     let stroff = symoff + nlists.len();
 
     let mut out = Vec::with_capacity(stroff + strtab.len());
 
-    // Mach-O 64-bit Header (MH_OBJECT = 1)
+    // Mach-O 64-bit Header (MH_OBJECT = 1, MH_SUBSECTIONS_VIA_SYMBOLS)
     put32(&mut out, 0xfeed_facf);
     put32(&mut out, machine.cpu_type);
     put32(&mut out, machine.cpu_subtype);
     put32(&mut out, 1); // MH_OBJECT
     put32(&mut out, OBJ_CMDS);
-    put32(&mut out, OBJ_CMDS_SIZE);
-    put32(&mut out, 0); // flags
+    put32(&mut out, obj_cmds_size);
+    put32(&mut out, MH_SUBSECTIONS_VIA_SYMBOLS);
     put32(&mut out, 0); // reserved
 
-    // 1. LC_SEGMENT_64 (unnamed segment holding __TEXT,__text)
+    // 1. LC_SEGMENT_64 (unnamed segment holding __TEXT,__text and optional __TEXT,__const)
     segment(
         &mut out,
         b"",
-        1,
+        nsects,
         0,
-        code.len() as u64,
+        seg_size as u64,
         text_off as u64,
-        code.len() as u64,
+        seg_size as u64,
         7,
     );
+    // Section 1: __TEXT,__text
     name16(&mut out, b"__text");
     name16(&mut out, b"__TEXT");
     out.extend_from_slice(&0u64.to_le_bytes()); // addr
-    out.extend_from_slice(&(code.len() as u64).to_le_bytes()); // size
+    out.extend_from_slice(&(text_bytes.len() as u64).to_le_bytes()); // size
     put32(&mut out, text_off as u32); // offset
     put32(&mut out, 4); // align = 2^4 = 16 bytes
     put32(&mut out, reloff as u32);
@@ -1057,6 +1267,22 @@ pub fn relocatable_object(
     put32(&mut out, 0);
     put32(&mut out, 0);
     put32(&mut out, 0);
+
+    if has_const {
+        // Section 2: __TEXT,__const
+        name16(&mut out, b"__const");
+        name16(&mut out, b"__TEXT");
+        out.extend_from_slice(&(const_addr as u64).to_le_bytes()); // addr
+        out.extend_from_slice(&(const_bytes.len() as u64).to_le_bytes()); // size
+        put32(&mut out, const_off as u32); // offset
+        put32(&mut out, 4); // align = 2^4 = 16 bytes
+        put32(&mut out, 0); // reloff
+        put32(&mut out, 0); // nreloc
+        put32(&mut out, 0); // flags (S_REGULAR)
+        put32(&mut out, 0);
+        put32(&mut out, 0);
+        put32(&mut out, 0);
+    }
 
     // 2. LC_BUILD_VERSION
     put32(&mut out, LC_BUILD_VERSION);
@@ -1074,8 +1300,25 @@ pub fn relocatable_object(
     put32(&mut out, stroff as u32);
     put32(&mut out, strtab.len() as u32);
 
+    // 4. LC_DYSYMTAB (80 bytes)
+    put32(&mut out, LC_DYSYMTAB);
+    put32(&mut out, 80);
+    put32(&mut out, 0); // ilocalsym
+    put32(&mut out, 0); // nlocalsym
+    put32(&mut out, 0); // iextdefsym
+    put32(&mut out, defined_count); // nextdefsym
+    put32(&mut out, defined_count); // iundefsym
+    put32(&mut out, externs.len() as u32); // nundefsym
+    for _ in 0..12 {
+        put32(&mut out, 0);
+    }
+
     out.resize(text_off, 0);
-    out.extend_from_slice(code);
+    out.extend_from_slice(&text_bytes);
+    if has_const {
+        out.resize(const_off, 0);
+        out.extend_from_slice(&const_bytes);
+    }
     if nreloc > 0 {
         out.resize(reloff, 0);
         out.extend_from_slice(&reloc_bytes);

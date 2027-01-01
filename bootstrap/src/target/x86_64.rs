@@ -1326,17 +1326,30 @@ impl Asm {
         self.bytes(&[0; 4]);
     }
 
-    /// Finalizes machine code and data for a relocatable object file (`.o`),
-    /// resolving all internal labels and jump tables inside `.text` and
-    /// returning external symbol relocations.
-    pub fn finish_object(
+    /// Finalizes a single independently assembled function or thunk unit for
+    /// a relocatable object file: binds `fail` locally if referenced, relaxes
+    /// internal branches, appends local jump tables, resolves all local fixups,
+    /// and returns the unit's machine code and cross-unit [`RawReloc`]s.
+    pub fn finish_unit<S: System>(
         mut self,
-        data: &[(usize, Vec<u8>)],
-    ) -> (Vec<u8>, Vec<super::archive::ObjectReloc>) {
-        for (label, bytes) in data {
-            self.bind(*label);
-            self.code.extend_from_slice(bytes);
+        fail: Option<usize>,
+        func_labels: &[usize],
+        data_labels: &[usize],
+    ) -> super::archive::RawFuncUnit {
+        use super::archive::{RawFuncUnit, RawReloc, RawRelocKind};
+
+        if let Some(fail_label) = fail
+            && self
+                .fixups
+                .iter()
+                .any(|(_, to)| matches!(to, Ref::Label(l) if *l == fail_label))
+        {
+            self.bind(fail_label);
+            S::exit(&mut self, 1);
         }
+
+        self.relax();
+
         for (table, labels) in std::mem::take(&mut self.tables) {
             self.bind(table);
             for label in labels {
@@ -1345,28 +1358,64 @@ impl Asm {
                 self.bytes(&[0; 4]);
             }
         }
+
+        let first_func = func_labels.first().copied();
+        let first_data = data_labels.first().copied();
+
         let mut relocs = Vec::new();
         for (at, to) in &self.fixups {
-            let place = |label: &usize| self.labels[*label].expect("every label is bound") as i64;
             match to {
                 Ref::Label(label) => {
-                    let offset = i32::try_from(place(label) - (*at as i64 + 4)).expect("in reach");
-                    self.code[*at..*at + 4].copy_from_slice(&offset.to_le_bytes());
+                    if let Some(target_pos) = self.labels[*label] {
+                        let offset =
+                            i32::try_from(target_pos as i64 - (*at as i64 + 4)).expect("in reach");
+                        self.code[*at..*at + 4].copy_from_slice(&offset.to_le_bytes());
+                    } else {
+                        let kind = match self.code[*at - 1] {
+                            0xe8 => RawRelocKind::Call,
+                            0xe9 => RawRelocKind::Jump,
+                            _ => RawRelocKind::X64PcRel32,
+                        };
+                        if let Some(base) = first_func
+                            && *label >= base
+                            && *label < base + func_labels.len()
+                            && func_labels[*label - base] == *label
+                        {
+                            relocs.push(RawReloc::Func {
+                                at: *at,
+                                kind,
+                                callee: *label - base,
+                            });
+                        } else if let Some(base) = first_data
+                            && *label >= base
+                            && *label < base + data_labels.len()
+                            && data_labels[*label - base] == *label
+                        {
+                            relocs.push(RawReloc::Data {
+                                at: *at,
+                                kind,
+                                data_idx: *label - base,
+                            });
+                        } else {
+                            unreachable!("unbound label {label} in x86_64 object unit");
+                        }
+                    }
                 }
                 Ref::From { label, table } => {
+                    let place = |l: &usize| self.labels[*l].expect("every label is bound") as i64;
                     let offset = i32::try_from(place(label) - place(table)).expect("in reach");
                     self.code[*at..*at + 4].copy_from_slice(&offset.to_le_bytes());
                 }
                 Ref::Extern(symbol) => {
-                    relocs.push(super::archive::ObjectReloc::ExternCall {
-                        at: *at,
-                        symbol: (*symbol).to_string(),
-                    });
+                    relocs.push(RawReloc::Extern { at: *at, symbol });
                 }
                 Ref::Slot(_) => unreachable!("GOT slots are not used in relocatable objects"),
             }
         }
-        (self.code, relocs)
+        RawFuncUnit {
+            code: self.code,
+            relocs,
+        }
     }
 }
 
@@ -1598,55 +1647,41 @@ pub fn code<S: System>(program: &Program) -> super::Laid<Asm> {
     (asm, data, parts)
 }
 
-/// Emits position-independent x86-64 machine code and System V AMD64 C-ABI
-/// wrapper thunks for `exports`, ready to be packaged into an ELF64 `ET_REL`
-/// or Mach-O `MH_OBJECT` relocatable object file.
+/// Emits position-independent x86-64 machine code as content-addressed
+/// COMDAT / weak-def units plus System V AMD64 C-ABI wrapper thunks for
+/// `exports`, ready to be packaged into an ELF64 `ET_REL` or Mach-O
+/// `MH_OBJECT` relocatable object file.
 pub fn code_object<S: System>(
     program: &Program,
     exports: &[(String, usize)],
-) -> (
-    Vec<u8>,
-    Vec<super::archive::ObjectSymbol>,
-    Vec<super::archive::ObjectReloc>,
-) {
-    let mut asm = Asm::default();
-    let texts: Vec<usize> = program.data.iter().map(|_| asm.label()).collect();
-    let functions: Vec<usize> = program.functions.iter().map(|_| asm.label()).collect();
-    let fail = asm.label();
-    asm.bind(fail);
-    S::exit(&mut asm, 1);
+) -> super::archive::ObjectModule {
+    use super::archive::{RawFuncUnit, RawThunk, build_object_module};
 
-    for (f, &label) in program.functions.iter().zip(&functions) {
-        asm.bind(label);
+    let mut raw_funcs: Vec<RawFuncUnit> = Vec::with_capacity(program.functions.len());
+    for (self_idx, f) in program.functions.iter().enumerate() {
+        let mut asm = Asm::default();
+        let texts: Vec<usize> = program.data.iter().map(|_| asm.label()).collect();
+        let functions: Vec<usize> = program.functions.iter().map(|_| asm.label()).collect();
+        let fail = asm.label();
+        asm.bind(functions[self_idx]);
         let _ = function::<S>(&mut asm, program, f, &texts, &functions, fail, None);
+        raw_funcs.push(asm.finish_unit::<S>(Some(fail), &functions, &texts));
     }
 
-    let mut thunk_labels: Vec<(String, usize, usize)> = Vec::with_capacity(exports.len());
+    let mut raw_thunks: Vec<RawThunk> = Vec::with_capacity(exports.len());
     for (name, fn_idx) in exports {
-        let start = asm.label();
-        let end = asm.label();
-        asm.bind(start);
+        let mut asm = Asm::default();
+        let functions: Vec<usize> = program.functions.iter().map(|_| asm.label()).collect();
         emit_c_abi_thunk::<S>(&mut asm, &program.functions[*fn_idx], functions[*fn_idx]);
-        asm.bind(end);
-        thunk_labels.push((name.clone(), start, end));
+        let unit = asm.finish_unit::<S>(None, &functions, &[]);
+        raw_thunks.push(RawThunk {
+            name: name.clone(),
+            code: unit.code,
+            relocs: unit.relocs,
+        });
     }
 
-    asm.relax();
-
-    let symbols: Vec<super::archive::ObjectSymbol> = thunk_labels
-        .into_iter()
-        .map(|(name, start, end)| {
-            let offset = asm.label_offset(start);
-            let size = asm.label_offset(end) - offset;
-            super::archive::ObjectSymbol { name, offset, size }
-        })
-        .collect();
-    let data: Vec<(usize, Vec<u8>)> = texts
-        .into_iter()
-        .zip(program.data.iter().map(|d| d.bytes.clone()))
-        .collect();
-    let (bytes, relocs) = asm.finish_object(&data);
-    (bytes, symbols, relocs)
+    build_object_module(b"x86_64", &program.data, raw_funcs, raw_thunks)
 }
 
 /// Emits a System V AMD64 C-ABI adapter thunk calling internal Smith function

@@ -71,6 +71,10 @@ pub const MACHINE: &[Test] = &[
         "bytecode_embed_cli_abi_json_manifest",
         bytecode_embed_cli_abi_json_manifest,
     ),
+    (
+        "bytecode_embed_staticlib_comdat_dedup",
+        bytecode_embed_staticlib_comdat_dedup,
+    ),
 ];
 
 fn memarg(offset: u32) -> MemArg {
@@ -651,9 +655,41 @@ fn bytecode_embed_object_and_archive_formats() {
         if is_elf {
             let e_type = u16::from_le_bytes([obj[16], obj[17]]);
             assert_eq!(e_type, 1, "expected ET_REL for {target:?}");
+            // Verify ELF64 emits SHT_GROUP (17) COMDAT sections and content-addressed `smith_shared_` symbols.
+            let e_shoff = u64::from_le_bytes(obj[40..48].try_into().unwrap()) as usize;
+            let e_shentsize = u16::from_le_bytes([obj[58], obj[59]]) as usize;
+            let e_shnum = u16::from_le_bytes([obj[60], obj[61]]) as usize;
+            let mut group_count = 0usize;
+            for i in 0..e_shnum {
+                let off = e_shoff + i * e_shentsize;
+                let sh_type = u32::from_le_bytes(obj[off + 4..off + 8].try_into().unwrap());
+                if sh_type == 17 {
+                    group_count += 1;
+                }
+            }
+            assert!(
+                group_count > 0,
+                "expected SHT_GROUP COMDAT sections in ELF object for {target:?}"
+            );
+            assert!(
+                obj.windows(b"smith_shared_".len())
+                    .any(|w| w == b"smith_shared_"),
+                "expected smith_shared_ COMDAT symbols in ELF object for {target:?}"
+            );
         } else {
             let filetype = u32::from_le_bytes([obj[12], obj[13], obj[14], obj[15]]);
             assert_eq!(filetype, 1, "expected MH_OBJECT for {target:?}");
+            let flags = u32::from_le_bytes([obj[24], obj[25], obj[26], obj[27]]);
+            assert_ne!(
+                flags & 0x0000_2000,
+                0,
+                "expected MH_SUBSECTIONS_VIA_SYMBOLS flag in Mach-O object for {target:?}"
+            );
+            assert!(
+                obj.windows(b"_smith_shared_".len())
+                    .any(|w| w == b"_smith_shared_"),
+                "expected _smith_shared_ weak-def symbols in Mach-O object for {target:?}"
+            );
         }
 
         let archive = target
@@ -3410,4 +3446,289 @@ pub fn width(title: str) -> i64 <Ui, Alloc> {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Returns the total byte size of executable code sections (`SHF_ALLOC | SHF_EXECINSTR`
+/// in ELF64, or `__TEXT,__text` in 64-bit Mach-O) for an object file, executable,
+/// or single-member static archive.
+fn code_section_bytes(bytes: &[u8]) -> usize {
+    let slice = if bytes.starts_with(b"!<arch>\n") {
+        // Locate the first object member inside the POSIX archive.
+        let mut pos = 8usize;
+        let mut found = None;
+        while pos + 60 <= bytes.len() {
+            let size_str = std::str::from_utf8(&bytes[pos + 48..pos + 58])
+                .expect("ar member size")
+                .trim();
+            let member_size: usize = size_str.parse().expect("parse ar member size");
+            let payload_start = pos + 60;
+            let payload_end = payload_start + member_size;
+            let payload = &bytes[payload_start..payload_end];
+            if payload.starts_with(b"\x7fELF")
+                || payload.starts_with(&0xfeed_facfu32.to_le_bytes())
+            {
+                found = Some(payload);
+                break;
+            }
+            pos = payload_end + (member_size & 1);
+        }
+        found.expect("object member in static archive")
+    } else {
+        bytes
+    };
 
+    if slice.starts_with(b"\x7fELF") {
+        let e_shoff = u64::from_le_bytes(slice[40..48].try_into().unwrap()) as usize;
+        let e_shentsize = u16::from_le_bytes([slice[58], slice[59]]) as usize;
+        let e_shnum_raw = u16::from_le_bytes([slice[60], slice[61]]) as usize;
+        let e_shnum = if e_shnum_raw == 0 {
+            u64::from_le_bytes(slice[e_shoff + 32..e_shoff + 40].try_into().unwrap()) as usize
+        } else {
+            e_shnum_raw
+        };
+        let mut total = 0usize;
+        for i in 0..e_shnum {
+            let off = e_shoff + i * e_shentsize;
+            let sh_type = u32::from_le_bytes(slice[off + 4..off + 8].try_into().unwrap());
+            let sh_flags = u64::from_le_bytes(slice[off + 8..off + 16].try_into().unwrap());
+            let sh_size = u64::from_le_bytes(slice[off + 32..off + 40].try_into().unwrap());
+            // SHT_PROGBITS (1) with SHF_ALLOC | SHF_EXECINSTR (0x6)
+            if sh_type == 1 && (sh_flags & 0x6) == 0x6 {
+                total += sh_size as usize;
+            }
+        }
+        total
+    } else if slice.starts_with(&0xfeed_facfu32.to_le_bytes()) {
+        let ncmds = u32::from_le_bytes(slice[16..20].try_into().unwrap()) as usize;
+        let mut off = 32usize;
+        let mut total = 0usize;
+        for _ in 0..ncmds {
+            let cmd = u32::from_le_bytes(slice[off..off + 4].try_into().unwrap());
+            let cmdsize = u32::from_le_bytes(slice[off + 4..off + 8].try_into().unwrap()) as usize;
+            if cmd == 0x19 {
+                // LC_SEGMENT_64
+                let nsects =
+                    u32::from_le_bytes(slice[off + 64..off + 68].try_into().unwrap()) as usize;
+                let mut sec_off = off + 72;
+                for _ in 0..nsects {
+                    let sectname = &slice[sec_off..sec_off + 16];
+                    let segname = &slice[sec_off + 16..sec_off + 32];
+                    if sectname.starts_with(b"__text\0") && segname.starts_with(b"__TEXT\0") {
+                        let sz = u64::from_le_bytes(
+                            slice[sec_off + 40..sec_off + 48].try_into().unwrap(),
+                        );
+                        total += sz as usize;
+                    }
+                    sec_off += 80;
+                }
+            }
+            off += cmdsize;
+        }
+        total
+    } else {
+        panic!("unsupported binary format");
+    }
+}
+
+fn bytecode_embed_staticlib_comdat_dedup() {
+    let Some(host) = Target::host() else {
+        return;
+    };
+    if !host.supports_staticlib() {
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "smith_staticlib_comdat_dedup_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let smith_bin = env!("CARGO_BIN_EXE_smith");
+
+    // Two distinct Smith modules that both use `std.json` and `std.html` with
+    // distinct types, strings (different lengths to verify linear-memory offset
+    // isolation), and outputs.
+    let mod_a_src = br#"
+use std.console (Console, print)
+use std.json (encode)
+use std.html (render, div, h1, p, text)
+
+struct ItemA {
+  title: str
+  count: i64
+}
+
+fn main() <Console, Alloc> {
+  j = encode(ItemA(title: "Alpha", count: 7))
+  h = render() {
+    div(class: "card-a") {
+      h1 { text("Module Alpha") }
+      p { text(j) }
+    }
+  }
+  print("{h}")
+}
+"#;
+    let mod_b_src = br#"
+use std.console (Console, print)
+use std.json (encode)
+use std.html (render, div, h1, p, text)
+
+struct ItemB {
+  label: str
+  score: i64
+}
+
+fn main() <Console, Alloc> {
+  j = encode(ItemB(label: "Beta-long-string-for-different-offset", score: 42))
+  h = render() {
+    div(class: "card-b") {
+      h1 { text("Module Beta") }
+      p { text(j) }
+    }
+  }
+  print("{h}")
+}
+"#;
+
+    let mod_a_smith = dir.join("mod_a.smith");
+    let mod_b_smith = dir.join("mod_b.smith");
+    fs::write(&mod_a_smith, mod_a_src).expect("write mod_a.smith");
+    fs::write(&mod_b_smith, mod_b_src).expect("write mod_b.smith");
+
+    let archive_a = dir.join("libmod_a.a");
+    let archive_b = dir.join("libmod_b.a");
+
+    for (src, prefix, out) in [
+        (&mod_a_smith, "mod_a", &archive_a),
+        (&mod_b_smith, "mod_b", &archive_b),
+    ] {
+        let build = crate::clock::output_within(
+            Command::new(smith_bin)
+                .arg("build")
+                .arg(src)
+                .arg("--emit")
+                .arg("staticlib")
+                .arg("--symbol-prefix")
+                .arg(prefix)
+                .arg("-o")
+                .arg(out),
+            true,
+        )
+        .expect("run smith build --emit staticlib");
+        assert!(
+            build.status.success(),
+            "staticlib build failed for {prefix}: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+    }
+
+    let driver_c = r#"
+#include "mod_a.h"
+#include "mod_b.h"
+#include <stdio.h>
+#include <string.h>
+
+typedef struct {
+    char buf[4096];
+    size_t len;
+} capture_t;
+
+static int32_t print_a(void* user_ctx, mod_a_instance* inst, int32_t s, int32_t ptr, int32_t len) {
+    (void)s;
+    capture_t* cap = (capture_t*)user_ctx;
+    uint8_t* mem = mod_a_memory_data(inst);
+    size_t mlen = mod_a_memory_len(inst);
+    if (!mem || ptr < 0 || len < 0 || (size_t)ptr + (size_t)len > mlen) return SMITH_AOT_ERR_TRAP;
+    if (cap->len + (size_t)len < sizeof(cap->buf)) {
+        memcpy(cap->buf + cap->len, mem + ptr, (size_t)len);
+        cap->len += (size_t)len;
+        cap->buf[cap->len] = '\0';
+    }
+    return SMITH_AOT_OK;
+}
+
+static int32_t print_b(void* user_ctx, mod_b_instance* inst, int32_t s, int32_t ptr, int32_t len) {
+    (void)s;
+    capture_t* cap = (capture_t*)user_ctx;
+    uint8_t* mem = mod_b_memory_data(inst);
+    size_t mlen = mod_b_memory_len(inst);
+    if (!mem || ptr < 0 || len < 0 || (size_t)ptr + (size_t)len > mlen) return SMITH_AOT_ERR_TRAP;
+    if (cap->len + (size_t)len < sizeof(cap->buf)) {
+        memcpy(cap->buf + cap->len, mem + ptr, (size_t)len);
+        cap->len += (size_t)len;
+        cap->buf[cap->len] = '\0';
+    }
+    return SMITH_AOT_OK;
+}
+
+int main(void) {
+    capture_t ca = {0};
+    capture_t cb = {0};
+    mod_a_hosts ha = { .console_print = print_a };
+    mod_b_hosts hb = { .console_print = print_b };
+    mod_a_instance* ia = mod_a_new_with_hosts(&ha, &ca);
+    mod_b_instance* ib = mod_b_new_with_hosts(&hb, &cb);
+    if (!ia || !ib) return 1;
+    if (mod_a_call_main(ia) != SMITH_AOT_OK) return 2;
+    if (mod_b_call_main(ib) != SMITH_AOT_OK) return 3;
+    printf("A:%sB:%s", ca.buf, cb.buf);
+    mod_a_free(ia);
+    mod_b_free(ib);
+    return 0;
+}
+"#;
+    let driver_path = dir.join("driver.c");
+    let exe_path = dir.join("combined");
+    fs::write(&driver_path, driver_c).expect("write driver.c");
+
+    let cc = crate::clock::output_within(
+        Command::new("cc")
+            .arg("-std=c11")
+            .arg("-O2")
+            .arg("-I")
+            .arg(&dir)
+            .arg(&driver_path)
+            .arg(&archive_a)
+            .arg(&archive_b)
+            .arg("-o")
+            .arg(&exe_path),
+        true,
+    )
+    .expect("link combined C host with both staticlibs");
+    assert!(
+        cc.status.success(),
+        "cc link failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    let run =
+        crate::clock::output_within(&mut Command::new(&exe_path), true).expect("run combined");
+    assert!(
+        run.status.success(),
+        "combined executable failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let expected = concat!(
+        "A:<div class=\"card-a\"><h1>Module Alpha</h1><p>{&quot;title&quot;:&quot;Alpha&quot;,&quot;count&quot;:7}</p></div>\n",
+        "B:<div class=\"card-b\"><h1>Module Beta</h1><p>{&quot;label&quot;:&quot;Beta-long-string-for-different-offset&quot;,&quot;score&quot;:42}</p></div>\n",
+    );
+    assert_eq!(stdout, expected, "unexpected combined output");
+
+    // Verify real linker deduplication: linked executable's code section must
+    // be significantly smaller than the sum of the two staticlibs' code sections.
+    let bytes_a = fs::read(&archive_a).expect("read libmod_a.a");
+    let bytes_b = fs::read(&archive_b).expect("read libmod_b.a");
+    let bytes_exe = fs::read(&exe_path).expect("read combined");
+    let text_a = code_section_bytes(&bytes_a);
+    let text_b = code_section_bytes(&bytes_b);
+    let text_exe = code_section_bytes(&bytes_exe);
+    let sum_ab = text_a + text_b;
+    assert!(
+        text_exe < sum_ab * 90 / 100,
+        "expected COMDAT deduplication across staticlibs: linked .text ({text_exe}) should be significantly smaller than libmod_a ({text_a}) + libmod_b ({text_b}) = {sum_ab}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

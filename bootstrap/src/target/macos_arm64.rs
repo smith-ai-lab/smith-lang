@@ -71,8 +71,8 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
 
 /// Emits a relocatable 64-bit Mach-O object file (`.o`) exporting C-ABI symbols.
 pub fn emit_object(program: &Program, exports: &[(String, usize)]) -> Vec<u8> {
-    let (code, symbols, relocs) = arm64::code_object::<ObjectMacos>(program, exports, true);
-    macho::relocatable_object(&MACHINE, &code, &symbols, &relocs)
+    let module = arm64::code_object::<ObjectMacos>(program, exports, true);
+    macho::relocatable_object(&MACHINE, &module)
 }
 
 /// Mach-O object-file system adapter using direct external symbol relocations
