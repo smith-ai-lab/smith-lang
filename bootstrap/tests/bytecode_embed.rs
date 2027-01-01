@@ -59,6 +59,10 @@ pub const MACHINE: &[Test] = &[
         "bytecode_embed_multi_instance_sandbox_fuel_and_cap",
         bytecode_embed_multi_instance_sandbox_fuel_and_cap,
     ),
+    (
+        "bytecode_embed_smith_source_direct_staticlib",
+        bytecode_embed_smith_source_direct_staticlib,
+    ),
 ];
 
 fn memarg(offset: u32) -> MemArg {
@@ -2466,3 +2470,332 @@ int main(void) {
         "MULTI_SANDBOX_OK"
     );
 }
+
+fn bytecode_embed_smith_source_direct_staticlib() {
+    let Some(host) = Target::host() else {
+        return;
+    };
+    if !host.supports_staticlib() {
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "smith_bytecode_embed_direct_src_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let smith_bin = env!("CARGO_BIN_EXE_smith");
+
+    // 1. Core `.smith` program (`fn main()`) -> `--emit staticlib --symbol-prefix`
+    let core_src = br#"
+use std.console (Console, print)
+
+fn main() <Console> {
+  print("hello from direct smith")
+}
+"#;
+    let core_smith = dir.join("greet.smith");
+    fs::write(&core_smith, core_src).expect("write greet.smith");
+
+    let core_archive = dir.join("libgreet_out.a");
+    let core_header = dir.join("greet_out.h");
+    let core_build = crate::clock::output_within(
+        Command::new(smith_bin)
+            .arg("build")
+            .arg(&core_smith)
+            .arg("--emit")
+            .arg("staticlib")
+            .arg("--symbol-prefix")
+            .arg("greet_mod")
+            .arg("-o")
+            .arg(&core_archive),
+        true,
+    )
+    .expect("run smith build greet.smith --emit staticlib");
+    assert!(
+        core_build.status.success(),
+        "direct core .smith staticlib failed: {}",
+        String::from_utf8_lossy(&core_build.stderr)
+    );
+    assert!(core_archive.is_file(), "missing libgreet_out.a");
+    assert!(core_header.is_file(), "missing greet_out.h");
+    let core_header_text = fs::read_to_string(&core_header).expect("read greet_out.h");
+    assert!(core_header_text.contains("greet_mod_new_with_hosts"));
+    assert!(core_header_text.contains("greet_mod_call_main"));
+
+    let core_driver_c = r#"
+#include "greet_out.h"
+#include <stdio.h>
+#include <string.h>
+
+typedef struct {
+    char buf[128];
+    size_t len;
+} capture_t;
+
+static int32_t host_print(
+    void* user_ctx,
+    greet_mod_instance* inst,
+    int32_t stream,
+    int32_t ptr,
+    int32_t len
+) {
+    (void)stream;
+    capture_t* cap = (capture_t*)user_ctx;
+    uint8_t* mem = greet_mod_memory_data(inst);
+    size_t mlen = greet_mod_memory_len(inst);
+    if (!mem || ptr < 0 || len < 0 || (size_t)ptr + (size_t)len > mlen) {
+        return SMITH_AOT_ERR_TRAP;
+    }
+    if (cap->len + (size_t)len < sizeof(cap->buf)) {
+        memcpy(cap->buf + cap->len, mem + ptr, (size_t)len);
+        cap->len += (size_t)len;
+        cap->buf[cap->len] = '\0';
+    }
+    return SMITH_AOT_OK;
+}
+
+int main(void) {
+    capture_t cap = {0};
+    greet_mod_hosts hosts = { .console_print = host_print };
+    greet_mod_instance* inst = greet_mod_new_with_hosts(&hosts, &cap);
+    if (!inst) return 1;
+    if (greet_mod_call_main(inst) != SMITH_AOT_OK) return 2;
+    greet_mod_free(inst);
+    if (strcmp(cap.buf, "hello from direct smith\n") != 0) {
+        fprintf(stderr, "unexpected output: [%s]\n", cap.buf);
+        return 3;
+    }
+    printf("DIRECT_CORE_OK\n");
+    return 0;
+}
+"#;
+    let core_driver = dir.join("core_driver.c");
+    let core_exe = dir.join("core_driver");
+    fs::write(&core_driver, core_driver_c).expect("write core_driver.c");
+    let cc_core = crate::clock::output_within(
+        Command::new("cc")
+            .arg("-std=c11")
+            .arg("-O2")
+            .arg("-I")
+            .arg(&dir)
+            .arg(&core_driver)
+            .arg(&core_archive)
+            .arg("-o")
+            .arg(&core_exe),
+        true,
+    )
+    .expect("compile core_driver.c");
+    assert!(
+        cc_core.status.success(),
+        "cc core_driver failed:\n{}",
+        String::from_utf8_lossy(&cc_core.stderr)
+    );
+    let run_core = crate::clock::output_within(&mut Command::new(&core_exe), true)
+        .expect("run core_driver");
+    assert!(
+        run_core.status.success(),
+        "core_driver failed: {}",
+        String::from_utf8_lossy(&run_core.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_core.stdout).trim(),
+        "DIRECT_CORE_OK"
+    );
+
+    // 2. Component `.smith` program (`effect` + `pub fn`) -> `--emit staticlib --symbol-prefix`
+    let comp_src = br#"
+effect Ui {
+  fn measure(label: str) -> i64
+}
+
+pub fn width(title: str) -> i64 <Ui, Alloc> {
+  w = measure(title)
+  if w >= -1000000 and w <= 1000000 {
+    w + 10
+  } else {
+    0
+  }
+}
+"#;
+    let comp_smith = dir.join("ui_direct.smith");
+    fs::write(&comp_smith, comp_src).expect("write ui_direct.smith");
+
+    let comp_archive = dir.join("libui_direct.a");
+    let comp_header = dir.join("ui_direct.h");
+    let comp_build = crate::clock::output_within(
+        Command::new(smith_bin)
+            .arg("build")
+            .arg(&comp_smith)
+            .arg("--emit")
+            .arg("staticlib")
+            .arg("--symbol-prefix")
+            .arg("custom_ui")
+            .arg("-o")
+            .arg(&comp_archive),
+        true,
+    )
+    .expect("run smith build ui_direct.smith --emit staticlib");
+    assert!(
+        comp_build.status.success(),
+        "direct component .smith staticlib failed: {}",
+        String::from_utf8_lossy(&comp_build.stderr)
+    );
+    assert!(comp_archive.is_file(), "missing libui_direct.a");
+    assert!(comp_header.is_file(), "missing ui_direct.h");
+
+    let comp_driver_c = r#"
+#include "ui_direct.h"
+#include <stdio.h>
+#include <string.h>
+
+static int32_t host_measure(
+    void* user_ctx,
+    custom_ui_instance* inst,
+    int32_t ptr,
+    int32_t len,
+    int64_t* out_0
+) {
+    (void)user_ctx;
+    uint8_t* mem = custom_ui_memory_data(inst);
+    size_t mlen = custom_ui_memory_len(inst);
+    if (!mem || ptr < 0 || len < 0 || (size_t)ptr + (size_t)len > mlen) {
+        return SMITH_AOT_ERR_TRAP;
+    }
+    *out_0 = (int64_t)len * 4;
+    return SMITH_AOT_OK;
+}
+
+int main(void) {
+    custom_ui_hosts hosts = { .ui_measure = host_measure };
+    custom_ui_instance* inst = custom_ui_new_with_hosts(&hosts, NULL);
+    if (!inst) return 1;
+    const char* msg = "hello world";
+    int32_t len = (int32_t)strlen(msg);
+    int32_t ptr = 0;
+    if (custom_ui_call_cabi_realloc(inst, 0, 0, 1, len, &ptr) != SMITH_AOT_OK) return 2;
+    memcpy(custom_ui_memory_data(inst) + ptr, msg, (size_t)len);
+    int64_t w = 0;
+    if (custom_ui_call_width(inst, ptr, len, &w) != SMITH_AOT_OK) return 3;
+    custom_ui_free(inst);
+    if (w != 54) {
+        fprintf(stderr, "expected 54, got %lld\n", (long long)w);
+        return 4;
+    }
+    printf("DIRECT_COMP_OK\n");
+    return 0;
+}
+"#;
+    let comp_driver = dir.join("comp_driver.c");
+    let comp_exe = dir.join("comp_driver");
+    fs::write(&comp_driver, comp_driver_c).expect("write comp_driver.c");
+    let cc_comp = crate::clock::output_within(
+        Command::new("cc")
+            .arg("-std=c11")
+            .arg("-O2")
+            .arg("-I")
+            .arg(&dir)
+            .arg(&comp_driver)
+            .arg(&comp_archive)
+            .arg("-o")
+            .arg(&comp_exe),
+        true,
+    )
+    .expect("compile comp_driver.c");
+    assert!(
+        cc_comp.status.success(),
+        "cc comp_driver failed:\n{}",
+        String::from_utf8_lossy(&cc_comp.stderr)
+    );
+    let run_comp = crate::clock::output_within(&mut Command::new(&comp_exe), true)
+        .expect("run comp_driver");
+    assert!(
+        run_comp.status.success(),
+        "comp_driver failed: {}",
+        String::from_utf8_lossy(&run_comp.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_comp.stdout).trim(),
+        "DIRECT_COMP_OK"
+    );
+
+    // 3. Cross-target direct `.smith` -> `--emit staticlib --target <t>`
+    for (idx, target) in Target::ALL
+        .iter()
+        .copied()
+        .filter(|t| t.supports_staticlib())
+        .enumerate()
+    {
+        let out_a = dir.join(format!("libcross_{idx}.a"));
+        let cross_out = crate::clock::output_within(
+            Command::new(smith_bin)
+                .arg("build")
+                .arg(&core_smith)
+                .arg("--emit")
+                .arg("staticlib")
+                .arg("--target")
+                .arg(target.name())
+                .arg("-o")
+                .arg(&out_a),
+            true,
+        )
+        .expect("run cross-target direct staticlib");
+        assert!(
+            cross_out.status.success(),
+            "cross-target {} failed: {}",
+            target.name(),
+            String::from_utf8_lossy(&cross_out.stderr)
+        );
+        let bytes = fs::read(&out_a).expect("read cross archive");
+        assert!(bytes.starts_with(b"!<arch>\n"), "expected POSIX archive");
+    }
+
+    // 4. Reject non-native bytecode targets with `--emit staticlib` and explain why.
+    for bad_target in Target::ALL
+        .iter()
+        .copied()
+        .filter(|t| !t.is_machine_code())
+    {
+        let bad = crate::clock::output_within(
+            Command::new(smith_bin)
+                .arg("build")
+                .arg(&core_smith)
+                .arg("--target")
+                .arg(bad_target.name())
+                .arg("--emit")
+                .arg("staticlib"),
+            true,
+        )
+        .expect("run smith build with bytecode target and --emit staticlib");
+        assert!(!bad.status.success());
+        let stderr = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            stderr.contains("--target") && stderr.contains("--emit staticlib"),
+            "unexpected error for {}: {}",
+            bad_target.name(),
+            stderr
+        );
+    }
+
+    // 5. Reject `--symbol-prefix` without `--emit staticlib`.
+    let bad_prefix = crate::clock::output_within(
+        Command::new(smith_bin)
+            .arg("build")
+            .arg(&core_smith)
+            .arg("--symbol-prefix")
+            .arg("foo"),
+        true,
+    )
+    .expect("run smith build with --symbol-prefix without --emit staticlib");
+    assert!(!bad_prefix.status.success());
+    let stderr = String::from_utf8_lossy(&bad_prefix.stderr);
+    assert!(
+        stderr.contains("--symbol-prefix"),
+        "unexpected error: {stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
