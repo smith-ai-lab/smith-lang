@@ -771,25 +771,54 @@ fn main() <Console, Alloc> {
   ])
   _ = class_of(mut sheet, Style(
     font_family: .some("Inter; \} </style><script>alert(1)</script>"),
-    width: .some(calc("100% - 1rem; \} body \{ display: none \} /*comment*/")),
+    width: .some(calc("100% - 1rem; \} body \{ display: none \} //** /\{* **// *\}/*")),
+    min_width: .some(calc("((100% - 2rem) / 2")),
+    max_width: .some(calc("100%)) + 1px")),
     bottom: .some(env("safe-area-inset-bottom); \}</style>")),
-    animation: .some("spin 1s linear; \} </style>"),
+    animation: .some("\"unclosed-double 'unclosed-single [unclosed-bracket"),
     box_shadow: .some(.custom("0 1px 2px black; \} </style>")),
+  ))
+  _ = class_of(mut sheet, Style(
+    font_family: .some("\"Inter Display\", 'Helvetica Neue', sans-serif"),
+    width: .some(calc("((100% - 2rem) / 2)")),
+    animation: .some("'unclosed-single"),
   ))
   _ = supports_class_of(
     mut sheet,
     "(display: grid) \{ body \{ color: red \} \}</style>",
     VariantStyle(animation_timeline: .some("view(); \}</style>")),
   )
+  _ = supports_class_of(
+    mut sheet,
+    "selector([data-x=\"1\"])",
+    VariantStyle(opacity: .some(0.5)),
+  )
+  _ = supports_class_of(
+    mut sheet,
+    "selector([data-y=\"1\"",
+    VariantStyle(opacity: .some(0.75)),
+  )
   print("{css(sheet)}")
 }
 "##;
 
     let out = eval_stdout(source);
-    assert!(!out.contains("</style>"), "CSS injection leaked </style>:\n{out}");
-    assert!(!out.contains("<script>"), "CSS injection leaked <script>:\n{out}");
-    assert!(!out.contains("/*"), "CSS injection leaked comment start:\n{out}");
-    assert!(!out.contains("*/"), "CSS injection leaked comment end:\n{out}");
+    assert!(
+        !out.contains("</style>"),
+        "CSS injection leaked </style>:\n{out}"
+    );
+    assert!(
+        !out.contains("<script>"),
+        "CSS injection leaked <script>:\n{out}"
+    );
+    assert!(
+        !out.contains("/*"),
+        "CSS comment smuggling leaked /*:\n{out}"
+    );
+    assert!(
+        !out.contains("*/"),
+        "CSS comment smuggling leaked */:\n{out}"
+    );
     // Every injected declaration must stay inside a single rule with no extra braces or semicolons.
     assert!(
         !out.contains("body { display: none }"),
@@ -802,5 +831,39 @@ fn main() <Console, Alloc> {
     assert!(
         out.contains("env(safe-area-inset-bottomstyle)"),
         "env name should be sanitized to CSS ident:\n{out}"
+    );
+    // Unbalanced parens/brackets and unclosed quotes are closed or dropped cleanly.
+    assert!(
+        out.contains("min-width: calc(((100% - 2rem) / 2));"),
+        "unclosed paren should be balanced:\n{out}"
+    );
+    assert!(
+        out.contains("max-width: calc(100% + 1px);"),
+        "stray closing parens should be dropped:\n{out}"
+    );
+    assert!(
+        out.contains("animation: \"unclosed-double 'unclosed-single [unclosed-bracket\";"),
+        "unclosed double quote should be closed:\n{out}"
+    );
+    assert!(
+        out.contains("animation: 'unclosed-single';"),
+        "unclosed single quote should be closed:\n{out}"
+    );
+    assert!(
+        out.contains("@supports selector([data-y=\"1\"]) {"),
+        "unclosed bracket and paren should be balanced:\n{out}"
+    );
+    // Valid quoted font stacks, nested calc, and @supports selector([attr="val"]) are preserved.
+    assert!(
+        out.contains("font-family: \"Inter Display\", 'Helvetica Neue', sans-serif;"),
+        "valid quoted font stack should be preserved:\n{out}"
+    );
+    assert!(
+        out.contains("width: calc(((100% - 2rem) / 2));"),
+        "valid nested calc should be preserved:\n{out}"
+    );
+    assert!(
+        out.contains("@supports selector([data-x=\"1\"]) {"),
+        "valid @supports selector should be preserved:\n{out}"
     );
 }
