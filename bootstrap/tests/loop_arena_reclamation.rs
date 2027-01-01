@@ -60,6 +60,14 @@ pub const ONCE: &[Test] = &[
         "transitive_store_through_callee_into_outer_container_does_not_uaf",
         transitive_store_through_callee_into_outer_container_does_not_uaf,
     ),
+    (
+        "constant_first_param_in_mutated_arg_group_does_not_uaf",
+        constant_first_param_in_mutated_arg_group_does_not_uaf,
+    ),
+    (
+        "callee_mutating_container_loaded_from_local_box_does_not_uaf",
+        callee_mutating_container_loaded_from_local_box_does_not_uaf,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -669,5 +677,79 @@ fn main() <Console, Alloc> {
         "item_0_payload_abcdef|item_15_payload_abcdef|list_0_payload_xyz|list_15_payload_xyz\n"
     );
 }
+
+/// Regression test for constant hub in `mutated_arg_groups`: when the lowest
+/// parameter index in a mutated argument group receives a constant (`""`) at a
+/// call site, the remaining non-constant arguments in that group (`s` and
+/// `kept`) must still be joined so `s` is not reclaimed while held in `kept`.
+fn constant_first_param_in_mutated_arg_group_does_not_uaf() {
+    let source = r#"use std.console (Console, print)
+use std.list (push)
+
+fn pick_and_push(a: str, b: str, dst: mut List[str], take_first: bool) <Alloc> {
+  chosen = if take_first { a } else { b }
+  push(mut dst, chosen)
+}
+
+fn main() <Console, Alloc> {
+  mut kept: List[str] = []
+  loop i in 0..16 {
+    _scratch = "scratch_{i}_0123456789_padding"
+    s = "picked_{i}_payload_abcdef"
+    pick_and_push("", s, mut kept, false)
+  }
+  if kept.size == 16 {
+    print("{kept[0]}|{kept[15]}")
+  }
+}
+"#;
+    let (stdout, _) = run_checked(source);
+    assert_eq!(
+        String::from_utf8_lossy(&stdout),
+        "picked_0_payload_abcdef|picked_15_payload_abcdef\n"
+    );
+}
+
+/// Regression test for `arg_loaded_mutated`: when `wrapper` stores `dst` into a
+/// local container and passes that container to a callee that loads `dst` out
+/// and mutates it, `wrapper` must still propagate `arg_stored` to `dst` so
+/// callers do not reclaim values stored into `dst`.
+fn callee_mutating_container_loaded_from_local_box_does_not_uaf() {
+    let source = r#"use std.console (Console, print)
+use std.list (push)
+
+struct Boxed {
+  items: List[str]
+}
+
+fn push_into_box(b: mut Boxed, item: str) <Alloc> {
+  push(mut b.items, item)
+}
+
+fn wrapper(dst: take List[str], item: str) -> List[str] <Alloc> {
+  mut b = Boxed(items: dst)
+  push_into_box(mut b, item)
+  b.items
+}
+
+fn main() <Console, Alloc> {
+  mut kept: List[str] = []
+  loop i in 0..16 {
+    _scratch = "scratch_{i}_0123456789_padding"
+    s = "boxed_{i}_payload_abcdef"
+    kept = wrapper(take kept, s)
+  }
+  if kept.size == 16 {
+    print("{kept[0]}|{kept[15]}")
+  }
+}
+"#;
+    let (stdout, _) = run_checked(source);
+    assert_eq!(
+        String::from_utf8_lossy(&stdout),
+        "boxed_0_payload_abcdef|boxed_15_payload_abcdef\n"
+    );
+}
+
 
 
