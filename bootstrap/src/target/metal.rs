@@ -833,6 +833,7 @@ mod imp {
         buffer: Id,
         contents: *mut u8,
         size: usize,
+        alloc_len: usize,
     }
 
     impl MetalBuffer {
@@ -891,10 +892,57 @@ mod imp {
         alloc_len: usize,
     }
 
-    #[derive(Default)]
+    const MTL_POOL_MIN_CLASS: usize = 256;
+    const MTL_POOL_DEFAULT_CAP: usize = 128;
+    const MTL_POOL_DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+    fn metal_size_class(size: usize) -> usize {
+        size.max(MTL_POOL_MIN_CLASS)
+            .checked_next_power_of_two()
+            .unwrap_or(size)
+    }
+
     struct MetalBufferPool {
         ready: Vec<PooledMtlBuffer>,
+        ready_bytes: usize,
         pending_free: Vec<PooledMtlBuffer>,
+        max_entries: usize,
+        max_bytes: usize,
+        driver_allocs: usize,
+        pool_hits: usize,
+    }
+
+    impl Default for MetalBufferPool {
+        fn default() -> Self {
+            Self {
+                ready: Vec::new(),
+                ready_bytes: 0,
+                pending_free: Vec::new(),
+                max_entries: MTL_POOL_DEFAULT_CAP,
+                max_bytes: MTL_POOL_DEFAULT_MAX_BYTES,
+                driver_allocs: 0,
+                pool_hits: 0,
+            }
+        }
+    }
+
+    impl MetalBufferPool {
+        fn push_ready(&mut self, libs: &MetalLibs, entry: PooledMtlBuffer) {
+            if entry.alloc_len > self.max_bytes || self.max_entries == 0 {
+                unsafe { libs.release(entry.buffer) };
+                return;
+            }
+            while !self.ready.is_empty()
+                && (self.ready.len() >= self.max_entries
+                    || self.ready_bytes.saturating_add(entry.alloc_len) > self.max_bytes)
+            {
+                let evicted = self.ready.remove(0);
+                self.ready_bytes = self.ready_bytes.saturating_sub(evicted.alloc_len);
+                unsafe { libs.release(evicted.buffer) };
+            }
+            self.ready_bytes += entry.alloc_len;
+            self.ready.push(entry);
+        }
     }
 
     /// A 2D RGBA8 texture residing in Metal memory (`MTLTexture`).
@@ -977,7 +1025,6 @@ mod imp {
     }
 
     const MTL_BATCH_MAX: u32 = 32;
-    const MTL_POOL_CAP: usize = 16;
 
     impl MetalContext {
         /// Attempts to initialize the system default Metal GPU device.
@@ -1104,6 +1151,36 @@ mod imp {
             self.buffer_pool.borrow().ready.len()
         }
 
+        /// Total bytes of idle `MTLBuffer`s currently held in the ready recycling pool.
+        pub fn pooled_bytes(&self) -> usize {
+            self.buffer_pool.borrow().ready_bytes
+        }
+
+        /// Total number of Metal driver `newBufferWithLength:options:` allocations performed.
+        pub fn driver_alloc_count(&self) -> usize {
+            self.buffer_pool.borrow().driver_allocs
+        }
+
+        /// Total number of buffer allocations satisfied from the recycling pool.
+        pub fn pool_hit_count(&self) -> usize {
+            self.buffer_pool.borrow().pool_hits
+        }
+
+        /// Updates the ready pool's maximum entry count and total byte budget,
+        /// immediately evicting the oldest entries if the pool exceeds the new limits.
+        pub fn set_pool_limits(&self, max_entries: usize, max_bytes: usize) {
+            let mut pool = self.buffer_pool.borrow_mut();
+            pool.max_entries = max_entries;
+            pool.max_bytes = max_bytes;
+            while !pool.ready.is_empty()
+                && (pool.ready.len() > pool.max_entries || pool.ready_bytes > pool.max_bytes)
+            {
+                let evicted = pool.ready.remove(0);
+                pool.ready_bytes = pool.ready_bytes.saturating_sub(evicted.alloc_len);
+                unsafe { self.libs.release(evicted.buffer) };
+            }
+        }
+
         /// Number of `MTLBuffer`s freed while a batched command buffer is open,
         /// awaiting `flush()` before host writes (and immediately reusable as
         /// GPU-written output buffers on the serial compute encoder).
@@ -1113,32 +1190,37 @@ mod imp {
 
         /// Allocates an uninitialized buffer in `MTLResourceStorageModeShared`
         /// unified memory for GPU-only writes on the active serial compute
-        /// command encoder, reusing a size-matched buffer from `ready` first
+        /// command encoder, reusing a size-class-matched buffer from `ready` first
         /// and then `pending_free` without requiring a CPU sync.
         pub fn alloc_gpu_output_buffer(&self, size: usize) -> Result<MetalBuffer, String> {
-            let alloc_len = size.max(4);
+            let alloc_len = metal_size_class(size);
             {
                 let mut pool = self.buffer_pool.borrow_mut();
-                if let Some(pos) = pool.ready.iter().position(|e| e.alloc_len == alloc_len) {
-                    let entry = pool.ready.swap_remove(pos);
+                if let Some(pos) = pool.ready.iter().rposition(|e| e.alloc_len == alloc_len) {
+                    let entry = pool.ready.remove(pos);
+                    pool.ready_bytes = pool.ready_bytes.saturating_sub(entry.alloc_len);
+                    pool.pool_hits += 1;
                     return Ok(MetalBuffer {
                         libs: Arc::clone(&self.libs),
                         buffer: entry.buffer,
                         contents: entry.contents,
                         size,
+                        alloc_len: entry.alloc_len,
                     });
                 }
                 if let Some(pos) = pool
                     .pending_free
                     .iter()
-                    .position(|e| e.alloc_len == alloc_len)
+                    .rposition(|e| e.alloc_len == alloc_len)
                 {
                     let entry = pool.pending_free.swap_remove(pos);
+                    pool.pool_hits += 1;
                     return Ok(MetalBuffer {
                         libs: Arc::clone(&self.libs),
                         buffer: entry.buffer,
                         contents: entry.contents,
                         size,
+                        alloc_len: entry.alloc_len,
                     });
                 }
             }
@@ -1146,19 +1228,22 @@ mod imp {
         }
 
         /// Allocates an uninitialized buffer in `MTLResourceStorageModeShared`
-        /// unified memory, reusing an idle size-matched buffer from the ready
+        /// unified memory, reusing an idle size-class-matched buffer from the ready
         /// pool when available.
         pub fn alloc_buffer(&self, size: usize) -> Result<MetalBuffer, String> {
-            let alloc_len = size.max(4);
+            let alloc_len = metal_size_class(size);
             {
                 let mut pool = self.buffer_pool.borrow_mut();
-                if let Some(pos) = pool.ready.iter().position(|e| e.alloc_len == alloc_len) {
-                    let entry = pool.ready.swap_remove(pos);
+                if let Some(pos) = pool.ready.iter().rposition(|e| e.alloc_len == alloc_len) {
+                    let entry = pool.ready.remove(pos);
+                    pool.ready_bytes = pool.ready_bytes.saturating_sub(entry.alloc_len);
+                    pool.pool_hits += 1;
                     return Ok(MetalBuffer {
                         libs: Arc::clone(&self.libs),
                         buffer: entry.buffer,
                         contents: entry.contents,
                         size,
+                        alloc_len: entry.alloc_len,
                     });
                 }
             }
@@ -1181,11 +1266,13 @@ mod imp {
             if contents.is_null() {
                 return Err("MTLBuffer contents returned nil".to_string());
             }
+            self.buffer_pool.borrow_mut().driver_allocs += 1;
             Ok(MetalBuffer {
                 libs: Arc::clone(&self.libs),
                 buffer: owned.into_raw(),
                 contents,
                 size,
+                alloc_len,
             })
         }
 
@@ -1206,6 +1293,7 @@ mod imp {
             if self.last_present_cmd.is_null() {
                 return Ok(());
             }
+            let _pool = AutoreleasePool::new(&self.libs);
             let cmd = self.last_present_cmd;
             self.last_present_cmd = ptr::null_mut();
 
@@ -1214,7 +1302,6 @@ mod imp {
             }
             let status = unsafe { self.libs.msg_usize(cmd, self.sel_status) };
             let res = if status == MTL_COMMAND_BUFFER_STATUS_ERROR {
-                let _pool = AutoreleasePool::new(&self.libs);
                 let err = unsafe { self.libs.msg_id(cmd, self.sel_error) };
                 Err(format!(
                     "Metal present command buffer failed: {}",
@@ -1233,11 +1320,12 @@ mod imp {
         }
 
         /// Flushes any pending batched compute dispatches and waits for any
-        /// in-flight present command buffer to complete, moving deferred
-        /// buffers into the ready recycling pool.
+        /// in-flight present command buffer to complete, draining autoreleased
+        /// Objective-C objects and moving deferred buffers into the ready pool.
         pub fn flush(&mut self) -> Result<(), String> {
             let mut first_err: Option<String> = None;
             if !self.batch_cmd.is_null() {
+                let _pool = AutoreleasePool::new(&self.libs);
                 let cmd = self.batch_cmd;
                 let enc = self.batch_enc;
                 self.batch_cmd = ptr::null_mut();
@@ -1252,7 +1340,6 @@ mod imp {
                 }
                 let status = unsafe { self.libs.msg_usize(cmd, self.sel_status) };
                 if status == MTL_COMMAND_BUFFER_STATUS_ERROR {
-                    let _pool = AutoreleasePool::new(&self.libs);
                     let err = unsafe { self.libs.msg_id(cmd, self.sel_error) };
                     first_err = Some(format!(
                         "Metal command buffer execution failed: {}",
@@ -1264,11 +1351,7 @@ mod imp {
                 let mut pool = self.buffer_pool.borrow_mut();
                 let pending: Vec<PooledMtlBuffer> = pool.pending_free.drain(..).collect();
                 for entry in pending {
-                    if pool.ready.len() < MTL_POOL_CAP {
-                        pool.ready.push(entry);
-                    } else {
-                        unsafe { self.libs.release(entry.buffer) };
-                    }
+                    pool.push_ready(&self.libs, entry);
                 }
             }
             if let Err(e) = self.wait_for_present()
@@ -1291,7 +1374,7 @@ mod imp {
             Ok(out)
         }
 
-        /// Recycles a Metal buffer into the size-matched pool (deferring reuse
+        /// Recycles a Metal buffer into the size-class LRU pool (deferring reuse
         /// until `flush()` completes if a batched command buffer is open).
         pub fn destroy_buffer(&self, mut buf: MetalBuffer) {
             if buf.buffer.is_null() {
@@ -1300,16 +1383,14 @@ mod imp {
             let entry = PooledMtlBuffer {
                 buffer: buf.buffer,
                 contents: buf.contents,
-                alloc_len: buf.size.max(4),
+                alloc_len: buf.alloc_len,
             };
             buf.buffer = ptr::null_mut();
             let mut pool = self.buffer_pool.borrow_mut();
             if !self.batch_cmd.is_null() {
                 pool.pending_free.push(entry);
-            } else if pool.ready.len() < MTL_POOL_CAP {
-                pool.ready.push(entry);
             } else {
-                unsafe { self.libs.release(entry.buffer) };
+                pool.push_ready(&self.libs, entry);
             }
         }
 
@@ -1495,49 +1576,58 @@ mod imp {
                 ));
             }
 
-            if self.batch_cmd.is_null() {
+            {
                 let _pool = AutoreleasePool::new(&self.libs);
-                let cmd_buf = unsafe { self.libs.msg_id(self.command_queue, self.sel_cmd_buf) };
-                if cmd_buf.is_null() {
-                    return Err("MTLCommandQueue commandBuffer returned nil".to_string());
+                if self.batch_cmd.is_null() {
+                    let cmd_buf = unsafe { self.libs.msg_id(self.command_queue, self.sel_cmd_buf) };
+                    if cmd_buf.is_null() {
+                        return Err("MTLCommandQueue commandBuffer returned nil".to_string());
+                    }
+                    let encoder = unsafe { self.libs.msg_id(cmd_buf, self.sel_comp_enc) };
+                    if encoder.is_null() {
+                        return Err(
+                            "MTLCommandBuffer computeCommandEncoder returned nil".to_string()
+                        );
+                    }
+                    unsafe {
+                        let _ = self.libs.msg_id(cmd_buf, self.sel_retain);
+                        let _ = self.libs.msg_id(encoder, self.sel_retain);
+                    }
+                    self.batch_cmd = cmd_buf;
+                    self.batch_enc = encoder;
+                    self.batch_count = 0;
                 }
-                let encoder = unsafe { self.libs.msg_id(cmd_buf, self.sel_comp_enc) };
-                if encoder.is_null() {
-                    return Err("MTLCommandBuffer computeCommandEncoder returned nil".to_string());
-                }
-                unsafe {
-                    let _ = self.libs.msg_id(cmd_buf, self.sel_retain);
-                    let _ = self.libs.msg_id(encoder, self.sel_retain);
-                }
-                self.batch_cmd = cmd_buf;
-                self.batch_enc = encoder;
-                self.batch_count = 0;
-            }
 
-            let encoder = self.batch_enc;
-            unsafe {
-                self.libs
-                    .msg_void_id(encoder, self.sel_set_pso, pipeline.state);
-                for (i, buf) in inputs.iter().enumerate() {
+                let encoder = self.batch_enc;
+                unsafe {
                     self.libs
-                        .msg_set_buffer(encoder, self.sel_set_buf, buf.buffer, 0, i);
+                        .msg_void_id(encoder, self.sel_set_pso, pipeline.state);
+                    for (i, buf) in inputs.iter().enumerate() {
+                        self.libs
+                            .msg_set_buffer(encoder, self.sel_set_buf, buf.buffer, 0, i);
+                    }
+                    self.libs.msg_set_buffer(
+                        encoder,
+                        self.sel_set_buf,
+                        output.buffer,
+                        0,
+                        inputs.len(),
+                    );
+                    self.libs.msg_dispatch_threadgroups(
+                        encoder,
+                        self.sel_dispatch,
+                        MtlSize {
+                            width: groups.0 as usize,
+                            height: groups.1 as usize,
+                            depth: groups.2 as usize,
+                        },
+                        MtlSize {
+                            width: threads_per_group.0 as usize,
+                            height: threads_per_group.1 as usize,
+                            depth: threads_per_group.2 as usize,
+                        },
+                    );
                 }
-                self.libs
-                    .msg_set_buffer(encoder, self.sel_set_buf, output.buffer, 0, inputs.len());
-                self.libs.msg_dispatch_threadgroups(
-                    encoder,
-                    self.sel_dispatch,
-                    MtlSize {
-                        width: groups.0 as usize,
-                        height: groups.1 as usize,
-                        depth: groups.2 as usize,
-                    },
-                    MtlSize {
-                        width: threads_per_group.0 as usize,
-                        height: threads_per_group.1 as usize,
-                        depth: threads_per_group.2 as usize,
-                    },
-                );
             }
 
             self.stats.dispatches += 1;
@@ -2929,6 +3019,20 @@ mod imp {
         pub fn pooled_buffer_count(&self) -> usize {
             0
         }
+
+        pub fn pooled_bytes(&self) -> usize {
+            0
+        }
+
+        pub fn driver_alloc_count(&self) -> usize {
+            0
+        }
+
+        pub fn pool_hit_count(&self) -> usize {
+            0
+        }
+
+        pub fn set_pool_limits(&self, _max_entries: usize, _max_bytes: usize) {}
 
         pub fn pending_free_count(&self) -> usize {
             0

@@ -53,6 +53,10 @@ pub const MACHINE: &[Test] = &[
         "vulkan_matmul_and_contraction_match_cpu",
         vulkan_matmul_and_contraction_match_cpu,
     ),
+    (
+        "vulkan_buffer_pool_reuses_size_classes_and_evicts_lru",
+        vulkan_buffer_pool_reuses_size_classes_and_evicts_lru,
+    ),
 ];
 
 fn f32_slice_to_bytes(xs: &[f32]) -> Vec<u8> {
@@ -908,4 +912,104 @@ fn main() <Gpu> {
     );
     assert_close(&got_nested, &expected_nested, 1e-5, "nested_if_kernel");
 }
+
+fn vulkan_buffer_pool_reuses_size_classes_and_evicts_lru() {
+    let Some(mut ctx) = VulkanContext::new() else {
+        return;
+    };
+
+    let source = r#"fn scale_add(xs: [8]f32) -> [8]f32 <Gpu> {
+  with device(gpu)
+  for i { xs[i] * 2.0 + 3.0 }
+}
+
+fn main() <Gpu> {
+  xs: [8]f32 = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+  _ = scale_add(xs)
+}
+"#;
+    let kernels = emit_gpu_kernels(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let pipe = ctx
+        .compile_pipeline(&kernels[0])
+        .expect("compile scale_add Vulkan pipeline");
+
+    // 1. Hot loop: upload + dispatch + download + destroy_buffer must reach zero
+    //    steady-state driver allocations while producing exact results every iteration.
+    let mut allocs_after_warmup = 0usize;
+    for step in 0..48usize {
+        let base = step as f32;
+        let xs: Vec<f32> = (0..8).map(|i| base + i as f32).collect();
+        let expected: Vec<f32> = xs.iter().map(|&x| x * 2.0 + 3.0).collect();
+
+        let in_buf = ctx.upload(&f32_slice_to_bytes(&xs)).expect("upload xs");
+        let out_buf = ctx.alloc_buffer(8 * 4).expect("alloc out");
+        ctx.dispatch(&pipe, &[&in_buf, &out_buf], kernels[0].dispatch_groups())
+            .expect("dispatch scale_add");
+        let got = bytes_to_f32_vec(&ctx.download(&out_buf).expect("download out"));
+        assert_close(&got, &expected, 1e-5, "vulkan pooled hot loop");
+
+        ctx.destroy_buffer(in_buf);
+        ctx.destroy_buffer(out_buf);
+
+        if step == 1 {
+            allocs_after_warmup = ctx.driver_alloc_count();
+        }
+    }
+    assert_eq!(
+        ctx.driver_alloc_count(),
+        allocs_after_warmup,
+        "steady-state hot loop must reuse pooled Vulkan buffers with zero new driver allocations"
+    );
+    assert!(
+        ctx.pool_hit_count() >= 90,
+        "expected >= 90 pool hits across 48 iterations, got {}",
+        ctx.pool_hit_count()
+    );
+    ctx.destroy_pipeline(pipe);
+
+    // 2. Size-class reuse: 16 B, 64 B, and 200 B all share the 256-byte size class.
+    let before = ctx.driver_alloc_count();
+    let b1 = ctx.upload(&[1u8; 16]).expect("upload 16B");
+    assert_eq!(b1.byte_len(), 16);
+    ctx.destroy_buffer(b1);
+    let b2 = ctx.upload(&[2u8; 200]).expect("upload 200B");
+    assert_eq!(b2.byte_len(), 200);
+    assert_eq!(ctx.download(&b2).expect("download 200B"), vec![2u8; 200]);
+    ctx.destroy_buffer(b2);
+    assert_eq!(
+        ctx.driver_alloc_count(),
+        before,
+        "different sizes within the 256-byte size class must reuse the pooled buffer"
+    );
+
+    // 3. Bounded pool + LRU eviction: cap to 4 entries and 2048 bytes total.
+    ctx.set_pool_limits(4, 2048);
+    assert!(ctx.pooled_buffer_count() <= 4);
+    assert!(ctx.pooled_bytes() <= 2048);
+
+    for i in 0..8usize {
+        let len = if i % 2 == 0 { 512 } else { 1024 };
+        let buf = ctx.alloc_buffer(len).expect("alloc bounded");
+        ctx.destroy_buffer(buf);
+        assert!(
+            ctx.pooled_buffer_count() <= 4,
+            "pooled count {} exceeded limit 4",
+            ctx.pooled_buffer_count()
+        );
+        assert!(
+            ctx.pooled_bytes() <= 2048,
+            "pooled bytes {} exceeded budget 2048",
+            ctx.pooled_bytes()
+        );
+    }
+
+    // Oversized buffer (> max_bytes) is destroyed immediately without evicting pooled entries.
+    let count_before_huge = ctx.pooled_buffer_count();
+    let bytes_before_huge = ctx.pooled_bytes();
+    let huge = ctx.alloc_buffer(4096).expect("alloc oversized");
+    ctx.destroy_buffer(huge);
+    assert_eq!(ctx.pooled_buffer_count(), count_before_huge);
+    assert_eq!(ctx.pooled_bytes(), bytes_before_huge);
+}
+
 

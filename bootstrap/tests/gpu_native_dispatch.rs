@@ -27,6 +27,10 @@ pub const MACHINE: &[Test] = &[
         "native_gpu_fd_isolation_and_regressions",
         native_gpu_fd_isolation_and_regressions,
     ),
+    (
+        "native_gpu_hot_loop_buffer_pool_and_aliasing_safety",
+        native_gpu_hot_loop_buffer_pool_and_aliasing_safety,
+    ),
 ];
 
 const NATIVE_GPU_TRAINING_BODY: &str = r#"use std.console (Console, print)
@@ -485,3 +489,98 @@ fn main() -> Result[(), Error] <Gpu, Fs, Console, Alloc> {{
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn native_gpu_hot_loop_buffer_pool_and_aliasing_safety() {
+    let Some(host) = Target::host() else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("smith_gpu_pool_hot_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+
+    let src = r#"use std.console (Console, print)
+use std.gpu
+
+fn hot_pool_stress() <Gpu, Console, Alloc> {
+  mut acc_small: f32 = 0.0
+  mut acc_med: f32 = 0.0
+  mut acc_large: f32 = 0.0
+  mut s: f32 = 1.0
+
+  // Repeated upload -> multi-kernel gpu.run -> download across multiple size classes
+  // (16 B & 256 B sharing the 256 B class, plus 1024 B class) to verify buffer reuse
+  // and zero in-flight aliasing corruption over 160 iterations.
+  loop _step in 0..160 {
+    mut b4: gpu.Buffer[[4]f32] = gpu.upload([s, s + 1.0, s + 2.0, s + 3.0])
+    loss4 = gpu.run(mut b4) { w ->
+      mid = for i { w[i] * 2.0 + 1.0 }
+      next = for i { mid[i] * 0.5 }
+      (next, sum(for i { next[i] }))
+    }
+    d4 = gpu.download(take b4)
+    acc_small = acc_small + loss4 + d4[0] + d4[3]
+
+    init64: [64]f32 = for _i { s }
+    mut b64: gpu.Buffer[[64]f32] = gpu.upload(init64)
+    loss64 = gpu.run(mut b64) { w ->
+      next = for i { w[i] + 0.25 }
+      (next, mean(for i { next[i] }))
+    }
+    d64 = gpu.download(take b64)
+    acc_med = acc_med + loss64 + d64[0] + d64[63]
+
+    init256: [256]f32 = for _i { s * 0.5 }
+    mut b256: gpu.Buffer[[256]f32] = gpu.upload(init256)
+    loss256 = gpu.run(mut b256) { w ->
+      next = for i { w[i] * 2.0 - 0.5 }
+      (next, mean(for i { next[i] }))
+    }
+    d256 = gpu.download(take b256)
+    acc_large = acc_large + loss256 + d256[0] + d256[255]
+
+    s = if s > 7.0 { 1.0 } else { s + 1.0 }
+  }
+  print("{acc_small} {acc_med} {acc_large}")
+}
+
+fn main() <Gpu, Console, Alloc> {
+  if gpu.available() {
+    hot_pool_stress()
+  } else {
+    with gpu.cpu()
+    hot_pool_stress()
+  }
+}
+"#;
+    let exe_bytes = compile(src.as_bytes(), host)
+        .unwrap_or_else(|e| panic!("failed to compile hot pool stress test: {e:?}"));
+    let exe = dir.join(host.executable_name("gpu_pool_hot"));
+    write_exe(&exe, &exe_bytes);
+
+    let mut cpu_cmd = std::process::Command::new(&exe);
+    cpu_cmd.env("SMITH_GPU_DISABLE", "1");
+    let cpu_out = crate::clock::output_within(&mut cpu_cmd, true).expect("run hot pool cpu");
+    assert!(
+        cpu_out.status.success(),
+        "hot pool cpu failed: status={:?}, stderr={}",
+        cpu_out.status,
+        String::from_utf8_lossy(&cpu_out.stderr)
+    );
+    let cpu_lines = parse_f32_lines(&String::from_utf8(cpu_out.stdout).expect("utf8"));
+    assert_eq!(cpu_lines.len(), 1);
+    assert_eq!(cpu_lines[0].len(), 3);
+
+    let mut gpu_cmd = std::process::Command::new(&exe);
+    gpu_cmd.env_remove("SMITH_GPU_DISABLE");
+    let gpu_out = crate::clock::output_within(&mut gpu_cmd, true).expect("run hot pool live");
+    assert!(
+        gpu_out.status.success(),
+        "hot pool live failed: status={:?}, stderr={}",
+        gpu_out.status,
+        String::from_utf8_lossy(&gpu_out.stderr)
+    );
+    let gpu_lines = parse_f32_lines(&String::from_utf8(gpu_out.stdout).expect("utf8"));
+    assert_lines_close(&gpu_lines, &cpu_lines, 1e-2, "hot pool live vs cpu");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
