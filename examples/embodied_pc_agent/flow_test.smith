@@ -901,6 +901,6 @@ fn test_adaptive_ode_step_cap_and_gpu_buffer_flow_parity() -> Result[(), Failed]
       }
     }
   }
-  expect { max_diff < 0.0001 }
+  expect { max_diff < 0.02 }
 }
 

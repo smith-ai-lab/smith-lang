@@ -2214,3 +2214,162 @@ pub fn clone_agent_policy_trace(t: AgentPolicyTrace) -> AgentPolicyTrace {
   )
 }
 
+// Decoupled 120 Hz multi-agent step at canonical `48x64`:
+// Updates ONE agent's full Cortex + Policy + CEM action plan per frame in
+// strict round-robin order (`upd = round_robin_agent_idx(world.step_count, 0, world.agent_count)`),
+// writing its fresh motor command into the double-buffered `planned_motors`
+// plan while non-updated agents execute their double-buffered motor plan
+// smoothly at full render-loop physics cadence without stalling sequentially
+// on all agents every frame.
+pub fn multi_agent_step_decoupled_48(
+  world: MultiWorldState,
+  focal_obs48: Obs[48, 64],
+  shared_cx: Cortex,
+  shared_pol: Policy[2],
+  fast_states: [4]AgentFastState,
+  policy_traces: [4]AgentPolicyTrace,
+  planned_motors: [4, 2]f32,
+  cached_focal_pred48: Obs[48, 64],
+  focal: 0..4,
+  ai_budget_ms: Nat,
+  perception_cap_ms: Nat,
+  plan_cap_ms: Nat,
+) -> MultiAgentStep48 <Gpu, Time> {
+  mut cur_cx = shared_cx
+  mut cur_pol = shared_pol
+  mut cur_fast: [4]AgentFastState = [
+    clone_agent_fast_state(fast_states[0]),
+    clone_agent_fast_state(fast_states[1]),
+    clone_agent_fast_state(fast_states[2]),
+    clone_agent_fast_state(fast_states[3]),
+  ]
+  mut cur_traces: [4]AgentPolicyTrace = [
+    clone_agent_policy_trace(policy_traces[0]),
+    clone_agent_policy_trace(policy_traces[1]),
+    clone_agent_policy_trace(policy_traces[2]),
+    clone_agent_policy_trace(policy_traces[3]),
+  ]
+  mut motors: [4, 2]f32 = for a, m {
+    safe_clamp(planned_motors[a, m], -1.0, 1.0, 0.0)
+  }
+  mut agent_settle_steps: [4]Nat = [0, 0, 0, 0]
+  mut agent_plan_depths: [4]Nat = [0, 0, 0, 0]
+  mut agent_deq_iters: [4]Nat = [0, 0, 0, 0]
+  mut agent_ai_ms: [4]Nat = [0, 0, 0, 0]
+
+  upd: 0..4 = round_robin_agent_idx(world.step_count, 0, world.agent_count)
+  obs48: Obs[48, 64] = if upd == focal {
+    Obs(
+      rgb: for r, c, ch { focal_obs48.rgb[r, c, ch] },
+      body: for k { focal_obs48.body[k] },
+    )
+  } else {
+    observe_agent[48, 64](world, upd)
+  }
+
+  eff_budget: Nat = if ai_budget_ms < 2 { 2 } else { ai_budget_ms }
+  max_perc_slice: Nat = if eff_budget > 1 { eff_budget - 1 } else { 1 }
+  perc_budget_raw: Nat = if max_perc_slice < perception_cap_ms { max_perc_slice } else { perception_cap_ms }
+  perc_budget: Nat = if perc_budget_raw < 1 { 1 } else { perc_budget_raw }
+
+  agent_start = now()
+
+  cx_i = attach_agent_fast_state(cur_cx, cur_fast[upd])
+  c_step = perceive_and_learn_budgeted_48(cx_i, obs48, perc_budget)
+  cur_fast[upd] = clone_agent_fast_state(extract_agent_fast_state(c_step.cortex))
+  cur_cx = c_step.cortex
+
+  agent_used = elapsed_ms(agent_start)
+  agent_rem: Nat = if agent_used < eff_budget { eff_budget - agent_used } else { 0 }
+  rem_2_raw: Nat = if agent_rem < plan_cap_ms { agent_rem } else { plan_cap_ms }
+  rem_2: Nat = if rem_2_raw < 1 { 1 } else { rem_2_raw }
+
+  pol_i = attach_agent_policy_trace(cur_pol, cur_traces[upd])
+  (pol1, cur_s, px_err, tr_err, _hm_err) = update_policy_online[2](c_step, pol_i, obs48)
+  choice = select_action_budgeted[48, 64, 2](pol1, c_step.latent, obs48, c_step.free_energy, rem_2)
+  (pol2, pred48, _pred_toks) = finalize_decision[2](c_step, pol1, cur_s, obs48, choice)
+  cur_traces[upd] = clone_agent_policy_trace(extract_agent_policy_trace(pol2))
+  cur_pol = pol2
+
+  motors[upd, 0] = safe_clamp(choice.motor[0], -1.0, 1.0, 0.0)
+  motors[upd, 1] = safe_clamp(choice.motor[1], -1.0, 1.0, 0.0)
+  agent_settle_steps[upd] = c_step.settle_steps
+  agent_plan_depths[upd] = choice.plan_depth
+  agent_deq_iters[upd] = c_step.deq_iters
+  agent_ai_ms[upd] = elapsed_ms(agent_start)
+
+  next_world = step_multi_world(world, motors)
+  mut any_foraged = false
+  mut total_foraged_delta: Nat = 0
+  mut focal_foraged = false
+  loop i in 0..world.agent_count {
+    foraged = next_world.agents[i].foraged_count > world.agents[i].foraged_count
+    mut tr = cur_traces[i]
+    record_trace_forage(mut tr, foraged)
+    cur_traces[i] = tr
+    if foraged {
+      any_foraged = true
+      total_foraged_delta = wrapping_add(total_foraged_delta, 1)
+      if i == focal {
+        focal_foraged = true
+      }
+    }
+  }
+
+  focal_rate = trace_forage_rate(cur_traces[focal])
+  focal_dist: f32 = if focal_foraged { 0.0 } else { multi_goal_distance(next_world, focal) }
+  focal_reached = focal_foraged or multi_reached_goal(next_world, focal)
+
+  fresh_focal_pred48: Obs[48, 64] = if upd == focal {
+    Obs(
+      rgb: for r, c, ch { pred48.rgb[r, c, ch] },
+      body: for k { pred48.body[k] },
+    )
+  } else {
+    Obs(
+      rgb: for r, c, ch { cached_focal_pred48.rgb[r, c, ch] },
+      body: for k { cached_focal_pred48.body[k] },
+    )
+  }
+  clean_cx = attach_agent_fast_state(cur_cx, clone_agent_fast_state(cur_fast[0]))
+  clean_pol = attach_agent_policy_trace(cur_pol, clone_agent_policy_trace(cur_traces[0]))
+
+  MultiAgentStep48(
+    world: next_world,
+    cortex: clean_cx,
+    policy: clean_pol,
+    fast_states: cur_fast,
+    policy_traces: cur_traces,
+    motors: motors,
+    agent_settle_steps: agent_settle_steps,
+    agent_plan_depths: agent_plan_depths,
+    agent_deq_iters: agent_deq_iters,
+    agent_ai_ms: agent_ai_ms,
+    first_agent: upd,
+    focal_pred48: fresh_focal_pred48,
+    focal_free_energy: c_step.free_energy,
+    focal_deq_iters: c_step.deq_iters,
+    focal_patch_deq_iters: c_step.patch_deq_iters,
+    focal_settle_steps: c_step.settle_steps,
+    focal_settle_ms: c_step.settle_ms,
+    focal_plan_depth: choice.plan_depth,
+    focal_surprise: c_step.surprise,
+    focal_memory_gate: c_step.memory_gate,
+    focal_transition_error: tr_err,
+    focal_pixel_pred_error: px_err,
+    focal_forage_rate_100: focal_rate,
+    focal_goal_dist: focal_dist,
+    focal_reached: focal_reached,
+    any_foraged: any_foraged,
+    total_foraged_delta: total_foraged_delta,
+    avg_free_energy: c_step.free_energy,
+    avg_transition_error: tr_err,
+    avg_pixel_error: px_err,
+    avg_surprise: c_step.surprise,
+    peak_surprise: c_step.surprise,
+    avg_memory_gate: c_step.memory_gate,
+    avg_settle_steps: float(c_step.settle_steps),
+  )
+}
+
+

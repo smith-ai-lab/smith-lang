@@ -18,7 +18,7 @@ use policy (
   decode_agent_dream_48,
   init_agent_policy_trace,
   init_policy,
-  multi_agent_step_framed_48,
+  multi_agent_step_decoupled_48,
 )
 use std.bits (bit_and, shift_right)
 use std.console (Console, print)
@@ -1692,6 +1692,21 @@ fn build_minimap_mesh_multi(world: MultiWorldState, active_agent: 0..4) -> Mesh[
   gpu.mesh[256](packed)
 }
 
+// Decides whether the cached HUD & minimap GPU meshes should be regenerated
+// on this frame (target 20 Hz / 50 ms cadence, or immediately when dirty).
+pub fn should_rebuild_hud_mesh(
+  has_cached: bool,
+  dirty: bool,
+  last_build: Instant,
+  interval_ms: Nat,
+) -> bool <Time> {
+  if not has_cached or dirty {
+    true
+  } else {
+    elapsed_ms(last_build) >= interval_ms
+  }
+}
+
 // Per-stage headless profiling report for `profile_frame_stages` and `--profile`.
 pub struct ProfileReport {
   pub frames: Nat
@@ -1734,6 +1749,8 @@ pub fn profile_frame_stages_res[h: Pos, w: Pos](
   mut dream_buf: Buffer[[h, w, 3]f32] = gpu.upload(init_rgb)
   zero_ring: [64]f32 = for _ { 0.0 }
   empty_prof = init_profiler_history()
+  mut has_cached_hud = false
+  mut last_hud_build: Instant = now()
 
   mut render_obs_ms: Nat = 0
   mut cortex_policy_ms: Nat = 0
@@ -1812,9 +1829,13 @@ pub fn profile_frame_stages_res[h: Pos, w: Pos](
       t2 = now()
       gpu.blit_buffer_to_texture[h, w](mut left_tex, obs_buf)
       gpu.blit_buffer_to_texture[h, w](mut right_tex, dream_buf)
-      (m_pct, d_err) = dream_metrics[48, 64](cur_obs48, prev_flow_pred48, has_prev_flow)
-      _chrome = build_chrome_and_hud_vertices_core(w, h, tick.world, m_pct, d_err, telem)
-      _minimap = build_minimap_vertices(tick.world)
+      if should_rebuild_hud_mesh(has_cached_hud, false, last_hud_build, 50) {
+        (m_pct, d_err) = dream_metrics[48, 64](cur_obs48, prev_flow_pred48, has_prev_flow)
+        _chrome = build_chrome_and_hud_vertices_core(w, h, tick.world, m_pct, d_err, telem)
+        _minimap = build_minimap_vertices(tick.world)
+        last_hud_build = t2
+        has_cached_hud = true
+      }
       hud_upload_ms = wrapping_add(hud_upload_ms, elapsed_ms(t2))
 
       prev_obs48 = cur_obs48
@@ -1895,9 +1916,13 @@ pub fn profile_frame_stages_res[h: Pos, w: Pos](
       t2 = now()
       gpu.update_texture_rgb[h, w](mut left_tex, obs.rgb)
       gpu.update_texture_rgb[h, w](mut right_tex, f_rgb)
-      (m_pct, d_err) = dream_metrics[48, 64](cur_obs48, prev_flow_pred48, has_prev_flow)
-      _chrome = build_chrome_and_hud_vertices_core(w, h, tick.world, m_pct, d_err, telem)
-      _minimap = build_minimap_vertices(tick.world)
+      if should_rebuild_hud_mesh(has_cached_hud, false, last_hud_build, 50) {
+        (m_pct, d_err) = dream_metrics[48, 64](cur_obs48, prev_flow_pred48, has_prev_flow)
+        _chrome = build_chrome_and_hud_vertices_core(w, h, tick.world, m_pct, d_err, telem)
+        _minimap = build_minimap_vertices(tick.world)
+        last_hud_build = t2
+        has_cached_hud = true
+      }
       hud_upload_ms = wrapping_add(hud_upload_ms, elapsed_ms(t2))
 
       prev_obs48 = cur_obs48
@@ -1949,6 +1974,8 @@ struct MultiAgentSim {
   trace1: AgentPolicyTrace
   trace2: AgentPolicyTrace
   trace3: AgentPolicyTrace
+  planned_motors: [4, 2]f32
+  cached_focal_pred48: Obs[48, 64]
 }
 
 fn sim_fast(sim: MultiAgentSim, idx: 0..4) -> AgentFastState {
@@ -1977,6 +2004,7 @@ fn sim_trace(sim: MultiAgentSim, idx: 0..4) -> AgentPolicyTrace {
 
 fn init_multi_sim(agent_count: 1..5, seed: u64) -> MultiAgentSim {
   cx = init_cortex(wrapping_add(seed, 101))
+  init_motors: [4, 2]f32 = zeros()
   MultiAgentSim(
     mw: init_multi_world(agent_count, seed),
     cx: cx,
@@ -1989,6 +2017,8 @@ fn init_multi_sim(agent_count: 1..5, seed: u64) -> MultiAgentSim {
     trace1: init_agent_policy_trace(wrapping_add(seed, 213)),
     trace2: init_agent_policy_trace(wrapping_add(seed, 224)),
     trace3: init_agent_policy_trace(wrapping_add(seed, 235)),
+    planned_motors: init_motors,
+    cached_focal_pred48: uniform_obs[48, 64](0.5),
   )
 }
 
@@ -1996,7 +2026,7 @@ fn step_multi_sim_48(
   sim: MultiAgentSim,
   focal_obs48: Obs[48, 64],
   focal: 0..4,
-  ai_start: Instant,
+  _ai_start: Instant,
   ai_budget_ms: Nat,
   use_gpu: bool,
 ) -> (MultiAgentSim, MultiAgentStep48) <Gpu, Time> {
@@ -2012,34 +2042,42 @@ fn step_multi_sim_48(
     clone_agent_policy_trace(sim.trace2),
     clone_agent_policy_trace(sim.trace3),
   ]
+  // Decoupled 120 Hz budget: one agent updates its full Cortex + Policy + CEM
+  // plan per frame in round-robin order while non-updated agents execute their
+  // double-buffered planned motors smoothly.
+  step_budget: Nat = if sim.mw.agent_count > 1 and ai_budget_ms > 4 { 4 } else { ai_budget_ms }
+  perc_cap: Nat = if sim.mw.agent_count > 1 { 2 } else { 5 }
+  plan_cap: Nat = if sim.mw.agent_count > 1 { 2 } else { 3 }
   tick = if use_gpu {
-    multi_agent_step_framed_48(
+    multi_agent_step_decoupled_48(
       sim.mw,
       focal_obs48,
       sim.cx,
       sim.pol,
       in_fast,
       in_traces,
+      sim.planned_motors,
+      sim.cached_focal_pred48,
       focal,
-      ai_start,
-      ai_budget_ms,
-      5,
-      3,
+      step_budget,
+      perc_cap,
+      plan_cap,
     )
   } else {
     with gpu.cpu()
-    multi_agent_step_framed_48(
+    multi_agent_step_decoupled_48(
       sim.mw,
       focal_obs48,
       sim.cx,
       sim.pol,
       in_fast,
       in_traces,
+      sim.planned_motors,
+      sim.cached_focal_pred48,
       focal,
-      ai_start,
-      ai_budget_ms,
-      5,
-      3,
+      step_budget,
+      perc_cap,
+      plan_cap,
     )
   }
   next_sim = MultiAgentSim(
@@ -2054,6 +2092,8 @@ fn step_multi_sim_48(
     trace1: clone_agent_policy_trace(tick.policy_traces[1]),
     trace2: clone_agent_policy_trace(tick.policy_traces[2]),
     trace3: clone_agent_policy_trace(tick.policy_traces[3]),
+    planned_motors: tick.motors,
+    cached_focal_pred48: tick.focal_pred48,
   )
   (next_sim, tick)
 }
@@ -2137,6 +2177,46 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
   mut show_compute_heatmap = false
   mut use_flow_dream = true
   mut step_idx: u64 = 0
+  mut cached_mem_mb: f32 = live_rss_mb()
+  init_focal_w = multi_agent_world(sim.mw, focal_agent)
+  init_telem = VizTelemetry(
+    free_energy: cur_fe,
+    settle_ms: cur_settle_ms,
+    budget_ms: ai_budget_ms,
+    ai_ms: cur_ai_ms,
+    ai_budget_ms: ai_budget_ms,
+    deq_iters: cur_deq_iters,
+    pc_steps: cur_pc_steps,
+    plan_depth: cur_plan_depth,
+    memory_gate: cur_gate,
+    forage_rate_100: cur_forage_rate,
+    fps: cur_fps,
+    err_ring: err_ring,
+    forage_ring: forage_ring,
+    ring_head: ring_head,
+    ring_len: ring_len,
+    paused: paused,
+    show_minimap: show_minimap,
+    show_surprise: show_surprise,
+    show_compute_heatmap: show_compute_heatmap,
+    use_flow_dream: use_flow_dream,
+    flow_ode_steps: cur_ode_steps,
+    patch_deq_iters: cur_patch_deq_iters,
+    patch_ode_steps: cur_patch_ode_steps,
+    prof_hist: prof_hist,
+    active_agent: focal_agent,
+    agent_count: sim.mw.agent_count,
+    agent_ai_ms: cur_agent_ai_ms,
+    agent_settle_steps: cur_agent_settle_steps,
+    agent_plan_depths: cur_agent_plan_depths,
+    agent_deq_iters: cur_agent_deq_iters,
+    mem_mb: cached_mem_mb,
+  )
+  mut cached_chrome_mesh: Mesh[VizVertex] = build_chrome_mesh(w, h, init_focal_w, 0.0, 0.0, init_telem)
+  mut cached_minimap_mesh: Mesh[VizVertex] = build_minimap_mesh_multi(sim.mw, focal_agent)
+  mut has_cached_hud = false
+  mut hud_dirty = true
+  mut last_hud_build: Instant = now()
 
   window.open("Smith Embodied PC Agent — True {w}x{h} | Dream {w}x{h}", 1280, 560) { win: mut window.Win ->
     loop {
@@ -2147,6 +2227,7 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
         .key_down(.tab) {
           focal_agent = cycle_focal_agent(focal_agent, sim.mw.agent_count)
           focal_switched = true
+          hud_dirty = true
           has_prev_obs = false
           has_prev_mean = false
           has_prev_flow = false
@@ -2156,45 +2237,56 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
         }
         .key_down(.space) {
           paused = not paused
+          hud_dirty = true
           window.request_redraw(mut win)
         }
         .key_down(.char('1')) {
           sim.mw = multi_set_phase(sim.mw, 1)
+          hud_dirty = true
           window.request_redraw(mut win)
         }
         .key_down(.char('2')) {
           sim.mw = multi_set_phase(sim.mw, 2)
+          hud_dirty = true
           window.request_redraw(mut win)
         }
         .key_down(.char('3')) {
           sim.mw = multi_set_phase(sim.mw, 3)
+          hud_dirty = true
           window.request_redraw(mut win)
         }
         .key_down(.char('m')) {
           show_minimap = not show_minimap
+          hud_dirty = true
           window.request_redraw(mut win)
         }
         .key_down(.char('s')) {
           show_surprise = not show_surprise
+          hud_dirty = true
           window.request_redraw(mut win)
         }
         .key_down(.char('h')) {
           show_compute_heatmap = not show_compute_heatmap
+          hud_dirty = true
           window.request_redraw(mut win)
         }
         .key_down(.char('H')) {
           show_compute_heatmap = not show_compute_heatmap
+          hud_dirty = true
           window.request_redraw(mut win)
         }
         .key_down(.char('f')) {
           use_flow_dream = not use_flow_dream
+          hud_dirty = true
           window.request_redraw(mut win)
         }
         .key_down(.char('F')) {
           use_flow_dream = not use_flow_dream
+          hud_dirty = true
           window.request_redraw(mut win)
         }
         .resize(_) {
+          hud_dirty = true
           window.request_redraw(mut win)
         }
         .redraw {
@@ -2255,15 +2347,18 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
               rgb: for r, c, ch { tick.focal_pred48.rgb[r, c, ch] },
               body: for i { tick.focal_pred48.body[i] },
             )
-            cur_surprise = safe_clamp(tick.focal_surprise, 0.0, 10.0, 0.0)
-            cur_deq_iters = tick.focal_deq_iters
-            cur_patch_deq_iters = tick.focal_patch_deq_iters
-            cur_pc_steps = tick.focal_settle_steps
-            cur_plan_depth = tick.focal_plan_depth
-            cur_agent_ai_ms = tick.agent_ai_ms
-            cur_agent_settle_steps = tick.agent_settle_steps
-            cur_agent_plan_depths = tick.agent_plan_depths
-            cur_agent_deq_iters = tick.agent_deq_iters
+            upd_agent = tick.first_agent
+            cur_agent_ai_ms[upd_agent] = tick.agent_ai_ms[upd_agent]
+            cur_agent_settle_steps[upd_agent] = tick.agent_settle_steps[upd_agent]
+            cur_agent_plan_depths[upd_agent] = tick.agent_plan_depths[upd_agent]
+            cur_agent_deq_iters[upd_agent] = tick.agent_deq_iters[upd_agent]
+            if upd_agent == focal_agent or step_idx == 0 {
+              cur_surprise = safe_clamp(tick.focal_surprise, 0.0, 10.0, 0.0)
+              cur_deq_iters = tick.focal_deq_iters
+              cur_patch_deq_iters = tick.focal_patch_deq_iters
+              cur_pc_steps = tick.focal_settle_steps
+              cur_plan_depth = tick.focal_plan_depth
+            }
 
             t_flow = now()
             frame_elapsed = elapsed_ms(frame_start)
@@ -2434,6 +2529,10 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
           }
           active_prev_pred48 = if use_flow_dream { prev_flow_pred48 } else { prev_mean_pred48 }
           active_has_prev = if use_flow_dream { has_prev_flow } else { has_prev_mean }
+          rebuild_hud = should_rebuild_hud_mesh(has_cached_hud, hud_dirty, last_hud_build, 50)
+          if rebuild_hud {
+            cached_mem_mb = live_rss_mb()
+          }
           telem = VizTelemetry(
             free_energy: cur_fe,
             settle_ms: cur_settle_ms,
@@ -2465,7 +2564,7 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
             agent_settle_steps: cur_agent_settle_steps,
             agent_plan_depths: cur_agent_plan_depths,
             agent_deq_iters: cur_agent_deq_iters,
-            mem_mb: live_rss_mb(),
+            mem_mb: cached_mem_mb,
           )
           t_upload = now()
           if use_gpu {
@@ -2524,22 +2623,29 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
             gpu.update_texture_rgb[h, w](mut left_tex, left_rgb)
             gpu.update_texture_rgb[h, w](mut right_tex, right_rgb)
           }
-          (match_pct, cur_dream_err) = dream_metrics[48, 64](cur_obs48, active_prev_pred48, active_has_prev)
-          focal_w = multi_agent_world(sim.mw, focal_agent)
-          chrome_mesh = build_chrome_mesh(w, h, focal_w, match_pct, cur_dream_err, telem)
+          if rebuild_hud {
+            (match_pct, cur_dream_err) = dream_metrics[48, 64](cur_obs48, active_prev_pred48, active_has_prev)
+            focal_w = multi_agent_world(sim.mw, focal_agent)
+            cached_chrome_mesh = build_chrome_mesh(w, h, focal_w, match_pct, cur_dream_err, telem)
+            if telem.show_minimap {
+              cached_minimap_mesh = build_minimap_mesh_multi(sim.mw, focal_agent)
+            }
+            last_hud_build = frame_start
+            has_cached_hud = true
+            hud_dirty = false
+          }
           if telem.show_minimap {
-            minimap_mesh = build_minimap_mesh_multi(sim.mw, focal_agent)
             window.render(mut win) { frame: mut gpu.Frame ->
               gpu.clear(mut frame, vec4(0.04, 0.05, 0.08, 1.0))
-              gpu.draw(mut frame, pipe, chrome_mesh, VizUniforms(dummy: 0.0))
+              gpu.draw(mut frame, pipe, cached_chrome_mesh, VizUniforms(dummy: 0.0))
               gpu.draw_texture[h, w](mut frame, left_tex, vec2(-0.962, -0.638), vec2(-0.028, 0.836))
               gpu.draw_texture[h, w](mut frame, right_tex, vec2(0.028, -0.638), vec2(0.962, 0.836))
-              gpu.draw(mut frame, pipe, minimap_mesh, VizUniforms(dummy: 0.0))
+              gpu.draw(mut frame, pipe, cached_minimap_mesh, VizUniforms(dummy: 0.0))
             }
           } else {
             window.render(mut win) { frame: mut gpu.Frame ->
               gpu.clear(mut frame, vec4(0.04, 0.05, 0.08, 1.0))
-              gpu.draw(mut frame, pipe, chrome_mesh, VizUniforms(dummy: 0.0))
+              gpu.draw(mut frame, pipe, cached_chrome_mesh, VizUniforms(dummy: 0.0))
               gpu.draw_texture[h, w](mut frame, left_tex, vec2(-0.962, -0.638), vec2(-0.028, 0.836))
               gpu.draw_texture[h, w](mut frame, right_tex, vec2(0.028, -0.638), vec2(0.962, 0.836))
             }

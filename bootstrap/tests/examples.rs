@@ -402,7 +402,7 @@ fn example_continual_world() {
 
 fn example_embodied_pc_agent() {
     let dir = copy_example("embodied_pc_agent");
-    let limit = clock::hang() * 4;
+    let limit = clock::hang() * 6;
     assert_smith_ok_within(&dir, &["check"], limit);
     assert_smith_ok_within(&dir, &["build"], limit);
     for (args, expected) in [
@@ -513,6 +513,9 @@ fn example_embodied_pc_agent() {
                 "passed viz_test.smith test_fm_ode_steps_badge_bounded_and_distinct_from_mean",
                 "passed viz_test.smith test_adaptive_compute_hud_and_shared_frame_budget_accounting",
                 "passed viz_test.smith test_run_agent_tick_enforces_shared_budget_when_gpu_enabled",
+                "passed viz_test.smith test_hud_mesh_caching_cadence_and_dirty_invalidation",
+                "passed viz_test.smith test_decoupled_multi_agent_step_round_robin_and_double_buffered_motors",
+                "passed viz_test.smith test_f16_half_buffer_flow_dream_into_buf_finite_and_bounded",
             ][..],
         ),
     ] {

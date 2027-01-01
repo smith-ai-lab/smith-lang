@@ -3,7 +3,7 @@ use std.gpu
 use std.int
 use std.int (wrapping_add, wrapping_mul)
 use std.random (seeded, split, uniform)
-use std.time (Time, elapsed_ms, now)
+use std.time (Instant, Time, elapsed_ms, now)
 use world (Obs)
 
 // Pixel-level learned 2D optical-flow advection + 1-2px spatial residual
@@ -1397,10 +1397,359 @@ pub fn adaptive_ode_step_cap(
   if base < cap { base } else { cap }
 }
 
+// Executes the 48x64 adaptive ODE loop in GPU-resident `f16` (`HalfBuffer[[18432]u16]`)
+// storage with `f32` accumulation, keeping `(x, v_prev)` resident in `half*` VRAM
+// across all ODE steps with zero mid-loop host uploads or downloads.
+fn run_ode_f16_48(
+  x_base_flat: [9216]f32,
+  dc_flat: [9216]f32,
+  static_v_flat: [9216]f32,
+  init_state: [18432]f32,
+  w0: [3]f32,
+  w1: [3]f32,
+  w3: [3]f32,
+  patch_min_steps: [48]Nat,
+  patch_tol: [48]f32,
+  max_steps: Nat,
+  surp_high: bool,
+  has_active_fg: bool,
+  ode_tol: f32,
+  budget_ms: Nat,
+  start: Instant,
+) -> FlowSample[48, 64] <Gpu, Time> {
+  x_base_buf: gpu.Buffer[[9216]f32] = gpu.upload(x_base_flat)
+  dc_buf: gpu.Buffer[[9216]f32] = gpu.upload(dc_flat)
+  static_v_buf: gpu.Buffer[[9216]f32] = gpu.upload(static_v_flat)
+  mut ode_buf: gpu.HalfBuffer[[18432]u16] = gpu.upload_f16[18432](init_state)
+
+  mut active_mask: [48]f32 = for _ { 1.0 }
+  mut patch_steps: [48]Nat = for _ { 0 }
+  mut tau: f32 = 0.0
+  mut dt: f32 = if surp_high or has_active_fg { 1.0 / float(max_steps) } else { 0.5 }
+  mut steps_taken: Nat = 0
+  mut budget_hit = false
+  mut last_curv: f32 = 0.0
+
+  loop k in 0..12 {
+    if k >= max_steps or tau >= 0.999 {
+      break
+    }
+    t_c = tau - 0.5
+    rem = 1.0 - tau
+    step_dt = if dt > rem { rem } else { dt }
+    has_prev = k > 0
+    cur_mask = active_mask
+
+    step_curv_sq = gpu.run_f16[18432](mut ode_buf) { state ->
+      xb = gpu.read(x_base_buf)
+      dc_arr = gpu.read(dc_buf)
+      sv = gpu.read(static_v_buf)
+      next_state: [18432]f32 = for idx {
+        is_v = idx >= 9216
+        base_i: 0..9216 = if idx >= 9216 { idx - 9216 } else { idx }
+        v_i: 0..18432 = base_i + 9216
+        ch: 0..3 = base_i % 3
+        pix = base_i / 3
+        r: 0..48 = pix / 64
+        c: 0..64 = pix % 64
+        p: 0..48 = (r / 8) * 8 + (c / 8)
+        xt = state[base_i]
+        vp = state[v_i]
+        if cur_mask[p] <= 0.5 {
+          if is_v { vp } else { safe_clamp(xt, 0.0, 1.0, 0.0) }
+        } else {
+          dx_t = xb[base_i] - xt
+          acc = sv[base_i] + w0[ch] * dx_t + w1[ch] * (t_c * dx_t) + w3[ch] * (t_c * dc_arr[base_i])
+          v = safe_clamp(acc, -2.0, 2.0, 0.0)
+          if is_v {
+            v
+          } else if has_prev {
+            safe_clamp(xt + step_dt * (0.5 * vp + 0.5 * v), 0.0, 1.0, 0.0)
+          } else {
+            safe_clamp(xt + step_dt * v, 0.0, 1.0, 0.0)
+          }
+        }
+      }
+      curv_sq: f32 = if has_prev {
+        mean(for i {
+          d = next_state[i + 9216] - state[i + 9216]
+          d * d + 0.0 * xb[i]
+        })
+      } else {
+        1.0
+      }
+      (next_state, curv_sq)
+    }
+
+    steps_taken = wrapping_add(steps_taken, 1)
+    step_curv = safe_clamp(sqrt(safe_clamp(step_curv_sq, 0.0, 100.0, 0.0)), 0.0, 10.0, 0.0)
+    last_curv = step_curv
+    tau = tau + step_dt
+
+    loop p in 0..48 {
+      if active_mask[p] > 0.5 {
+        patch_steps[p] = steps_taken
+      }
+    }
+
+    if elapsed_ms(start) >= budget_ms {
+      budget_hit = true
+      break
+    }
+
+    if has_prev {
+      mut any_active = false
+      loop p in 0..48 {
+        if active_mask[p] > 0.5 {
+          if steps_taken >= patch_min_steps[p] and step_curv < patch_tol[p] {
+            active_mask[p] = 0.0
+          } else {
+            any_active = true
+          }
+        }
+      }
+      if not any_active {
+        break
+      }
+    }
+
+    if not surp_high and not has_active_fg and k == 1 and step_curv >= ode_tol {
+      rem_steps: Nat = if max_steps > 2 { max_steps - 2 } else { 1 }
+      dt = rem / float(rem_steps)
+    }
+  }
+
+  final_state = gpu.download_f16[18432](take ode_buf)
+  rgb_out: [48, 64, 3]f32 = for r, c, ch {
+    idx: 0..9216 = (r * 64 + c) * 3 + ch
+    safe_clamp(final_state[idx], 0.0, 1.0, 0.0)
+  }
+
+  FlowSample(
+    rgb: rgb_out,
+    ode_steps: steps_taken,
+    patch_ode_steps: patch_steps,
+    budget_hit: budget_hit,
+    curvature: last_curv,
+  )
+}
+
+// Runs the 48x64 adaptive Flow Matching ODE solver directly in GPU-resident
+// half-precision (`f16`, `HalfBuffer[[18432]u16]`) storage with `f32`
+// accumulation. Precomputes the step-invariant spatial/motor stencil terms once
+// before the ODE loop and delegates the loop to `run_ode_f16_48`.
+fn run_adaptive_ode_f16[a: Pos](
+  head: FlowDreamHead[a],
+  cur_obs48: Obs[48, 64],
+  motor: [a]f32,
+  pred_next_obs48: Obs[48, 64],
+  surprise: f32,
+  budget_ms: Nat,
+  eps48: [48, 64, 3]f32,
+) -> (FlowSample[48, 64], [48, 64, 3]f32) <Gpu, Time> {
+  start = now()
+  x_t = cur_obs48.rgb
+  c_rgb = pred_next_obs48.rgb
+  noise_scale = clamp((surprise - 0.35) * 0.04, 0.0, 0.03)
+  x_warp: [48, 64, 3]f32 = advect_frame[48, 64, a](head.flow_x, head.flow_y, head.bias_x, head.bias_y, x_t, motor)
+  x_init: [48, 64, 3]f32 = if noise_scale > 0.0 {
+    for r, c, ch {
+      clamp(x_warp[r, c, ch] + noise_scale * eps48[r, c, ch], 0.0, 1.0)
+    }
+  } else {
+    x_warp
+  }
+
+  max_steps: Nat = if head.max_ode_steps < 1 {
+    1
+  } else if head.max_ode_steps > 12 {
+    12
+  } else {
+    head.max_ode_steps
+  }
+
+  motion = sum(for m { abs(clamp(motor[m], -1.0, 1.0)) })
+  patch_activity: [48]f32 = for p {
+    r0 = (p / 8) * 8
+    c0 = (p % 8) * 8
+    mut m0: f32 = 0.0
+    mut m1: f32 = 0.0
+    mut m2: f32 = 0.0
+    mut pred_sq: f32 = 0.0
+    loop dr in 0..8 {
+      r: 0..48 = clamp_idx(r0 + dr, 48)
+      loop dc in 0..8 {
+        c: 0..64 = clamp_idx(c0 + dc, 64)
+        w0 = x_warp[r, c, 0]
+        w1 = x_warp[r, c, 1]
+        w2 = x_warp[r, c, 2]
+        m0 = m0 + w0
+        m1 = m1 + w1
+        m2 = m2 + w2
+        d0 = c_rgb[r, c, 0] - w0
+        d1 = c_rgb[r, c, 1] - w1
+        d2 = c_rgb[r, c, 2] - w2
+        pred_sq = pred_sq + d0 * d0 + d1 * d1 + d2 * d2
+      }
+    }
+    m0 = m0 / 64.0
+    m1 = m1 / 64.0
+    m2 = m2 / 64.0
+    mut grad_sq: f32 = 0.0
+    loop dr in 0..8 {
+      r: 0..48 = clamp_idx(r0 + dr, 48)
+      loop dc in 0..8 {
+        c: 0..64 = clamp_idx(c0 + dc, 64)
+        g0 = x_warp[r, c, 0] - m0
+        g1 = x_warp[r, c, 1] - m1
+        g2 = x_warp[r, c, 2] - m2
+        grad_sq = grad_sq + g0 * g0 + g1 * g1 + g2 * g2
+      }
+    }
+    pred_rms = sqrt(pred_sq / 192.0)
+    grad_rms = sqrt(grad_sq / 192.0)
+    clamp(pred_rms + 0.5 * motion * grad_rms, 0.0, 2.0)
+  }
+  mut max_act: f32 = 0.0
+  loop p in 0..48 {
+    if patch_activity[p] > max_act {
+      max_act = patch_activity[p]
+    }
+  }
+  has_active_fg = max_act > 0.06
+
+  surp_high = surprise > 0.35
+  fg_min_steps: Nat = if not surp_high {
+    if has_active_fg {
+      if max_steps < 4 { max_steps } else { 4 }
+    } else {
+      if max_steps < 2 { max_steps } else { 2 }
+    }
+  } else if surprise >= 1.20 {
+    if max_steps < 10 { max_steps } else { 10 }
+  } else if surprise >= 0.70 {
+    if max_steps < 7 { max_steps } else { 7 }
+  } else {
+    if max_steps < 5 { max_steps } else { 5 }
+  }
+
+  bg_min: Nat = if max_steps < 2 { max_steps } else { 2 }
+  patch_min_steps: [48]Nat = for p {
+    act = patch_activity[p]
+    if act < 0.02 {
+      bg_min
+    } else if act < 0.06 {
+      if fg_min_steps > 3 { 3 } else { fg_min_steps }
+    } else {
+      fg_min_steps
+    }
+  }
+  patch_tol: [48]f32 = for p {
+    act = patch_activity[p]
+    if act < 0.02 {
+      head.ode_tol
+    } else {
+      head.ode_tol / (1.0 + 16.0 * act * act)
+    }
+  }
+
+  x_base_flat: [9216]f32 = for idx {
+    ch: 0..3 = idx % 3
+    pix = idx / 3
+    r: 0..48 = pix / 64
+    c: 0..64 = pix % 64
+    x_warp[r, c, ch]
+  }
+  dc_flat: [9216]f32 = for idx {
+    ch: 0..3 = idx % 3
+    pix = idx / 3
+    r: 0..48 = pix / 64
+    c: 0..64 = pix % 64
+    0.25 * (c_rgb[r, c, ch] - x_warp[r, c, ch])
+  }
+  static_v_flat: [9216]f32 = for idx {
+    ch: 0..3 = idx % 3
+    pix = idx / 3
+    r: 0..48 = pix / 64
+    c: 0..64 = pix % 64
+    r_up = dec_idx(r, 48)
+    r_dn = clamp_idx(r + 1, 48)
+    c_lt1 = dec_idx(c, 64)
+    c_rt1 = clamp_idx(c + 1, 64)
+    c_lt2 = dec2_idx(c, 64)
+    c_rt2 = clamp_idx(c + 2, 64)
+    r_in = in_idx(r, 24, 48)
+    c_in = in_idx(c, 32, 64)
+    r_out = out_idx(r, 24, 48)
+    c_out = out_idx(c, 32, 64)
+
+    xc = x_warp[r, c, ch]
+    xl1 = x_warp[r, c_lt1, ch]
+    xr1 = x_warp[r, c_rt1, ch]
+    xu = x_warp[r_up, c, ch]
+    xd = x_warp[r_dn, c, ch]
+    xl2 = x_warp[r, c_lt2, ch]
+    xr2 = x_warp[r, c_rt2, ch]
+    xin = x_warp[r_in, c_in, ch]
+    xout = x_warp[r_out, c_out, ch]
+    dc = 0.25 * (c_rgb[r, c, ch] - xc)
+    h_diff1 = xr1 - xl1
+    h_diff2 = xr2 - xl2
+    in_diff = xin - xc
+    out_diff = xout - xc
+    lap_m = xl1 + xr1 + xin + xout - 4.0 * xc
+    lap_s = 0.25 * (xl1 + xr1 + xu + xd) - xc
+
+    mut acc = head.w_base[ch, 2] * dc + head.w_base[ch, 4] * lap_s + head.w_base[ch, 5] * (xu - xd) + head.w_base[ch, 6] * h_diff1 + head.w_base[ch, 7] * 0.02
+    loop m in 0..a {
+      um = safe_clamp(motor[m], -1.0, 1.0, 0.0)
+      am = abs(um)
+      acc = acc + head.w_motor[ch, m, 0] * (um * h_diff1) + head.w_motor[ch, m, 1] * (um * h_diff2) + head.w_motor[ch, m, 2] * (um * in_diff) + head.w_motor[ch, m, 3] * (um * out_diff) + head.w_motor[ch, m, 4] * (am * lap_m)
+    }
+    acc
+  }
+
+  init_state: [18432]f32 = for idx {
+    if idx < 9216 {
+      ch: 0..3 = idx % 3
+      pix = idx / 3
+      r: 0..48 = pix / 64
+      c: 0..64 = pix % 64
+      x_init[r, c, ch]
+    } else {
+      0.0
+    }
+  }
+
+  w0: [3]f32 = for ch { head.w_base[ch, 0] }
+  w1: [3]f32 = for ch { head.w_base[ch, 1] }
+  w3: [3]f32 = for ch { head.w_base[ch, 3] }
+
+  samp = run_ode_f16_48(
+    x_base_flat,
+    dc_flat,
+    static_v_flat,
+    init_state,
+    w0,
+    w1,
+    w3,
+    patch_min_steps,
+    patch_tol,
+    max_steps,
+    surp_high,
+    has_active_fg,
+    head.ode_tol,
+    budget_ms,
+    start,
+  )
+  (samp, x_warp)
+}
+
 // Zero-copy GPU-resident Flow Matching Dream sampler.
-// Runs adaptive ODE integration on the compact `48x64` frames on CPU, then
-// executes the high-resolution advection + residual blend directly on the GPU
-// reading `obs_buf` via `gpu.read` and writing `dream_buf` in VRAM with zero
+// Runs adaptive ODE integration in GPU-resident `f16` (`HalfBuffer`) storage
+// with `f32` accumulation on the compact `48x64` frames, then executes the
+// high-resolution advection + residual blend directly on the GPU reading
+// `obs_buf` via `gpu.read` and writing `dream_buf` in VRAM with zero
 // full-frame host upload or download.
 pub fn sample_flow_dream_into_buf[h: Pos, w: Pos, a: Pos](
   dream_buf: mut gpu.Buffer[[h, w, 3]f32],
@@ -1419,9 +1768,7 @@ pub fn sample_flow_dream_into_buf[h: Pos, w: Pos, a: Pos](
   } else {
     zeros()
   }
-  (samp48, x_warp48) = gpu.cpu {
-    run_adaptive_ode[48, 64, a](head, cur_obs48, motor, pred_next_obs48, surp, budget_ms, eps48, false)
-  }
+  (samp48, x_warp48) = run_adaptive_ode_f16[a](head, cur_obs48, motor, pred_next_obs48, surp, budget_ms, eps48)
   if h == 48 and w == 64 {
     rgb48 = samp48.rgb
     _ = gpu.run(mut dream_buf) { _cur ->
