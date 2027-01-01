@@ -4,9 +4,9 @@ title: Style
 description: std.style, typed Style values, typed CSS custom property tokens, readable atomic class names, whole-app deduplicated content-hashed CSS emission, and direct std.view resolution.
 status: partial
 built:
-  - "typed `Color` (`rgb`, `rgba`, `transparent`, `hex`, `css_color`, `resolve_color`), `Length` (`px`, `rem`, `pct`, `auto_len`, `zero`, `css_length`, `resolve_length_px`), `Edges` (`all`, `xy`, `trbl`), `Filter` (`blur`, `saturate`, `glass`), `Display`, `FlexDir`, `Justify`, `Align`, `Position`, `Overflow`, `FontWeight`, `Shadow`, and `Transition`"
-  - "typed `Style` and `VariantStyle` structs with named defaults supporting layout, grid, positioning, overflow, typography, visual, motion, and state/responsive variants (`hover`, `focus`, `focus_visible`, `active`, `dark`, `reduced_motion`, `sm`, `md`, `lg`) composable via normal struct update (`Style(..base, ...)`)"
-  - "deduplicated `Sheet` (`new_sheet`, `class_of`, `mode_color`, `mode_length`, `css`, `hash`, `asset_path`) emitting `:root`, `@media (prefers-color-scheme: dark)` / `:root.dark`, custom attribute modes, readable atomic class rules with CSS selector escaping, optional `@layer` and class prefix, and deterministic 64-bit FNV-1a content hashing"
+  - "typed `Color` (`rgb`, `rgba`, `transparent`, `hex`, `css_color`, `resolve_color`), `Length` (`px`, `rem`, `em`, `pct`, `vw`, `vh`, `svh`, `dvh`, `auto_len`, `zero`, `calc`, `clamp`, `min_len`, `max_len`, `env`, `css_length`, `resolve_length_px`), `Edges` (`all`, `xy`, `trbl`), `Filter` (`blur`, `saturate`, `glass`), `Display`, `FlexDir`, `FlexWrap`, `Justify`, `Align` (including `baseline`), `Position`, `Overflow`, `FontWeight`, `FontVariantNumeric`, `TextTransform`, `TextDecoration`, `TextWrap`, `Shadow`, `Transition`, and `KeyframeStop` (`keyframe`)"
+  - "typed `Style` and `VariantStyle` structs with named defaults supporting layout, `flex_wrap`, `order`, grid, positioning, overflow, typography (`font_family`, `font_size`, `font_weight`, `line_height`, `letter_spacing`, `font_variant_numeric`, `text_transform`, `text_decoration`, `text_wrap`, `truncate`), visual, per-side border widths (`border_top_width`, `border_right_width`, `border_bottom_width`, `border_left_width`), `outline_offset`, motion (`transition`, `animation`, `animation_timeline`), and state/responsive variants (`hover`, `focus`, `focus_visible`, `active`, `dark`, `reduced_motion`, `sm`, `md`, `lg`) composable via normal struct update (`Style(..base, ...)`)"
+  - "deduplicated `Sheet` (`new_sheet`, `class_of`, `supports_class_of`, `keyframes`, `mode_color`, `mode_length`, `css`, `hash`, `asset_path`) emitting `:root`, configurable dark/light attribute selectors (`theme_attr`), `@media (prefers-color-scheme: dark)` / `:root.dark` (or `:root:not([<attr>=\"light\"])` / `:root[<attr>=\"dark\"]`), custom attribute modes, readable atomic class rules with CSS selector escaping, `@keyframes`, `@supports`, optional `@layer` and class prefix, CSS value sanitization, and deterministic 64-bit FNV-1a content hashing"
   - "`to_view_style(style; dark, root_px) -> view.Style` resolving concrete light/dark token values and dark variant overrides directly into `std.view.Style` with zero CSS parsing"
 ---
 
@@ -52,16 +52,18 @@ CSS custom property tokens carry both their property name and their concrete val
 - **`css_length(name, value)`** returns a `Length` holding the custom property name (such as `"--space-md"`) and its concrete `LengthVal`.
 - **`resolve_color(c; dark)`** and **`resolve_length_px(l; root_px)`** read the concrete value directly without parsing CSS.
 
-Because `Color`, `Length`, `Edges`, `VariantStyle`, and `Style` carry no effects and are `Copy`, theme tokens and reusable styles can be defined at the top level of a file and extended with normal struct update (`Style(..card, bg: .some(surface_800))`).
+Because `Color`, `Length`, `Edges`, `VariantStyle`, and `Style` carry no effects and are `Copy`, theme tokens, fluid lengths (`em`, `vw`, `vh`, `svh`, `dvh`, `clamp`, `calc`, `min_len`, `max_len`, `env`), and reusable styles can be defined at the top level of a file and extended with normal struct update (`Style(..card, bg: .some(surface_800))`).
 
 ## Stylesheet emission and deduplication
 
 `Sheet` collects all referenced tokens and atomic rules across an application:
 
-- **`new_sheet(; layer, prefix)`** creates an empty sheet. Optional `layer` wraps all rules in `@layer <name> { ... }`; optional `prefix` prepends a prefix to emitted atomic class names.
+- **`new_sheet(; layer, prefix, theme_attr)`** creates an empty sheet. Optional `layer` wraps all rules in `@layer <name> { ... }`; optional `prefix` prepends a prefix to emitted atomic class names; optional `theme_attr` (such as `"data-theme"`) scopes dark-mode media queries to `:root:not([<attr>="light"])` and explicit dark overrides to `:root[<attr>="dark"]` instead of `:root` and `:root.dark`.
 - **`class_of(mut sheet, style)`** registers every atomic rule and referenced CSS variable token once and returns the space-separated `class` string for `std.html` elements. Identical declarations across components deduplicate to a single rule.
+- **`supports_class_of(mut sheet, condition, style)`** registers atomic rules wrapped in `@supports <condition> { ... }` (such as `"(animation-timeline: view())"`) and returns their space-separated `class` string.
+- **`keyframes(mut sheet, name, stops)`** registers a deduplicated `@keyframes <name> { ... }` rule from typed `KeyframeStop` entries (`keyframe(offset, VariantStyle(...))`).
 - **`mode_color(mut sheet, selector, token, value)`** and **`mode_length(mut sheet, selector, token, value)`** emit custom attribute or mode overrides (such as `[data-xr-active="true"] { --surface-900: transparent; }`).
-- **`css(sheet)`** renders `:root` variables, `@media (prefers-color-scheme: dark)` and `:root.dark` token overrides, custom mode overrides, base atomic rules, pseudo-class rules (`:hover`, `:focus`, `:focus-visible`, `:active`), dark variant rules, `@media (prefers-reduced-motion: reduce)` rules, and responsive `@media (min-width: ...)` rules (`sm` 640px, `md` 768px, `lg` 1024px) with CSS selector escaping.
+- **`css(sheet)`** renders `:root` variables, dark token overrides, custom mode overrides, base atomic rules, pseudo-class rules (`:hover`, `:focus`, `:focus-visible`, `:active`), dark variant rules, `@media (prefers-reduced-motion: reduce)` rules, responsive `@media (min-width: ...)` rules (`sm` 640px, `md` 768px, `lg` 1024px), `@keyframes` rules, and `@supports` rules with CSS selector escaping and value sanitization (stripping `{`, `}`, `;`, `<`, `>`, `\`, comment delimiters, and control bytes from free-form CSS strings).
 - **`hash(sheet)`** returns a deterministic 16-character lowercase hex FNV-1a content hash of `css(sheet)`.
 - **`asset_path(sheet; prefix)`** returns `"{prefix}.{hash}.css"` (default prefix `"/assets/app"`).
 
@@ -77,13 +79,15 @@ HTML rendered with `class_of` uses only `class="..."` attributes, emitting zero 
 | --- | --- |
 | `hex("#18181b")` / `rgb(r, g, b)` / `rgba(r, g, b, a)` / `transparent()` | Concrete `Color` values |
 | `css_color("--surface-900", light; dark)` | Typed `Color` custom property token with concrete light/dark values |
-| `px(n)` / `rem(n)` / `pct(n)` / `auto_len()` / `zero()` | Concrete `Length` values |
+| `px(n)` / `rem(n)` / `em(n)` / `pct(n)` / `vw(n)` / `vh(n)` / `svh(n)` / `dvh(n)` / `auto_len()` / `zero()` | Concrete `Length` values |
+| `calc(expr)` / `clamp(min, pref, max)` / `min_len(a, b)` / `max_len(a, b)` / `env(name; fallback)` | Fluid and CSS-expression `Length` values |
 | `css_length("--space-md", px(16.0))` | Typed `Length` custom property token |
 | `all(l)` / `xy(x, y)` / `trbl(t, r, b, l)` | Four-sided `Edges` for `padding` and `margin` |
 | `blur(px)` / `saturate(pct)` / `glass(blur_px, sat_pct)` | `Filter` values for `backdrop_filter` |
 | `Style(..base, bg: .some(color))` | Composed style using normal struct update |
-| `new_sheet(; layer, prefix)` | Empty deduplicated `Sheet` |
-| `class_of(mut sheet, style)` | Registers atomic rules and tokens, returns space-separated `class` string |
+| `new_sheet(; layer, prefix, theme_attr)` | Empty deduplicated `Sheet` |
+| `class_of(mut sheet, style)` / `supports_class_of(mut sheet, cond, style)` | Registers atomic or `@supports` rules and tokens, returns space-separated `class` string |
+| `keyframes(mut sheet, name, [keyframe("from", ...), keyframe("to", ...)])` | Registers a deduplicated `@keyframes` rule |
 | `mode_color(mut sheet, sel, tok, val)` / `mode_length(...)` | Registers a custom selector override for a token |
 | `css(sheet)` / `hash(sheet)` / `asset_path(sheet)` | Emitted stylesheet, FNV-1a hex hash, and content-hashed asset path |
 | `to_view_style(style; dark, root_px)` | Concrete `std.view.Style` resolved for light or dark mode |
