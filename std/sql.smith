@@ -1498,8 +1498,8 @@ fn lower_operand_multi(
     if label == ".some" {
       args = __code_args(expr)
       if args.size == 1 and not references_any_binding(args[0], bindings, fuel - 1) {
-        v: Code[Int] = __code_cast(expr)
-        return code { param_expr(run(v)) }
+        inner: Code[Int] = __code_cast(args[0])
+        return code { param_expr(run(inner)) }
       }
     }
     return __code_error("this enum value cannot be lowered to SQL inside `{fn_name}`")
@@ -1772,8 +1772,8 @@ fn lower_assign_expr(
       args = __code_args(expr)
       if args.size == 1 {
         if not references_any_param(args[0], existing_param, incoming_param, has_incoming, fuel - 1) {
-          v: Code[Int] = __code_cast(expr)
-          return code { param_expr(run(v)) }
+          inner: Code[Int] = __code_cast(args[0])
+          return code { param_expr(run(inner)) }
         }
         return lower_assign_expr(fn_name, args[0], existing_param, incoming_param, has_incoming, fuel - 1)
       }

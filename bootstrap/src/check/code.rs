@@ -687,6 +687,12 @@ fn classify_expr(expr: &Expr, defs: &Defs, value_calls: &Set<usize>) -> (&'stati
             if c.through.is_some() || value_calls.contains(&addr(c)) {
                 return ("apply", c.callee.clone());
             }
+            if c.qualifier.is_none()
+                && c.args.is_empty()
+                && let Some(name) = crate::parser::value_name(&c.callee)
+            {
+                return ("name", name.to_string());
+            }
             if let Some((q, at)) = &c.qualifier {
                 if q == "Eq" && c.callee == "eq" {
                     return ("call", "==".to_string());
@@ -784,13 +790,30 @@ impl From<Error> for Control {
     }
 }
 
+/// Maps a synthetic `MADE_CODE` position back to the source position of the
+/// code-function call that produced it.
+pub(super) fn resolve_splice_origin(pos: Pos, origins: &[(usize, usize, Pos)]) -> Pos {
+    if pos.col >= MADE_CODE
+        && let Some(&(_, _, origin)) = origins
+            .iter()
+            .find(|&&(start, end, _)| pos.col >= start && pos.col <= end)
+    {
+        return origin;
+    }
+    pos
+}
+
 /// Evaluates all recorded code-function splice calls and returns the list of
 /// AST replacements to apply.
-pub(super) fn evaluate_calls(defs: &Defs, checker: &Checker) -> Result<Vec<Splice>, Vec<Error>> {
+pub(super) fn evaluate_calls(
+    defs: &Defs,
+    checker: &Checker,
+    pos_counter: &mut usize,
+    splice_origins: &mut Vec<(usize, usize, Pos)>,
+) -> Result<Vec<Splice>, Vec<Error>> {
     let mut splices = Vec::new();
     let mut errors = Vec::new();
     let mut hygiene = 0usize;
-    let mut pos_counter = 0usize;
     let expr_types = collect_expr_types(defs.file, &checker.types);
     let call_trait_pos =
         collect_call_trait_pos(defs.file, &checker.call_trait_calls, &checker.types);
@@ -848,7 +871,13 @@ pub(super) fn evaluate_calls(defs: &Defs, checker: &Checker) -> Result<Vec<Splic
         };
         match eval.eval_splice_call(site.callee, call) {
             Ok(mut replacement) => {
-                freshen_positions(&mut replacement, site.call_pos.line, &mut pos_counter);
+                let origin = resolve_splice_origin(site.call_pos, splice_origins);
+                let start_col = MADE_CODE + *pos_counter + 1;
+                freshen_positions(&mut replacement, site.call_pos.line, pos_counter);
+                let end_col = MADE_CODE + *pos_counter;
+                if start_col <= end_col {
+                    splice_origins.push((start_col, end_col, origin));
+                }
                 splices.push(Splice {
                     owner: site.owner,
                     call_pos: site.call_pos,

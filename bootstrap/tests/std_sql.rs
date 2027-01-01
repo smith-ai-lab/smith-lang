@@ -221,6 +221,14 @@ pub const ONCE: &[Test] = &[
         "sql_query_fragment_under_handlers",
         sql_query_fragment_under_handlers,
     ),
+    (
+        "sql_where_top_level_constants_and_update_some_shorthand",
+        sql_where_top_level_constants_and_update_some_shorthand,
+    ),
+    (
+        "sql_update_error_reports_sane_position",
+        sql_update_error_reports_sane_position,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -239,6 +247,10 @@ pub const MACHINE: &[Test] = &[
     (
         "sql_memory_reentrant_region_call_native",
         sql_memory_reentrant_region_call_native,
+    ),
+    (
+        "sql_where_top_level_constants_and_update_some_shorthand_native",
+        sql_where_top_level_constants_and_update_some_shorthand_native,
     ),
 ];
 
@@ -7726,4 +7738,204 @@ fn main() <Console, Alloc> {
         lines[3]
     );
 }
+
+const TOP_CONST_AND_UPDATE_SOME_SOURCE: &str = r#"
+use std.console (Console, print)
+use std.sql
+use std.sql (Sql)
+
+DELETED = "deleted"
+ACTIVE: str = "active"
+MIN_PRIO = 2
+MAX_PRIO: Int = 10
+FLAG_ON = true
+
+struct Event {
+  id: Int
+  status: str
+  priority: Int
+  active: bool
+  deleted_at: Option[str]
+}
+
+fn opt_text(v: Option[str]) -> str {
+  match v {
+    .some(s) { s }
+    .none { "none" }
+  }
+}
+
+fn run_case() -> Result[(), sql.Error] <Sql, Console, Alloc> {
+  events: sql.Table[Event] = sql.table("events")
+
+  try sql.insert(events, Event(id: 1, status: ACTIVE, priority: 5, active: true, deleted_at: .none))
+  try sql.insert(events, Event(id: 2, status: DELETED, priority: 5, active: true, deleted_at: .some("2026-01-01")))
+  try sql.insert(events, Event(id: 3, status: ACTIVE, priority: 1, active: true, deleted_at: .none))
+  try sql.insert(events, Event(id: 4, status: ACTIVE, priority: 8, active: false, deleted_at: .none))
+
+  // Top-level str, Int, and bool constants in sql.where
+  live = try (sql.from(events)
+    |> sql.where { e -> e.status != DELETED and e.priority >= MIN_PRIO and e.priority <= MAX_PRIO and e.active == FLAG_ON }
+    |> sql.all())
+  if live.size >= 1 {
+    print("live:{live.size}:{live[0].id}")
+  }
+
+  // Top-level constants inside sql.in_list
+  in_rows = try (sql.from(events)
+    |> sql.where { e -> sql.in_list(e.status, [ACTIVE, DELETED]) and e.priority >= MIN_PRIO }
+    |> sql.order_by(.asc) { e -> e.id }
+    |> sql.all())
+  print("in_list:{in_rows.size}")
+
+  // Top-level str constant + dot-shorthand .some(x) in sql.update
+  now_iso = "2026-05-01"
+  upd_n = try (sql.from(events)
+    |> sql.where { e -> e.id == 1 }
+    |> sql.update { e -> Event(..e, status: DELETED, deleted_at: .some(now_iso)) })
+  e1 = try (sql.from(events) |> sql.where { e -> e.id == 1 } |> sql.one())
+  print("soft_del:{upd_n}:{e1.status}:{opt_text(e1.deleted_at)}")
+
+  // Dot-shorthand .some(x) in sql.where
+  matched = try (sql.from(events)
+    |> sql.where { e -> e.deleted_at == .some(now_iso) }
+    |> sql.all())
+  if matched.size >= 1 {
+    print("where_some:{matched.size}:{matched[0].id}")
+  }
+
+  // Dot-shorthand .none in sql.update
+  clr_n = try (sql.from(events)
+    |> sql.where { e -> e.id == 1 }
+    |> sql.update { e -> Event(..e, status: ACTIVE, deleted_at: .none) })
+  e1_restored = try (sql.from(events) |> sql.where { e -> e.id == 1 } |> sql.one())
+  print("restored:{clr_n}:{e1_restored.status}:{opt_text(e1_restored.deleted_at)}")
+
+  // Dot-shorthand .some(literal) in sql.update_returning
+  ret_rows = try (sql.from(events)
+    |> sql.where { e -> e.id == 3 }
+    |> sql.update_returning { e -> Event(..e, deleted_at: .some("2026-06-01")) })
+  if ret_rows.size >= 1 {
+    print("ret_some:{ret_rows.size}:{opt_text(ret_rows[0].deleted_at)}")
+  }
+
+  .ok(())
+}
+
+fn main() <Console, Alloc> {
+  sql.memory {
+    match run_case() {
+      .ok(_) {}
+      .err(e) { print("err:{e}") }
+    }
+  }
+}
+"#;
+
+const TOP_CONST_AND_UPDATE_SOME_EXPECTED: &str = concat!(
+    "live:1:1\n",
+    "in_list:3\n",
+    "soft_del:1:deleted:2026-05-01\n",
+    "where_some:1:1\n",
+    "restored:1:active:none\n",
+    "ret_some:1:2026-06-01\n",
+);
+
+fn sql_where_top_level_constants_and_update_some_shorthand() {
+    let out = run_eval(TOP_CONST_AND_UPDATE_SOME_SOURCE);
+    assert_eq!(out, TOP_CONST_AND_UPDATE_SOME_EXPECTED);
+}
+
+fn sql_where_top_level_constants_and_update_some_shorthand_native() {
+    let runnable: Vec<Target> = targets::runnable();
+    for target in runnable {
+        let bytes = targets::build(TOP_CONST_AND_UPDATE_SOME_SOURCE.as_bytes(), target)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        targets::record(target, &[&bytes]);
+        if targets::fingerprinting() {
+            continue;
+        }
+        let out = output_of(&bytes, &[]);
+        assert!(
+            out.status.success(),
+            "{} ended with {} and said {:?}",
+            target.name(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(stdout, TOP_CONST_AND_UPDATE_SOME_EXPECTED);
+    }
+}
+
+fn sql_update_error_reports_sane_position() {
+    // 1. Type error before splicing (wrong field type inside sql.update).
+    let pre_splice = r#"
+use std.sql
+use std.sql (Sql)
+
+struct Task {
+  id: Int
+  title: str
+}
+
+fn bad(tasks: sql.Table[Task]) -> Result[Nat, sql.Error] <Sql, Alloc> {
+  sql.from(tasks)
+    |> sql.update { t -> Task(..t, title: 123) }
+}
+
+fn main() <Alloc> {
+  sql.memory {
+    tasks: sql.Table[Task] = sql.table("tasks")
+    _ = bad(tasks)
+  }
+}
+"#;
+
+    // 2. Type error after splicing (nested `.some(.none)` passes pre-splice check
+    //    against `Option[Option[str]]`, then fails type inference inside the
+    //    spliced `param_expr(.none)` call).
+    let post_splice = r#"
+use std.sql
+use std.sql (Sql)
+
+struct Nested {
+  id: Int
+  note: Option[Option[str]]
+}
+
+fn bad(rows: sql.Table[Nested]) -> Result[Nat, sql.Error] <Sql, Alloc> {
+  sql.from(rows)
+    |> sql.update { r -> Nested(..r, note: .some(.none)) }
+}
+
+fn main() <Alloc> {
+  sql.memory {
+    rows: sql.Table[Nested] = sql.table("nested")
+    _ = bad(rows)
+  }
+}
+"#;
+
+    for (label, source) in [("pre_splice", pre_splice), ("post_splice", post_splice)] {
+        let lines: Vec<&str> = source.lines().collect();
+        let errors = check(source.as_bytes())
+            .err()
+            .unwrap_or_else(|| panic!("{label}: expected compile-time error, but checked cleanly"));
+        assert!(!errors.is_empty(), "{label}: expected at least one error");
+        for e in &errors {
+            assert!(
+                e.pos.line >= 1 && e.pos.line <= lines.len(),
+                "{label}: line out of range in error: {e}"
+            );
+            let line_len = lines[e.pos.line - 1].chars().count();
+            assert!(
+                e.pos.col >= 1 && e.pos.col <= line_len + 1,
+                "{label}: garbled column {} (line length {line_len}) in error: {e}",
+                e.pos.col
+            );
+        }
+    }
+}
+
 
