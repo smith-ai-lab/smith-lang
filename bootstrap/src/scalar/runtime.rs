@@ -210,6 +210,9 @@ pub enum Runtime {
     GpuSharedMsl,
     /// Dispatches an embedded GPU compute kernel (SPIR-V or MSL).
     GpuDispatch,
+    /// Directly blits a GPU-resident `[h, w, 3]f32` buffer into a cross-process
+    /// shared GPU surface (`IOSurface` on Metal) with zero CPU readback.
+    GpuBlitSharedSurface,
     /// Checks whether the native windowing runtime channel is enabled (`SMITH_WINDOW_FD=1`).
     WindowEnabled,
     /// Writes bytes to the native windowing runtime channel.
@@ -232,6 +235,8 @@ pub enum Runtime {
     WindowClear,
     /// Uploads vertex bytes as a GPU mesh on the window runtime.
     WindowUploadMesh,
+    /// Releases a previously uploaded GPU mesh on the window runtime.
+    WindowFreeMesh,
     /// Registers an embedded SPIR-V/MSL graphics pipeline on the window runtime.
     WindowRegisterPipeline,
     /// Records a draw call into the active window frame.
@@ -315,6 +320,7 @@ impl Runtime {
             Runtime::GpuFree => "<gpu_free>",
             Runtime::GpuSharedMsl => "<gpu_shared_msl>",
             Runtime::GpuDispatch => "<gpu_dispatch>",
+            Runtime::GpuBlitSharedSurface => "<gpu_blit_shared_surface>",
             Runtime::WindowEnabled => "<window_enabled>",
             Runtime::WindowWriteAll => "<window_write_all>",
             Runtime::WindowReadAll => "<window_read_all>",
@@ -326,6 +332,7 @@ impl Runtime {
             Runtime::WindowEndFrame => "<window_end_frame>",
             Runtime::WindowClear => "<window_clear>",
             Runtime::WindowUploadMesh => "<window_upload_mesh>",
+            Runtime::WindowFreeMesh => "<window_free_mesh>",
             Runtime::WindowRegisterPipeline => "<window_register_pipeline>",
             Runtime::WindowDraw => "<window_draw>",
             Runtime::WindowUploadTexture => "<window_upload_texture>",
@@ -476,6 +483,9 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
             place(Runtime::Copy),
             place(Runtime::GpuSharedMsl),
         ),
+        Runtime::GpuBlitSharedSurface => {
+            super::gpu::blit_shared_surface(place(Runtime::GpuInit), place(Runtime::GpuFlushMetal))
+        }
         Runtime::WindowEnabled => super::window::is_enabled(),
         Runtime::WindowWriteAll => super::window::write_all(),
         Runtime::WindowReadAll => super::window::read_all(),
@@ -519,6 +529,11 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
             place(Runtime::WindowWriteAll),
             place(Runtime::WindowReadAll),
         ),
+        Runtime::WindowFreeMesh => super::window::free_mesh(
+            place(Runtime::WindowEnabled),
+            place(Runtime::WindowWriteAll),
+            place(Runtime::WindowReadAll),
+        ),
         Runtime::WindowRegisterPipeline => super::window::register_pipeline(
             place(Runtime::WindowEnabled),
             place(Runtime::WindowWriteAll),
@@ -544,6 +559,7 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
             place(Runtime::WindowWriteAll),
             place(Runtime::WindowReadAll),
             place(Runtime::GpuDownload),
+            place(Runtime::GpuBlitSharedSurface),
         ),
         Runtime::WindowDrawTexture => super::window::draw_texture(
             place(Runtime::WindowEnabled),

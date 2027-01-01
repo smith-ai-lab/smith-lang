@@ -2466,6 +2466,40 @@ impl VulkanContext {
         Ok(buf)
     }
 
+    /// Overwrites an existing host-visible `VulkanBuffer` in place without
+    /// reallocating device memory.
+    pub fn update_buffer(&mut self, buf: &VulkanBuffer, data: &[u8]) -> Result<(), String> {
+        if data.len() != buf.size {
+            return Err(format!(
+                "buffer update byte length {} does not match buffer size {}",
+                data.len(),
+                buf.size
+            ));
+        }
+        if !data.is_empty() {
+            let mut mapped: *mut c_void = ptr::null_mut();
+            let res = unsafe {
+                (self.map_memory)(
+                    self.device,
+                    buf.memory,
+                    0,
+                    data.len() as VkDeviceSize,
+                    0,
+                    &mut mapped,
+                )
+            };
+            if res != VK_SUCCESS {
+                return Err(format!("vkMapMemory (update_buffer) failed: {res}"));
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(data.as_ptr(), mapped.cast::<u8>(), data.len());
+                (self.unmap_memory)(self.device, buf.memory);
+            }
+        }
+        self.stats.uploads += 1;
+        Ok(())
+    }
+
     /// Downloads bytes from a resident device buffer back to host memory.
     pub fn download(&mut self, buf: &VulkanBuffer) -> Result<Vec<u8>, String> {
         let mut out = vec![0u8; buf.size];

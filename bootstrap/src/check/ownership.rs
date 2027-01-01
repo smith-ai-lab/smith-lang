@@ -384,7 +384,8 @@ fn may_hold(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
         Ty::Struct(s, _)
             if Some(*s) == defs.task
                 || Some(*s) == defs.gpu_buffer
-                || Some(*s) == defs.gpu_half_buffer =>
+                || Some(*s) == defs.gpu_half_buffer
+                || Some(*s) == defs.gpu_mesh =>
         {
             return true;
         }
@@ -417,7 +418,8 @@ fn holds_concrete_owned(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
         Ty::Struct(s, _)
             if Some(*s) == defs.task
                 || Some(*s) == defs.gpu_buffer
-                || Some(*s) == defs.gpu_half_buffer =>
+                || Some(*s) == defs.gpu_half_buffer
+                || Some(*s) == defs.gpu_mesh =>
         {
             return true;
         }

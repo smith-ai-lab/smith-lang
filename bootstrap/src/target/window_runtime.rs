@@ -42,6 +42,11 @@ pub const OP_WIN_UPLOAD_TEXTURE: u32 = 11;
 pub const OP_WIN_UPDATE_TEXTURE: u32 = 12;
 pub const OP_WIN_DRAW_TEXTURE: u32 = 13;
 pub const OP_WIN_BLIT_BUFFER_TO_TEXTURE: u32 = 14;
+pub const OP_WIN_BLIT_SHARED_SURFACE: u32 = 15;
+pub const OP_WIN_FREE_MESH: u32 = 16;
+
+/// Shared GPU surface kinds for `OP_WIN_BLIT_SHARED_SURFACE`.
+pub const SHARED_SURFACE_IOSURFACE: u32 = 1;
 
 /// Shader payload kind embedded inside a compiled native executable for
 /// `OP_WIN_REGISTER_PIPELINE`.
@@ -56,6 +61,9 @@ pub const MAX_ENTRY_BYTES: usize = 1024;
 pub const MAX_MESH_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_UNIFORM_BYTES: usize = 64 * 1024;
+/// Host-side mesh cache byte budget before least-recently-used unreferenced
+/// meshes are evicted.
+pub const MAX_CACHED_MESH_BYTES: usize = 32 * 1024 * 1024;
 
 fn shader_type_to_u32(ty: ShaderType) -> u32 {
     match ty {
@@ -340,6 +348,29 @@ pub trait WindowBackend {
         self.update_texture(tex_id, width, height, &rgba8)
     }
 
+    /// Binds a cross-process GPU surface (such as a macOS `IOSurface`) directly
+    /// to `tex_id` without copying any pixels over IPC. Returns `Ok(true)` when
+    /// handled directly on the GPU, or `Ok(false)` to fall back to
+    /// `OP_WIN_BLIT_BUFFER_TO_TEXTURE`.
+    fn blit_shared_surface(
+        &mut self,
+        _tex_id: u64,
+        _width: u32,
+        _height: u32,
+        _surface_kind: u32,
+        _surface_id: u32,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Returns `true` when `blit_buffer_to_texture` already updated the GPU
+    /// texture directly and `serve_stream_with_backend` does not need to run
+    /// CPU `rgb_f32_bytes_to_rgba8` conversion to keep `StoredTexture::rgba8`
+    /// synchronized.
+    fn gpu_blit_skips_cpu_rgba8(&self) -> bool {
+        false
+    }
+
     fn present_frame_ops(
         &mut self,
         win_id: u64,
@@ -454,6 +485,29 @@ impl WindowBackend for NativeWindowBackend {
         Ok(())
     }
 
+    fn blit_shared_surface(
+        &mut self,
+        tex_id: u64,
+        width: u32,
+        height: u32,
+        surface_kind: u32,
+        surface_id: u32,
+    ) -> Result<bool, String> {
+        if self.windows.is_empty() {
+            return Ok(false);
+        }
+        for win in self.windows.values_mut() {
+            if !win.bind_shared_surface(tex_id, width, height, surface_kind, surface_id)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn gpu_blit_skips_cpu_rgba8(&self) -> bool {
+        !self.windows.is_empty()
+    }
+
     fn present_frame(
         &mut self,
         win_id: u64,
@@ -507,6 +561,7 @@ impl WindowBackend for NativeWindowBackend {
 struct StoredMesh {
     vertex_bytes: Vec<u8>,
     vertex_count: u32,
+    last_used_frame: u64,
 }
 
 struct StoredTexture {
@@ -709,6 +764,9 @@ pub fn serve_stream_with_backend<S: Read + Write, B: WindowBackend>(
     mut backend: B,
 ) -> B {
     let mut meshes: HashMap<u64, StoredMesh> = HashMap::new();
+    let mut total_mesh_bytes: usize = 0;
+    let mut frame_seq: u64 = 0;
+    let mut pending_free_meshes: Vec<u64> = Vec::new();
     let mut pipelines: HashMap<u64, StoredPipeline> = HashMap::new();
     let mut textures: HashMap<u64, StoredTexture> = HashMap::new();
     let mut next_mesh_id: u64 = 1;
@@ -745,6 +803,12 @@ pub fn serve_stream_with_backend<S: Read + Write, B: WindowBackend>(
                 if active_frame_win == Some(win_id) {
                     active_frame_win = None;
                     frame_draws.clear();
+                    for mid in pending_free_meshes.drain(..) {
+                        if let Some(removed) = meshes.remove(&mid) {
+                            total_mesh_bytes =
+                                total_mesh_bytes.saturating_sub(removed.vertex_bytes.len());
+                        }
+                    }
                 }
                 backend.close(win_id);
                 write_u32(&mut stream, 1)?;
@@ -822,6 +886,13 @@ pub fn serve_stream_with_backend<S: Read + Write, B: WindowBackend>(
                     }
                     let res = backend.present_frame_ops(win_id, frame_clear_color, &ops);
                     frame_draws.clear();
+                    frame_seq = frame_seq.wrapping_add(1);
+                    for mid in pending_free_meshes.drain(..) {
+                        if let Some(removed) = meshes.remove(&mid) {
+                            total_mesh_bytes =
+                                total_mesh_bytes.saturating_sub(removed.vertex_bytes.len());
+                        }
+                    }
                     res.is_ok()
                 } else {
                     false
@@ -846,15 +917,52 @@ pub fn serve_stream_with_backend<S: Read + Write, B: WindowBackend>(
                 let vertex_bytes = read_bytes_capped(&mut stream, byte_len, MAX_MESH_BYTES)?;
                 let id = next_mesh_id;
                 next_mesh_id += 1;
+                total_mesh_bytes = total_mesh_bytes.saturating_add(vertex_bytes.len());
                 meshes.insert(
                     id,
                     StoredMesh {
                         vertex_bytes,
                         vertex_count,
+                        last_used_frame: frame_seq,
                     },
                 );
+                // Safety-net LRU eviction so host memory stays bounded even if
+                // a client uploads per-frame meshes without sending OP_WIN_FREE_MESH.
+                while total_mesh_bytes > MAX_CACHED_MESH_BYTES {
+                    let evict_id = meshes
+                        .iter()
+                        .filter(|(mid, _)| {
+                            **mid != id
+                                && !frame_draws.iter().any(|d| {
+                                    matches!(d, PendingDraw::Mesh { mesh_id, .. } if *mesh_id == **mid)
+                                })
+                        })
+                        .min_by_key(|(mid, m)| (m.last_used_frame, **mid))
+                        .map(|(&mid, _)| mid);
+                    let Some(mid) = evict_id else {
+                        break;
+                    };
+                    if let Some(removed) = meshes.remove(&mid) {
+                        total_mesh_bytes =
+                            total_mesh_bytes.saturating_sub(removed.vertex_bytes.len());
+                    }
+                }
                 write_u32(&mut stream, 1)?;
                 write_u64(&mut stream, id)?;
+                stream.flush()
+            })(),
+            OP_WIN_FREE_MESH => (|| {
+                let mesh_id = read_u64(&mut stream)?;
+                let in_active_frame = active_frame_win.is_some()
+                    && frame_draws.iter().any(
+                        |d| matches!(d, PendingDraw::Mesh { mesh_id: mid, .. } if *mid == mesh_id),
+                    );
+                if in_active_frame {
+                    pending_free_meshes.push(mesh_id);
+                } else if let Some(removed) = meshes.remove(&mesh_id) {
+                    total_mesh_bytes = total_mesh_bytes.saturating_sub(removed.vertex_bytes.len());
+                }
+                write_u32(&mut stream, 1)?;
                 stream.flush()
             })(),
             OP_WIN_REGISTER_PIPELINE => (|| {
@@ -878,6 +986,9 @@ pub fn serve_stream_with_backend<S: Read + Write, B: WindowBackend>(
                 let mesh_id = read_u64(&mut stream)?;
                 let uniform_len = read_u32(&mut stream)? as usize;
                 let uniform_bytes = read_bytes_capped(&mut stream, uniform_len, MAX_UNIFORM_BYTES)?;
+                if let Some(m) = meshes.get_mut(&mesh_id) {
+                    m.last_used_frame = frame_seq;
+                }
                 if active_frame_win.is_some() {
                     frame_draws.push(PendingDraw::Mesh {
                         pipeline_id,
@@ -959,6 +1070,7 @@ pub fn serve_stream_with_backend<S: Read + Write, B: WindowBackend>(
                 let expected = (width as usize)
                     .checked_mul(height as usize)
                     .and_then(|n| n.checked_mul(12));
+                let skip_cpu_rgba8 = backend.gpu_blit_skips_cpu_rgba8();
                 let ok = if let Some(stored) = textures.get_mut(&tex_id)
                     && stored.width == width
                     && stored.height == height
@@ -967,10 +1079,29 @@ pub fn serve_stream_with_backend<S: Read + Write, B: WindowBackend>(
                     let blitted = backend
                         .blit_buffer_to_texture(tex_id, width, height, &rgb_bytes)
                         .is_ok();
-                    if blitted {
+                    if blitted && !skip_cpu_rgba8 {
                         stored.rgba8 = rgb_f32_bytes_to_rgba8(&rgb_bytes);
                     }
                     blitted
+                } else {
+                    false
+                };
+                write_u32(&mut stream, u32::from(ok))?;
+                stream.flush()
+            })(),
+            OP_WIN_BLIT_SHARED_SURFACE => (|| {
+                let tex_id = read_u64(&mut stream)?;
+                let width = read_u32(&mut stream)?;
+                let height = read_u32(&mut stream)?;
+                let surface_kind = read_u32(&mut stream)?;
+                let surface_id = read_u32(&mut stream)?;
+                let ok = if let Some(stored) = textures.get(&tex_id)
+                    && stored.width == width
+                    && stored.height == height
+                {
+                    backend
+                        .blit_shared_surface(tex_id, width, height, surface_kind, surface_id)
+                        .unwrap_or(false)
                 } else {
                     false
                 };

@@ -119,6 +119,30 @@ const OFF_MTL_POOL_COUNT: u64 = 680;
 const OFF_MTL_PEND_COUNT: u64 = 688;
 const OFF_MTL_SHARED_LIB: u64 = 696;
 const OFF_SEL_SET_BYTES: u64 = 704;
+// Metal IOSurface GPU-to-GPU blit metadata in GpuCtx (712..896, before OFF_PIPE_TABLE = 1024).
+const OFF_MTL_BLIT_INIT: u64 = 712; // 0 = uninit, 1 = ready, 2 = unavailable
+const OFF_MTL_BLIT_PSO: u64 = 720;
+const OFF_IOSURF_CREATE: u64 = 728;
+const OFF_IOSURF_GET_ID: u64 = 736;
+const OFF_IOSURF_K_WIDTH: u64 = 744;
+const OFF_IOSURF_K_HEIGHT: u64 = 752;
+const OFF_IOSURF_K_BPE: u64 = 760;
+const OFF_IOSURF_K_BPR: u64 = 768;
+const OFF_IOSURF_K_ALLOC: u64 = 776;
+const OFF_IOSURF_K_GLOBAL: u64 = 784;
+const OFF_CF_DICT_CREATE: u64 = 792;
+const OFF_CF_NUM_CREATE: u64 = 800;
+const OFF_CF_RELEASE: u64 = 808;
+const OFF_CF_BOOL_TRUE: u64 = 816;
+const OFF_CF_KEY_CBS: u64 = 824;
+const OFF_CF_VAL_CBS: u64 = 832;
+const OFF_CLS_MTL_TEX_DESC: u64 = 840;
+const OFF_SEL_TEX2D_DESC: u64 = 848;
+const OFF_SEL_SET_USAGE: u64 = 856;
+const OFF_SEL_SET_STORAGE: u64 = 864;
+const OFF_SEL_NEW_TEX_IOSURF: u64 = 872;
+const OFF_SEL_SET_TEX: u64 = 880;
+const OFF_MTL_TEX_CACHE_NEXT: u64 = 888;
 const MTL_BATCH_MAX: u64 = 256;
 const MTL_SET_BYTES_MAX: u64 = 4096;
 
@@ -143,6 +167,13 @@ const MTL_POOL_CAP: u64 = 128; // 128 * 16 = 2048 bytes (55296..57344)
 const OFF_MTL_PEND: u64 = 57344;
 const MTL_PEND_CAP: u64 = 384; // 384 * 16 = 6144 bytes (57344..63488)
 const MTL_POOL_STRIDE: u64 = 16;
+
+// Metal IOSurface-backed texture cache: 32 entries * 40 bytes = 1280 bytes (63488..64768).
+// Entry layout: +0 tex_id (u64), +8 width (u32), +12 height (u32),
+// +16 iosurface_ref (u64), +24 mtl_texture (u64), +32 iosurface_id (u32).
+const OFF_MTL_TEX_CACHE: u64 = 63488;
+const MTL_TEX_CACHE_CAP: u64 = 32;
+const MTL_TEX_CACHE_STRIDE: u64 = 40;
 
 fn frame(b: &mut Builder, bytes: u64) -> Value {
     b.emit(Op::Frame { bytes }, &[ADDR])[0]
@@ -797,6 +828,9 @@ pub(super) fn init_metal() -> Function {
     store_off(&mut b, ctx, OFF_MTL_POOL_COUNT, zero64);
     store_off(&mut b, ctx, OFF_MTL_PEND_COUNT, zero64);
     store_off(&mut b, ctx, OFF_MTL_SHARED_LIB, zero64);
+    store_off(&mut b, ctx, OFF_MTL_BLIT_INIT, zero64);
+    store_off(&mut b, ctx, OFF_MTL_BLIT_PSO, zero64);
+    store_off(&mut b, ctx, OFF_MTL_TEX_CACHE_NEXT, zero64);
 
     // `MTLGPUFamilyApple7` (1007) = Apple Silicon M1+ with native hardware
     // `simdgroup_matrix` (`simdgroup_float8x8`) support.
@@ -3351,4 +3385,701 @@ pub(super) fn dispatch(
     b.ret(vec![zero8, zero64]);
 
     b.finish(&[U8, U64])
+}
+
+/// Directly blits a GPU-resident `[h, w, 3]f32` Metal buffer into a cached
+/// cross-process `IOSurface`-backed `MTLTexture` on the GPU with zero CPU
+/// pixel readback and zero CPU `f32 -> rgba8` conversion.
+///
+/// Signature: `(tex_id: u64, buf_handle: u64, width: u32, height: u32, byte_len: u64) -> u64`.
+/// Returns `((SHARED_SURFACE_IOSURFACE as u64) << 32) | (iosurface_id as u64)`
+/// on success, or `0` when running on a non-Metal backend or when fallback is needed.
+pub(super) fn blit_shared_surface(init_fn: usize, flush_metal_fn: usize) -> Function {
+    let mut b = Builder::new();
+    let [tex_id, buf_handle, width, height, byte_len] = b.params(&[U64, U64, U32, U32, U64])[..]
+    else {
+        unreachable!()
+    };
+
+    let zero64 = b.int(Bits::B64, 0);
+    let one64 = b.int(Bits::B64, 1);
+    let two64 = b.int(Bits::B64, 2);
+    let zero32 = b.int(Bits::B32, 0);
+
+    let (fail_ret, _) = b.block(&[]);
+    let (check_dims, _) = b.block(&[]);
+    let (call_init, _) = b.block(&[]);
+    let (check_metal, _) = b.block(&[]);
+    let (check_blit_init, _) = b.block(&[]);
+    let (do_blit_init, _) = b.block(&[]);
+    let (mark_init_fail, _) = b.block(&[]);
+    let (cache_search, _) = b.block(&[]);
+
+    // 1. Validate inputs: non-zero handle, non-zero dims, non-zero byte_len.
+    let no_buf = b.compare(Compare::Equal, buf_handle, zero64);
+    branch(&mut b, no_buf, fail_ret, vec![], check_dims, vec![]);
+
+    b.at(check_dims);
+    let w_pos = b.compare(Compare::LessU, zero32, width);
+    let h_pos = b.compare(Compare::LessU, zero32, height);
+    let b_pos = b.compare(Compare::LessU, zero64, byte_len);
+    let wh_ok = b.binary(Binary::And, w_pos, h_pos);
+    let all_ok = b.binary(Binary::And, wh_ok, b_pos);
+    branch(&mut b, all_ok, call_init, vec![], fail_ret, vec![]);
+
+    b.at(call_init);
+    let ctx = b.call(init_fn, vec![], &[ADDR])[0];
+    let ctx_scratch = frame(&mut b, 8);
+    let ctx_u64 = addr_to_u64(&mut b, ctx_scratch, ctx);
+    let no_ctx = b.compare(Compare::Equal, ctx_u64, zero64);
+    branch(&mut b, no_ctx, fail_ret, vec![], check_metal, vec![]);
+
+    b.at(check_metal);
+    let status = b.load(U64, ctx);
+    let is_mtl = b.compare(Compare::Equal, status, one64);
+    branch(&mut b, is_mtl, check_blit_init, vec![], fail_ret, vec![]);
+
+    // 2. Lazy-init IOSurface + CoreFoundation + Metal blit PSO once per process.
+    b.at(check_blit_init);
+    let init_state = load_off(&mut b, U64, ctx, OFF_MTL_BLIT_INIT);
+    let is_ready = b.compare(Compare::Equal, init_state, one64);
+    let (check_uninit, _) = b.block(&[]);
+    branch(&mut b, is_ready, cache_search, vec![], check_uninit, vec![]);
+
+    b.at(check_uninit);
+    let is_uninit = b.compare(Compare::Equal, init_state, zero64);
+    branch(&mut b, is_uninit, do_blit_init, vec![], fail_ret, vec![]);
+
+    b.at(do_blit_init);
+    let arg_buf = frame(&mut b, 64);
+    let str_buf = frame(&mut b, 128);
+    let ptr_scratch = frame(&mut b, 8);
+
+    store_bytes(
+        &mut b,
+        str_buf,
+        b"/System/Library/Frameworks/IOSurface.framework/IOSurface\0",
+    );
+    let iosurf_lib = raw(&mut b, Raw::GpuDlOpen, vec![str_buf]);
+    let no_ios = b.compare(Compare::Equal, iosurf_lib, zero64);
+    let (bi_cf, _) = b.block(&[]);
+    branch(&mut b, no_ios, mark_init_fail, vec![], bi_cf, vec![]);
+
+    b.at(bi_cf);
+    store_bytes(
+        &mut b,
+        str_buf,
+        b"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation\0",
+    );
+    let cf_lib = raw(&mut b, Raw::GpuDlOpen, vec![str_buf]);
+    let no_cf = b.compare(Compare::Equal, cf_lib, zero64);
+    let (bi_syms, _) = b.block(&[]);
+    branch(&mut b, no_cf, mark_init_fail, vec![], bi_syms, vec![]);
+
+    b.at(bi_syms);
+    let fn_ios_create = dlsym_str(&mut b, iosurf_lib, str_buf, b"IOSurfaceCreate\0");
+    let fn_ios_get_id = dlsym_str(&mut b, iosurf_lib, str_buf, b"IOSurfaceGetID\0");
+    let sym_k_w = dlsym_str(&mut b, iosurf_lib, str_buf, b"kIOSurfaceWidth\0");
+    let sym_k_h = dlsym_str(&mut b, iosurf_lib, str_buf, b"kIOSurfaceHeight\0");
+    let sym_k_bpe = dlsym_str(&mut b, iosurf_lib, str_buf, b"kIOSurfaceBytesPerElement\0");
+    let sym_k_bpr = dlsym_str(&mut b, iosurf_lib, str_buf, b"kIOSurfaceBytesPerRow\0");
+    let sym_k_alloc = dlsym_str(&mut b, iosurf_lib, str_buf, b"kIOSurfaceAllocSize\0");
+    let sym_k_glob = dlsym_str(&mut b, iosurf_lib, str_buf, b"kIOSurfaceIsGlobal\0");
+
+    let fn_cf_dict = dlsym_str(&mut b, cf_lib, str_buf, b"CFDictionaryCreate\0");
+    let fn_cf_num = dlsym_str(&mut b, cf_lib, str_buf, b"CFNumberCreate\0");
+    let fn_cf_rel = dlsym_str(&mut b, cf_lib, str_buf, b"CFRelease\0");
+    let sym_cf_true = dlsym_str(&mut b, cf_lib, str_buf, b"kCFBooleanTrue\0");
+    let sym_key_cbs = dlsym_str(&mut b, cf_lib, str_buf, b"kCFTypeDictionaryKeyCallBacks\0");
+    let sym_val_cbs = dlsym_str(
+        &mut b,
+        cf_lib,
+        str_buf,
+        b"kCFTypeDictionaryValueCallBacks\0",
+    );
+
+    // Verify all required symbols resolved non-zero.
+    let mut syms_ok = b.int(Bits::B8, 1);
+    for s in [
+        fn_ios_create,
+        fn_ios_get_id,
+        sym_k_w,
+        sym_k_h,
+        sym_k_bpe,
+        sym_k_bpr,
+        sym_k_alloc,
+        sym_k_glob,
+        fn_cf_dict,
+        fn_cf_num,
+        fn_cf_rel,
+        sym_cf_true,
+        sym_key_cbs,
+        sym_val_cbs,
+    ] {
+        let nz = b.compare(Compare::LessU, zero64, s);
+        syms_ok = b.binary(Binary::And, syms_ok, nz);
+    }
+    let (bi_deref, _) = b.block(&[]);
+    branch(&mut b, syms_ok, bi_deref, vec![], mark_init_fail, vec![]);
+
+    b.at(bi_deref);
+    store_off(&mut b, ctx, OFF_IOSURF_CREATE, fn_ios_create);
+    store_off(&mut b, ctx, OFF_IOSURF_GET_ID, fn_ios_get_id);
+    store_off(&mut b, ctx, OFF_CF_DICT_CREATE, fn_cf_dict);
+    store_off(&mut b, ctx, OFF_CF_NUM_CREATE, fn_cf_num);
+    store_off(&mut b, ctx, OFF_CF_RELEASE, fn_cf_rel);
+    store_off(&mut b, ctx, OFF_CF_KEY_CBS, sym_key_cbs);
+    store_off(&mut b, ctx, OFF_CF_VAL_CBS, sym_val_cbs);
+
+    // Dereference CFStringRef* / CFBooleanRef* global symbol pointers.
+    for (off, sym) in [
+        (OFF_IOSURF_K_WIDTH, sym_k_w),
+        (OFF_IOSURF_K_HEIGHT, sym_k_h),
+        (OFF_IOSURF_K_BPE, sym_k_bpe),
+        (OFF_IOSURF_K_BPR, sym_k_bpr),
+        (OFF_IOSURF_K_ALLOC, sym_k_alloc),
+        (OFF_IOSURF_K_GLOBAL, sym_k_glob),
+        (OFF_CF_BOOL_TRUE, sym_cf_true),
+    ] {
+        let addr = u64_to_addr(&mut b, ptr_scratch, sym);
+        let val = b.load(U64, addr);
+        store_off(&mut b, ctx, off, val);
+    }
+
+    // Register Metal texture class & selectors.
+    let objc_get_class = load_off(&mut b, U64, ctx, OFF_OBJC_GET_CLASS);
+    let sel_reg = load_off(&mut b, U64, ctx, OFF_SEL_REGISTER);
+    store_bytes(&mut b, str_buf, b"MTLTextureDescriptor\0");
+    let cls_tex_desc = call_c(&mut b, arg_buf, objc_get_class, &[str_buf]);
+    let no_cls = b.compare(Compare::Equal, cls_tex_desc, zero64);
+    let (bi_sels, _) = b.block(&[]);
+    branch(&mut b, no_cls, mark_init_fail, vec![], bi_sels, vec![]);
+
+    b.at(bi_sels);
+    store_off(&mut b, ctx, OFF_CLS_MTL_TEX_DESC, cls_tex_desc);
+    let tex_sels: &[(u64, &[u8])] = &[
+        (
+            OFF_SEL_TEX2D_DESC,
+            b"texture2DDescriptorWithPixelFormat:width:height:mipmapped:\0",
+        ),
+        (OFF_SEL_SET_USAGE, b"setUsage:\0"),
+        (OFF_SEL_SET_STORAGE, b"setStorageMode:\0"),
+        (
+            OFF_SEL_NEW_TEX_IOSURF,
+            b"newTextureWithDescriptor:iosurface:plane:\0",
+        ),
+        (OFF_SEL_SET_TEX, b"setTexture:atIndex:\0"),
+    ];
+    for &(off, name) in tex_sels {
+        let sel = reg_sel(&mut b, arg_buf, sel_reg, str_buf, name);
+        store_off(&mut b, ctx, off, sel);
+    }
+
+    // Compile the built-in BLIT_RGB_F32_TO_RGBA8_MSL_SOURCE compute pipeline once.
+    let device_i = load_off(&mut b, U64, ctx, OFF_MTL_DEVICE);
+    let msg_send_i = load_off(&mut b, U64, ctx, OFF_OBJC_MSG_SEND);
+    let ar_push_i = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_PUSH);
+    let ar_pop_i = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_POP);
+    let ns_cls_i = load_off(&mut b, U64, ctx, OFF_CLS_NSSTRING);
+    let sel_alloc_i = load_off(&mut b, U64, ctx, OFF_SEL_ALLOC);
+    let sel_init_b_i = load_off(&mut b, U64, ctx, OFF_SEL_INIT_BYTES);
+    let sel_new_lib_i = load_off(&mut b, U64, ctx, OFF_SEL_NEW_LIB);
+    let sel_new_fn_i = load_off(&mut b, U64, ctx, OFF_SEL_NEW_FN);
+    let sel_new_pso_i = load_off(&mut b, U64, ctx, OFF_SEL_NEW_PSO);
+    let sel_rel_i = load_off(&mut b, U64, ctx, OFF_SEL_RELEASE);
+
+    let pool_i = call_c(&mut b, arg_buf, ar_push_i, &[]);
+    let msl_bytes = crate::target::metal::BLIT_RGB_F32_TO_RGBA8_MSL_SOURCE.as_bytes();
+    let msl_frame_len = ((msl_bytes.len() as u64) + 15) & !15;
+    let msl_buf = frame(&mut b, msl_frame_len);
+    store_bytes(&mut b, msl_buf, msl_bytes);
+    let msl_len = b.int(Bits::B64, msl_bytes.len() as u64);
+    let utf8 = b.int(Bits::B64, 4);
+    let err_slot = frame(&mut b, 8);
+    b.store(err_slot, zero64);
+
+    let src_alloc = call_c(&mut b, arg_buf, msg_send_i, &[ns_cls_i, sel_alloc_i]);
+    let src_ns = call_c(
+        &mut b,
+        arg_buf,
+        msg_send_i,
+        &[src_alloc, sel_init_b_i, msl_buf, msl_len, utf8],
+    );
+    let lib = call_c(
+        &mut b,
+        arg_buf,
+        msg_send_i,
+        &[device_i, sel_new_lib_i, src_ns, zero64, err_slot],
+    );
+    let _ = call_c(&mut b, arg_buf, msg_send_i, &[src_ns, sel_rel_i]);
+    let no_lib = b.compare(Compare::Equal, lib, zero64);
+    let (bi_pop_fail, _) = b.block(&[]);
+    let (bi_fn, _) = b.block(&[]);
+    branch(&mut b, no_lib, bi_pop_fail, vec![], bi_fn, vec![]);
+
+    b.at(bi_fn);
+    const ENTRY_NAME: &[u8] = b"smith_blit_rgb_f32_to_rgba8";
+    store_bytes(&mut b, str_buf, ENTRY_NAME);
+    let ent_len = b.int(Bits::B64, ENTRY_NAME.len() as u64);
+    let ent_alloc = call_c(&mut b, arg_buf, msg_send_i, &[ns_cls_i, sel_alloc_i]);
+    let ent_ns = call_c(
+        &mut b,
+        arg_buf,
+        msg_send_i,
+        &[ent_alloc, sel_init_b_i, str_buf, ent_len, utf8],
+    );
+    let fn_obj = call_c(&mut b, arg_buf, msg_send_i, &[lib, sel_new_fn_i, ent_ns]);
+    let _ = call_c(&mut b, arg_buf, msg_send_i, &[ent_ns, sel_rel_i]);
+    let _ = call_c(&mut b, arg_buf, msg_send_i, &[lib, sel_rel_i]);
+    let no_fn = b.compare(Compare::Equal, fn_obj, zero64);
+    let (bi_pso, _) = b.block(&[]);
+    branch(&mut b, no_fn, bi_pop_fail, vec![], bi_pso, vec![]);
+
+    b.at(bi_pso);
+    b.store(err_slot, zero64);
+    let pso = call_c(
+        &mut b,
+        arg_buf,
+        msg_send_i,
+        &[device_i, sel_new_pso_i, fn_obj, err_slot],
+    );
+    let _ = call_c(&mut b, arg_buf, msg_send_i, &[fn_obj, sel_rel_i]);
+    let no_pso = b.compare(Compare::Equal, pso, zero64);
+    let (bi_ok, _) = b.block(&[]);
+    branch(&mut b, no_pso, bi_pop_fail, vec![], bi_ok, vec![]);
+
+    b.at(bi_ok);
+    let _ = call_c(&mut b, arg_buf, ar_pop_i, &[pool_i]);
+    store_off(&mut b, ctx, OFF_MTL_BLIT_PSO, pso);
+    store_off(&mut b, ctx, OFF_MTL_BLIT_INIT, one64);
+    b.jump(cache_search, vec![]);
+
+    b.at(bi_pop_fail);
+    let _ = call_c(&mut b, arg_buf, ar_pop_i, &[pool_i]);
+    b.jump(mark_init_fail, vec![]);
+
+    b.at(mark_init_fail);
+    store_off(&mut b, ctx, OFF_MTL_BLIT_INIT, two64);
+    b.jump(fail_ret, vec![]);
+
+    // 3. Look up (tex_id, width, height) in the 32-entry IOSurface texture cache.
+    b.at(cache_search);
+    let cache_base = at_off(&mut b, ctx, OFF_MTL_TEX_CACHE);
+    let cap = b.int(Bits::B64, MTL_TEX_CACHE_CAP);
+    let stride = b.int(Bits::B64, MTL_TEX_CACHE_STRIDE);
+
+    let (cs_loop, cs_p) = b.block(&[U64, U64]);
+    let [ci, empty_slot] = cs_p[..] else {
+        unreachable!()
+    };
+    let (cs_body, _) = b.block(&[]);
+    let (cs_match_id, _) = b.block(&[]);
+    let (cs_check_empty, _) = b.block(&[]);
+    let (cs_not_found, _) = b.block(&[]);
+    let (cs_alloc_slot, alloc_p) = b.block(&[U64]);
+    let [target_slot] = alloc_p[..] else {
+        unreachable!()
+    };
+    let (do_dispatch, disp_p) = b.block(&[U64, U32]);
+    let [mtl_tex, surf_id] = disp_p[..] else {
+        unreachable!()
+    };
+
+    b.jump(cs_loop, vec![zero64, cap]);
+
+    b.at(cs_loop);
+    let more = b.compare(Compare::LessU, ci, cap);
+    branch(&mut b, more, cs_body, vec![], cs_not_found, vec![]);
+
+    b.at(cs_body);
+    let ent = idx_addr(&mut b, cache_base, ci, stride);
+    let ent_id = b.load(U64, ent);
+    let id_eq = b.compare(Compare::Equal, ent_id, tex_id);
+    branch(&mut b, id_eq, cs_match_id, vec![], cs_check_empty, vec![]);
+
+    b.at(cs_match_id);
+    let ent_w = load_off(&mut b, U32, ent, 8);
+    let ent_h = load_off(&mut b, U32, ent, 12);
+    let w_eq = b.compare(Compare::Equal, ent_w, width);
+    let h_eq = b.compare(Compare::Equal, ent_h, height);
+    let dims_eq = b.binary(Binary::And, w_eq, h_eq);
+    let (cs_hit, _) = b.block(&[]);
+    branch(&mut b, dims_eq, cs_hit, vec![], cs_alloc_slot, vec![ci]);
+
+    b.at(cs_hit);
+    let hit_tex = load_off(&mut b, U64, ent, 24);
+    let hit_sid = load_off(&mut b, U32, ent, 32);
+    b.jump(do_dispatch, vec![hit_tex, hit_sid]);
+
+    b.at(cs_check_empty);
+    let is_empty = b.compare(Compare::Equal, ent_id, zero64);
+    let no_empty_yet = b.compare(Compare::Equal, empty_slot, cap);
+    let record_empty = b.binary(Binary::And, is_empty, no_empty_yet);
+    let next_empty = b.choose(record_empty, ci, empty_slot);
+    let next_ci = b.binary(Binary::Add, ci, one64);
+    b.jump(cs_loop, vec![next_ci, next_empty]);
+
+    b.at(cs_not_found);
+    let has_empty = b.compare(Compare::LessU, empty_slot, cap);
+    let (cs_evict_rr, _) = b.block(&[]);
+    branch(
+        &mut b,
+        has_empty,
+        cs_alloc_slot,
+        vec![empty_slot],
+        cs_evict_rr,
+        vec![],
+    );
+
+    b.at(cs_evict_rr);
+    let rr = load_off(&mut b, U64, ctx, OFF_MTL_TEX_CACHE_NEXT);
+    let rr_next = b.binary(Binary::Add, rr, one64);
+    let rr_wrap = b.compare(Compare::LessU, rr_next, cap);
+    let rr_saved = b.choose(rr_wrap, rr_next, zero64);
+    store_off(&mut b, ctx, OFF_MTL_TEX_CACHE_NEXT, rr_saved);
+    b.jump(cs_alloc_slot, vec![rr]);
+
+    // 4. Allocate a new IOSurface + MTLTexture in `target_slot` (releasing any previous entry).
+    b.at(cs_alloc_slot);
+    let arg_buf_a = frame(&mut b, 64);
+    let msg_send_a = load_off(&mut b, U64, ctx, OFF_OBJC_MSG_SEND);
+    let sel_rel_a = load_off(&mut b, U64, ctx, OFF_SEL_RELEASE);
+    let cf_rel_a = load_off(&mut b, U64, ctx, OFF_CF_RELEASE);
+    let slot_addr = idx_addr(&mut b, cache_base, target_slot, stride);
+    let old_tex = load_off(&mut b, U64, slot_addr, 24);
+    let old_surf = load_off(&mut b, U64, slot_addr, 16);
+
+    let has_old_tex = b.compare(Compare::LessU, zero64, old_tex);
+    let (rel_old_tex, _) = b.block(&[]);
+    let (chk_old_surf, _) = b.block(&[]);
+    branch(
+        &mut b,
+        has_old_tex,
+        rel_old_tex,
+        vec![],
+        chk_old_surf,
+        vec![],
+    );
+
+    b.at(rel_old_tex);
+    let _ = call_c(&mut b, arg_buf_a, msg_send_a, &[old_tex, sel_rel_a]);
+    b.jump(chk_old_surf, vec![]);
+
+    b.at(chk_old_surf);
+    let has_old_surf = b.compare(Compare::LessU, zero64, old_surf);
+    let (rel_old_surf, _) = b.block(&[]);
+    let (alloc_new_surf, _) = b.block(&[]);
+    branch(
+        &mut b,
+        has_old_surf,
+        rel_old_surf,
+        vec![],
+        alloc_new_surf,
+        vec![],
+    );
+
+    b.at(rel_old_surf);
+    let _ = call_c(&mut b, arg_buf_a, cf_rel_a, &[old_surf]);
+    b.jump(alloc_new_surf, vec![]);
+
+    b.at(alloc_new_surf);
+    store_off(&mut b, slot_addr, 0, zero64);
+    store_off(&mut b, slot_addr, 16, zero64);
+    store_off(&mut b, slot_addr, 24, zero64);
+
+    let w64 = b.widen(false, width, Bits::B64);
+    let h64 = b.widen(false, height, Bits::B64);
+    let four64 = b.int(Bits::B64, 4);
+    let fifteen64 = b.int(Bits::B64, 15);
+    let mask16 = b.int(Bits::B64, !15u64);
+    let raw_bpr = b.binary(Binary::Mul, w64, four64);
+    let bpr_plus = b.binary(Binary::Add, raw_bpr, fifteen64);
+    let bpr64 = b.binary(Binary::And, bpr_plus, mask16);
+    let alloc64 = b.binary(Binary::Mul, bpr64, h64);
+
+    let nums_buf = frame(&mut b, 32);
+    let bpe32 = b.int(Bits::B32, 4);
+    let bpr32 = b.narrow(bpr64, Bits::B32);
+    let alloc32 = b.narrow(alloc64, Bits::B32);
+    b.store(nums_buf, width);
+    let n4 = at_off(&mut b, nums_buf, 4);
+    b.store(n4, height);
+    let n8 = at_off(&mut b, nums_buf, 8);
+    b.store(n8, bpe32);
+    let n12 = at_off(&mut b, nums_buf, 12);
+    b.store(n12, bpr32);
+    let n16 = at_off(&mut b, nums_buf, 16);
+    b.store(n16, alloc32);
+
+    let fn_cf_num_a = load_off(&mut b, U64, ctx, OFF_CF_NUM_CREATE);
+    let fn_cf_dict_a = load_off(&mut b, U64, ctx, OFF_CF_DICT_CREATE);
+    let fn_ios_create_a = load_off(&mut b, U64, ctx, OFF_IOSURF_CREATE);
+    let fn_ios_get_id_a = load_off(&mut b, U64, ctx, OFF_IOSURF_GET_ID);
+    let sint32_ty = b.int(Bits::B64, 3); // kCFNumberSInt32Type
+
+    let cf_nw = call_c(
+        &mut b,
+        arg_buf_a,
+        fn_cf_num_a,
+        &[zero64, sint32_ty, nums_buf],
+    );
+    let cf_nh = call_c(&mut b, arg_buf_a, fn_cf_num_a, &[zero64, sint32_ty, n4]);
+    let cf_nbpe = call_c(&mut b, arg_buf_a, fn_cf_num_a, &[zero64, sint32_ty, n8]);
+    let cf_nbpr = call_c(&mut b, arg_buf_a, fn_cf_num_a, &[zero64, sint32_ty, n12]);
+    let cf_nalloc = call_c(&mut b, arg_buf_a, fn_cf_num_a, &[zero64, sint32_ty, n16]);
+
+    let keys_buf = frame(&mut b, 48);
+    let vals_buf = frame(&mut b, 48);
+    let kw = load_off(&mut b, U64, ctx, OFF_IOSURF_K_WIDTH);
+    let kh = load_off(&mut b, U64, ctx, OFF_IOSURF_K_HEIGHT);
+    let kbpe = load_off(&mut b, U64, ctx, OFF_IOSURF_K_BPE);
+    let kbpr = load_off(&mut b, U64, ctx, OFF_IOSURF_K_BPR);
+    let kalloc = load_off(&mut b, U64, ctx, OFF_IOSURF_K_ALLOC);
+    let kglob = load_off(&mut b, U64, ctx, OFF_IOSURF_K_GLOBAL);
+    let cf_true = load_off(&mut b, U64, ctx, OFF_CF_BOOL_TRUE);
+    let key_cbs = load_off(&mut b, U64, ctx, OFF_CF_KEY_CBS);
+    let val_cbs = load_off(&mut b, U64, ctx, OFF_CF_VAL_CBS);
+
+    store_off(&mut b, keys_buf, 0, kw);
+    store_off(&mut b, keys_buf, 8, kh);
+    store_off(&mut b, keys_buf, 16, kbpe);
+    store_off(&mut b, keys_buf, 24, kbpr);
+    store_off(&mut b, keys_buf, 32, kalloc);
+    store_off(&mut b, keys_buf, 40, kglob);
+
+    store_off(&mut b, vals_buf, 0, cf_nw);
+    store_off(&mut b, vals_buf, 8, cf_nh);
+    store_off(&mut b, vals_buf, 16, cf_nbpe);
+    store_off(&mut b, vals_buf, 24, cf_nbpr);
+    store_off(&mut b, vals_buf, 32, cf_nalloc);
+    store_off(&mut b, vals_buf, 40, cf_true);
+
+    let six64 = b.int(Bits::B64, 6);
+    let dict = call_c(
+        &mut b,
+        arg_buf_a,
+        fn_cf_dict_a,
+        &[zero64, keys_buf, vals_buf, six64, key_cbs, val_cbs],
+    );
+    let new_surf = call_c(&mut b, arg_buf_a, fn_ios_create_a, &[dict]);
+    // Release temporary CFDictionary & CFNumbers regardless of outcome.
+    let _ = call_c(&mut b, arg_buf_a, cf_rel_a, &[dict]);
+    let _ = call_c(&mut b, arg_buf_a, cf_rel_a, &[cf_nw]);
+    let _ = call_c(&mut b, arg_buf_a, cf_rel_a, &[cf_nh]);
+    let _ = call_c(&mut b, arg_buf_a, cf_rel_a, &[cf_nbpe]);
+    let _ = call_c(&mut b, arg_buf_a, cf_rel_a, &[cf_nbpr]);
+    let _ = call_c(&mut b, arg_buf_a, cf_rel_a, &[cf_nalloc]);
+
+    let no_surf = b.compare(Compare::Equal, new_surf, zero64);
+    let (create_mtl_tex, _) = b.block(&[]);
+    branch(&mut b, no_surf, fail_ret, vec![], create_mtl_tex, vec![]);
+
+    b.at(create_mtl_tex);
+    let new_sid64 = call_c(&mut b, arg_buf_a, fn_ios_get_id_a, &[new_surf]);
+    let new_sid32 = b.narrow(new_sid64, Bits::B32);
+    let ar_push_a = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_PUSH);
+    let ar_pop_a = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_POP);
+    let pool_a = call_c(&mut b, arg_buf_a, ar_push_a, &[]);
+
+    let cls_td = load_off(&mut b, U64, ctx, OFF_CLS_MTL_TEX_DESC);
+    let sel_td = load_off(&mut b, U64, ctx, OFF_SEL_TEX2D_DESC);
+    let sel_usage = load_off(&mut b, U64, ctx, OFF_SEL_SET_USAGE);
+    let sel_storage = load_off(&mut b, U64, ctx, OFF_SEL_SET_STORAGE);
+    let sel_new_tex = load_off(&mut b, U64, ctx, OFF_SEL_NEW_TEX_IOSURF);
+    let device_a = load_off(&mut b, U64, ctx, OFF_MTL_DEVICE);
+
+    let pix_fmt = b.int(Bits::B64, 70); // MTLPixelFormatRGBA8Unorm
+    let tex_desc = call_c(
+        &mut b,
+        arg_buf_a,
+        msg_send_a,
+        &[cls_td, sel_td, pix_fmt, w64, h64, zero64],
+    );
+    let no_desc = b.compare(Compare::Equal, tex_desc, zero64);
+    let (alloc_tex_fail, _) = b.block(&[]);
+    let (bind_ios_tex, _) = b.block(&[]);
+    branch(
+        &mut b,
+        no_desc,
+        alloc_tex_fail,
+        vec![],
+        bind_ios_tex,
+        vec![],
+    );
+
+    b.at(bind_ios_tex);
+    let usage_rw = b.int(Bits::B64, 3); // ShaderRead | ShaderWrite
+    let _ = call_c(
+        &mut b,
+        arg_buf_a,
+        msg_send_a,
+        &[tex_desc, sel_usage, usage_rw],
+    );
+    let _ = call_c(
+        &mut b,
+        arg_buf_a,
+        msg_send_a,
+        &[tex_desc, sel_storage, zero64],
+    );
+    let new_tex = call_c(
+        &mut b,
+        arg_buf_a,
+        msg_send_a,
+        &[device_a, sel_new_tex, tex_desc, new_surf, zero64],
+    );
+    let no_new_tex = b.compare(Compare::Equal, new_tex, zero64);
+    let (save_cache_blk, _) = b.block(&[]);
+    branch(
+        &mut b,
+        no_new_tex,
+        alloc_tex_fail,
+        vec![],
+        save_cache_blk,
+        vec![],
+    );
+
+    b.at(alloc_tex_fail);
+    let _ = call_c(&mut b, arg_buf_a, ar_pop_a, &[pool_a]);
+    let _ = call_c(&mut b, arg_buf_a, cf_rel_a, &[new_surf]);
+    b.jump(fail_ret, vec![]);
+
+    b.at(save_cache_blk);
+    let _ = call_c(&mut b, arg_buf_a, ar_pop_a, &[pool_a]);
+    store_off(&mut b, slot_addr, 0, tex_id);
+    store_off(&mut b, slot_addr, 8, width);
+    store_off(&mut b, slot_addr, 12, height);
+    store_off(&mut b, slot_addr, 16, new_surf);
+    store_off(&mut b, slot_addr, 24, new_tex);
+    store_off(&mut b, slot_addr, 32, new_sid32);
+    b.jump(do_dispatch, vec![new_tex, new_sid32]);
+
+    // 5. Encode the GPU compute blit into the active Metal compute batch and flush.
+    b.at(do_dispatch);
+    let arg_buf_d = frame(&mut b, 64);
+    let msg_send_d = load_off(&mut b, U64, ctx, OFF_OBJC_MSG_SEND);
+    let ar_push_d = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_PUSH);
+    let ar_pop_d = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_POP);
+
+    let cur_cmd = load_off(&mut b, U64, ctx, OFF_MTL_BATCH_CMD);
+    let no_batch = b.compare(Compare::Equal, cur_cmd, zero64);
+    let (open_batch, _) = b.block(&[]);
+    let (reuse_batch, _) = b.block(&[]);
+    let (encode_blit, enc_p) = b.block(&[U64]);
+    let [enc] = enc_p[..] else { unreachable!() };
+    branch(&mut b, no_batch, open_batch, vec![], reuse_batch, vec![]);
+
+    b.at(open_batch);
+    let queue_d = load_off(&mut b, U64, ctx, OFF_MTL_QUEUE);
+    let sel_cb_d = load_off(&mut b, U64, ctx, OFF_SEL_CMD_BUF);
+    let sel_ce_d = load_off(&mut b, U64, ctx, OFF_SEL_COMP_ENC);
+    let sel_ret_d = load_off(&mut b, U64, ctx, OFF_SEL_RETAIN);
+    let pool_b = call_c(&mut b, arg_buf_d, ar_push_d, &[]);
+    let cmd_d = call_c(&mut b, arg_buf_d, msg_send_d, &[queue_d, sel_cb_d]);
+    let cmd_null = b.compare(Compare::Equal, cmd_d, zero64);
+    let (open_pop_fail, _) = b.block(&[]);
+    let (open_enc, _) = b.block(&[]);
+    branch(&mut b, cmd_null, open_pop_fail, vec![], open_enc, vec![]);
+
+    b.at(open_enc);
+    let _ = call_c(&mut b, arg_buf_d, msg_send_d, &[cmd_d, sel_ret_d]);
+    let enc_d = call_c(&mut b, arg_buf_d, msg_send_d, &[cmd_d, sel_ce_d]);
+    let enc_null = b.compare(Compare::Equal, enc_d, zero64);
+    let (open_enc_fail, _) = b.block(&[]);
+    let (save_batch, _) = b.block(&[]);
+    branch(&mut b, enc_null, open_enc_fail, vec![], save_batch, vec![]);
+
+    b.at(open_enc_fail);
+    let sel_rel_d = load_off(&mut b, U64, ctx, OFF_SEL_RELEASE);
+    let _ = call_c(&mut b, arg_buf_d, msg_send_d, &[cmd_d, sel_rel_d]);
+    b.jump(open_pop_fail, vec![]);
+
+    b.at(open_pop_fail);
+    let _ = call_c(&mut b, arg_buf_d, ar_pop_d, &[pool_b]);
+    b.jump(fail_ret, vec![]);
+
+    b.at(save_batch);
+    let _ = call_c(&mut b, arg_buf_d, msg_send_d, &[enc_d, sel_ret_d]);
+    let _ = call_c(&mut b, arg_buf_d, ar_pop_d, &[pool_b]);
+    store_off(&mut b, ctx, OFF_MTL_BATCH_CMD, cmd_d);
+    store_off(&mut b, ctx, OFF_MTL_BATCH_ENC, enc_d);
+    store_off(&mut b, ctx, OFF_MTL_BATCH_COUNT, zero64);
+    b.jump(encode_blit, vec![enc_d]);
+
+    b.at(reuse_batch);
+    let prev_enc = load_off(&mut b, U64, ctx, OFF_MTL_BATCH_ENC);
+    b.jump(encode_blit, vec![prev_enc]);
+
+    b.at(encode_blit);
+    let pso_d = load_off(&mut b, U64, ctx, OFF_MTL_BLIT_PSO);
+    let sel_spso = load_off(&mut b, U64, ctx, OFF_SEL_SET_PSO);
+    let sel_sbuf = load_off(&mut b, U64, ctx, OFF_SEL_SET_BUF);
+    let sel_sbytes = load_off(&mut b, U64, ctx, OFF_SEL_SET_BYTES);
+    let sel_stex = load_off(&mut b, U64, ctx, OFF_SEL_SET_TEX);
+    let sel_disp = load_off(&mut b, U64, ctx, OFF_SEL_DISPATCH);
+
+    let dims_buf = frame(&mut b, 8);
+    b.store(dims_buf, width);
+    let d4 = at_off(&mut b, dims_buf, 4);
+    b.store(d4, height);
+    let eight64 = b.int(Bits::B64, 8);
+
+    let _ = call_c(&mut b, arg_buf_d, msg_send_d, &[enc, sel_spso, pso_d]);
+    let _ = call_c(
+        &mut b,
+        arg_buf_d,
+        msg_send_d,
+        &[enc, sel_sbuf, buf_handle, zero64, zero64],
+    );
+    let _ = call_c(
+        &mut b,
+        arg_buf_d,
+        msg_send_d,
+        &[enc, sel_sbytes, dims_buf, eight64, one64],
+    );
+    let _ = call_c(
+        &mut b,
+        arg_buf_d,
+        msg_send_d,
+        &[enc, sel_stex, mtl_tex, zero64],
+    );
+
+    let w64_d = b.widen(false, width, Bits::B64);
+    let h64_d = b.widen(false, height, Bits::B64);
+    let fifteen = b.int(Bits::B64, 15);
+    let shift4 = b.int(Bits::B64, 4);
+    let sixteen = b.int(Bits::B64, 16);
+    let gx_num = b.binary(Binary::Add, w64_d, fifteen);
+    let gx = b.binary(Binary::ShiftRightU, gx_num, shift4);
+    let gy_num = b.binary(Binary::Add, h64_d, fifteen);
+    let gy = b.binary(Binary::ShiftRightU, gy_num, shift4);
+
+    let sizes = frame(&mut b, 48);
+    b.store(sizes, gx);
+    store_off(&mut b, sizes, 8, gy);
+    store_off(&mut b, sizes, 16, one64);
+    store_off(&mut b, sizes, 24, sixteen);
+    store_off(&mut b, sizes, 32, sixteen);
+    store_off(&mut b, sizes, 40, one64);
+    let _ = raw(
+        &mut b,
+        Raw::GpuMtlDispatch,
+        vec![msg_send_d, enc, sel_disp, sizes],
+    );
+
+    // Flush the Metal compute batch so all preceding compute kernels and this
+    // IOSurface write complete on the GPU before the window server samples it.
+    let _ = b.call(flush_metal_fn, vec![ctx], &[]);
+
+    let sid64 = b.widen(false, surf_id, Bits::B64);
+    let kind_shifted = b.int(
+        Bits::B64,
+        u64::from(crate::target::window_runtime::SHARED_SURFACE_IOSURFACE) << 32,
+    );
+    let packed = b.binary(Binary::Or, kind_shifted, sid64);
+    b.ret(vec![packed]);
+
+    b.at(fail_ret);
+    b.ret(vec![zero64]);
+
+    b.finish(&[U64])
 }
