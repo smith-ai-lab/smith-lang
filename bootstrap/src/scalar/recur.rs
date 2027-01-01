@@ -401,63 +401,80 @@ fn explicit(index: usize, f: Function) -> Function {
     let values = types.len();
 
     // What is alive on entering each piece, and not made in it.
-    let mut defined = vec![vec![false; values]; n];
-    let mut read: Vec<Vec<Value>> = vec![Vec::new(); n];
+    let words = values.div_ceil(64);
+    let mut not_defined = vec![!0u64; n * words];
+    let mut not_params = vec![!0u64; n * words];
+    let mut read_bits = vec![0u64; n * words];
     let mut next_of: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, piece) in pieces.iter().enumerate() {
+        let base = b * words;
         for p in &piece.params {
-            defined[b][p.0] = true;
+            let mask = !(1u64 << (p.0 & 63));
+            not_defined[base + (p.0 >> 6)] &= mask;
+            not_params[base + (p.0 >> 6)] &= mask;
         }
         for i in &piece.instructions {
-            read[b].extend(i.op.operands());
+            for v in i.op.operands() {
+                read_bits[base + (v.0 >> 6)] |= 1u64 << (v.0 & 63);
+            }
             for r in &i.results {
-                defined[b][r.0] = true;
+                not_defined[base + (r.0 >> 6)] &= !(1u64 << (r.0 & 63));
             }
         }
         match &piece.ending {
             Ending::Plain(end) => {
-                read[b].extend(end.operands());
+                for v in end.operands() {
+                    read_bits[base + (v.0 >> 6)] |= 1u64 << (v.0 & 63);
+                }
                 next_of[b] = end.successors().collect();
             }
             Ending::Call { args, next } => {
-                read[b].extend(args.iter().copied());
+                for v in args {
+                    read_bits[base + (v.0 >> 6)] |= 1u64 << (v.0 & 63);
+                }
                 next_of[b] = vec![*next];
             }
         }
     }
-    let mut live: Vec<Vec<bool>> = vec![vec![false; values]; n];
+    let mut live = vec![0u64; n * words];
+    let mut now = vec![0u64; words];
     loop {
         let mut changed = false;
         for b in (0..n).rev() {
-            let mut now = vec![false; values];
-            for v in &read[b] {
-                now[v.0] = true;
-            }
+            let base = b * words;
+            now.copy_from_slice(&read_bits[base..base + words]);
             for &s in &next_of[b] {
-                for v in 0..values {
-                    if live[s][v] && !pieces[s].params.iter().any(|p| p.0 == v) {
-                        now[v] = true;
-                    }
+                let s_base = s * words;
+                for w in 0..words {
+                    now[w] |= live[s_base + w] & not_params[s_base + w];
                 }
             }
-            for v in 0..values {
-                if defined[b][v] {
-                    now[v] = false;
+            for w in 0..words {
+                let next_word = now[w] & not_defined[base + w];
+                if next_word != live[base + w] {
+                    live[base + w] = next_word;
+                    changed = true;
                 }
-            }
-            if now != live[b] {
-                live[b] = now;
-                changed = true;
             }
         }
         if !changed {
             break;
         }
     }
-    let alive: Vec<Vec<Value>> = live
-        .iter()
-        .map(|l| (0..values).filter(|&v| l[v]).map(Value).collect())
-        .collect();
+    let mut alive: Vec<Vec<Value>> = Vec::with_capacity(n);
+    for b in 0..n {
+        let base = b * words;
+        let mut list = Vec::new();
+        for w in 0..words {
+            let mut bits = live[base + w];
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                list.push(Value((w << 6) + tz));
+                bits &= bits - 1;
+            }
+        }
+        alive.push(list);
+    }
     assert!(
         alive[first[0]].is_empty(),
         "a value is used before the start of the function makes it"
