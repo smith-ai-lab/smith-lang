@@ -44,7 +44,14 @@ fn builtin_std_meta(std_idx: usize) -> Option<&'static BuiltinStdMeta> {
     BUILTIN_STD_META[std_idx]
         .get_or_init(|| {
             let source = library_source_at(std_idx);
-            let source_hash = cache::sha256::digest(source.as_bytes());
+            // `BUILD_ID` already hashes every compiler and embedded `std/` source
+            // at compile time, so `(BUILD_ID, std_idx)` uniquely identifies the
+            // unmodified built-in module bytes without hashing ~380 KB of `std/sql.smith`
+            // on every process startup.
+            let mut h = Sha256::new();
+            h.update(b"builtin-std-v1");
+            h.update(&(std_idx as u64).to_le_bytes());
+            let source_hash = h.finalize();
             let uses = parse_leading_uses(source, &is_builtin_std_group)?;
             Some(BuiltinStdMeta { source_hash, uses })
         })

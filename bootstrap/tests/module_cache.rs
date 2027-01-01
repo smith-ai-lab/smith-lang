@@ -43,6 +43,10 @@ pub const ONCE: &[Test] = &[
         "inferred_top_level_values_round_trip_through_module_cache",
         inferred_top_level_values_round_trip_through_module_cache,
     ),
+    (
+        "non_template_transitive_std_import_hits_entry_cache_and_invalidates",
+        non_template_transitive_std_import_hits_entry_cache_and_invalidates,
+    ),
 ];
 
 const FIFTY_LINE_PROGRAM: &str = "\
@@ -768,3 +772,82 @@ fn main() <Console, Alloc> {
     );
     assert_eq!(String::from_utf8_lossy(&run_warm.stdout), "ok 1024\n");
 }
+
+fn non_template_transitive_std_import_hits_entry_cache_and_invalidates() {
+    let cache = scratch::path("mod_cache_std_sql_entry_hit");
+    let _ = fs::remove_dir_all(&cache);
+    fs::create_dir_all(&cache).unwrap();
+
+    // `std.sql` imports non-template items from `std.fetch`, which defines
+    // value-parameterized templates (`Body[most: Nat]`, `Response[most: Nat]`).
+    // Importing `std.sql` must not force `values::active()`, so the entry-level
+    // cache must hit on warm checks and invalidate cleanly on edits.
+    let v1 = br#"use std.console (Console, print)
+use std.sql (Table, table)
+
+struct Item {
+  id: Int
+}
+
+fn main() <Console> {
+  items: Table[Item] = table("items")
+  print(items.name)
+}
+"#;
+    let v2_err = br#"use std.console (Console, print)
+use std.sql (Table, table)
+
+struct Item {
+  id: Int
+}
+
+fn main() <Console> {
+  items: Table[Item] = table(123)
+  print(items.name)
+}
+"#;
+    let template_user = br#"use std.fetch (Body)
+
+fn empty_body() -> Body[16] {
+  Body(bytes: [])
+}
+
+fn main() {
+  _ = empty_body()
+}
+"#;
+
+    smith::cache::with_dir(cache.clone(), || {
+        let before = smith::cache::stats();
+        let cold = smith::check(v1).expect("v1 cold check should succeed");
+        assert!(cold.is_empty(), "unexpected warnings: {cold:?}");
+        let after_cold = smith::cache::stats();
+        assert_eq!(
+            after_cold.entry_misses,
+            before.entry_misses + 1,
+            "cold check should miss entry cache"
+        );
+
+        let warm = smith::check(v1).expect("v1 warm check should succeed");
+        assert!(warm.is_empty(), "unexpected warnings: {warm:?}");
+        let after_warm = smith::cache::stats();
+        assert_eq!(
+            after_warm.entry_hits,
+            after_cold.entry_hits + 1,
+            "warm check of std.sql program must hit entry cache"
+        );
+
+        let edited = smith::check(v2_err);
+        assert!(edited.is_err(), "edited invalid source must invalidate cache");
+        let after_edit = smith::cache::stats();
+        assert_eq!(
+            after_edit.entry_misses,
+            after_warm.entry_misses + 1,
+            "edited source must miss entry cache"
+        );
+
+        let tpl = smith::check(template_user).expect("direct template import must still check");
+        assert!(tpl.is_empty(), "unexpected warnings: {tpl:?}");
+    });
+}
+
