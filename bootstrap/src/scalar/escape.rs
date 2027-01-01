@@ -57,6 +57,11 @@ pub struct CallSummaries {
     /// Flat `[r]` per function: whether result `r` (when `Type::Address`)
     /// cannot alias any input parameter of the function.
     result_fresh: Vec<bool>,
+    /// Flat `[r]` per function: whether result `r` (when `Type::Address`) can
+    /// hold memory allocated on the region stack (`Allocate` / `OwnedFreeze` /
+    /// allocating callee) by this function or its callees, as opposed to purely
+    /// passing through an input parameter or constant.
+    result_allocs: Vec<bool>,
 }
 
 impl CallSummaries {
@@ -93,6 +98,7 @@ impl CallSummaries {
             arg_loaded_mutated: vec![false; total_stored],
             mutated_arg_groups: vec![Vec::new(); nf],
             result_fresh: vec![false; total_fresh],
+            result_allocs: vec![false; total_fresh],
         };
         for (k, &is_forced) in forced.iter().enumerate() {
             if is_forced {
@@ -101,6 +107,7 @@ impl CallSummaries {
                 summaries.result_to_result[m.r2r_off..m.r2r_off + m.nr * m.nr].fill(true);
                 summaries.arg_stored[m.stored_off..m.stored_off + m.np].fill(true);
                 summaries.arg_loaded_mutated[m.stored_off..m.stored_off + m.np].fill(true);
+                summaries.result_allocs[m.fresh_off..m.fresh_off + m.nr].fill(true);
             }
         }
         // Build CSR reverse call graph (`callee -> callers`) with O(1) heap
@@ -257,6 +264,52 @@ impl CallSummaries {
                         start = end;
                     }
                 }
+                if m_nr > 0 && f.name != "<gpu_init>" {
+                    let fresh_off = summaries.meta[k].fresh_off;
+                    let mut alloc_group = vec![false; f.types.len()];
+                    let mut any_alloc_in_fn = false;
+                    for block in &f.blocks {
+                        for i in &block.instructions {
+                            match &i.op {
+                                Op::System {
+                                    call: System::Allocate | System::OwnedFreeze,
+                                    ..
+                                } => {
+                                    alloc_group[groups.find(i.results[0].0)] = true;
+                                    any_alloc_in_fn = true;
+                                }
+                                Op::Call { function, .. } => {
+                                    for (ri, r) in i.results.iter().enumerate() {
+                                        if f.types[r.0] == Type::Address
+                                            && !constant[r.0]
+                                            && summaries.result_allocs(*function, ri)
+                                        {
+                                            alloc_group[groups.find(r.0)] = true;
+                                            any_alloc_in_fn = true;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if any_alloc_in_fn {
+                        for block in &f.blocks {
+                            if let End::Return(values) = &block.end {
+                                for (r, rv) in values.iter().enumerate() {
+                                    if f.types[rv.0] == Type::Address
+                                        && !constant[rv.0]
+                                        && alloc_group[groups.find(rv.0)]
+                                        && !summaries.result_allocs[fresh_off + r]
+                                    {
+                                        summaries.result_allocs[fresh_off + r] = true;
+                                        fn_changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let _ = m_np;
                 if fn_changed {
                     any_changed = true;
@@ -322,6 +375,16 @@ impl CallSummaries {
             return false;
         }
         self.result_fresh[m.fresh_off + result_idx]
+    }
+
+    pub fn result_allocs(&self, function: usize, result_idx: usize) -> bool {
+        let Some(m) = self.meta.get(function) else {
+            return true;
+        };
+        if result_idx >= m.nr {
+            return false;
+        }
+        self.result_allocs[m.fresh_off + result_idx]
     }
 
     pub fn arg_stored(&self, function: usize, arg_idx: usize) -> bool {
@@ -952,6 +1015,14 @@ pub fn regioned(f: &Function) -> Regioned {
 /// the opening without passing the closing that takes its token, and the
 /// parameters of the blocks entered on the way.
 fn arenas(f: &Function) -> Vec<Vec<bool>> {
+    arenas_with_open_blocks(f)
+        .into_iter()
+        .map(|(_, inside)| inside)
+        .collect()
+}
+
+/// Like [`arenas`], also returning the block index where each `ArenaOpen` lives.
+fn arenas_with_open_blocks(f: &Function) -> Vec<(usize, Vec<bool>)> {
     let mut found = Vec::new();
     for (b, block) in f.blocks.iter().enumerate() {
         for (k, i) in block.instructions.iter().enumerate() {
@@ -995,7 +1066,7 @@ fn arenas(f: &Function) -> Vec<Vec<bool>> {
                     }
                 }
             }
-            found.push(inside);
+            found.push((b, inside));
         }
     }
     found
@@ -1601,15 +1672,33 @@ fn combine_back_kind(a: BackKind, b: BackKind, self_idx: usize) -> BackKind {
     }
 }
 
+/// Why `carry_rings` could not claim a loop-carried equivalence group in a loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CarrySkipReason {
+    /// A back-edge value came from an unknown or unanalyzable source.
+    UnknownBackEdge,
+    /// No header parameter in the group was overwritten with a fresh allocation.
+    NotOverwrittenOnBackEdge,
+    /// Parameters in the group were aliased together or formed a shift chain deeper than 2.
+    ShiftTooDeepOrAliased,
+    /// The group shared a multi-result call with an escaping non-eligible result.
+    SharedMultiResultCall(usize, usize),
+    /// The loop exceeded the per-loop carry-ring cap.
+    RingCapReached,
+}
+
 /// Identifies all natural loops and overwritten loop-carried equivalence groups
-/// in `f` that can safely use ping-pong generation rings (`CarryRing`).
-pub fn carry_rings(
+/// in `f` that can safely use ping-pong generation rings (`CarryRing`),
+/// optionally recording `(loop_header, group, reason)` for each candidate
+/// group that could not be placed in a `CarryRing`.
+pub fn carry_rings_with_skips(
     f: &Function,
     forced: bool,
     regions: bool,
     regioned: &Regioned,
     summaries: &CallSummaries,
     allocates_fn: &dyn Fn(usize) -> bool,
+    mut skips: Option<&mut Vec<(usize, usize, CarrySkipReason)>>,
 ) -> Vec<CarryRing> {
     if forced || f.name == "<gpu_init>" || f.blocks.is_empty() {
         return Vec::new();
@@ -2015,20 +2104,28 @@ pub fn carry_rings(
         // Find which groups actually allocate inside `l`.
         for &b in &l.blocks {
             for i in &f.blocks[b].instructions {
-                let is_alloc = match &i.op {
+                match &i.op {
                     Op::System {
                         call: System::Allocate | System::OwnedFreeze,
                         ..
-                    } => true,
-                    Op::Call { function, .. } => allocates_fn(*function),
-                    _ => false,
-                };
-                if is_alloc {
-                    for r in i.results.iter().filter(|r| f.types[r.0] == Type::Address) {
-                        if !claimed_value[r.0] {
-                            alloc_stamp[groups.find(r.0)] = loop_stamp;
+                    } => {
+                        for r in i.results.iter().filter(|r| f.types[r.0] == Type::Address) {
+                            if !claimed_value[r.0] {
+                                alloc_stamp[groups.find(r.0)] = loop_stamp;
+                            }
                         }
                     }
+                    Op::Call { function, .. } if allocates_fn(*function) => {
+                        for (ri, r) in i.results.iter().enumerate() {
+                            if f.types[r.0] == Type::Address
+                                && !claimed_value[r.0]
+                                && summaries.result_allocs(*function, ri)
+                            {
+                                alloc_stamp[groups.find(r.0)] = loop_stamp;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -2078,6 +2175,9 @@ pub fn carry_rings(
                 per_param.push(kinds);
             }
             if !ok {
+                if let Some(sk) = skips.as_deref_mut() {
+                    sk.push((l.header, g, CarrySkipReason::UnknownBackEdge));
+                }
                 continue;
             }
 
@@ -2099,6 +2199,9 @@ pub fn carry_rings(
                 }
             }
             if roots.is_empty() {
+                if let Some(sk) = skips.as_deref_mut() {
+                    sk.push((l.header, g, CarrySkipReason::NotOverwrittenOnBackEdge));
+                }
                 continue;
             }
             // Every non-root param in the group must be a clean depth-2 shift
@@ -2142,6 +2245,9 @@ pub fn carry_rings(
                 max_depth = 2;
             }
             if !ok {
+                if let Some(sk) = skips.as_deref_mut() {
+                    sk.push((l.header, g, CarrySkipReason::ShiftTooDeepOrAliased));
+                }
                 continue;
             }
             let unconditional_back: Vec<bool> = (0..l.back_edges.len())
@@ -2174,15 +2280,20 @@ pub fn carry_rings(
         // iteration-local sibling results are safe to allocate on the ring.
         loop {
             let elig_set: Vec<usize> = eligible.iter().map(|e| e.group).collect();
-            let mut drop_group: Option<usize> = None;
+            let mut drop_group: Option<(usize, usize, usize)> = None;
             'check_calls: for &b in &l.blocks {
                 for i in &f.blocks[b].instructions {
-                    if let Op::Call { .. } = i.op {
+                    if let Op::Call { function, .. } = i.op {
                         let addr_groups: Vec<usize> = i
                             .results
                             .iter()
-                            .filter(|r| f.types[r.0] == Type::Address && !constant[r.0])
-                            .map(|r| groups.find(r.0))
+                            .enumerate()
+                            .filter(|&(ri, r)| {
+                                f.types[r.0] == Type::Address
+                                    && !constant[r.0]
+                                    && summaries.result_allocs(function, ri)
+                            })
+                            .map(|(_, r)| groups.find(r.0))
                             .collect();
                         if addr_groups.len() <= 1 {
                             continue;
@@ -2191,18 +2302,29 @@ pub fn carry_rings(
                         if !any_in {
                             continue;
                         }
-                        let has_bad_non_elig = addr_groups.iter().any(|&g| {
+                        let bad_non_elig = addr_groups.iter().copied().find(|&g| {
                             !elig_set.contains(&g)
                                 && (oracle.escapes_iter(g) || fn_escapes[g] || forbidden_group[g])
                         });
-                        if has_bad_non_elig {
-                            drop_group = addr_groups.iter().copied().find(|g| elig_set.contains(g));
+                        if let Some(bad_g) = bad_non_elig {
+                            if let Some(dg) =
+                                addr_groups.iter().copied().find(|g| elig_set.contains(g))
+                            {
+                                drop_group = Some((dg, function, bad_g));
+                            }
                             break 'check_calls;
                         }
                     }
                 }
             }
-            if let Some(dg) = drop_group {
+            if let Some((dg, callee, bad_g)) = drop_group {
+                if let Some(sk) = skips.as_deref_mut() {
+                    sk.push((
+                        l.header,
+                        dg,
+                        CarrySkipReason::SharedMultiResultCall(callee, bad_g),
+                    ));
+                }
                 eligible.retain(|e| e.group != dg);
             } else {
                 break;
@@ -2300,6 +2422,10 @@ pub fn carry_rings(
         for c in other_components {
             if buckets.len() < 32 {
                 buckets.push(c);
+            } else if let Some(sk) = skips.as_deref_mut() {
+                for e in c {
+                    sk.push((l.header, e.group, CarrySkipReason::RingCapReached));
+                }
             }
         }
 
@@ -2385,6 +2511,457 @@ pub fn carry_rings(
     }
 
     result_rings
+}
+
+/// Metadata recorded during lowering for an unbounded (`loop { ... }`) loop,
+/// used to emit compile-time diagnostics when per-iteration arena memory cannot
+/// be reclaimed.
+#[derive(Clone, Debug)]
+pub struct UnboundedLoop {
+    /// Block index of the loop header in the function's scalar IR.
+    pub header: usize,
+    /// Source position of the `loop` keyword.
+    pub pos: crate::diag::Pos,
+    /// For each parameter of `header`, the Smith source binding name (if any)
+    /// that produced that parameter.
+    pub param_names: Vec<Option<String>>,
+}
+
+/// Shared program-level analysis context for [`diagnose_unbounded_loops`].
+pub struct LoopDiagContext<'a> {
+    pub program: &'a Program,
+    pub forced: &'a [bool],
+    pub polls: &'a [bool],
+    pub uses_results: &'a [bool],
+    pub owned_alloc_fn: &'a [bool],
+    pub summaries: &'a CallSummaries,
+}
+
+/// Emits compile-time warnings for any unbounded `loop` in function `k` whose
+/// per-iteration arena allocations cannot be reclaimed by `rounds_with`,
+/// `carry_rings`, or an explicit loop-local `with arena()`, excluding
+/// allocations intentionally accumulated into an outer owned collection.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_unbounded_loops(
+    ctx: &LoopDiagContext<'_>,
+    k: usize,
+    unbounded: &[UnboundedLoop],
+    given: &[bool],
+    regioned: &Regioned,
+    carry: &[CarryRing],
+    carry_skips: &[(usize, usize, CarrySkipReason)],
+    rounds: &Rounds,
+) -> Vec<crate::diag::Error> {
+    let f = &ctx.program.functions[k];
+    if unbounded.is_empty() || ctx.forced[k] || f.name == "<gpu_init>" || f.blocks.is_empty() {
+        return Vec::new();
+    }
+    let (loops, _) = natural_loops(f);
+    if loops.is_empty() {
+        return Vec::new();
+    }
+    let n = f.types.len();
+    let (mut groups, constant, _) = grouped_with(f, Some(ctx.summaries));
+    let holds = |v: usize| f.types[v] == Type::Address || f.types[v] == Type::Int(Bits::B64);
+
+    // Groups associated with an owned collection (`List` / `Map` via
+    // `System::OwnedAlloc` or a mutating call to an owned-allocating callee
+    // like `push`). Allocations stored into these groups are intentionally
+    // accumulated rather than silently leaked.
+    let mut owned_accumulator_group = vec![false; n];
+    for block in &f.blocks {
+        for i in &block.instructions {
+            match &i.op {
+                Op::System {
+                    call: System::OwnedAlloc,
+                    ..
+                } => {
+                    owned_accumulator_group[groups.find(i.results[0].0)] = true;
+                }
+                Op::Call { function, args } if ctx.owned_alloc_fn[*function] => {
+                    for (a, arg) in args.iter().enumerate() {
+                        if !constant[arg.0]
+                            && holds(arg.0)
+                            && ctx.summaries.arg_stored(*function, a)
+                        {
+                            owned_accumulator_group[groups.find(arg.0)] = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Explicit `with arena()` scopes in `f`, with the set of groups that
+    // escape each scope.
+    let explicit_arenas: Vec<(usize, Vec<bool>, Vec<bool>)> = arenas_with_open_blocks(f)
+        .into_iter()
+        .map(|(open_block, inside)| {
+            let mut within = vec![false; n];
+            let mut outside = vec![false; n];
+            for v in (0..n).filter(|v| holds(*v) && !constant[*v]) {
+                let g = groups.find(v);
+                if inside[v] {
+                    within[g] = true;
+                } else {
+                    outside[g] = true;
+                }
+            }
+            let escaped: Vec<bool> = (0..n).map(|g| within[g] && outside[g]).collect();
+            (open_block, inside, escaped)
+        })
+        .collect();
+
+    // Build definition lookup lazily only if needed for store diagnostics.
+    let mut def_of: Option<Vec<Option<(usize, usize)>>> = None;
+
+    let mut oracle = LoopEscapeOracle::new(f, &mut groups, &constant);
+    let mut diagnostics = Vec::new();
+
+    for ul in unbounded {
+        let Some(l) = loops.iter().find(|l| l.header == ul.header) else {
+            continue;
+        };
+        if l.back_edges.is_empty() {
+            continue;
+        }
+        let mut in_loop = vec![false; f.blocks.len()];
+        for &b in &l.blocks {
+            in_loop[b] = true;
+        }
+
+        // Only blocks that can reach a back-edge of `l` execute repeatedly.
+        // Allocations on `break`/`return`-only exit paths run at most once.
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); f.blocks.len()];
+        for &b in &l.blocks {
+            for jump in jumps(&f.blocks[b].end) {
+                if in_loop[jump.block] {
+                    preds[jump.block].push(b);
+                }
+            }
+        }
+        let mut reaches_back_edge = vec![false; f.blocks.len()];
+        let mut work: Vec<usize> = Vec::new();
+        for &(b, _) in &l.back_edges {
+            if !reaches_back_edge[b] {
+                reaches_back_edge[b] = true;
+                work.push(b);
+            }
+        }
+        while let Some(b) = work.pop() {
+            if b == l.header {
+                continue;
+            }
+            for &p in &preds[b] {
+                if !reaches_back_edge[p] {
+                    reaches_back_edge[p] = true;
+                    work.push(p);
+                }
+            }
+        }
+
+        oracle.analyze_loop(f, l, &mut groups, &constant);
+        let rounds_releases = l.back_edges.iter().all(|&(bb, bj)| rounds.release[bb][bj]);
+
+        'scan_loop: for &b in &l.blocks {
+            if !reaches_back_edge[b] {
+                continue;
+            }
+            for i in &f.blocks[b].instructions {
+                let callee_idx = match &i.op {
+                    Op::System {
+                        call: System::Allocate | System::OwnedFreeze,
+                        ..
+                    } => None,
+                    Op::Call { function, .. }
+                        if ctx.uses_results[*function] && !ctx.polls[*function] =>
+                    {
+                        Some(*function)
+                    }
+                    _ => continue,
+                };
+                for (ri, r) in i.results.iter().enumerate() {
+                    if f.types[r.0] != Type::Address || constant[r.0] {
+                        continue;
+                    }
+                    if let Some(func) = callee_idx
+                        && !ctx.summaries.result_allocs(func, ri)
+                    {
+                        continue;
+                    }
+                    let ring = carry.iter().find(|c| c.owns[r.0]);
+                    // 1. Reclaimed by `rounds_with` on every back-edge.
+                    if !given[r.0] && !regioned.kept(*r) && ring.is_none() && rounds_releases {
+                        continue;
+                    }
+                    // 2. Reclaimed by a `CarryRing` for this loop (or an inner
+                    // loop whose ring frees on exit or moves into this loop's
+                    // releasing temporaries).
+                    if let Some(c) = ring
+                        && (c.header == l.header
+                            || !c.escapes_loop
+                            || (!c.escapes_function && rounds_releases))
+                    {
+                        continue;
+                    }
+                    let g = groups.find(r.0);
+                    // 3. Reclaimed by an explicit `with arena()` opened inside
+                    // this loop that `r` does not escape.
+                    let in_loop_arena = explicit_arenas.iter().any(|(open_b, inside, escaped)| {
+                        in_loop[*open_b] && inside[r.0] && !escaped[g]
+                    });
+                    if in_loop_arena {
+                        continue;
+                    }
+                    // 4. Intentionally accumulated into an outer owned `List`/`Map`.
+                    if owned_accumulator_group[g] {
+                        continue;
+                    }
+
+                    // Found an unreclaimed per-iteration arena allocation!
+                    // Determine the exact blocking reason for a clear diagnostic.
+                    let mut carried_names: Vec<String> = Vec::new();
+                    let mut has_b64_header_param = false;
+                    for (pi, p) in f.blocks[l.header].params.iter().enumerate() {
+                        if holds(p.0) && !constant[p.0] && groups.find(p.0) == g {
+                            if f.types[p.0] == Type::Int(Bits::B64) {
+                                has_b64_header_param = true;
+                            }
+                            if let Some(Some(name)) = ul.param_names.get(pi)
+                                && !name.contains('@')
+                                && !carried_names.contains(name)
+                            {
+                                carried_names.push(name.clone());
+                            }
+                        }
+                    }
+
+                    let defs = def_of.get_or_insert_with(|| {
+                        let mut d = vec![None; n];
+                        for (bi, blk) in f.blocks.iter().enumerate() {
+                            for (ii, inst) in blk.instructions.iter().enumerate() {
+                                for res in &inst.results {
+                                    d[res.0] = Some((bi, ii));
+                                }
+                            }
+                        }
+                        d
+                    });
+                    let is_local_frame = |mut v: Value| -> bool {
+                        for _ in 0..8 {
+                            match defs[v.0] {
+                                Some((bi, ii)) => match &f.blocks[bi].instructions[ii].op {
+                                    Op::Frame { .. } => return in_loop[bi],
+                                    Op::Binary { a, .. } if f.types[v.0] == Type::Address => v = *a,
+                                    _ => return false,
+                                },
+                                None => return false,
+                            }
+                        }
+                        false
+                    };
+                    let mut has_blocking_store = false;
+                    for &lb in &l.blocks {
+                        for li in &f.blocks[lb].instructions {
+                            match &li.op {
+                                Op::Store { address, value, .. }
+                                    if !constant[address.0]
+                                        && !is_local_frame(*address)
+                                        && ((holds(value.0) && !oracle.is_made(address.0))
+                                            || (f.types[value.0] == Type::Address
+                                                && !constant[value.0]))
+                                        && (groups.find(address.0) == g
+                                            || (!constant[value.0]
+                                                && groups.find(value.0) == g)) =>
+                                {
+                                    has_blocking_store = true;
+                                    break;
+                                }
+                                Op::Call { function, args }
+                                    if args.iter().enumerate().any(|(a, arg)| {
+                                        ctx.summaries.arg_stored(*function, a)
+                                            && !oracle.is_made(arg.0)
+                                            && !constant[arg.0]
+                                            && groups.find(arg.0) == g
+                                    }) =>
+                                {
+                                    has_blocking_store = true;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if has_blocking_store {
+                            break;
+                        }
+                    }
+
+                    let callee_name = callee_idx.and_then(|idx| {
+                        let name = ctx.program.functions[idx].name.as_str();
+                        (!name.is_empty() && !name.starts_with('<')).then_some(name)
+                    });
+
+                    let skip_reason = carry_skips
+                        .iter()
+                        .find(|&&(h, grp, _)| h == l.header && groups.find(grp) == g)
+                        .map(|&(_, _, reason)| reason);
+
+                    let (message, fix) = if !carried_names.is_empty() {
+                        let names_str = carried_names
+                            .iter()
+                            .map(|name| format!("`{name}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if has_b64_header_param {
+                            (
+                                format!(
+                                    "unbounded `loop` cannot reclaim per-iteration arena memory: loop-carried {names_str} holds a tagged value that cannot be reclaimed per iteration"
+                                ),
+                                "wrap per-iteration work in `with arena()`, or carry a separate `bool` flag alongside the value",
+                            )
+                        } else if has_blocking_store {
+                            (
+                                format!(
+                                    "unbounded `loop` cannot reclaim per-iteration arena memory: loop-carried {names_str} stores an address into memory that outlives the iteration"
+                                ),
+                                "wrap per-iteration work in `with arena()`, or avoid storing per-iteration allocations into memory that outlives the iteration",
+                            )
+                        } else if let Some(CarrySkipReason::SharedMultiResultCall(callee, bad_g)) =
+                            skip_reason
+                        {
+                            let bad_root = groups.find(bad_g);
+                            let mut bad_names: Vec<String> = Vec::new();
+                            for (pi, p) in f.blocks[l.header].params.iter().enumerate() {
+                                if f.types[p.0] == Type::Address
+                                    && !constant[p.0]
+                                    && groups.find(p.0) == bad_root
+                                    && let Some(name) =
+                                        ul.param_names.get(pi).and_then(|n| n.as_ref())
+                                    && !bad_names.contains(name)
+                                {
+                                    bad_names.push(name.clone());
+                                }
+                            }
+                            let bad_skip = carry_skips
+                                .iter()
+                                .find(|&&(h, grp, _)| h == l.header && groups.find(grp) == bad_root)
+                                .map(|&(_, _, reason)| reason);
+                            let cname = ctx.program.functions[callee].name.as_str();
+                            let call_desc = if !cname.is_empty() && !cname.starts_with('<') {
+                                format!("multi-result call `{cname}`")
+                            } else {
+                                "a multi-result call".to_string()
+                            };
+                            let sibling_desc =
+                                if !bad_names.is_empty() && bad_names != carried_names {
+                                    let bstr = bad_names
+                                        .iter()
+                                        .map(|name| format!("`{name}`"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    format!("escaping {bstr}")
+                                } else if let Some(reason) = bad_skip {
+                                    match reason {
+                                        CarrySkipReason::UnknownBackEdge => {
+                                            "another field whose back-edge origin cannot be tracked"
+                                                .to_string()
+                                        }
+                                        CarrySkipReason::NotOverwrittenOnBackEdge => {
+                                            "another field that is not overwritten on back-edges"
+                                                .to_string()
+                                        }
+                                        CarrySkipReason::ShiftTooDeepOrAliased => {
+                                            "another aliased or shift-chained field".to_string()
+                                        }
+                                        CarrySkipReason::SharedMultiResultCall(_, _) => {
+                                            "another escaping result".to_string()
+                                        }
+                                        CarrySkipReason::RingCapReached => {
+                                            "another field past the carry-ring limit".to_string()
+                                        }
+                                    }
+                                } else {
+                                    "an escaping value".to_string()
+                                };
+                            (
+                                format!(
+                                    "unbounded `loop` cannot reclaim per-iteration arena memory: loop-carried {names_str} shares {call_desc} with {sibling_desc}"
+                                ),
+                                "wrap per-iteration work in `with arena()`, or split the call so the escaping and reclaimed results are produced separately",
+                            )
+                        } else if skip_reason == Some(CarrySkipReason::ShiftTooDeepOrAliased) {
+                            (
+                                format!(
+                                    "unbounded `loop` cannot reclaim per-iteration arena memory: loop-carried {names_str} are aliased together or form a shift chain deeper than two iterations"
+                                ),
+                                "wrap per-iteration work in `with arena()`, or keep at most two iterations of history in unaliased loop-carried bindings",
+                            )
+                        } else if skip_reason == Some(CarrySkipReason::NotOverwrittenOnBackEdge) {
+                            (
+                                format!(
+                                    "unbounded `loop` cannot reclaim per-iteration arena memory: loop-carried {names_str} is never overwritten with a fresh value on back-edges"
+                                ),
+                                "wrap per-iteration work in `with arena()`, or avoid aliasing per-iteration allocations with unmodified loop-carried bindings",
+                            )
+                        } else if skip_reason == Some(CarrySkipReason::UnknownBackEdge) {
+                            (
+                                format!(
+                                    "unbounded `loop` cannot reclaim per-iteration arena memory: loop-carried {names_str} receives a value on a back-edge whose origin cannot be tracked"
+                                ),
+                                "wrap per-iteration work in `with arena()`, or ensure the loop-carried binding is overwritten cleanly each iteration",
+                            )
+                        } else if skip_reason == Some(CarrySkipReason::RingCapReached) {
+                            (
+                                format!(
+                                    "unbounded `loop` cannot reclaim per-iteration arena memory: loop-carried {names_str} exceeded the per-loop carry-ring limit"
+                                ),
+                                "wrap per-iteration work in `with arena()`, or group loop-carried state into fewer independent bindings",
+                            )
+                        } else if carried_names.len() >= 3 {
+                            (
+                                format!(
+                                    "unbounded `loop` cannot reclaim per-iteration arena memory: loop-carried {names_str} are aliased together or form a shift chain deeper than two iterations"
+                                ),
+                                "wrap per-iteration work in `with arena()`, or keep at most two iterations of history in unaliased loop-carried bindings",
+                            )
+                        } else if let Some(callee) = callee_name {
+                            (
+                                format!(
+                                    "unbounded `loop` cannot reclaim per-iteration arena memory: loop-carried {names_str} escapes via `{callee}`"
+                                ),
+                                "wrap per-iteration work in `with arena()`, or ensure the loop-carried binding is overwritten cleanly each iteration",
+                            )
+                        } else {
+                            (
+                                format!(
+                                    "unbounded `loop` cannot reclaim per-iteration arena memory: loop-carried {names_str} cannot be reclaimed per iteration"
+                                ),
+                                "wrap per-iteration work in `with arena()`, or ensure the loop-carried binding is overwritten cleanly each iteration",
+                            )
+                        }
+                    } else if let Some(callee) = callee_name {
+                        (
+                            format!(
+                                "unbounded `loop` cannot reclaim per-iteration arena memory: allocation from `{callee}` escapes the iteration"
+                            ),
+                            "wrap per-iteration work in `with arena()`, or avoid letting per-iteration allocations escape the loop",
+                        )
+                    } else {
+                        (
+                            "unbounded `loop` cannot reclaim per-iteration arena memory: an allocation escapes the iteration into the enclosing arena".to_string(),
+                            "wrap per-iteration work in `with arena()`, or avoid letting per-iteration allocations escape the loop",
+                        )
+                    };
+
+                    diagnostics.push(crate::diag::Error::new(ul.pos, message).with_fix(fix));
+                    break 'scan_loop;
+                }
+            }
+        }
+    }
+
+    diagnostics
 }
 
 /// Groups of values, each by the value that stands for it.

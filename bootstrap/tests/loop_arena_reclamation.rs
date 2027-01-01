@@ -68,6 +68,14 @@ pub const ONCE: &[Test] = &[
         "callee_mutating_container_loaded_from_local_box_does_not_uaf",
         callee_mutating_container_loaded_from_local_box_does_not_uaf,
     ),
+    (
+        "unbounded_loop_unreclaimed_allocations_emit_diagnostic_naming_binding",
+        unbounded_loop_unreclaimed_allocations_emit_diagnostic_naming_binding,
+    ),
+    (
+        "bounded_reclaiming_and_accumulating_loops_emit_zero_arena_warnings",
+        bounded_reclaiming_and_accumulating_loops_emit_zero_arena_warnings,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -748,6 +756,298 @@ fn main() <Console, Alloc> {
     assert_eq!(
         String::from_utf8_lossy(&stdout),
         "boxed_0_payload_abcdef|boxed_15_payload_abcdef\n"
+    );
+}
+
+/// Finds the 1-based `(line, col)` of the first `loop {` in `source`.
+fn open_loop_pos(source: &str) -> smith::diag::Pos {
+    for (idx, line) in source.lines().enumerate() {
+        if let Some(col) = line.find("loop {") {
+            return smith::diag::Pos {
+                line: idx + 1,
+                col: col + 1,
+            };
+        }
+    }
+    panic!("no `loop {{` found in:\n{source}");
+}
+
+/// An unbounded `loop { ... }` whose per-iteration arena allocations cannot be
+/// reclaimed emits a compile-time warning pointing at the `loop` header and
+/// naming the escaping binding, and resolving the escape silences it.
+fn unbounded_loop_unreclaimed_allocations_emit_diagnostic_naming_binding() {
+    // 1. Recursive loop-carried chain (`chain = .cons("step_{i}", chain)`)
+    //    stores per-iteration addresses into heap nodes that outlive the
+    //    iteration, so neither `rounds_with` nor `CarryRing` can reclaim them.
+    let chain_leak = r#"use std.console (Console, print)
+use std.int (wrapping_add)
+
+enum Chain {
+  empty
+  node: (str, Chain)
+}
+
+fn main() <Console, Alloc, Diverge> {
+  mut chain: Chain = .empty
+  mut i: u64 = 0
+  loop {
+    if i == 4 { break }
+    chain = .node(("step_{i}", chain))
+    i = wrapping_add(i, 1)
+  }
+  match chain {
+    .node((s, _)) { print(s) }
+    .empty { }
+  }
+}
+"#;
+    let warnings = smith::check(chain_leak.as_bytes())
+        .unwrap_or_else(|e| panic!("unexpected errors: {e:?}"));
+    let expected_pos = open_loop_pos(chain_leak);
+    assert_eq!(
+        warnings.len(),
+        1,
+        "expected one loop-arena warning, got: {warnings:?}"
+    );
+    assert_eq!(warnings[0].pos, expected_pos);
+    assert!(
+        warnings[0].message.contains("`chain`"),
+        "warning should name escaping binding `chain`, got: {}",
+        warnings[0].message
+    );
+    assert!(
+        warnings[0]
+            .fix
+            .as_deref()
+            .is_some_and(|f| f.contains("with arena()")),
+        "warning should suggest `with arena()`, got: {:?}",
+        warnings[0].fix
+    );
+
+    // 2. Depth-3 shift register (`a`, `b`, `c`) exceeds `CarryRing`'s 2-step
+    //    depth and leaks into the enclosing arena.
+    let shift3_leak = r#"use std.console (Console, print)
+use std.int (wrapping_add)
+
+fn main() <Console, Alloc, Diverge> {
+  mut a: str = "init"
+  mut b: str = "init"
+  mut c: str = "init"
+  mut i: u64 = 0
+  loop {
+    if i == 4 { break }
+    c = b
+    b = a
+    a = "step_{i}"
+    i = wrapping_add(i, 1)
+  }
+  print("{a}|{b}|{c}")
+}
+"#;
+    let warnings = smith::check(shift3_leak.as_bytes())
+        .unwrap_or_else(|e| panic!("unexpected errors: {e:?}"));
+    assert_eq!(
+        warnings.len(),
+        1,
+        "expected one loop-arena warning for depth-3 shift, got: {warnings:?}"
+    );
+    assert_eq!(warnings[0].pos, open_loop_pos(shift3_leak));
+    for name in ["`a`", "`b`", "`c`"] {
+        assert!(
+            warnings[0].message.contains(name),
+            "warning should name {name}, got: {}",
+            warnings[0].message
+        );
+    }
+
+    // 3. Allocation returned from a helper call that escapes via `break`
+    //    aliasing into a loop-carried binding.
+    let call_escape_leak = r#"use std.console (Console, print)
+use std.int (wrapping_add)
+
+fn make_tag(n: u64) -> str <Alloc> {
+  "tag_{n}"
+}
+
+fn main() <Console, Alloc, Diverge> {
+  mut found: str = ""
+  mut i: u64 = 0
+  loop {
+    line = make_tag(i)
+    if i == 3 {
+      found = line
+      break
+    }
+    i = wrapping_add(i, 1)
+  }
+  print(found)
+}
+"#;
+    let warnings = smith::check(call_escape_leak.as_bytes())
+        .unwrap_or_else(|e| panic!("unexpected errors: {e:?}"));
+    assert_eq!(
+        warnings.len(),
+        1,
+        "expected one loop-arena warning for call escape, got: {warnings:?}"
+    );
+    assert_eq!(warnings[0].pos, open_loop_pos(call_escape_leak));
+    assert!(
+        warnings[0].message.contains("`found`") || warnings[0].message.contains("make_tag"),
+        "warning should name `found` or `make_tag`, got: {}",
+        warnings[0].message
+    );
+}
+
+/// Bounded loops, clean reclaiming unbounded loops, `with arena()` loops,
+/// break-only allocations, and intentionally accumulating `List` loops must
+/// produce zero warnings.
+fn bounded_reclaiming_and_accumulating_loops_emit_zero_arena_warnings() {
+    // 1. Bounded range loop with `Option[str]` and depth-3 shift: zero warnings.
+    let bounded_range = r#"use std.console (Console, print)
+
+fn main() <Console, Alloc> {
+  mut last: Option[str] = .none
+  mut a: str = "init"
+  mut b: str = "init"
+  mut c: str = "init"
+  loop i in 0..4 {
+    last = .some("step_{i}")
+    c = b
+    b = a
+    a = "shift_{i}"
+  }
+  match last {
+    .some(s) { print("{s}|{a}|{b}|{c}") }
+    .none { }
+  }
+}
+"#;
+    let warnings = smith::check(bounded_range.as_bytes())
+        .unwrap_or_else(|e| panic!("unexpected errors: {e:?}"));
+    assert!(
+        warnings.is_empty(),
+        "bounded range loop must not warn, got: {warnings:?}"
+    );
+
+    // 2. Bounded `loop decreases` with `Option[str]`: zero warnings.
+    let bounded_decreases = r#"use std.console (Console, print)
+
+fn main() <Console, Alloc> {
+  mut left: u64 = 4
+  mut last: Option[str] = .none
+  loop decreases left {
+    if left == 0 { break }
+    last = .some("left_{left}")
+    left = left - 1
+  }
+  match last {
+    .some(s) { print(s) }
+    .none { }
+  }
+}
+"#;
+    let warnings = smith::check(bounded_decreases.as_bytes())
+        .unwrap_or_else(|e| panic!("unexpected errors: {e:?}"));
+    assert!(
+        warnings.is_empty(),
+        "`loop decreases` must not warn, got: {warnings:?}"
+    );
+
+    // 3. Clean reclaiming unbounded loop: scratch `str`, `CarryRing` overwritten
+    //    `str` + depth-2 shift + separate `bool` flag, and break-only alloc.
+    let clean_unbounded = r#"use std.console (Console, print)
+use std.int (wrapping_add)
+
+fn main() <Console, Alloc, Diverge> {
+  mut has_last = false
+  mut last: str = ""
+  mut prev: str = "init"
+  mut cur: str = "init"
+  mut done_msg: str = ""
+  mut i: u64 = 0
+  loop {
+    scratch = "scratch_{i}"
+    if i == 4 {
+      done_msg = "finished_{i}"
+      break
+    }
+    _ = scratch.size
+    prev = cur
+    cur = "cur_{i}"
+    last = "last_{i}"
+    has_last = true
+    i = wrapping_add(i, 1)
+  }
+  if has_last {
+    print(last)
+    print(prev)
+    print(cur)
+    print(done_msg)
+  }
+}
+"#;
+    let warnings = smith::check(clean_unbounded.as_bytes())
+        .unwrap_or_else(|e| panic!("unexpected errors: {e:?}"));
+    assert!(
+        warnings.is_empty(),
+        "clean reclaiming unbounded loop must not warn, got: {warnings:?}"
+    );
+
+    // 4. Unbounded loop with explicit `with arena()` inside the body.
+    let explicit_arena_loop = r#"use std.alloc (arena)
+use std.console (Console, print)
+use std.int (wrapping_add)
+
+fn step_work(i: u64) -> u64 <Alloc> {
+  with arena()
+  s = "work_{i}"
+  s.size
+}
+
+fn main() <Console, Alloc, Diverge> {
+  mut total: u64 = 0
+  mut i: u64 = 0
+  loop {
+    if i == 4 { break }
+    total = wrapping_add(total, step_work(i))
+    i = wrapping_add(i, 1)
+  }
+  print("{total}")
+}
+"#;
+    let warnings = smith::check(explicit_arena_loop.as_bytes())
+        .unwrap_or_else(|e| panic!("unexpected errors: {e:?}"));
+    assert!(
+        warnings.is_empty(),
+        "`with arena()` unbounded loop must not warn, got: {warnings:?}"
+    );
+
+    // 5. Intentionally accumulating unbounded loop pushing into an outer `List[str]`.
+    let accumulating_list = r#"use std.console (Console, print)
+use std.int (wrapping_add)
+use std.list (push)
+
+fn collect_all() -> List[str] <Alloc, Diverge> {
+  mut items: List[str] = []
+  mut i: u64 = 0
+  loop {
+    if i == 4 { break }
+    push(mut items, "item_{i}")
+    i = wrapping_add(i, 1)
+  }
+  items
+}
+
+fn main() <Console, Alloc, Diverge> {
+  xs = collect_all()
+  print("{xs.size}")
+}
+"#;
+    let warnings = smith::check(accumulating_list.as_bytes())
+        .unwrap_or_else(|e| panic!("unexpected errors: {e:?}"));
+    assert!(
+        warnings.is_empty(),
+        "intentionally accumulating `List` loop must not warn, got: {warnings:?}"
     );
 }
 

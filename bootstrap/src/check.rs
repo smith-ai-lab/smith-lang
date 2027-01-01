@@ -5115,12 +5115,13 @@ fn finish_check_file(
     } else {
         (Vec::new(), Vec::new())
     };
-    let (program, component) = if holes.is_empty() {
+    let (program, component, loop_warnings) = if holes.is_empty() {
         if want_component {
-            let (prog, spec) = to_scalar::lower_component(&typed, comp_entries)?;
-            (prog, Some(spec))
+            let (prog, spec, loop_warnings) = to_scalar::lower_component(&typed, comp_entries)?;
+            (prog, Some(spec), loop_warnings)
         } else {
-            (to_scalar::lower(&typed, start)?, None)
+            let (prog, loop_warnings) = to_scalar::lower(&typed, start)?;
+            (prog, None, loop_warnings)
         }
     } else {
         (
@@ -5130,6 +5131,7 @@ fn finish_check_file(
                 main: 0,
             },
             None,
+            Vec::new(),
         )
     };
     let core = if want_core {
@@ -5166,6 +5168,7 @@ fn finish_check_file(
                 !of_std(at)
             }));
             all.extend(import_warnings);
+            all.extend(loop_warnings.into_iter().filter(|w| !of_std(w.pos)));
             all
         },
     })

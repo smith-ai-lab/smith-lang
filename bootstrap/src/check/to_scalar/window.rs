@@ -1007,9 +1007,66 @@ impl<'a> Lowering<'a> {
         out.current = fallback_blk;
         let downloaded =
             self.download_gpu_values(out, buf_handle, &inner_ty, buf_host_vals, false, false);
+        let fallback_vals =
+            if downloaded.len() == 1 && out.types[downloaded[0].0] == form::Type::Address {
+                let fresh = out.emit(
+                    form::Op::System {
+                        call: form::System::Allocate,
+                        args: vec![blen],
+                    },
+                    vec![form::Type::Address],
+                )[0];
+                // Copy in 32-bit chunks (each RGB pixel channel is `f32`) so
+                // escape analysis does not alias `fresh` with `downloaded[0]`
+                // through 64-bit word loads/stores in `Runtime::Copy`.
+                let copy_head = out.new_block();
+                let copy_body = out.new_block();
+                let copy_done = out.new_block();
+                let off = out.fresh(form::Type::Int(form::Bits::B64));
+                out.blocks[copy_head].params = vec![off];
+                let zero = out.int(form::Bits::B64, 0);
+                out.blocks[out.current].end = form::End::Jump(form::Jump {
+                    block: copy_head,
+                    args: vec![zero],
+                });
+
+                out.current = copy_head;
+                let more = out.compare(form::Compare::LessU, off, blen);
+                out.switch_to(more, vec![copy_done, copy_body]);
+
+                out.current = copy_body;
+                let src_at = out.binary(form::Binary::Add, downloaded[0], off);
+                let dst_at = out.binary(form::Binary::Add, fresh, off);
+                let word = out.emit(
+                    form::Op::Load {
+                        ty: form::Type::Int(form::Bits::B32),
+                        address: src_at,
+                    },
+                    vec![form::Type::Int(form::Bits::B32)],
+                )[0];
+                out.emit(
+                    form::Op::Store {
+                        ty: form::Type::Int(form::Bits::B32),
+                        address: dst_at,
+                        value: word,
+                    },
+                    Vec::new(),
+                );
+                let four = out.int(form::Bits::B64, 4);
+                let next_off = out.binary(form::Binary::Add, off, four);
+                out.blocks[out.current].end = form::End::Jump(form::Jump {
+                    block: copy_head,
+                    args: vec![next_off],
+                });
+
+                out.current = copy_done;
+                vec![fresh]
+            } else {
+                downloaded
+            };
         out.blocks[out.current].end = form::End::Jump(form::Jump {
             block: done_blk,
-            args: downloaded,
+            args: fallback_vals,
         });
 
         out.current = done_blk;

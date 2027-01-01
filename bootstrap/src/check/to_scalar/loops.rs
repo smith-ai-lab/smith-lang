@@ -343,8 +343,25 @@ impl<'a> Lowering<'a> {
         out.blocks[before].end = form::End::Jump(form::Jump { block: head, args });
         out.current = head;
         let mut at_param = counter_len;
+        let is_unbounded = l.range.is_none()
+            && l.over.is_none()
+            && l.decreases.is_none()
+            && keep.is_none()
+            && !self.in_comptime
+            && !self.in_gpu_kernel;
+        let mut unbounded_param_names = if is_unbounded {
+            Vec::with_capacity(params.len())
+        } else {
+            Vec::new()
+        };
         for &(f, at) in &carried {
             let size = out.frames[f][at].values.len();
+            if is_unbounded {
+                let name = out.frames[f][at].name.clone();
+                for _ in 0..size {
+                    unbounded_param_names.push(Some(name.clone()));
+                }
+            }
             out.frames[f][at].values = params[at_param..at_param + size].to_vec();
             at_param += size;
         }
@@ -356,6 +373,10 @@ impl<'a> Lowering<'a> {
                 let h_cur = params[at_param];
                 let owns_cur = params[at_param + 1];
                 at_param += 2;
+                if is_unbounded {
+                    unbounded_param_names.push(Some(name.clone()));
+                    unbounded_param_names.push(Some(name.clone()));
+                }
                 out.gpu_handles.insert(name.clone(), h_cur);
                 out.gpu_downloaded.remove(name.as_str());
                 out.loop_gpu_carried.insert(name.clone(), (h_cur, owns_cur));
@@ -364,6 +385,14 @@ impl<'a> Lowering<'a> {
         } else {
             None
         };
+        if is_unbounded {
+            self.current_unbounded_loops
+                .push(form::handler::UnboundedLoop {
+                    header: head,
+                    pos: l.pos,
+                    param_names: unbounded_param_names,
+                });
+        }
         let mut round = Round {
             carried: carried.clone(),
             leaving: Vec::new(),

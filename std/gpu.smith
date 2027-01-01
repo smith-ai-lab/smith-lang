@@ -428,13 +428,14 @@ fn window_draw_texture[T](tex_id: u64, min: Vec2, max: Vec2, extra: T) {
 pub fn texture_rgb[h: Pos, w: Pos](pixels: [h, w, 3]f32) -> Texture[h, w] <Gpu> {
   touch_gpu()
   id = window_upload_texture[h, w](pixels)
-  Texture(id: id, pixels: pixels)
+  copy: [h, w, 3]f32 = for r, c, ch { pixels[r, c, ch] }
+  Texture(id: id, pixels: copy)
 }
 
 // Replaces the contents of a 2D GPU texture in place.
 pub fn update_texture_rgb[h: Pos, w: Pos](tex: mut Texture[h, w], pixels: [h, w, 3]f32) <Gpu> {
   touch_gpu()
-  tex.pixels = pixels
+  tex.pixels = for r, c, ch { pixels[r, c, ch] }
   window_update_texture[h, w](tex.id, pixels)
 }
 

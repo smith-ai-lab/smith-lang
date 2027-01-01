@@ -8,6 +8,7 @@ built:
   - "a function's temporaries released when it returns, and its result built in its caller's memory and never copied"
   - "`with arena()`, imported from `std.alloc`, which handles `Alloc` for the rest of its block: a function whose every allocation is under it carries no `Alloc`, and neither does its caller; what the block allocates and does not hand out is released when it ends, in no instruction that depends on how much that was; a value that is the value of the block, or is assigned to a `mut` outside it, is built in the memory outside, and a `return` in the block ends the block"
   - "a loop's iteration-local temporaries released at the end of every round and when the loop exits, and overwritten loop-carried `mut` storage (strings, lists, and large arrays) reclaimed across iterations without manual `with arena()`"
+  - "a compile-time warning in `smith check` on an unbounded `loop` whose per-iteration arena allocations cannot be reclaimed, pointing at the `loop` header and naming the escaping binding or call"
 ---
 
 # The alloc effect and arenas
@@ -72,6 +73,8 @@ A `mut` that is replaced is updated in place when its old value is provably unus
 Temporaries built in a round of a `loop` that do not escape the round — not kept in a loop-carried `mut`, stored into an outer collection, or returned — are released at the end of every round and when the loop exits, without writing `with arena()`.
 
 When a loop-carried `mut` holding a `List`, a `str`, or a large array is overwritten on later rounds, its dead previous storage is reclaimed or reused across iterations so long-running loops stay in bounded memory, while any value that stays live across conditional branches, is pushed into an outer `List`, or escapes after `break` remains intact.
+
+When an unbounded `loop` allocates on the arena in a way that cannot be reclaimed per iteration — such as chaining allocations across iterations, carrying a shift chain deeper than two iterations, or letting a per-iteration allocation escape through a call or outer binding — `smith check` warns at the `loop` header and names the escaping binding or call. Wrapping per-iteration work in `with arena()`, avoiding aliasing per-iteration allocations with outer bindings, or keeping at most two iterations of history resolves the warning. Bounded loops (`loop i in a..b`, `loop x in xs`, `loop decreases e`) and loops that accumulate into an outer `List` do not warn.
 
 ## with arena
 

@@ -120,6 +120,8 @@ impl State {
     }
 }
 
+pub use super::escape::UnboundedLoop;
+
 /// The program with the stacks passed to every function that needs room.
 pub fn install(program: Program) -> Program {
     install_tasks(program, &[])
@@ -130,6 +132,17 @@ pub fn install(program: Program) -> Program {
 /// results, runs on that stack, which its frame keeps from one poll to the
 /// next, and gives back the stack of whoever polled it as it was.
 pub fn install_tasks(program: Program, roots: &[(usize, u64)]) -> Program {
+    install_tasks_diagnosed(program, roots, &[]).0
+}
+
+/// Like [`install_tasks`], also returning compile-time warnings for any
+/// unbounded `loop` in `unbounded_loops` whose per-iteration arena memory
+/// cannot be reclaimed.
+pub fn install_tasks_diagnosed(
+    program: Program,
+    roots: &[(usize, u64)],
+    unbounded_loops: &[Vec<UnboundedLoop>],
+) -> (Program, Vec<crate::diag::Error>) {
     // The poll of a task runs to a wait and is run again, and what the task made
     // before the wait is read after it, so everything a poll builds is built in
     // the stack for results, which its caller goes on with, and a call of a poll
@@ -177,15 +190,19 @@ pub fn install_tasks(program: Program, roots: &[(usize, u64)]) -> Program {
         .iter()
         .map(|f| escape::regioned_if(f, tasks_program))
         .collect();
+    let mut carry_skips: Vec<Vec<(usize, usize, escape::CarrySkipReason)>> =
+        vec![Vec::new(); program.functions.len()];
     let carry: Vec<Vec<escape::CarryRing>> = (program.functions.iter().enumerate())
         .map(|(k, f)| {
-            escape::carry_rings(
+            let record = unbounded_loops.get(k).is_some_and(|uls| !uls.is_empty());
+            escape::carry_rings_with_skips(
                 f,
                 forced[k],
                 tasks_program,
                 &regioned[k],
                 &summaries,
                 &|idx| allocates_fn[idx],
+                record.then_some(&mut carry_skips[k]),
             )
         })
         .collect();
@@ -241,10 +258,40 @@ pub fn install_tasks(program: Program, roots: &[(usize, u64)]) -> Program {
         })
         .collect();
     if !uses[program.main].any() {
-        return Program {
-            functions: program.functions.into_iter().map(without_arenas).collect(),
-            ..program
+        return (
+            Program {
+                functions: program.functions.into_iter().map(without_arenas).collect(),
+                ..program
+            },
+            Vec::new(),
+        );
+    }
+    let mut loop_diagnostics = Vec::new();
+    if unbounded_loops.iter().any(|v| !v.is_empty()) {
+        let uses_results: Vec<bool> = uses.iter().map(|u| u.results).collect();
+        let owned_alloc_fn = owned_alloc_functions(&program);
+        let ctx = escape::LoopDiagContext {
+            program: &program,
+            forced: &forced,
+            polls: &polls,
+            uses_results: &uses_results,
+            owned_alloc_fn: &owned_alloc_fn,
+            summaries: &summaries,
         };
+        for (k, uls) in unbounded_loops.iter().enumerate() {
+            if k < program.functions.len() && !uls.is_empty() && uses[k].any() {
+                loop_diagnostics.extend(escape::diagnose_unbounded_loops(
+                    &ctx,
+                    k,
+                    uls,
+                    &given[k],
+                    &regioned[k],
+                    &carry[k],
+                    &carry_skips[k],
+                    &rounds[k],
+                ));
+            }
+        }
     }
     let at_take = program.functions.len();
     let carry_helpers_at = has_carry.then_some(at_take + if tasks_program { 10 } else { 7 });
@@ -331,10 +378,49 @@ pub fn install_tasks(program: Program, roots: &[(usize, u64)]) -> Program {
         );
         at_take + 2
     };
-    Program {
-        data,
-        main: main_at,
-        functions,
+    (
+        Program {
+            data,
+            main: main_at,
+            functions,
+        },
+        loop_diagnostics,
+    )
+}
+
+/// Which functions execute `System::OwnedAlloc`, or call one that does.
+fn owned_alloc_functions(program: &Program) -> Vec<bool> {
+    let mut found: Vec<bool> = program
+        .functions
+        .iter()
+        .map(|f| {
+            (f.blocks.iter().flat_map(|b| &b.instructions)).any(|i| {
+                matches!(
+                    i.op,
+                    Op::System {
+                        call: System::OwnedAlloc,
+                        ..
+                    }
+                )
+            })
+        })
+        .collect();
+    loop {
+        let mut changed = false;
+        for (k, f) in program.functions.iter().enumerate() {
+            if found[k] {
+                continue;
+            }
+            let calls = (f.blocks.iter().flat_map(|b| &b.instructions))
+                .any(|i| matches!(&i.op, Op::Call { function, .. } if found[*function]));
+            if calls {
+                found[k] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return found;
+        }
     }
 }
 

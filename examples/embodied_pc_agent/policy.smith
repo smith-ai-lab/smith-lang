@@ -1,4 +1,4 @@
-use cortex (AgentFastState, Cortex, CortexStep, attach_agent_fast_state, extract_agent_fast_state, perceive_and_learn_48, perceive_and_learn_budgeted_48, pixel_mse, pool_to_48x64, predict_observation_with_tokens_48, upsample_from_48x64, upsample_from_48x64_gpu)
+use cortex (AgentFastState, Cortex, CortexStep, attach_agent_fast_state, clone_agent_fast_state, extract_agent_fast_state, perceive_and_learn_48, perceive_and_learn_budgeted_48, pixel_mse, pool_to_48x64, predict_observation_with_tokens_48, upsample_from_48x64, upsample_from_48x64_gpu)
 use std.float (abs, clamp, exp, sqrt)
 use std.int (wrapping_add, wrapping_mul)
 use std.random (seeded, uniform)
@@ -2005,8 +2005,18 @@ pub fn multi_agent_step_framed_48(
 ) -> MultiAgentStep48 <Gpu, Time> {
   mut cur_cx = shared_cx
   mut cur_pol = shared_pol
-  mut cur_fast = fast_states
-  mut cur_traces = policy_traces
+  mut cur_fast: [4]AgentFastState = [
+    clone_agent_fast_state(fast_states[0]),
+    clone_agent_fast_state(fast_states[1]),
+    clone_agent_fast_state(fast_states[2]),
+    clone_agent_fast_state(fast_states[3]),
+  ]
+  mut cur_traces: [4]AgentPolicyTrace = [
+    clone_agent_policy_trace(policy_traces[0]),
+    clone_agent_policy_trace(policy_traces[1]),
+    clone_agent_policy_trace(policy_traces[2]),
+    clone_agent_policy_trace(policy_traces[3]),
+  ]
   mut motors: [4, 2]f32 = zeros()
   mut agent_settle_steps: [4]Nat = [0, 0, 0, 0]
   mut agent_plan_depths: [4]Nat = [0, 0, 0, 0]
@@ -2052,7 +2062,10 @@ pub fn multi_agent_step_framed_48(
   loop slot in 0..world.agent_count {
     i: 0..4 = round_robin_agent_idx(world.step_count, slot, world.agent_count)
     obs48: Obs[48, 64] = if i == focal {
-      focal_obs48
+      Obs(
+        rgb: for r, c, ch { focal_obs48.rgb[r, c, ch] },
+        body: for k { focal_obs48.body[k] },
+      )
     } else {
       observe_agent[48, 64](world, i)
     }
@@ -2063,7 +2076,7 @@ pub fn multi_agent_step_framed_48(
 
     cx_i = attach_agent_fast_state(cur_cx, cur_fast[i])
     c_step = perceive_and_learn_budgeted_48(cx_i, obs48, perc_budget)
-    cur_fast[i] = extract_agent_fast_state(c_step.cortex)
+    cur_fast[i] = clone_agent_fast_state(extract_agent_fast_state(c_step.cortex))
     cur_cx = c_step.cortex
 
     agent_used = elapsed_ms(agent_start)
@@ -2075,7 +2088,7 @@ pub fn multi_agent_step_framed_48(
     (pol1, cur_s, px_err, tr_err, _hm_err) = update_policy_online[2](c_step, pol_i, obs48)
     choice = select_action_budgeted[48, 64, 2](pol1, c_step.latent, obs48, c_step.free_energy, rem_2)
     (pol2, pred48, _pred_toks) = finalize_decision[2](c_step, pol1, cur_s, obs48, choice)
-    cur_traces[i] = extract_agent_policy_trace(pol2)
+    cur_traces[i] = clone_agent_policy_trace(extract_agent_policy_trace(pol2))
     cur_pol = pol2
 
     motors[i, 0] = safe_clamp(choice.motor[0], -1.0, 1.0, 0.0)
@@ -2133,10 +2146,17 @@ pub fn multi_agent_step_framed_48(
   focal_dist: f32 = if focal_foraged { 0.0 } else { multi_goal_distance(next_world, focal) }
   focal_reached = focal_foraged or multi_reached_goal(next_world, focal)
 
+  fresh_focal_pred48: Obs[48, 64] = Obs(
+    rgb: for r, c, ch { focal_pred48.rgb[r, c, ch] },
+    body: for k { focal_pred48.body[k] },
+  )
+  clean_cx = attach_agent_fast_state(cur_cx, clone_agent_fast_state(cur_fast[0]))
+  clean_pol = attach_agent_policy_trace(cur_pol, clone_agent_policy_trace(cur_traces[0]))
+
   MultiAgentStep48(
     world: next_world,
-    cortex: cur_cx,
-    policy: cur_pol,
+    cortex: clean_cx,
+    policy: clean_pol,
     fast_states: cur_fast,
     policy_traces: cur_traces,
     motors: motors,
@@ -2145,7 +2165,7 @@ pub fn multi_agent_step_framed_48(
     agent_deq_iters: agent_deq_iters,
     agent_ai_ms: agent_ai_ms,
     first_agent: first_agent,
-    focal_pred48: focal_pred48,
+    focal_pred48: fresh_focal_pred48,
     focal_free_energy: focal_fe,
     focal_deq_iters: focal_deq,
     focal_patch_deq_iters: focal_patch_deq,
@@ -2168,6 +2188,29 @@ pub fn multi_agent_step_framed_48(
     peak_surprise: peak_surp,
     avg_memory_gate: gate_sum * inv_n,
     avg_settle_steps: settle_sum * inv_n,
+  )
+}
+
+pub fn clone_agent_policy_trace(t: AgentPolicyTrace) -> AgentPolicyTrace {
+  AgentPolicyTrace(
+    elig_vis: for k { t.elig_vis[k] },
+    elig_act_vis: for r, c { t.elig_act_vis[r, c] },
+    prev_latent: for k { t.prev_latent[k] },
+    prev_sensory: for k { t.prev_sensory[k] },
+    prev_obs: Obs(
+      rgb: for r, c, ch { t.prev_obs.rgb[r, c, ch] },
+      body: for k { t.prev_obs.body[k] },
+    ),
+    prev_predicted_obs: Obs(
+      rgb: for r, c, ch { t.prev_predicted_obs.rgb[r, c, ch] },
+      body: for k { t.prev_predicted_obs.body[k] },
+    ),
+    prev_motor: for k { t.prev_motor[k] },
+    has_prev: t.has_prev,
+    seed: t.seed,
+    steps: t.steps,
+    forage_ring: for k { t.forage_ring[k] },
+    forage_ring_pos: t.forage_ring_pos,
   )
 }
 
