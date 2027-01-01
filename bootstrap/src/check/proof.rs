@@ -491,6 +491,9 @@ struct Builder<'b, 'a> {
     goal: bool,
     /// Whether a number grew too large to hold.
     overflow: bool,
+    /// Whether the expression being lowered is a callee parameter's default,
+    /// which may not read the caller's local names.
+    in_default: bool,
 }
 
 fn constant(n: i128) -> Lin {
@@ -667,9 +670,10 @@ impl Builder<'_, '_> {
                     ..
                 }
         ) && matches!(self.checker.expr_type(addr(e)), Some(Ty::Int(t)) if t.ends().is_none())
-            || matches!(e, Expr::Name { name, .. } if matches!(
-                self.body.names.iter().rev().find(|(n, _)| n == name),
-                Some((_, Ty::Int(t))) if t.ends().is_none()))
+            || (!self.in_default
+                && matches!(e, Expr::Name { name, .. } if matches!(
+                    self.body.names.iter().rev().find(|(n, _)| n == name),
+                    Some((_, Ty::Int(t))) if t.ends().is_none())))
         {
             self.overflow = true;
             return None;
@@ -688,6 +692,20 @@ impl Builder<'_, '_> {
             }
             Expr::Name { name, .. } if self.facts.subst.is_some() => {
                 self.facts.subst.as_ref()?.get(name).cloned()
+            }
+            Expr::Name { .. } if self.in_default => {
+                let Some(Ty::Int(t)) = self.checker.expr_type(addr(e)) else {
+                    return None;
+                };
+                let Some((lo, hi)) = t.ends() else {
+                    self.overflow = true;
+                    return None;
+                };
+                if lo == hi {
+                    Some(constant(lo))
+                } else {
+                    self.goal.then(|| self.fresh(e))
+                }
             }
             Expr::Name { name, .. } => {
                 let at = self.body.names.iter().rposition(|(n, _)| n == name)?;
@@ -1166,7 +1184,7 @@ impl Builder<'_, '_> {
             return Some(MAX_SIZE);
         }
         match of {
-            Expr::Name { name, .. } => {
+            Expr::Name { name, .. } if !self.in_default => {
                 let sized = (self.body.names.iter().rev())
                     .find(|(n, _)| n == name)
                     .is_some_and(|(_, t)| self.checker.defs.is_sized(t));
@@ -1181,6 +1199,9 @@ impl Builder<'_, '_> {
     }
 
     fn is_text(&self, e: &Expr) -> bool {
+        if self.in_default {
+            return false;
+        }
         let Expr::Name { name, .. } = e else {
             return false;
         };
@@ -1217,6 +1238,7 @@ impl Builder<'_, '_> {
             return None;
         }
         match e {
+            Expr::Name { .. } if self.in_default => None,
             Expr::Name { name, .. } => {
                 let at = self.body.names.iter().rposition(|(n, _)| n == name)?;
                 Some(root(self.body, self.facts, at))
@@ -1292,6 +1314,7 @@ impl<'a> Checker<'a> {
             facts,
             goal,
             overflow: false,
+            in_default: false,
         }
     }
 
@@ -3760,7 +3783,25 @@ impl<'a> Checker<'a> {
         let mut paths: HashMap<String, String> = HashMap::new();
         let mut places: HashMap<String, String> = HashMap::new();
         let mut given: HashMap<String, (String, Ty)> = HashMap::new();
-        for &(arg, place) in &args {
+        let defaults: Vec<(&Expr, usize)> = callee
+            .params
+            .iter()
+            .enumerate()
+            .filter_map(|(k, p)| {
+                if k >= sig.params.len()
+                    || p.ty.statement.is_some()
+                    || args.iter().any(|&(_, place)| place == k)
+                {
+                    return None;
+                }
+                p.default.as_ref().map(|d| (d, k))
+            })
+            .collect();
+        for (arg, place, is_default) in args
+            .iter()
+            .map(|&(a, p)| (a, p, false))
+            .chain(defaults.iter().map(|&(d, p)| (d, p, true)))
+        {
             let (name, ty) = &sig.params[place];
             // A parameter whose type is a type parameter is what the argument is.
             let ty = &match ty {
@@ -3768,9 +3809,10 @@ impl<'a> Checker<'a> {
                 ty => ty.clone(),
             };
             given.insert(name.clone(), (written_expr(arg), ty.clone()));
-            let changed = callee.params.get(place).is_some_and(|p| p.mutable);
+            let changed = !is_default && callee.params.get(place).is_some_and(|p| p.mutable);
             if matches!(ty, Ty::Struct(..)) && !self.defs.is_secret_slice(ty) {
-                let builder = self.builder(body, &mut facts, true);
+                let mut builder = self.builder(body, &mut facts, true);
+                builder.in_default = is_default;
                 if let Some(path) = builder.path(arg) {
                     if changed {
                         places.insert(format!("old({name})"), path.clone());
@@ -3782,6 +3824,7 @@ impl<'a> Checker<'a> {
             }
             if matches!(ty, Ty::List(_) | Ty::Slice(_)) || self.defs.is_secret_slice(ty) {
                 let mut builder = self.builder(body, &mut facts, true);
+                builder.in_default = is_default;
                 if let Some(size) = builder.list_size(arg).filter(|_| !builder.overflow) {
                     sums.insert(format!("{name}.size"), size);
                 }
@@ -3790,6 +3833,7 @@ impl<'a> Checker<'a> {
             }
             if matches!(ty, Ty::Text) {
                 let mut builder = self.builder(body, &mut facts, true);
+                builder.in_default = is_default;
                 if let Some(size) = builder.list_size(arg).filter(|_| !builder.overflow) {
                     sums.insert(format!("{name}.size"), size);
                 }
@@ -3809,6 +3853,7 @@ impl<'a> Checker<'a> {
                 continue;
             }
             let mut builder = self.builder(body, &mut facts, true);
+            builder.in_default = is_default;
             let sum = builder.lin(arg).filter(|_| !builder.overflow);
             if let Some(sum) = sum {
                 if changed {
@@ -3868,7 +3913,7 @@ impl<'a> Checker<'a> {
                     if said.is_none()
                         && let Some(call) = call
                         && let Some(mut pending) =
-                            self.for_the_kernel(requirement, call, sig, &goal)
+                            self.for_the_kernel(requirement, call, &args, &defaults, sig, &goal)
                     {
                         pending.note = note.map(str::to_string);
                         self.kernel_calls.push(pending);
@@ -4137,6 +4182,8 @@ impl<'a> Checker<'a> {
         &self,
         requirement: &Expr,
         call: &Call,
+        args: &[(&Expr, usize)],
+        defaults: &[(&Expr, usize)],
         sig: &Signature,
         written: &str,
     ) -> Option<KernelCall> {
@@ -4145,14 +4192,17 @@ impl<'a> Checker<'a> {
             return None;
         };
         let f = self.kernel_predicate(r)?;
-        let given = params_of(params, sig.by_position(), &call.args)?;
-        let args: Option<Vec<crate::kernel::Value>> = r
+        let values: Option<Vec<crate::kernel::Value>> = r
             .args
             .iter()
             .map(|a| match &a.value {
                 Expr::Name { name, .. } => {
-                    let at = given.iter().position(|&p| &params[p].0 == name)?;
-                    literal_value(&call.args[at].value)
+                    let expr = args
+                        .iter()
+                        .chain(defaults)
+                        .find(|&&(_, p)| &params[p].0 == name)
+                        .map(|&(e, _)| e)?;
+                    literal_value(expr)
                 }
                 other => literal_value(other),
             })
@@ -4160,7 +4210,7 @@ impl<'a> Checker<'a> {
         Some(KernelCall {
             pos: call.pos,
             predicate: f,
-            args: args?,
+            args: values?,
             written: written.to_string(),
             note: None,
         })

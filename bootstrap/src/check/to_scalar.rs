@@ -4604,80 +4604,86 @@ impl<'a> Lowering<'a> {
                 (ty, vec![out.float(float_bits(float), bits)])
             }
             Expr::Interp { parts, .. } => self.interpolation(out, parts, env),
-            Expr::Name { name, .. } => match out.find(name) {
-                Some(at) => {
-                    let ty = out.names()[at].ty.clone();
-                    let vals = out.read(at);
-                    if !self.in_gpu_kernel
-                        && let Some(&handle) = out.gpu_handles.get(name)
-                    {
-                        let owner_mismatch = out
-                            .gpu_handle_owners
-                            .get(name)
-                            .is_some_and(|&owner| owner != handle);
-                        let allow_owner_transfer = self.resident_block_ret_addr == Some(addr(expr));
-                        let blocks_loop_escape = self.resident_block_ret_addr == Some(addr(expr))
-                            && (out.loop_gpu_carried.contains_key(name)
-                                || out.loop_gpu_aliases.contains_key(name));
-                        if self.resident_for_addr == Some(addr(expr))
-                            && (!owner_mismatch || allow_owner_transfer)
-                            && !blocks_loop_escape
-                        {
-                            self.last_gpu_handle = Some(handle);
-                            self.last_gpu_handle_is_f16 = out.gpu_f16_handles.contains(name);
-                            if let Some(&owner) = out.gpu_handle_owners.get(name)
-                                && out
-                                    .gpu_handle_scopes
-                                    .last()
-                                    .is_some_and(|s| s.contains(&owner))
-                            {
-                                self.last_gpu_handle_borrowed = false;
-                                self.last_gpu_handle_owner = Some(owner);
-                            } else {
-                                self.last_gpu_handle_borrowed = true;
-                                self.last_gpu_handle_owner = None;
-                            }
-                            (ty, vals)
-                        } else if let Some(cached) = out.gpu_downloaded.get(name) {
-                            (ty, cached.clone())
-                        } else {
-                            let is_f16 = out.gpu_f16_handles.contains(name);
-                            let materialized =
-                                self.download_gpu_values(out, handle, &ty, &vals, false, is_f16);
-                            out.gpu_downloaded
-                                .insert(name.clone(), materialized.clone());
-                            (ty, materialized)
-                        }
-                    } else {
-                        (ty, vals)
-                    }
-                }
-                // A function passed as a value is lowered to no values.
-                None if typed.fn_values.contains_key(&addr(expr)) => {
-                    (typed.type_of(expr, env), Vec::new())
-                }
-                // A top-level value imported from another module.
-                None if let Some(&f) = typed.top_value_names.get(&addr(expr)) => {
+            Expr::Name { name, .. } => {
+                // A top-level value imported from another module (checked before
+                // locals so a callee default never captures a caller local of the
+                // same name).
+                if let Some(&f) = typed.top_value_names.get(&addr(expr)) {
                     let ty = typed.type_of(expr, env);
                     let instance = Instance {
                         template: Template::Free(f),
                         args: Vec::new(),
                     };
-                    self.read_value(out, &instance, &ty)
+                    return self.read_value(out, &instance, &ty);
                 }
-                // A proof is erased: it has no value.
-                None if typed.proof_names.contains(&addr(expr)) => (Ty::Nothing, Vec::new()),
-                None => {
-                    let k = defs.case_of(defs.boolean, name).expect("checked");
-                    (
-                        defs.bool_ty(),
-                        vec![out.constant(
-                            form::Constant::Int(k as u64),
-                            form::Type::Int(form::Bits::B8),
-                        )],
-                    )
+                match out.find(name) {
+                    Some(at) => {
+                        let ty = out.names()[at].ty.clone();
+                        let vals = out.read(at);
+                        if !self.in_gpu_kernel
+                            && let Some(&handle) = out.gpu_handles.get(name)
+                        {
+                            let owner_mismatch = out
+                                .gpu_handle_owners
+                                .get(name)
+                                .is_some_and(|&owner| owner != handle);
+                            let allow_owner_transfer =
+                                self.resident_block_ret_addr == Some(addr(expr));
+                            let blocks_loop_escape = self.resident_block_ret_addr
+                                == Some(addr(expr))
+                                && (out.loop_gpu_carried.contains_key(name)
+                                    || out.loop_gpu_aliases.contains_key(name));
+                            if self.resident_for_addr == Some(addr(expr))
+                                && (!owner_mismatch || allow_owner_transfer)
+                                && !blocks_loop_escape
+                            {
+                                self.last_gpu_handle = Some(handle);
+                                self.last_gpu_handle_is_f16 = out.gpu_f16_handles.contains(name);
+                                if let Some(&owner) = out.gpu_handle_owners.get(name)
+                                    && out
+                                        .gpu_handle_scopes
+                                        .last()
+                                        .is_some_and(|s| s.contains(&owner))
+                                {
+                                    self.last_gpu_handle_borrowed = false;
+                                    self.last_gpu_handle_owner = Some(owner);
+                                } else {
+                                    self.last_gpu_handle_borrowed = true;
+                                    self.last_gpu_handle_owner = None;
+                                }
+                                (ty, vals)
+                            } else if let Some(cached) = out.gpu_downloaded.get(name) {
+                                (ty, cached.clone())
+                            } else {
+                                let is_f16 = out.gpu_f16_handles.contains(name);
+                                let materialized = self
+                                    .download_gpu_values(out, handle, &ty, &vals, false, is_f16);
+                                out.gpu_downloaded
+                                    .insert(name.clone(), materialized.clone());
+                                (ty, materialized)
+                            }
+                        } else {
+                            (ty, vals)
+                        }
+                    }
+                    // A function passed as a value is lowered to no values.
+                    None if typed.fn_values.contains_key(&addr(expr)) => {
+                        (typed.type_of(expr, env), Vec::new())
+                    }
+                    // A proof is erased: it has no value.
+                    None if typed.proof_names.contains(&addr(expr)) => (Ty::Nothing, Vec::new()),
+                    None => {
+                        let k = defs.case_of(defs.boolean, name).expect("checked");
+                        (
+                            defs.bool_ty(),
+                            vec![out.constant(
+                                form::Constant::Int(k as u64),
+                                form::Type::Int(form::Bits::B8),
+                            )],
+                        )
+                    }
                 }
-            },
+            }
             // A call of a proof function is a proof, which is erased.
             Expr::Call(call)
                 if call.qualifier.is_none()

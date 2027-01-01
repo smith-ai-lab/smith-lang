@@ -72,6 +72,14 @@ pub const ONCE: &[Test] = &[
         "old_is_refused_outside_an_ensures_and_of_anything_but_a_parameter_marked_mut",
         old_is_refused_outside_an_ensures_and_of_anything_but_a_parameter_marked_mut,
     ),
+    (
+        "default_parameter_values_are_substituted_into_callee_requires_checks",
+        default_parameter_values_are_substituted_into_callee_requires_checks,
+    ),
+    (
+        "default_parameter_requires_checks_work_across_modules_and_ignore_caller_locals",
+        default_parameter_requires_checks_work_across_modules_and_ignore_caller_locals,
+    ),
 ];
 
 pub const COMPARISONS: [&str; 6] = ["<", "<=", ">", ">=", "==", "!="];
@@ -746,4 +754,332 @@ fn old_is_refused_outside_an_ensures_and_of_anything_but_a_parameter_marked_mut(
             "nothing about `old` at {at:?} among {errors:?} for {source}"
         );
     }
+}
+
+/// Omitting defaulted parameters substitutes their default expressions into the
+/// callee's `requires` (and `ensures`) checks at the call site: valid defaults
+/// pass for positional, named, keyword-only, arithmetic, text, list, and
+/// kernel-evaluated contracts, while invalid defaults or invalid explicit
+/// arguments are refused.
+fn default_parameter_values_are_substituted_into_callee_requires_checks() {
+    let valid = with_header(
+        "\
+fn fold_ics_line(s: str, first_limit: Nat = 75, cont_limit: Nat = 74) -> (Nat, Nat)
+  requires first_limit >= 4 and cont_limit >= 4
+{
+  (first_limit - 4, cont_limit - 4)
+}
+
+fn named_limits(base: Byte; first_limit: Byte = 70 + 5, cont_limit: Byte = 74) -> Nat
+  requires first_limit >= 4 and cont_limit >= 4
+{
+  base + (first_limit - 4) + (cont_limit - 4)
+}
+
+fn bounded(x: Byte, limit: Byte = 75) -> r: Byte
+  requires limit >= 4 and limit <= 100
+  ensures r <= limit
+{
+  if x <= limit { x } else { limit }
+}
+
+fn non_empty_text(s: str = \"hello\") -> Nat
+  requires s.size >= 4
+{
+  s.size
+}
+
+fn empty_list(xs: List[u8] = []) -> Nat
+  requires xs.size == 0
+{
+  xs.size
+}
+
+fn has_item(xs: List[i32], k: i32) -> bool {
+  mut found = false
+  loop v in xs {
+    if v == k {
+      found = true
+      break
+    }
+  }
+  found
+}
+
+fn pick_default(xs: List[i32], k: i32 = 2) -> i32
+  requires has_item(xs, k)
+{
+  k
+}
+
+fn main() <Console, Alloc> {
+  (a1, a2) = fold_ics_line(\"x\")
+  (b1, b2) = fold_ics_line(\"x\", 10)
+  (c1, c2) = fold_ics_line(\"x\", cont_limit: 10)
+  d = named_limits(1)
+  e = named_limits(1, first_limit: 10)
+  f: Byte = bounded(200) + 100
+  g = non_empty_text()
+  h = empty_list()
+  k = pick_default([1, 2, 3])
+  print(\"{a1},{a2} {b1},{b2} {c1},{c2} {d} {e} {f} {g} {h} {k}\")
+}
+"
+        .to_string(),
+    );
+    let out = run(&valid);
+    assert_eq!(out.stdout, b"71,70 6,70 71,6 142 77 175 5 0 2\n");
+
+    let refused = [
+        // Explicit argument violates `requires`.
+        (
+            "\
+fn fold_ics_line(s: str, first_limit: Nat = 75, cont_limit: Nat = 74) -> Nat
+  requires first_limit >= 4 and cont_limit >= 4
+{
+  first_limit - 4
+}
+
+fn main() <Console, Alloc> {
+  print(\"{fold_ics_line(\"x\", 2)}\")
+}
+",
+            "fold_ics_line",
+        ),
+        // Explicit named argument violates `requires`.
+        (
+            "\
+fn fold_ics_line(s: str, first_limit: Nat = 75, cont_limit: Nat = 74) -> Nat
+  requires first_limit >= 4 and cont_limit >= 4
+{
+  first_limit - 4
+}
+
+fn main() <Console, Alloc> {
+  print(\"{fold_ics_line(\"x\", cont_limit: 3)}\")
+}
+",
+            "fold_ics_line",
+        ),
+        // Omitted default value itself violates `requires`.
+        (
+            "\
+fn bad_default(x: Nat = 2) -> Nat
+  requires x >= 4
+{
+  x - 4
+}
+
+fn main() <Console, Alloc> {
+  print(\"{bad_default()}\")
+}
+",
+            "bad_default",
+        ),
+        // Omitted keyword-only default value violates `requires`.
+        (
+            "\
+fn bad_named(; x: Nat = 1 + 2) -> Nat
+  requires x >= 4
+{
+  x - 4
+}
+
+fn main() <Console, Alloc> {
+  print(\"{bad_named()}\")
+}
+",
+            "bad_named",
+        ),
+        // Omitted text default violates `requires s.size >= 4`.
+        (
+            "\
+fn bad_text(s: str = \"hi\") -> Nat
+  requires s.size >= 4
+{
+  s.size
+}
+
+fn main() <Console, Alloc> {
+  print(\"{bad_text()}\")
+}
+",
+            "bad_text",
+        ),
+        // Omitted list default violates `requires xs.size >= 1`.
+        (
+            "\
+fn bad_list(xs: List[u8] = []) -> Nat
+  requires xs.size >= 1
+{
+  xs.size
+}
+
+fn main() <Console, Alloc> {
+  print(\"{bad_list()}\")
+}
+",
+            "bad_list",
+        ),
+        // Omitted default violates kernel-evaluated `requires`.
+        (
+            "\
+fn has_item(xs: List[i32], k: i32) -> bool {
+  mut found = false
+  loop v in xs {
+    if v == k {
+      found = true
+      break
+    }
+  }
+  found
+}
+
+fn pick_bad(xs: List[i32], k: i32 = 9) -> i32
+  requires has_item(xs, k)
+{
+  k
+}
+
+fn main() <Console, Alloc> {
+  print(\"{pick_bad([1, 2, 3])}\")
+}
+",
+            "has_item",
+        ),
+    ];
+
+    for (body, expected_name) in refused {
+        let source = with_header(body.to_string());
+        let errors = check(source.as_bytes()).expect_err(&source);
+        assert!(
+            errors.iter().any(|e| e.message.contains(expected_name)),
+            "expected error mentioning `{expected_name}`, got {errors:?} for:\n{source}"
+        );
+    }
+}
+
+/// Default parameter `requires` substitution works across module boundaries and
+/// never resolves a callee's default expression against caller locals of the
+/// same name.
+fn default_parameter_requires_checks_work_across_modules_and_ignore_caller_locals() {
+    let consts = "\
+pub GOOD = 75
+pub BAD = 2
+";
+    let lib = "\
+use consts (GOOD, BAD)
+
+pub fn fold_line(s: str, first_limit: Nat = 75, cont_limit: Nat = 74) -> (Nat, Nat)
+  requires first_limit >= 4 and cont_limit >= 4
+{
+  (first_limit - 4, cont_limit - 4)
+}
+
+pub fn with_good(x: Nat = GOOD) -> Nat
+  requires x >= 4
+{
+  x - 4
+}
+
+pub fn with_bad(x: Nat = BAD) -> Nat
+  requires x >= 4
+{
+  x - 4
+}
+
+pub fn with_bad_lit(x: Nat = 2) -> Nat
+  requires x >= 4
+{
+  x - 4
+}
+";
+    let files = |name: &str| match name {
+        "consts" => Some(consts.to_string()),
+        "ics" => Some(lib.to_string()),
+        _ => None,
+    };
+    let project = smith::Project {
+        entry: None,
+        files: &files,
+    };
+
+    // Valid cross-module calls, including when caller has a local shadowing `GOOD`.
+    let good_main = "\
+use std.console (Console, print)
+use ics (fold_line, with_good)
+
+fn main() <Console, Alloc> {
+  GOOD = 1
+  (a1, a2) = fold_line(\"x\")
+  (b1, b2) = fold_line(\"x\", cont_limit: 10)
+  c = with_good()
+  print(\"{GOOD} {a1},{a2} {b1},{b2} {c}\")
+}
+";
+    let program = smith::lower_project(good_main.as_bytes(), &[("consts", consts), ("ics", lib)])
+        .unwrap_or_else(|e| panic!("{e:?}\n{good_main}"));
+    let out = scalar::run(&program);
+    assert_eq!(out.stdout, b"1 71,70 71,6 71\n");
+
+    // Explicit argument violating cross-module `requires` is refused.
+    let bad_explicit = "\
+use std.console (Console, print)
+use ics (fold_line)
+
+fn main() <Console, Alloc> {
+  print(\"{fold_line(\"x\", 2)}\")
+}
+";
+    let errors = smith::check_project_timed(
+        bad_explicit.as_bytes(),
+        &project,
+        &mut smith::timings::Timings::new(),
+    )
+    .expect_err(bad_explicit);
+    assert!(
+        errors.iter().any(|e| e.message.contains("fold_line")),
+        "expected error mentioning `fold_line`, got {errors:?}"
+    );
+
+    // Omitting a cross-module literal default that violates `requires` is refused.
+    let bad_lit = "\
+use std.console (Console, print)
+use ics (with_bad_lit)
+
+fn main() <Console, Alloc> {
+  print(\"{with_bad_lit()}\")
+}
+";
+    let errors = smith::check_project_timed(
+        bad_lit.as_bytes(),
+        &project,
+        &mut smith::timings::Timings::new(),
+    )
+    .expect_err(bad_lit);
+    assert!(
+        errors.iter().any(|e| e.message.contains("with_bad_lit")),
+        "expected error mentioning `with_bad_lit`, got {errors:?}"
+    );
+
+    // Caller local `BAD = 100` must NOT satisfy `with_bad`'s default `BAD = 2`.
+    let bad_shadowed = "\
+use std.console (Console, print)
+use ics (with_bad)
+
+fn main() <Console, Alloc> {
+  BAD = 100
+  print(\"{BAD} {with_bad()}\")
+}
+";
+    let errors = smith::check_project_timed(
+        bad_shadowed.as_bytes(),
+        &project,
+        &mut smith::timings::Timings::new(),
+    )
+    .expect_err(bad_shadowed);
+    assert!(
+        errors.iter().any(|e| e.message.contains("with_bad")),
+        "expected error mentioning `with_bad`, got {errors:?}"
+    );
 }
