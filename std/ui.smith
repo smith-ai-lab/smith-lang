@@ -11,6 +11,8 @@ pub enum SwapMode {
   before_end
   after_begin
   delete
+  morph
+  outer_morph
 }
 
 // Bounding rectangle returned by `Ui.measure`.
@@ -35,28 +37,107 @@ pub struct SetAttrOp {
   pub value: str
 }
 
+// Arguments recorded for a `Ui.set_value` operation.
+pub struct SetValueOp {
+  pub target: str
+  pub value: str
+}
+
+// Arguments recorded for a `Ui.set_checked` operation.
+pub struct SetCheckedOp {
+  pub target: str
+  pub checked: bool
+}
+
 // A single `Ui` operation recorded by `capture`.
 pub enum UiOp {
   render: str
   swap: SwapOp
   set_attr: SetAttrOp
   measure: str
+  get_value: str
+  set_value: SetValueOp
+  get_checked: str
+  set_checked: SetCheckedOp
 }
 
-// Client UI effect for full renders, targeted fragment swaps,
-// high-frequency attribute updates, and layout measurement.
+// Event payload dispatched for `on_keydown` listeners.
+pub struct KeyEvent {
+  pub key: str
+  pub meta: bool
+  pub ctrl: bool
+  pub shift: bool
+  pub alt: bool
+  pub repeat: bool
+}
+
+// Event payload dispatched for `on_input` and `on_change` listeners.
+pub struct InputEvent {
+  pub value: str
+  pub checked: bool
+  pub name: str
+}
+
+// A single name/value entry from a submitted `<form>`.
+pub struct FormField {
+  pub name: str
+  pub value: str
+}
+
+// Event payload dispatched for `on_submit` listeners.
+pub struct SubmitEvent {
+  pub fields: List[FormField]
+  pub query: str
+}
+
+// Looks up the first field value matching `name` in a `SubmitEvent`.
+pub fn form_field(ev: SubmitEvent, name: str) -> Option[str] {
+  mut found: Option[str] = .none
+  loop entry in ev.fields {
+    match found {
+      .none {
+        if entry.name == name {
+          found = .some(entry.value)
+        }
+      }
+      .some(_) { }
+    }
+  }
+  found
+}
+
+// Client UI effect for full renders, targeted fragment swaps (including DOM
+// morphing), attribute updates, layout measurement, and live form control state.
 pub effect Ui {
   pub fn render(html: str)
   pub fn swap(target: str, mode: SwapMode, html: str)
   pub fn set_attr(target: str, name: str, value: str)
   pub fn measure(target: str) -> Rect
+  pub fn get_value(target: str) -> str
+  pub fn set_value(target: str, value: str)
+  pub fn get_checked(target: str) -> bool
+  pub fn set_checked(target: str, checked: bool)
 }
 
 // Runs `body` with `Ui` handled in memory, returning every `Ui` operation
-// performed in order. Optional `rects` maps target selectors to `Rect` values
-// returned by `measure` (defaulting to a zero `Rect` when absent).
-pub fn capture(body: fn() <Ui>; rects: List[(str, Rect)] = []) -> List[UiOp] <Alloc> {
+// performed in order. Optional `rects`, `values`, and `checked` seed initial
+// selector state returned by `measure`, `get_value`, and `get_checked`;
+// `set_value` and `set_checked` update the in-memory state for subsequent reads.
+pub fn capture(
+  body: fn() <Ui>;
+  rects: List[(str, Rect)] = [],
+  values: List[(str, str)] = [],
+  checked: List[(str, bool)] = [],
+) -> List[UiOp] <Alloc> {
   mut ops: List[UiOp] = []
+  mut cur_values: List[(str, str)] = []
+  loop entry in values {
+    push(mut cur_values, entry)
+  }
+  mut cur_checked: List[(str, bool)] = []
+  loop entry in checked {
+    push(mut cur_checked, entry)
+  }
   Ui(
     render: fn(html) {
       push(mut ops, .render(html))
@@ -81,6 +162,36 @@ pub fn capture(body: fn() <Ui>; rects: List[(str, Rect)] = []) -> List[UiOp] <Al
         }
       }
       found
+    },
+    get_value: fn(target) {
+      push(mut ops, .get_value(target))
+      mut found = ""
+      loop entry in cur_values {
+        (name, val) = entry
+        if name == target {
+          found = val
+        }
+      }
+      found
+    },
+    set_value: fn(target, value) {
+      push(mut ops, .set_value(SetValueOp(target: target, value: value)))
+      push(mut cur_values, (target, value))
+    },
+    get_checked: fn(target) {
+      push(mut ops, .get_checked(target))
+      mut found = false
+      loop entry in cur_checked {
+        (name, flag) = entry
+        if name == target {
+          found = flag
+        }
+      }
+      found
+    },
+    set_checked: fn(target, flag) {
+      push(mut ops, .set_checked(SetCheckedOp(target: target, checked: flag)))
+      push(mut cur_checked, (target, flag))
     },
     body: body,
   )
@@ -147,7 +258,119 @@ pub fn on_pointer_move_with[T](action: str, payload: T) <Markup, Alloc>
   put_attr(attr("data-smith-arg", encode(payload)))
 }
 
-// Decodes a JSON `data-smith-arg` payload into `T` and invokes `handler`.
+// Emits a `data-smith-submit` attribute for intercepted `<form>` submission.
+pub fn on_submit(action: str) <Markup> {
+  put_attr(attr("data-smith-submit", action))
+}
+
+// Emits `data-smith-submit` and JSON-encoded `data-smith-arg` attributes.
+pub fn on_submit_with[T](action: str, payload: T) <Markup, Alloc>
+  requires Serialize[T]
+  requires Deserialize[T]
+  requires Discard[T]
+{
+  put_attr(attr("data-smith-submit", action))
+  put_attr(attr("data-smith-arg", encode(payload)))
+}
+
+// Emits `data-smith-input` (and optional `data-smith-debounce` in milliseconds).
+pub fn on_input(action: str; debounce_ms: Nat = 0) <Markup, Alloc> {
+  put_attr(attr("data-smith-input", action))
+  if debounce_ms > 0 {
+    put_attr(attr("data-smith-debounce", "{debounce_ms}"))
+  }
+}
+
+// Emits `data-smith-input`, JSON-encoded `data-smith-arg`, and optional `data-smith-debounce`.
+pub fn on_input_with[T](action: str, payload: T; debounce_ms: Nat = 0) <Markup, Alloc>
+  requires Serialize[T]
+  requires Deserialize[T]
+  requires Discard[T]
+{
+  put_attr(attr("data-smith-input", action))
+  put_attr(attr("data-smith-arg", encode(payload)))
+  if debounce_ms > 0 {
+    put_attr(attr("data-smith-debounce", "{debounce_ms}"))
+  }
+}
+
+// Emits a `data-smith-change` attribute for form control change dispatch.
+pub fn on_change(action: str) <Markup> {
+  put_attr(attr("data-smith-change", action))
+}
+
+// Emits `data-smith-change` and JSON-encoded `data-smith-arg` attributes.
+pub fn on_change_with[T](action: str, payload: T) <Markup, Alloc>
+  requires Serialize[T]
+  requires Deserialize[T]
+  requires Discard[T]
+{
+  put_attr(attr("data-smith-change", action))
+  put_attr(attr("data-smith-arg", encode(payload)))
+}
+
+// Emits `data-smith-keydown` (and optional `data-smith-prevent-default` or
+// `data-smith-prevent-keys` for keyboard shortcuts such as `"Meta+k,Control+k,Escape"`).
+pub fn on_keydown(action: str; prevent_default: bool = false, prevent_keys: str = "") <Markup> {
+  put_attr(attr("data-smith-keydown", action))
+  if prevent_default {
+    put_attr(attr("data-smith-prevent-default", "true"))
+  } else if prevent_keys.size > 0 {
+    put_attr(attr("data-smith-prevent-keys", prevent_keys))
+  }
+}
+
+// Emits `data-smith-keydown`, JSON-encoded `data-smith-arg`, and optional prevent-default attributes.
+pub fn on_keydown_with[T](
+  action: str,
+  payload: T;
+  prevent_default: bool = false,
+  prevent_keys: str = "",
+) <Markup, Alloc>
+  requires Serialize[T]
+  requires Deserialize[T]
+  requires Discard[T]
+{
+  put_attr(attr("data-smith-keydown", action))
+  put_attr(attr("data-smith-arg", encode(payload)))
+  if prevent_default {
+    put_attr(attr("data-smith-prevent-default", "true"))
+  } else if prevent_keys.size > 0 {
+    put_attr(attr("data-smith-prevent-keys", prevent_keys))
+  }
+}
+
+// Emits a `data-smith-focus` attribute for focus dispatch.
+pub fn on_focus(action: str) <Markup> {
+  put_attr(attr("data-smith-focus", action))
+}
+
+// Emits `data-smith-focus` and JSON-encoded `data-smith-arg` attributes.
+pub fn on_focus_with[T](action: str, payload: T) <Markup, Alloc>
+  requires Serialize[T]
+  requires Deserialize[T]
+  requires Discard[T]
+{
+  put_attr(attr("data-smith-focus", action))
+  put_attr(attr("data-smith-arg", encode(payload)))
+}
+
+// Emits a `data-smith-blur` attribute for blur dispatch.
+pub fn on_blur(action: str) <Markup> {
+  put_attr(attr("data-smith-blur", action))
+}
+
+// Emits `data-smith-blur` and JSON-encoded `data-smith-arg` attributes.
+pub fn on_blur_with[T](action: str, payload: T) <Markup, Alloc>
+  requires Serialize[T]
+  requires Deserialize[T]
+  requires Discard[T]
+{
+  put_attr(attr("data-smith-blur", action))
+  put_attr(attr("data-smith-arg", encode(payload)))
+}
+
+// Decodes a JSON `data-smith-arg` or event payload into `T` and invokes `handler`.
 pub fn dispatch_event[T](payload: str, handler: fn(T) <Ui, Alloc>) -> Result[(), ReadError] <Alloc>
   requires Deserialize[T]
   requires Discard[T]
@@ -157,10 +380,19 @@ pub fn dispatch_event[T](payload: str, handler: fn(T) <Ui, Alloc>) -> Result[(),
   .ok(())
 }
 
-// Emits declarative hypermedia attributes for a POST action triggered on click
-// (`data-on-click`, and optionally `data-swap` and `data-target`).
-pub fn post(url: str; swap: str = "", target: str = "") <Markup, Alloc> {
-  put_attr(attr("data-on-click", "post:{url}"))
+// Emits declarative hypermedia attributes for a POST action triggered by `on`
+// (`"click"` by default, or `"submit"`, `"change"`, `"input"`), plus optional
+// `data-swap` and `data-target`.
+pub fn post(url: str; swap: str = "", target: str = "", on: str = "click") <Markup, Alloc> {
+  if on == "submit" {
+    put_attr(attr("data-on-submit", "post:{url}"))
+  } else if on == "change" {
+    put_attr(attr("data-on-change", "post:{url}"))
+  } else if on == "input" {
+    put_attr(attr("data-on-input", "post:{url}"))
+  } else {
+    put_attr(attr("data-on-click", "post:{url}"))
+  }
   if swap.size > 0 {
     put_attr(attr("data-swap", swap))
   }
@@ -169,10 +401,19 @@ pub fn post(url: str; swap: str = "", target: str = "") <Markup, Alloc> {
   }
 }
 
-// Emits declarative hypermedia attributes for a GET action triggered on click
-// (`data-on-click`, and optionally `data-swap` and `data-target`).
-pub fn get(url: str; swap: str = "", target: str = "") <Markup, Alloc> {
-  put_attr(attr("data-on-click", "get:{url}"))
+// Emits declarative hypermedia attributes for a GET action triggered by `on`
+// (`"click"` by default, or `"submit"`, `"change"`, `"input"`), plus optional
+// `data-swap` and `data-target`.
+pub fn get(url: str; swap: str = "", target: str = "", on: str = "click") <Markup, Alloc> {
+  if on == "submit" {
+    put_attr(attr("data-on-submit", "get:{url}"))
+  } else if on == "change" {
+    put_attr(attr("data-on-change", "get:{url}"))
+  } else if on == "input" {
+    put_attr(attr("data-on-input", "get:{url}"))
+  } else {
+    put_attr(attr("data-on-click", "get:{url}"))
+  }
   if swap.size > 0 {
     put_attr(attr("data-swap", swap))
   }
@@ -192,3 +433,17 @@ pub fn sse(url: str; on: str = "", swap: str = "") <Markup> {
     put_attr(attr("data-swap", swap))
   }
 }
+
+// Returns the self-contained strict-CSP browser runtime script for `std.ui`
+// WebAssembly components. Wires delegated DOM events (`on_click`, `on_submit`,
+// `on_input` with debounce, `on_change`, `on_keydown` with modifiers and
+// prevent-default, `on_focus`, `on_blur`, `on_pointer_move`, `on_mount`,
+// `on_unmount`, declarative `data-on-*`, and `data-sse`), the `Ui` WIT import
+// bridge (`render`, `swap`, `set-attr`, `measure`, `get-value`, `set-value`,
+// `get-checked`, `set-checked`), and Idiomorph-style `morph` / `outer_morph`
+// DOM diffing preserving focus, caret selection, scroll position, `<details>` /
+// `<dialog>` open state, and keyed `id` elements.
+pub fn runtime_js() -> str {
+  ##"(function(G){'use strict';const D=new TextDecoder('utf-8'),E=new TextEncoder();function parseFrag(doc,html){const t=doc.createElement('template');t.innerHTML=html;return t.content||t;}function collectScrolls(node,map){if(!node||node.nodeType!==1)return;if(node.scrollTop||node.scrollLeft)map.set(node,[node.scrollTop||0,node.scrollLeft||0]);const kids=node.childNodes||[];for(let i=0;i<kids.length;i++)collectScrolls(kids[i],map);}function captureState(doc,el){const active=doc&&doc.activeElement||null;let sel=null;if(active&&typeof active.selectionStart==='number'){sel={start:active.selectionStart,end:active.selectionEnd,dir:active.selectionDirection||'none'};}const scrolls=new Map();collectScrolls(el,scrolls);return{active,sel,scrolls};}function restoreState(doc,st){if(!st)return;st.scrolls.forEach((pos,el)=>{if(el.isConnected!==false){el.scrollTop=pos[0];el.scrollLeft=pos[1];}});const a=st.active;if(a&&a.isConnected!==false){if(doc&&doc.activeElement!==a&&typeof a.focus==='function')a.focus({preventScroll:true});if(st.sel&&typeof a.setSelectionRange==='function'){const len=String(a.value==null?'':a.value).length;const s=Math.min(st.sel.start,len),e=Math.min(st.sel.end,len);try{a.setSelectionRange(s,e,st.sel.dir);}catch(_){}}}}function syncAttrs(oldEl,newEl,activeEl){const tag=(oldEl.tagName||'').toUpperCase();const openable=tag==='DETAILS'||tag==='DIALOG';const wasOpen=openable&&Boolean(oldEl.open);const oldValAttr=oldEl.getAttribute('value');const newValAttr=newEl.getAttribute('value');const oldAttrs=Array.from(oldEl.attributes||[]);for(let i=0;i<oldAttrs.length;i++){const n=oldAttrs[i].name;if(!newEl.hasAttribute(n)){if(openable&&n==='open'&&wasOpen)continue;oldEl.removeAttribute(n);}}const newAttrs=Array.from(newEl.attributes||[]);for(let i=0;i<newAttrs.length;i++){const a=newAttrs[i];if(oldEl.getAttribute(a.name)!==a.value)oldEl.setAttribute(a.name,a.value);}if(tag==='INPUT'){const tp=(oldEl.type||'').toLowerCase();if(tp==='checkbox'||tp==='radio'){if(oldEl!==activeEl)oldEl.checked=newEl.hasAttribute('checked')||Boolean(newEl.checked);}else if(oldEl!==activeEl){if(newValAttr!==null)oldEl.value=newValAttr;else if(oldValAttr!==null)oldEl.value='';}else if(newValAttr!==null&&newValAttr!==oldValAttr){oldEl.value=newValAttr;}}else if(tag==='SELECT'){if(oldEl!==activeEl&&newValAttr!==null)oldEl.value=newValAttr;}else if(tag==='TEXTAREA'){if(oldEl!==activeEl)oldEl.value=newEl.textContent||'';}if(openable){if(newEl.hasAttribute('open')||wasOpen)oldEl.open=true;}}function cloneFor(doc,node){return doc&&typeof doc.importNode==='function'?doc.importNode(node,true):node.cloneNode(true);}function morphElement(doc,oldEl,newEl,activeEl){syncAttrs(oldEl,newEl,activeEl);const tag=(oldEl.tagName||'').toUpperCase();if(tag==='TEXTAREA'){if(oldEl!==activeEl&&oldEl.textContent!==newEl.textContent)oldEl.textContent=newEl.textContent;}else{morphChildren(doc,oldEl,newEl,activeEl);}}function morphChildren(doc,oldP,newP,activeEl){const oldById=new Map();const oldKids=oldP.childNodes||[];for(let i=0;i<oldKids.length;i++){const c=oldKids[i];if(c.nodeType===1&&c.id)oldById.set(c.id,c);}const newKids=Array.from(newP.childNodes||[]);const newIds=new Set();for(let i=0;i<newKids.length;i++){if(newKids[i].nodeType===1&&newKids[i].id)newIds.add(newKids[i].id);}let idx=0;for(let i=0;i<newKids.length;i++){const nc=newKids[i];let cur=oldP.childNodes[idx]||null;if(nc.nodeType===1&&nc.id&&oldById.has(nc.id)){const m=oldById.get(nc.id);oldById.delete(nc.id);if((m.tagName||'').toUpperCase()===(nc.tagName||'').toUpperCase()){if(m!==cur)oldP.insertBefore(m,cur);morphElement(doc,m,nc,activeEl);idx++;continue;}}if(cur&&cur.nodeType===nc.nodeType){if(cur.nodeType===1){const curId=cur.id||'',ncId=nc.id||'';if((cur.tagName||'').toUpperCase()===(nc.tagName||'').toUpperCase()&&(!curId||curId===ncId)&&(!ncId||curId===ncId)){if(curId)oldById.delete(curId);morphElement(doc,cur,nc,activeEl);idx++;continue;}}else{if(cur.nodeValue!==nc.nodeValue)cur.nodeValue=nc.nodeValue;idx++;continue;}}if(cur&&cur.nodeType===1&&cur.id&&newIds.has(cur.id)){oldP.insertBefore(cloneFor(doc,nc),cur);idx++;continue;}let soft=null;for(let j=idx+1;j<oldP.childNodes.length;j++){const cand=oldP.childNodes[j];if(cand.nodeType===nc.nodeType){if(cand.nodeType===1){if((cand.tagName||'').toUpperCase()===(nc.tagName||'').toUpperCase()&&!cand.id&&!nc.id){soft=cand;break;}}else{soft=cand;break;}}}if(soft){oldP.insertBefore(soft,cur);if(soft.nodeType===1)morphElement(doc,soft,nc,activeEl);else if(soft.nodeValue!==nc.nodeValue)soft.nodeValue=nc.nodeValue;idx++;}else{oldP.insertBefore(cloneFor(doc,nc),cur);idx++;}}while(oldP.childNodes.length>idx){oldP.removeChild(oldP.childNodes[idx]);}}function morphInner(target,html){const doc=target.ownerDocument||G.document;const st=captureState(doc,target);const frag=parseFrag(doc,html);morphChildren(doc,target,frag,st.active);restoreState(doc,st);return target;}function morphOuter(target,html){const doc=target.ownerDocument||G.document;const st=captureState(doc,target);const frag=parseFrag(doc,html);const kids=Array.from(frag.childNodes||[]);const elems=kids.filter(n=>n.nodeType===1);const nonWs=kids.filter(n=>n.nodeType===1||(n.nodeType===3&&/\S/.test(n.nodeValue||'')));if(elems.length===1&&nonWs.length===1&&(elems[0].tagName||'').toUpperCase()===(target.tagName||'').toUpperCase()){morphElement(doc,target,elems[0],st.active);restoreState(doc,st);return target;}const parent=target.parentNode;if(parent){for(let i=0;i<kids.length;i++)parent.insertBefore(cloneFor(doc,kids[i]),target);parent.removeChild(target);}restoreState(doc,st);return null;}function resolveTarget(root,sel){if(!sel)return root;if(typeof sel!=='string')return sel;const doc=root.ownerDocument||G.document;if(root&&typeof root.querySelector==='function'){const hit=root.querySelector(sel);if(hit)return hit;}if(doc&&typeof doc.querySelector==='function'){const hit=doc.querySelector(sel);if(hit)return hit;}if(sel[0]==='#'&&doc&&typeof doc.getElementById==='function')return doc.getElementById(sel.slice(1));return null;}function normMode(m){if(typeof m==='number')return m;const s=String(m||'inner').trim().toLowerCase();if(s==='outer'||s==='outerhtml')return 1;if(s==='before_end'||s==='beforeend')return 2;if(s==='after_begin'||s==='afterbegin')return 3;if(s==='delete')return 4;if(s==='morph')return 5;if(s==='outer_morph'||s==='outermorph')return 6;return 0;}function applySwap(root,sel,mode,html){const el=resolveTarget(root,sel);if(!el)return;const m=normMode(mode);if(m===0){el.innerHTML=html;}else if(m===1){el.outerHTML=html;}else if(m===2){el.insertAdjacentHTML('beforeend',html);}else if(m===3){el.insertAdjacentHTML('afterbegin',html);}else if(m===4){if(el.parentNode)el.parentNode.removeChild(el);}else if(m===5){morphInner(el,html);}else if(m===6){morphOuter(el,html);}}function serializeForm(form){const fields=[];const params=new URLSearchParams();if(typeof FormData==='function'&&form&&form.tagName&&form.tagName.toUpperCase()==='FORM'){try{const fd=new FormData(form);fd.forEach((v,k)=>{const val=typeof v==='string'?v:(v&&v.name?String(v.name):'');fields.push({name:String(k),value:val});params.append(String(k),val);});return JSON.stringify({fields,query:params.toString()});}catch(_){}}const els=form&&(form.elements||(typeof form.querySelectorAll==='function'?form.querySelectorAll('input,select,textarea'):[]))||[];for(let i=0;i<els.length;i++){const c=els[i];if(!c||!c.name||c.disabled)continue;const tp=(c.type||'').toLowerCase();if((tp==='checkbox'||tp==='radio')&&!c.checked)continue;const val=c.value!=null?String(c.value):'';fields.push({name:String(c.name),value:val});params.append(String(c.name),val);}return JSON.stringify({fields,query:params.toString()});}function serializeInput(el){return JSON.stringify({value:el&&el.value!=null?String(el.value):'',checked:Boolean(el&&el.checked),name:el&&el.name?String(el.name):''});}function serializeKey(ev){return JSON.stringify({key:ev&&ev.key?String(ev.key):'',meta:Boolean(ev&&ev.metaKey),ctrl:Boolean(ev&&ev.ctrlKey),shift:Boolean(ev&&ev.shiftKey),alt:Boolean(ev&&ev.altKey),repeat:Boolean(ev&&ev.repeat)});}function matchesPreventKeys(ev,spec){if(!spec)return false;const list=String(spec).split(',');const evKey=String(ev.key||'');for(let i=0;i<list.length;i++){const item=list[i].trim();if(!item)continue;const parts=item.split('+').map(p=>p.trim()).filter(Boolean);let needMeta=false,needCtrl=false,needShift=false,needAlt=false,keyPart='';for(let j=0;j<parts.length;j++){const lo=parts[j].toLowerCase();if(lo==='meta'||lo==='cmd')needMeta=true;else if(lo==='ctrl'||lo==='control')needCtrl=true;else if(lo==='shift')needShift=true;else if(lo==='alt'||lo==='option')needAlt=true;else keyPart=parts[j];}if(Boolean(ev.metaKey)!==needMeta||Boolean(ev.ctrlKey)!==needCtrl||Boolean(ev.shiftKey)!==needShift||Boolean(ev.altKey)!==needAlt)continue;if(keyPart&&evKey.toLowerCase()===keyPart.toLowerCase())return true;}return false;}function closestAttr(start,root,attr){let cur=start;while(cur&&cur.nodeType===1){if(cur.hasAttribute&&cur.hasAttribute(attr))return cur;if(cur===root)break;cur=cur.parentNode;}return null;}function runDeclarative(root,el,spec,formEl,fetchFn){const s=String(spec||'').trim();let method='GET',url=s;if(s.toLowerCase().startsWith('post:')){method='POST';url=s.slice(5);}else if(s.toLowerCase().startsWith('get:')){method='GET';url=s.slice(4);}const targetSel=el.getAttribute('data-target')||el;const swap=el.getAttribute('data-swap')||'inner';const init={method};if(formEl){const data=JSON.parse(serializeForm(formEl));if(method==='GET'){if(data.query)url+=(url.includes('?')?'&':'?')+data.query;}else{init.headers={'content-type':'application/x-www-form-urlencoded'};init.body=data.query;}}const fn=fetchFn||G.fetch;if(typeof fn!=='function')return;return Promise.resolve(fn(url,init)).then(r=>r.text()).then(html=>applySwap(root,targetSel,swap,html));}function createUiImports(root,getExports){function readStr(p,l){const mem=getExports().memory;return D.decode(new Uint8Array(mem.buffer,p,l));}function writeStr(s){const ex=getExports();const bytes=E.encode(String(s));const ptr=ex.cabi_realloc(0,0,1,bytes.length);if(bytes.length>0)new Uint8Array(ex.memory.buffer,ptr,bytes.length).set(bytes);return[ptr,bytes.length];}return{render(hP,hL){root.innerHTML=readStr(hP,hL);},swap(tP,tL,mode,hP,hL){applySwap(root,readStr(tP,tL),mode,readStr(hP,hL));},'set-attr'(tP,tL,nP,nL,vP,vL){const el=resolveTarget(root,readStr(tP,tL));if(el)el.setAttribute(readStr(nP,nL),readStr(vP,vL));},measure(tP,tL,retP){const el=resolveTarget(root,readStr(tP,tL));const r=el&&typeof el.getBoundingClientRect==='function'?el.getBoundingClientRect():{x:0,y:0,width:0,height:0};const dv=new DataView(getExports().memory.buffer);dv.setFloat32(retP+0,r.x||0,true);dv.setFloat32(retP+4,r.y||0,true);dv.setFloat32(retP+8,r.width||0,true);dv.setFloat32(retP+12,r.height||0,true);},'get-value'(tP,tL,retP){const el=resolveTarget(root,readStr(tP,tL));const val=el&&el.value!=null?String(el.value):'';const[p,l]=writeStr(val);const dv=new DataView(getExports().memory.buffer);dv.setUint32(retP+0,p,true);dv.setUint32(retP+4,l,true);},'set-value'(tP,tL,vP,vL){const el=resolveTarget(root,readStr(tP,tL));if(el)el.value=readStr(vP,vL);},'get-checked'(tP,tL){const el=resolveTarget(root,readStr(tP,tL));return el&&el.checked?1:0;},'set-checked'(tP,tL,flag){const el=resolveTarget(root,readStr(tP,tL));if(el)el.checked=Boolean(flag);}};}function attachRuntime(root,dispatch,opts){const timers=new Map();const fetchFn=opts&&opts.fetch;const setTimer=(opts&&opts.setTimeout)||setTimeout;const clearTimer=(opts&&opts.clearTimeout)||clearTimeout;const on=(ev,fn)=>root.addEventListener(ev,fn);on('click',ev=>{const el=closestAttr(ev.target,root,'data-smith-click');if(el){dispatch(el.getAttribute('data-smith-click'),el.getAttribute('data-smith-arg')||'');return;}const decl=closestAttr(ev.target,root,'data-on-click');if(decl&&(decl.tagName||'').toUpperCase()!=='FORM')runDeclarative(root,decl,decl.getAttribute('data-on-click'),null,fetchFn);});on('submit',ev=>{const el=closestAttr(ev.target,root,'data-smith-submit');if(el){if(typeof ev.preventDefault==='function')ev.preventDefault();const payload=el.hasAttribute('data-smith-arg')?el.getAttribute('data-smith-arg'):serializeForm(el);dispatch(el.getAttribute('data-smith-submit'),payload);return;}const decl=closestAttr(ev.target,root,'data-on-submit')||closestAttr(ev.target,root,'data-on-click');if(decl&&(decl.tagName||'').toUpperCase()==='FORM'){if(typeof ev.preventDefault==='function')ev.preventDefault();const spec=decl.getAttribute('data-on-submit')||decl.getAttribute('data-on-click');runDeclarative(root,decl,spec,decl,fetchFn);}});on('input',ev=>{const el=closestAttr(ev.target,root,'data-smith-input');if(el){const ms=Number(el.getAttribute('data-smith-debounce')||0);const fire=()=>{const payload=el.hasAttribute('data-smith-arg')?el.getAttribute('data-smith-arg'):serializeInput(el);dispatch(el.getAttribute('data-smith-input'),payload);};if(ms>0){if(timers.has(el))clearTimer(timers.get(el));timers.set(el,setTimer(()=>{timers.delete(el);fire();},ms));}else{fire();}return;}const decl=closestAttr(ev.target,root,'data-on-input');if(decl)runDeclarative(root,decl,decl.getAttribute('data-on-input'),decl.form||null,fetchFn);});on('change',ev=>{const el=closestAttr(ev.target,root,'data-smith-change');if(el){const payload=el.hasAttribute('data-smith-arg')?el.getAttribute('data-smith-arg'):serializeInput(el);dispatch(el.getAttribute('data-smith-change'),payload);return;}const decl=closestAttr(ev.target,root,'data-on-change');if(decl)runDeclarative(root,decl,decl.getAttribute('data-on-change'),decl.form||null,fetchFn);});on('keydown',ev=>{const el=closestAttr(ev.target,root,'data-smith-keydown');if(!el)return;if(el.getAttribute('data-smith-prevent-default')==='true'||(el.hasAttribute('data-smith-prevent-keys')&&matchesPreventKeys(ev,el.getAttribute('data-smith-prevent-keys')))){if(typeof ev.preventDefault==='function')ev.preventDefault();}const payload=el.hasAttribute('data-smith-arg')?el.getAttribute('data-smith-arg'):serializeKey(ev);dispatch(el.getAttribute('data-smith-keydown'),payload);});on('focusin',ev=>{const el=closestAttr(ev.target,root,'data-smith-focus');if(el)dispatch(el.getAttribute('data-smith-focus'),el.getAttribute('data-smith-arg')||'');});on('focusout',ev=>{const el=closestAttr(ev.target,root,'data-smith-blur');if(el)dispatch(el.getAttribute('data-smith-blur'),el.getAttribute('data-smith-arg')||'');});on('pointermove',ev=>{const el=closestAttr(ev.target,root,'data-smith-pointer-move');if(el)dispatch(el.getAttribute('data-smith-pointer-move'),el.getAttribute('data-smith-arg')||'');});if(typeof root.querySelectorAll==='function'){const mounts=root.querySelectorAll('[data-smith-mount]');for(let i=0;i<mounts.length;i++){const m=mounts[i];dispatch(m.getAttribute('data-smith-mount'),m.getAttribute('data-smith-arg')||'');}}if(typeof G.MutationObserver==='function'){const obs=new G.MutationObserver(muts=>{for(let i=0;i<muts.length;i++){const add=muts[i].addedNodes||[];for(let j=0;j<add.length;j++){const n=add[j];if(n.nodeType===1){if(n.hasAttribute('data-smith-mount'))dispatch(n.getAttribute('data-smith-mount'),n.getAttribute('data-smith-arg')||'');if(n.querySelectorAll){const sub=n.querySelectorAll('[data-smith-mount]');for(let k=0;k<sub.length;k++)dispatch(sub[k].getAttribute('data-smith-mount'),sub[k].getAttribute('data-smith-arg')||'');}}}const rem=muts[i].removedNodes||[];for(let j=0;j<rem.length;j++){const n=rem[j];if(n.nodeType===1){if(n.hasAttribute('data-smith-unmount'))dispatch(n.getAttribute('data-smith-unmount'),n.getAttribute('data-smith-arg')||'');if(n.querySelectorAll){const sub=n.querySelectorAll('[data-smith-unmount]');for(let k=0;k<sub.length;k++)dispatch(sub[k].getAttribute('data-smith-unmount'),sub[k].getAttribute('data-smith-arg')||'');}}}}});obs.observe(root,{childList:true,subtree:true});}return{applySwap:(s,m,h)=>applySwap(root,s,m,h),morphInner,morphOuter};}G.SmithUi={morphInner,morphOuter,applySwap,createUiImports,attachRuntime,serializeForm,serializeInput,serializeKey,matchesPreventKeys};})(typeof globalThis!=='undefined'?globalThis:window);"##
+}
+

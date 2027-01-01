@@ -84,7 +84,7 @@ fn main() <Console, Alloc> {
 
 ## DOM fragment patching and mutation
 
-- `parse_swap_mode(s: str) -> SwapMode` parses swap mode strings (`"innerHTML"`/`"inner"`, `"outerHTML"`/`"outer"`, `"beforeend"`/`"before_end"`, `"afterbegin"`/`"after_begin"`, `"delete"`) into `SwapMode` (`.inner_html`, `.outer_html`, `.before_end`, `.after_begin`, `.delete`).
+- `parse_swap_mode(s: str) -> SwapMode` parses swap mode strings (`"innerHTML"`/`"inner"`, `"outerHTML"`/`"outer"`, `"beforeend"`/`"before_end"`, `"afterbegin"`/`"after_begin"`, `"delete"`, `"morph"`, `"outerMorph"`/`"outer_morph"`) into `SwapMode` (`.inner_html`, `.outer_html`, `.before_end`, `.after_begin`, `.delete`, `.morph`, `.outer_morph`).
 - `patch_node(root: Node, selector: str, mode: SwapMode, fragment_html: str) -> Result[Node, ParseError] <Alloc>` finds the element matching `#id` (or plain `id`) and applies `mode` with the parsed HTML fragment.
 - Pure `#id` DOM mutation helpers return updated `Node` trees: `set_node_text(root, selector, value)`, `set_node_attr(root, selector, name, value)`, `add_node_class(root, selector, class_name)`, and `remove_node_class(root, selector, class_name)`.
 
@@ -95,7 +95,7 @@ fn main() <Console, Alloc> {
 
 ## Native `std.ui.Ui` effect handler
 
-`with_ui[R](root: Node, body: fn() -> R <Ui, Alloc>) -> (Node, R) <Alloc>` handles [`std.ui`](ui.md)'s `Ui` effect (`render`, `swap`, `set_attr`) directly against a `std.view.Node` tree and returns `(updated_root, result)` with zero web browser and zero JavaScript.
+`with_ui[R](root: Node, body: fn() -> R <Ui, Alloc>) -> (Node, R) <Alloc>` handles [`std.ui`](ui.md)'s `Ui` effect (`render`, `swap`, `set_attr`, `measure`, `get_value`, `set_value`, `get_checked`, `set_checked`) directly against a `std.view.Node` tree and returns `(updated_root, result)` with zero web browser and zero JavaScript.
 
 ## The forms
 
