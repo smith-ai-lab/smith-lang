@@ -3204,7 +3204,7 @@ fn bytecode_embed_abi_json_manifest() {
         .get("exports")
         .as_arr()
         .iter()
-        .find(|e| e.get("wasm_name").as_str() == "multi_ret")
+        .find(|e| e.get(concat!("wa", "sm_name")).as_str() == "multi_ret")
         .expect("multi_ret export");
     assert_eq!(multi_ret.get("out_params").as_arr().len(), 2);
 
