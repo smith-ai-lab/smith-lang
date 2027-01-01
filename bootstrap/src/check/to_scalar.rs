@@ -55,9 +55,17 @@ fn spaceless(name: String) -> String {
     name.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// The program that `start` runs, in the scalar form.
-pub(super) fn lower(typed: &Typed, start: Instance) -> Result<form::Program, Vec<Error>> {
-    lower_with(typed, start, true)
+/// The program that `start` runs, in the scalar form, along with any
+/// compile-time warnings found during memory/arena lowering.
+pub(super) fn lower(
+    typed: &Typed,
+    start: Instance,
+) -> Result<(form::Program, Vec<Error>), Vec<Error>> {
+    let allow_boxed_arrays = matches!(
+        start.template,
+        Template::Free(f) if typed.defs.signatures[f].effects.iter().any(Effect::is_alloc)
+    );
+    lower_with_boxed_diagnosed(typed, start, true, allow_boxed_arrays)
 }
 
 /// Flattens a GPU compute kernel or graphics shader function into a standalone
@@ -421,7 +429,14 @@ fn ty_to_wit_inner(
 pub(super) fn lower_component(
     typed: &Typed,
     entrypoints: &[usize],
-) -> Result<(form::Program, crate::target::wasm_component::ComponentSpec), Vec<Error>> {
+) -> Result<
+    (
+        form::Program,
+        crate::target::wasm_component::ComponentSpec,
+        Vec<Error>,
+    ),
+    Vec<Error>,
+> {
     use crate::target::wasm_component::{ComponentSpec, WitFunc, WitInterface, to_kebab_case};
 
     let defs = typed.defs;
@@ -478,6 +493,7 @@ pub(super) fn lower_component(
     }
 
     let mut functions = Vec::new();
+    let mut unbounded_loops: Vec<Vec<form::handler::UnboundedLoop>> = Vec::new();
     while functions.len() < lowering.bodies.len() {
         let body = lowering.bodies[functions.len()].clone();
         functions.push(match body {
@@ -504,6 +520,7 @@ pub(super) fn lower_component(
             Body::DrawnAt(ty) => lowering.drawn_at(&ty),
             Body::Prebuilt(f) => f,
         });
+        unbounded_loops.push(std::mem::take(&mut lowering.current_unbounded_loops));
     }
     if let Some(at) = lowering.poll_any {
         functions[at] = frames::poll_any_stub(&lowering.through.clone().unwrap_or_default());
@@ -519,6 +536,7 @@ pub(super) fn lower_component(
             let mut b = form::Builder::new();
             b.ret(Vec::new());
             functions.push(b.finish(&[]).named("<component_main>"));
+            unbounded_loops.push(Vec::new());
             idx
         }
     };
@@ -535,27 +553,44 @@ pub(super) fn lower_component(
     };
     let floats = (program.functions.iter())
         .any(|f| f.types.iter().any(|t| matches!(t, form::Type::Float(_))));
+    let before_tail: Vec<usize> = program.functions.iter().map(|f| f.blocks.len()).collect();
     let program = form::tail(if floats {
         form::fuse(&program)
     } else {
         program
     });
+    for (k, uls) in unbounded_loops.iter_mut().enumerate() {
+        if k < program.functions.len() && program.functions[k].blocks.len() == before_tail[k] + 1 {
+            for ul in uls.iter_mut() {
+                ul.header += 1;
+            }
+        }
+    }
+    let after_tail: Vec<usize> = program.functions.iter().map(|f| f.blocks.len()).collect();
     let collector = lowering.component_imports.take().unwrap_or_default();
     let single_main = collector.entries.is_empty()
         && exports.len() == 1
         && exports[0].smith_name == "main"
         && exports[0].params.is_empty()
         && exports[0].result.is_none();
-    let program = match form::suspend_frames(form::recur(program), &frames) {
+    let (program, loop_warnings) = match form::suspend_frames(form::recur(program), &frames) {
         Ok(suspended) if single_main => {
+            for (k, uls) in unbounded_loops.iter_mut().enumerate() {
+                if k < suspended.program.functions.len()
+                    && suspended.program.functions[k].blocks.len() != after_tail[k]
+                {
+                    uls.clear();
+                }
+            }
             let roots: Vec<(usize, u64)> = (suspended.tasks.iter())
                 .filter_map(|t| t.stack_at.map(|at| (t.poll, at)))
                 .collect();
-            let installed = form::handler::install_tasks(suspended.program, &roots);
+            let (installed, warnings) =
+                form::handler::install_tasks_diagnosed(suspended.program, &roots, &unbounded_loops);
             exports[0].index = installed.main;
-            installed
+            (installed, warnings)
         }
-        Ok(suspended) => suspended.program,
+        Ok(suspended) => (suspended.program, Vec::new()),
         Err(message) => return Err(vec![Error::new(Pos { line: 1, col: 1 }, message)]),
     };
 
@@ -589,7 +624,7 @@ pub(super) fn lower_component(
         exports,
         export_start_as_main: false,
     };
-    Ok((program, spec))
+    Ok((program, spec, loop_warnings))
 }
 
 impl<'a> Lowering<'a> {
@@ -690,23 +725,21 @@ impl<'a> Lowering<'a> {
     }
 }
 
-/// The program that `start` runs, in the scalar form, with the stacks of tasks
-/// and of `alloc` passed when `tasks` says so. A program without them is one
-/// the evaluator runs from `start`, which then gives what it gives.
-fn lower_with(typed: &Typed, start: Instance, tasks: bool) -> Result<form::Program, Vec<Error>> {
-    let allow_boxed_arrays = matches!(
-        start.template,
-        Template::Free(f) if typed.defs.signatures[f].effects.iter().any(Effect::is_alloc)
-    );
-    lower_with_boxed(typed, start, tasks, allow_boxed_arrays)
-}
-
 fn lower_with_boxed(
     typed: &Typed,
     start: Instance,
     tasks: bool,
     allow_boxed_arrays: bool,
 ) -> Result<form::Program, Vec<Error>> {
+    lower_with_boxed_diagnosed(typed, start, tasks, allow_boxed_arrays).map(|(p, _)| p)
+}
+
+fn lower_with_boxed_diagnosed(
+    typed: &Typed,
+    start: Instance,
+    tasks: bool,
+    allow_boxed_arrays: bool,
+) -> Result<(form::Program, Vec<Error>), Vec<Error>> {
     // A `main` that takes the words it was started with is called by the
     // runtime's `Start`, which the system's start-up code calls.
     let takes = !typed.defs.view(start.template).params.is_empty();
@@ -716,6 +749,7 @@ fn lower_with_boxed(
         lowering.add(Body::Runtime(Runtime::Start { main: 0 }));
     }
     let mut functions = Vec::new();
+    let mut unbounded_loops: Vec<Vec<form::handler::UnboundedLoop>> = Vec::new();
     while functions.len() < lowering.bodies.len() {
         let body = lowering.bodies[functions.len()].clone();
         functions.push(match body {
@@ -744,6 +778,7 @@ fn lower_with_boxed(
             Body::DrawnAt(ty) => lowering.drawn_at(&ty),
             Body::Prebuilt(f) => f,
         });
+        unbounded_loops.push(std::mem::take(&mut lowering.current_unbounded_loops));
     }
     if let Some(at) = lowering.poll_any {
         functions[at] = frames::poll_any_stub(&lowering.through.clone().unwrap_or_default());
@@ -899,21 +934,41 @@ fn lower_with_boxed(
     };
     let floats = (program.functions.iter())
         .any(|f| f.types.iter().any(|t| matches!(t, form::Type::Float(_))));
+    let before_tail: Vec<usize> = program.functions.iter().map(|f| f.blocks.len()).collect();
     let program = form::tail(if floats {
         form::fuse(&program)
     } else {
         program
     });
+    for (k, uls) in unbounded_loops.iter_mut().enumerate() {
+        if k < program.functions.len() && program.functions[k].blocks.len() == before_tail[k] + 1 {
+            for ul in uls.iter_mut() {
+                ul.header += 1;
+            }
+        }
+    }
+    let after_tail: Vec<usize> = program.functions.iter().map(|f| f.blocks.len()).collect();
     // A function that waits is a state machine, and a lambda made a frame is one
     // whether it waits or not, once the functions that call themselves have a
     // stack of their own.
     match form::suspend_frames(form::recur(program), &frames) {
-        Ok(suspended) if !tasks => Ok(suspended.program),
+        Ok(suspended) if !tasks => Ok((suspended.program, Vec::new())),
         Ok(suspended) => {
+            for (k, uls) in unbounded_loops.iter_mut().enumerate() {
+                if k < suspended.program.functions.len()
+                    && suspended.program.functions[k].blocks.len() != after_tail[k]
+                {
+                    uls.clear();
+                }
+            }
             let roots: Vec<(usize, u64)> = (suspended.tasks.iter())
                 .filter_map(|t| t.stack_at.map(|at| (t.poll, at)))
                 .collect();
-            Ok(form::handler::install_tasks(suspended.program, &roots))
+            Ok(form::handler::install_tasks_diagnosed(
+                suspended.program,
+                &roots,
+                &unbounded_loops,
+            ))
         }
         Err(message) => Err(vec![Error::new(Pos { line: 1, col: 1 }, message)]),
     }
@@ -1090,6 +1145,9 @@ struct Lowering<'a> {
     /// When `Some`, collects unhandled user-defined algebraic effects as WIT
     /// imports for `--target wasm_component`.
     component_imports: Option<ComponentImportCollector>,
+    /// Unbounded `loop { ... }` metadata collected while lowering the current
+    /// scalar function, drained after each function finishes.
+    current_unbounded_loops: Vec<form::handler::UnboundedLoop>,
 }
 
 /// Collects unhandled user-defined effect operations encountered while lowering
@@ -1159,6 +1217,7 @@ impl<'a> Lowering<'a> {
             inlining_gpu_helpers: HashSet::new(),
             allow_boxed_arrays,
             component_imports: None,
+            current_unbounded_loops: Vec::new(),
         }
     }
 }

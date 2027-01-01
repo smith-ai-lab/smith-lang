@@ -1473,29 +1473,26 @@ fn learn_from_settled(
     g = fg[p, d]
     (dream_tokens[p, d] - att[p, d]) * fg_scale * a_out[p, d] * g * (1.0 - g)
   }
-  next_mats: [5, 16, 16]f32 = for kind, d, j {
-    if kind == 0 {
-      grad = mean(for p { (dream_tokens[p, d] - att[p, d]) * ctx[p, j] })
-      clamp(pc_net.w_o[d, j] + step_wo * grad, -2.0, 2.0)
-    } else if kind == 1 {
-      grad = mean(for p { e_tok[2, p, d] * tok_in[p, j] })
-      clamp(pc_net.w_q[d, j] + step_qk * grad, -2.0, 2.0)
-    } else if kind == 2 {
-      grad = mean(for p { e_v[p, d] * tok_in[p, j] })
-      clamp(pc_net.w_k[d, j] + step_qk * grad, -2.0, 2.0)
-    } else if kind == 3 {
-      grad = mean(for p { e_v[p, d] * tok_in[p, j] })
-      clamp(pc_net.w_v[d, j] + step_wv * grad, -2.0, 2.0)
-    } else {
-      grad = mean(for p { e_fg[p, d] * tok_in[p, j] })
-      clamp(pc_net.w_fg[d, j] + step_fg * grad, -2.0, 2.0)
-    }
+  next_w_o: [16, 16]f32 = for d, j {
+    grad = mean(for p { (dream_tokens[p, d] - att[p, d]) * ctx[p, j] })
+    clamp(pc_net.w_o[d, j] + step_wo * grad, -2.0, 2.0)
   }
-  next_w_o = next_mats[0]
-  next_w_q = next_mats[1]
-  next_w_k = next_mats[2]
-  next_w_v = next_mats[3]
-  next_w_fg = next_mats[4]
+  next_w_q: [16, 16]f32 = for d, j {
+    grad = mean(for p { e_tok[2, p, d] * tok_in[p, j] })
+    clamp(pc_net.w_q[d, j] + step_qk * grad, -2.0, 2.0)
+  }
+  next_w_k: [16, 16]f32 = for d, j {
+    grad = mean(for p { e_v[p, d] * tok_in[p, j] })
+    clamp(pc_net.w_k[d, j] + step_qk * grad, -2.0, 2.0)
+  }
+  next_w_v: [16, 16]f32 = for d, j {
+    grad = mean(for p { e_v[p, d] * tok_in[p, j] })
+    clamp(pc_net.w_v[d, j] + step_wv * grad, -2.0, 2.0)
+  }
+  next_w_fg: [16, 16]f32 = for d, j {
+    grad = mean(for p { e_fg[p, d] * tok_in[p, j] })
+    clamp(pc_net.w_fg[d, j] + step_fg * grad, -2.0, 2.0)
+  }
   next_b_fg: [16]f32 = for d {
     grad = mean(for p { e_fg[p, d] })
     clamp(pc_net.b_fg[d] + step_fg * grad, -2.0, 2.0)
@@ -1696,6 +1693,26 @@ pub fn extract_agent_fast_state(updated: Cortex) -> AgentFastState {
     last_latent: updated.last_latent,
     fast_memory: updated.memory.fast,
     baseline_energy: updated.baseline_energy,
+  )
+}
+
+// Clones an `AgentFastState` into fresh unaliased arrays so per-iteration
+// carry rings can reclaim multi-agent state cleanly.
+pub fn clone_agent_fast_state(s: AgentFastState) -> AgentFastState {
+  m = s.fast_memory
+  AgentFastState(
+    last_latent: for k { s.last_latent[k] },
+    fast_memory: titans.Titans(
+      w1: for r, c { m.w1[r, c] },
+      b1: for k { m.b1[k] },
+      w2: for r, c { m.w2[r, c] },
+      b2: for k { m.b2[k] },
+      s_w1: for r, c { m.s_w1[r, c] },
+      s_b1: for k { m.s_b1[k] },
+      s_w2: for r, c { m.s_w2[r, c] },
+      s_b2: for k { m.s_b2[k] },
+    ),
+    baseline_energy: s.baseline_energy,
   )
 }
 

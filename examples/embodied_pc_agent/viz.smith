@@ -1,4 +1,4 @@
-use cortex (AgentFastState, Cortex, init_agent_fast_state, init_cortex, pool_to_48x64, upsample_from_48x64)
+use cortex (AgentFastState, Cortex, clone_agent_fast_state, init_agent_fast_state, init_cortex, pool_to_48x64, upsample_from_48x64)
 use flow (
   FlowDreamHead,
   adaptive_ode_step_cap,
@@ -14,6 +14,7 @@ use policy (
   Policy,
   agent_step_framed,
   agent_step_framed_with_obs,
+  clone_agent_policy_trace,
   decode_agent_dream_48,
   init_agent_policy_trace,
   init_policy,
@@ -42,6 +43,7 @@ use world (
   observe,
   observe_agent,
   observe_agent_into_buf,
+  render_agent_into_buf,
   uniform_obs,
   world_to_multi,
   zero_motor,
@@ -1939,8 +1941,38 @@ struct MultiAgentSim {
   mw: MultiWorldState
   cx: Cortex
   pol: Policy[2]
-  fast_states: [4]AgentFastState
-  policy_traces: [4]AgentPolicyTrace
+  fast0: AgentFastState
+  fast1: AgentFastState
+  fast2: AgentFastState
+  fast3: AgentFastState
+  trace0: AgentPolicyTrace
+  trace1: AgentPolicyTrace
+  trace2: AgentPolicyTrace
+  trace3: AgentPolicyTrace
+}
+
+fn sim_fast(sim: MultiAgentSim, idx: 0..4) -> AgentFastState {
+  if idx == 0 {
+    sim.fast0
+  } else if idx == 1 {
+    sim.fast1
+  } else if idx == 2 {
+    sim.fast2
+  } else {
+    sim.fast3
+  }
+}
+
+fn sim_trace(sim: MultiAgentSim, idx: 0..4) -> AgentPolicyTrace {
+  if idx == 0 {
+    sim.trace0
+  } else if idx == 1 {
+    sim.trace1
+  } else if idx == 2 {
+    sim.trace2
+  } else {
+    sim.trace3
+  }
 }
 
 fn init_multi_sim(agent_count: 1..5, seed: u64) -> MultiAgentSim {
@@ -1949,13 +1981,14 @@ fn init_multi_sim(agent_count: 1..5, seed: u64) -> MultiAgentSim {
     mw: init_multi_world(agent_count, seed),
     cx: cx,
     pol: init_policy(wrapping_add(seed, 202)),
-    fast_states: for _ { init_agent_fast_state(cx) },
-    policy_traces: [
-      init_agent_policy_trace(wrapping_add(seed, 202)),
-      init_agent_policy_trace(wrapping_add(seed, 213)),
-      init_agent_policy_trace(wrapping_add(seed, 224)),
-      init_agent_policy_trace(wrapping_add(seed, 235)),
-    ],
+    fast0: init_agent_fast_state(cx),
+    fast1: init_agent_fast_state(cx),
+    fast2: init_agent_fast_state(cx),
+    fast3: init_agent_fast_state(cx),
+    trace0: init_agent_policy_trace(wrapping_add(seed, 202)),
+    trace1: init_agent_policy_trace(wrapping_add(seed, 213)),
+    trace2: init_agent_policy_trace(wrapping_add(seed, 224)),
+    trace3: init_agent_policy_trace(wrapping_add(seed, 235)),
   )
 }
 
@@ -1967,14 +2000,26 @@ fn step_multi_sim_48(
   ai_budget_ms: Nat,
   use_gpu: bool,
 ) -> (MultiAgentSim, MultiAgentStep48) <Gpu, Time> {
+  in_fast: [4]AgentFastState = [
+    clone_agent_fast_state(sim.fast0),
+    clone_agent_fast_state(sim.fast1),
+    clone_agent_fast_state(sim.fast2),
+    clone_agent_fast_state(sim.fast3),
+  ]
+  in_traces: [4]AgentPolicyTrace = [
+    clone_agent_policy_trace(sim.trace0),
+    clone_agent_policy_trace(sim.trace1),
+    clone_agent_policy_trace(sim.trace2),
+    clone_agent_policy_trace(sim.trace3),
+  ]
   tick = if use_gpu {
     multi_agent_step_framed_48(
       sim.mw,
       focal_obs48,
       sim.cx,
       sim.pol,
-      sim.fast_states,
-      sim.policy_traces,
+      in_fast,
+      in_traces,
       focal,
       ai_start,
       ai_budget_ms,
@@ -1988,8 +2033,8 @@ fn step_multi_sim_48(
       focal_obs48,
       sim.cx,
       sim.pol,
-      sim.fast_states,
-      sim.policy_traces,
+      in_fast,
+      in_traces,
       focal,
       ai_start,
       ai_budget_ms,
@@ -2001,8 +2046,14 @@ fn step_multi_sim_48(
     mw: tick.world,
     cx: tick.cortex,
     pol: tick.policy,
-    fast_states: tick.fast_states,
-    policy_traces: tick.policy_traces,
+    fast0: clone_agent_fast_state(tick.fast_states[0]),
+    fast1: clone_agent_fast_state(tick.fast_states[1]),
+    fast2: clone_agent_fast_state(tick.fast_states[2]),
+    fast3: clone_agent_fast_state(tick.fast_states[3]),
+    trace0: clone_agent_policy_trace(tick.policy_traces[0]),
+    trace1: clone_agent_policy_trace(tick.policy_traces[1]),
+    trace2: clone_agent_policy_trace(tick.policy_traces[2]),
+    trace3: clone_agent_policy_trace(tick.policy_traces[3]),
   )
   (next_sim, tick)
 }
@@ -2059,10 +2110,10 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
   mut cur_agent_deq_iters: [4]Nat = [0, 0, 0, 0]
   mut left_tex: Texture[h, w] = gpu.texture_rgb[h, w](cur_obs.rgb)
   mut right_tex: Texture[h, w] = gpu.texture_rgb[h, w](cur_flow_pred.rgb)
-  mut obs_buf: Buffer[[h, w, 3]f32] = gpu.upload(cur_obs.rgb)
-  mut dream_buf: Buffer[[h, w, 3]f32] = gpu.upload(cur_flow_pred.rgb)
-  mut prev_dream_buf: Buffer[[h, w, 3]f32] = gpu.upload(cur_flow_pred.rgb)
-  mut overlay_buf: Buffer[[h, w, 3]f32] = gpu.upload(cur_obs.rgb)
+  mut obs_buf: Buffer[[h, w, 3]f32] = gpu.upload(uniform_obs[h, w](0.0).rgb)
+  mut dream_buf: Buffer[[h, w, 3]f32] = gpu.upload(uniform_obs[h, w](0.5).rgb)
+  mut prev_dream_buf: Buffer[[h, w, 3]f32] = gpu.upload(uniform_obs[h, w](0.5).rgb)
+  mut overlay_buf: Buffer[[h, w, 3]f32] = gpu.upload(uniform_obs[h, w](0.0).rgb)
   mut cur_fe: f32 = 0.0
   mut cur_settle_ms: Nat = 0
   mut cur_gate: f32 = 0.0
@@ -2159,7 +2210,7 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
 
           if not paused {
             prev_mean_pred48 = cur_mean_pred48
-            had_prev_mean = sim.policy_traces[focal_agent].has_prev and not focal_switched
+            had_prev_mean = sim_trace(sim, focal_agent).has_prev and not focal_switched
             prev_flow_pred48 = cur_flow_pred48
             had_prev_flow = flow_pred_fresh and not focal_switched
             if use_gpu {
@@ -2178,8 +2229,8 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
 
             t_obs = now()
             focal_obs48: Obs[48, 64] = if use_gpu {
-              obs_g = observe_agent_into_buf[h, w](mut obs_buf, sim.mw, focal_agent)
-              obs_g
+              render_agent_into_buf[h, w](mut obs_buf, sim.mw, focal_agent)
+              observe_agent[48, 64](sim.mw, focal_agent)
             } else {
               obs_cpu: Obs[h, w] = gpu.cpu { observe_agent[h, w](sim.mw, focal_agent) }
               cur_obs = obs_cpu
@@ -2200,7 +2251,10 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
               safe_clamp(tick.motors[focal_agent, 1], -1.0, 1.0, 0.0),
             ]
             cur_obs48 = focal_obs48
-            cur_mean_pred48 = tick.focal_pred48
+            cur_mean_pred48 = Obs(
+              rgb: for r, c, ch { tick.focal_pred48.rgb[r, c, ch] },
+              body: for i { tick.focal_pred48.body[i] },
+            )
             cur_surprise = safe_clamp(tick.focal_surprise, 0.0, 10.0, 0.0)
             cur_deq_iters = tick.focal_deq_iters
             cur_patch_deq_iters = tick.focal_patch_deq_iters
@@ -2236,7 +2290,7 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
                   step_idx,
                 )
                 cur_flow = trained_head
-                cur_flow_pred48 = Obs(rgb: sampled.rgb, body: tick.focal_pred48.body)
+                cur_flow_pred48 = Obs(rgb: sampled.rgb, body: for i { tick.focal_pred48.body[i] })
                 cur_ode_steps = sampled.ode_steps
                 cur_patch_ode_steps = sampled.patch_ode_steps
               } else {
@@ -2257,8 +2311,8 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
                   false,
                 )
                 cur_flow = f_head
-                cur_flow_pred = Obs(rgb: f_rgb, body: tick.focal_pred48.body)
-                cur_flow_pred48 = Obs(rgb: pool_to_48x64[h, w](f_rgb), body: tick.focal_pred48.body)
+                cur_flow_pred = Obs(rgb: f_rgb, body: for i { tick.focal_pred48.body[i] })
+                cur_flow_pred48 = Obs(rgb: pool_to_48x64[h, w](f_rgb), body: for i { tick.focal_pred48.body[i] })
                 cur_ode_steps = f_ode_steps
                 cur_patch_ode_steps = f_patch_ode
               }
@@ -2271,7 +2325,7 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
               if use_gpu {
                 upsample_from_48x64_into_buf[h, w](mut dream_buf, tick.focal_pred48.rgb)
               } else {
-                cur_mean_pred = Obs(rgb: upsample_from_48x64[h, w](tick.focal_pred48.rgb), body: tick.focal_pred48.body)
+                cur_mean_pred = Obs(rgb: upsample_from_48x64[h, w](tick.focal_pred48.rgb), body: for i { tick.focal_pred48.body[i] })
               }
               flow_pred_fresh = false
               mean_pred_fresh = true
@@ -2314,16 +2368,18 @@ pub fn run_window_res_agents[h: Pos, w: Pos](
             // Live camera switch while paused: immediately render the newly
             // selected focal agent's TRUE retina and DREAM viewport.
             if use_gpu {
-              cur_obs48 = observe_agent_into_buf[h, w](mut obs_buf, sim.mw, focal_agent)
+              render_agent_into_buf[h, w](mut obs_buf, sim.mw, focal_agent)
+              cur_obs48 = observe_agent[48, 64](sim.mw, focal_agent)
             } else {
               obs_cpu: Obs[h, w] = gpu.cpu { observe_agent[h, w](sim.mw, focal_agent) }
               cur_obs = obs_cpu
               cur_obs48 = Obs(rgb: pool_to_48x64[h, w](obs_cpu.rgb), body: obs_cpu.body)
             }
-            dream48 = decode_agent_dream_48(sim.cx, sim.fast_states[focal_agent])
+            dream48 = decode_agent_dream_48(sim.cx, sim_fast(sim, focal_agent))
             cur_mean_pred48 = dream48
-            prev_motor = sim.policy_traces[focal_agent].prev_motor
-            ring = sim.policy_traces[focal_agent].forage_ring
+            focal_trace = sim_trace(sim, focal_agent)
+            prev_motor = for k { focal_trace.prev_motor[k] }
+            ring = focal_trace.forage_ring
             cur_forage_rate = safe_clamp(sum(for k { ring[k] }), 0.0, 100.0, 0.0)
             if use_flow_dream {
               sample_budget = remaining_budget_ms(frame_start, ai_budget_ms, 4, 1)
