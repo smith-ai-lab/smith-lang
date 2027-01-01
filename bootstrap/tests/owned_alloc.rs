@@ -74,12 +74,26 @@ pub const ONCE: &[Test] = &[
         "mutating_list_of_owned_elements_inside_loop_is_refused",
         mutating_list_of_owned_elements_inside_loop_is_refused,
     ),
+    (
+        "multi_branch_if_list_join_and_nested_struct_no_uaf",
+        multi_branch_if_list_join_and_nested_struct_no_uaf,
+    ),
+    (
+        "pushing_lent_copy_structs_from_loop_into_secondary_lists_no_uaf_or_leak",
+        pushing_lent_copy_structs_from_loop_into_secondary_lists_no_uaf_or_leak,
+    ),
 ];
 
-pub const MACHINE: &[Test] = &[(
-    "poisoned_owned_programs_print_identical_output_on_host_target",
-    poisoned_owned_programs_print_identical_output_on_host_target,
-)];
+pub const MACHINE: &[Test] = &[
+    (
+        "poisoned_owned_programs_print_identical_output_on_host_target",
+        poisoned_owned_programs_print_identical_output_on_host_target,
+    ),
+    (
+        "multi_branch_list_join_and_lent_push_compiled_and_staticlib",
+        multi_branch_list_join_and_lent_push_compiled_and_staticlib,
+    ),
+];
 
 /// Lowers `source`, runs both unpoisoned and with `poison_freed` + freed-frame
 /// checking in the evaluator, and asserts identical status 0 and stdout.
@@ -1010,3 +1024,359 @@ fn main() <Console, Alloc> {
     let out = run_poisoned(ok);
     assert_eq!(String::from_utf8_lossy(&out), "5\n");
 }
+
+const MULTI_BRANCH_LIST_JOIN_SOURCE: &str = r#"use std.console (Console, print)
+use std.int (wrapping_add)
+use std.list (push)
+
+struct Row {
+  name: str
+  note: Option[str]
+  tags: List[str]
+  val: u64
+}
+
+struct Bundle {
+  rows: List[Row]
+  nums: List[u64]
+  tag: u64
+}
+
+fn make_rows(base: u64, n: u64) -> List[Row] <Alloc> {
+  mut xs: List[Row] = []
+  loop i in 0..n {
+    mut tags: List[str] = []
+    push(mut tags, "t_{i}")
+    push(mut xs, Row(
+      name: "r_{i}",
+      note: if i % 2 == 0 { .some("ok") } else { .none },
+      tags: tags,
+      val: wrapping_add(base, i),
+    ))
+  }
+  xs
+}
+
+fn make_bundle(flag: bool, n: u64) -> Bundle <Alloc> {
+  if flag {
+    mut nums: List[u64] = []
+    loop i in 0..n { push(mut nums, i) }
+    Bundle(rows: make_rows(10, n), nums: nums, tag: wrapping_add(n, 100))
+  } else {
+    Bundle(rows: [], nums: [], tag: 0)
+  }
+}
+
+fn sum_rows_with_churn(xs: List[Row]) -> u64 <Alloc> {
+  c1 = make_rows(900, 2)
+  c2 = make_rows(800, 4)
+  _ = c1.size
+  _ = c2.size
+  mut total: u64 = 0
+  loop r in xs {
+    total = wrapping_add(total, r.val)
+    total = wrapping_add(total, r.tags.size)
+  }
+  total
+}
+
+fn choose_bound(mode: u64, n: u64) -> List[Row] <Alloc> {
+  xs: List[Row] = if mode == 1 {
+    make_rows(10, n)
+  } else if mode == 2 {
+    mut ys: List[Row] = []
+    loop i in 0..n {
+      push(mut ys, Row(name: "b_{i}", note: .none, tags: ["a", "b"], val: wrapping_add(20, i)))
+    }
+    ys
+  } else {
+    []
+  }
+  xs
+}
+
+fn main() <Console, Alloc> {
+  mut acc: u64 = 0
+  // Test both odd and even list lengths (0..6) across bound and lent multi-branch joins.
+  loop n in 0..6 {
+    loop mode in 1..4 {
+      bound = choose_bound(mode, n)
+      acc = wrapping_add(acc, sum_rows_with_churn(bound))
+      lent_sum = sum_rows_with_churn(if mode == 1 {
+        make_rows(10, n)
+      } else if mode == 2 {
+        mut local: List[Row] = []
+        loop i in 0..n {
+          push(mut local, Row(name: "l_{i}", note: .some("x"), tags: ["k"], val: wrapping_add(30, i)))
+        }
+        local
+      } else {
+        []
+      })
+      acc = wrapping_add(acc, lent_sum)
+    }
+    b = make_bundle(n % 2 == 0, n)
+    acc = wrapping_add(acc, sum_rows_with_churn(b.rows))
+    acc = wrapping_add(acc, b.nums.size)
+    tag_from_temp = (if n % 2 == 0 {
+      make_bundle(true, n)
+    } else {
+      make_bundle(false, n)
+    }).tag
+    acc = wrapping_add(acc, tag_from_temp)
+  }
+  // Lending outer places across `if / else` must keep both outer lists alive.
+  a = make_rows(1, 2)
+  b = make_rows(5, 4)
+  acc = wrapping_add(acc, sum_rows_with_churn(if true { a } else { b }))
+  acc = wrapping_add(acc, sum_rows_with_churn(if false { a } else { b }))
+  acc = wrapping_add(acc, wrapping_add(a.size, b.size))
+  print("{acc}")
+}
+"#;
+
+const LENT_COPY_STRUCT_PUSH_SOURCE: &str = r#"use std.console (Console, print)
+use std.int (wrapping_add)
+use std.list (push)
+
+struct LabRow {
+  id: str
+  name: str
+  unit: Option[str]
+  note: Option[str]
+  value: f64
+  abnormal: bool
+  seq: u64
+}
+
+fn build_labs(n: u64) -> List[LabRow] <Alloc> {
+  mut xs: List[LabRow] = []
+  loop i in 0..n {
+    push(mut xs, LabRow(
+      id: "id_{i}",
+      name: if i % 2 == 0 { "z_lab_{i}" } else { "a_lab_{i}" },
+      unit: .some("mg/dL"),
+      note: if i % 2 == 0 { .some("ok") } else { .none },
+      value: 10.0,
+      abnormal: i == 0,
+      seq: i,
+    ))
+  }
+  xs
+}
+
+fn sort_labs(labs: mut List[LabRow]) {
+  n = labs.size
+  if n <= 1 { return }
+  loop i in 1..n {
+    loop k in 0..i {
+      j = i - k
+      if j > 0 and j < labs.size {
+        if labs[j - 1].name > labs[j].name {
+          tmp = labs[j - 1]
+          labs[j - 1] = labs[j]
+          labs[j] = tmp
+        }
+      }
+    }
+  }
+}
+
+fn filter_copy[T: Copy](xs: List[T], take_all: bool) -> List[T] <Alloc> {
+  mut made: List[T] = []
+  if take_all {
+    loop x in xs {
+      push(mut made, x)
+    }
+  }
+  made
+}
+
+fn run_visit(n: u64, do_filter: bool) -> u64 <Alloc> {
+  labs = build_labs(n)
+  mut notable: List[LabRow] = []
+  mut normal: List[LabRow] = []
+  if do_filter {
+    loop lab in labs {
+      if lab.abnormal {
+        push(mut notable, lab)
+      } else {
+        push(mut normal, lab)
+      }
+    }
+  }
+  // Allocate churn to expose any premature free of `labs` on the false branch.
+  mut clobber: List[u64] = [999999999, 999999999, 999999999, 999999999, 999999999, 999999999]
+  _ = clobber.size
+  sort_labs(mut notable)
+  sort_labs(mut normal)
+  mut total: u64 = 0
+  loop lab in notable {
+    total = wrapping_add(total, wrapping_add(lab.name.size, lab.seq))
+  }
+  loop lab in normal {
+    total = wrapping_add(total, wrapping_add(lab.name.size, lab.seq))
+  }
+  loop lab in labs {
+    total = wrapping_add(total, wrapping_add(lab.name.size, lab.seq))
+  }
+  copied = filter_copy(labs, do_filter)
+  total = wrapping_add(total, copied.size)
+  total
+}
+
+fn main() <Console, Alloc> {
+  mut acc: u64 = 0
+  loop n in 0..6 {
+    acc = wrapping_add(acc, run_visit(n, true))
+    acc = wrapping_add(acc, run_visit(n, false))
+  }
+  print("{acc}")
+}
+"#;
+
+/// Regression for `#2063` (1): multi-branch `if / else if / else` joins
+/// producing `List[T]` (both odd and even lengths, bound and lent) and structs
+/// with nested `List` fields must not free their result before use or leak.
+fn multi_branch_if_list_join_and_nested_struct_no_uaf() {
+    let out = run_poisoned(MULTI_BRANCH_LIST_JOIN_SOURCE);
+    assert!(!out.is_empty());
+    let program = smith::lower(MULTI_BRANCH_LIST_JOIN_SOURCE.as_bytes()).expect("compiles");
+    let (_, peak) = scalar::run_peak_memory(&program, usize::MAX);
+    assert!(
+        peak <= 256 * 1024,
+        "multi-branch list join leaked memory: peak = {peak} bytes"
+    );
+}
+
+/// Regression for `#2063` (2): pushing lent `Copy` heap-owning structs from
+/// `loop x in xs` into secondary `List[T]` buffers must neither mark the
+/// iterated `List` as consumed (leaking it or freeing it on sibling branches)
+/// nor corrupt it when sorting and reading afterwards.
+fn pushing_lent_copy_structs_from_loop_into_secondary_lists_no_uaf_or_leak() {
+    let out = run_poisoned(LENT_COPY_STRUCT_PUSH_SOURCE);
+    assert!(!out.is_empty());
+    let program = smith::lower(LENT_COPY_STRUCT_PUSH_SOURCE.as_bytes()).expect("compiles");
+    let (_, peak) = scalar::run_peak_memory(&program, usize::MAX);
+    assert!(
+        peak <= 256 * 1024,
+        "lent Copy struct push leaked iterated list: peak = {peak} bytes"
+    );
+}
+
+/// Regression for `#2063`: verifies both multi-branch `if / else if / else`
+/// `List[T]` joins and pushing lent `Copy` structs into secondary `List[T]`
+/// buffers under poisoned host execution and AOT `--emit staticlib` execution.
+fn multi_branch_list_join_and_lent_push_compiled_and_staticlib() {
+    let Some(host) = Target::host() else {
+        return;
+    };
+    let smith_bin = env!("CARGO_BIN_EXE_smith");
+    let dir = std::env::temp_dir().join(format!("smith_owned_2063_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    for (tag, source) in [
+        ("list_join", MULTI_BRANCH_LIST_JOIN_SOURCE),
+        ("lent_push", LENT_COPY_STRUCT_PUSH_SOURCE),
+    ] {
+        // 1. Poisoned evaluator vs poisoned host native executable.
+        let mut program = smith::lower(source.as_bytes()).expect("compiles");
+        handler::poison_freed(&mut program);
+        let eval_out = scalar::run(&program);
+        assert_eq!(eval_out.status, 0, "eval failed for {tag}");
+
+        let bytes = host.emit(&program);
+        let exe = crate::scratch::path(&format!("owned-2063-{tag}"));
+        crate::executable::write(&exe, &bytes);
+        let ran = crate::clock::output_within(&mut Command::new(&exe), true).unwrap();
+        assert!(
+            ran.status.success(),
+            "native poisoned binary failed for {tag}: {:?}",
+            ran.status
+        );
+        assert_eq!(
+            ran.stdout, eval_out.stdout,
+            "native poisoned output differed for {tag}"
+        );
+
+        // 2. AOT staticlib build & C-ABI execution.
+        if !host.supports_staticlib() {
+            continue;
+        }
+        let smith_path = dir.join(format!("{tag}.smith"));
+        std::fs::write(&smith_path, source.as_bytes()).expect("write smith source");
+        let archive = dir.join(format!("lib{tag}.a"));
+        let built = crate::clock::output_within(
+            Command::new(smith_bin)
+                .arg("build")
+                .arg(&smith_path)
+                .arg("--emit")
+                .arg("staticlib")
+                .arg("--symbol-prefix")
+                .arg(tag)
+                .arg("-o")
+                .arg(&archive),
+            true,
+        )
+        .expect("run smith build --emit staticlib");
+        assert!(
+            built.status.success(),
+            "staticlib build failed for {tag}: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+
+        let driver_c = dir.join(format!("{tag}_driver.c"));
+        let driver_src = format!(
+            r#"#include "{tag}.h"
+#include <stdio.h>
+static int32_t host_print(void* ctx, {tag}_instance* inst, int32_t stream, int32_t ptr, int32_t len) {{
+    (void)ctx; (void)stream;
+    uint8_t* mem = {tag}_memory_data(inst);
+    size_t mlen = {tag}_memory_len(inst);
+    if (!mem || ptr < 0 || len < 0 || (size_t)ptr + (size_t)len > mlen) return SMITH_AOT_ERR_TRAP;
+    fwrite(mem + ptr, 1, (size_t)len, stdout);
+    return SMITH_AOT_OK;
+}}
+int main(void) {{
+    {tag}_hosts hosts = {{ .console_print = host_print }};
+    {tag}_instance* inst = {tag}_new_with_hosts(&hosts, NULL);
+    if (!inst) return 10;
+    int32_t rc = {tag}_call_main(inst);
+    {tag}_free(inst);
+    return rc;
+}}
+"#
+        );
+        std::fs::write(&driver_c, driver_src).expect("write C driver");
+        let driver_exe = dir.join(format!("{tag}_driver"));
+        let cc_out = crate::clock::output_within(
+            Command::new("cc")
+                .arg("-O2")
+                .arg(&driver_c)
+                .arg(&archive)
+                .arg(format!("-I{}", dir.display()))
+                .arg("-lm")
+                .arg("-o")
+                .arg(&driver_exe),
+            true,
+        );
+        if let Ok(cc_res) = cc_out
+            && cc_res.status.success()
+        {
+            let aot_ran = crate::clock::output_within(&mut Command::new(&driver_exe), true)
+                .expect("run staticlib driver");
+            assert!(
+                aot_ran.status.success(),
+                "AOT staticlib trapped for {tag}: status={:?}",
+                aot_ran.status
+            );
+            assert_eq!(
+                aot_ran.stdout, eval_out.stdout,
+                "AOT staticlib output differed for {tag}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
