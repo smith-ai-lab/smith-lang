@@ -1591,9 +1591,11 @@ impl<'a> Checker<'a> {
         // Calling a proof-function field of a local struct, as `s.ordered(i, j, p)`.
         if call.through.is_none()
             && let Some((q, qpos)) = &call.qualifier
-            && let Some((_, Ty::Struct(s, _))) = body.names.iter().rev().find(|(n, _)| n == q)
+            && let Some((_, Ty::Struct(s, type_args))) =
+                body.names.iter().rev().find(|(n, _)| n == q)
         {
             let s = *s;
+            let sol: Vec<Option<Ty>> = type_args.iter().cloned().map(Some).collect();
             let def = &defs.file.structs[s];
             if let Some(fi) = def.fields.iter().position(|f| f.name == call.callee)
                 && let Some(raw) = defs.prop_of(&def.fields[fi].ty, &defs.struct_scopes[s], &[])
@@ -1615,7 +1617,9 @@ impl<'a> Checker<'a> {
                     );
                 }
                 let fn_prop = statements::subst_prop(&raw, &map);
-                if let Some(res) = self.check_prop_call(body, call, &fn_prop) {
+                if let Some(res) =
+                    self.check_prop_call_in_scope(body, call, &fn_prop, &defs.struct_scopes[s], sol)
+                {
                     return self.prop_ty(&res);
                 }
                 return Ty::Proof;
@@ -1627,7 +1631,7 @@ impl<'a> Checker<'a> {
             Some(through_expr @ Expr::Field { of, .. }) => match self.expr(body, of, &Want::Any) {
                 Ty::Unknown => return self.unknown_call(body, call),
                 receiver => {
-                    if let Ty::Struct(s, _) = &receiver {
+                    if let Ty::Struct(s, type_args) = &receiver {
                         let def = &defs.file.structs[*s];
                         if let Some(fi) = def.fields.iter().position(|f| f.name == call.callee)
                             && let Some(raw) =
@@ -1646,7 +1650,14 @@ impl<'a> Checker<'a> {
                                 );
                             }
                             let fn_prop = statements::subst_prop(&raw, &map);
-                            if let Some(res) = self.check_prop_call(body, call, &fn_prop) {
+                            let sol = type_args.iter().cloned().map(Some).collect();
+                            if let Some(res) = self.check_prop_call_in_scope(
+                                body,
+                                call,
+                                &fn_prop,
+                                &defs.struct_scopes[*s],
+                                sol,
+                            ) {
                                 return self.prop_ty(&res);
                             }
                             return Ty::Proof;

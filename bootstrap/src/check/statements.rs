@@ -498,6 +498,35 @@ fn all_vars_prop(prop: &Prop, out: &mut HashSet<String>) {
     }
 }
 
+/// Substitutes type parameters in `Prop::Fn` parameter types using `sol`.
+pub(super) fn subst_prop_ty(prop: &Prop, sol: &[Option<Ty>]) -> Prop {
+    if sol.is_empty() {
+        return prop.clone();
+    }
+    match prop {
+        Prop::Bool { .. } => prop.clone(),
+        Prop::Tuple(items) => Prop::Tuple(items.iter().map(|p| subst_prop_ty(p, sol)).collect()),
+        Prop::Enum { def, cases } => Prop::Enum {
+            def: *def,
+            cases: cases
+                .iter()
+                .map(|(n, p)| (n.clone(), subst_prop_ty(p, sol)))
+                .collect(),
+        },
+        Prop::Fn { params, result } => Prop::Fn {
+            params: params
+                .iter()
+                .map(|p| PropParam {
+                    name: p.name.clone(),
+                    ty: p.ty.partial(sol),
+                    prop: p.prop.as_ref().map(|pr| subst_prop_ty(pr, sol)),
+                })
+                .collect(),
+            result: Box::new(subst_prop_ty(result, sol)),
+        },
+    }
+}
+
 /// Capture-avoiding substitution of free names in `prop`.
 pub(super) fn subst_prop(prop: &Prop, map: &HashMap<String, Expr>) -> Prop {
     if map.is_empty() {
@@ -1007,10 +1036,24 @@ impl<'a> Checker<'a> {
         call: &Call,
         fn_prop: &Prop,
     ) -> Option<Prop> {
-        let mut sol: Vec<Option<Ty>> = (0..body.scope.names.len())
+        let sol: Vec<Option<Ty>> = (0..body.scope.names.len())
             .map(|i| Some(Ty::Param(i)))
             .collect();
-        let (res, _) = self.check_prop_call_args(body, call, fn_prop, body.scope, &mut sol)?;
+        self.check_prop_call_in_scope(body, call, fn_prop, body.scope, sol)
+    }
+
+    /// Checks a call to a value whose proof type is `Prop::Fn` with parameter
+    /// types resolved in `vars` and instantiated by `sol`.
+    pub(super) fn check_prop_call_in_scope(
+        &mut self,
+        body: &mut Body<'a>,
+        call: &Call,
+        fn_prop: &Prop,
+        vars: &Scope,
+        mut sol: Vec<Option<Ty>>,
+    ) -> Option<Prop> {
+        sol.resize(vars.names.len(), None);
+        let (res, _) = self.check_prop_call_args(body, call, fn_prop, vars, &mut sol)?;
         let res = self.evaluate_prop(body, &res);
         self.assume_prop(body, &res);
         body.expr_props.insert(addr(call), res.clone());
@@ -1328,7 +1371,7 @@ impl<'a> Checker<'a> {
             Expr::Field { of, name, pos } => {
                 // Struct proof field, e.g. `s.ordered`
                 let of_ty = self.expr(body, of, &Want::Any);
-                if let Ty::Struct(s, _) = of_ty {
+                if let Ty::Struct(s, type_args) = of_ty {
                     let def = &self.defs.file.structs[s];
                     let fi = def.fields.iter().position(|f| &f.name == name)?;
                     let raw =
@@ -1346,7 +1389,9 @@ impl<'a> Checker<'a> {
                             },
                         );
                     }
-                    let res = subst_prop(&raw, &map);
+                    let mut sol: Vec<Option<Ty>> = type_args.into_iter().map(Some).collect();
+                    sol.resize(self.defs.struct_scopes[s].names.len(), None);
+                    let res = subst_prop_ty(&subst_prop(&raw, &map), &sol);
                     body.expr_props.insert(addr(expr), res.clone());
                     return Some(res);
                 }
@@ -1367,7 +1412,7 @@ impl<'a> Checker<'a> {
                 // 1. Calling a struct proof field: `s.ordered(i, j, p)`
                 if let Some(Expr::Field { of, .. }) = call.through.as_deref() {
                     let of_ty = self.expr(body, of, &Want::Any);
-                    if let Ty::Struct(s, _) = of_ty {
+                    if let Ty::Struct(s, type_args) = of_ty {
                         let def = &self.defs.file.structs[s];
                         if let Some(fi) = def.fields.iter().position(|f| f.name == call.callee)
                             && let Some(raw) = self.defs.prop_of(
@@ -1388,7 +1433,14 @@ impl<'a> Checker<'a> {
                                 );
                             }
                             let fn_prop = subst_prop(&raw, &map);
-                            return self.check_prop_call(body, call, &fn_prop);
+                            let sol = type_args.into_iter().map(Some).collect();
+                            return self.check_prop_call_in_scope(
+                                body,
+                                call,
+                                &fn_prop,
+                                &self.defs.struct_scopes[s],
+                                sol,
+                            );
                         }
                     }
                 }
@@ -1853,7 +1905,13 @@ impl<'a> Checker<'a> {
 
     /// Checks compound proof fields of a struct construction (such as
     /// `ordered` in `Sorted`), with the data field arguments substituted in.
-    pub(super) fn check_struct_proof_fields(&mut self, body: &mut Body<'a>, call: &Call, s: usize) {
+    pub(super) fn check_struct_proof_fields(
+        &mut self,
+        body: &mut Body<'a>,
+        call: &Call,
+        s: usize,
+        sol: &[Option<Ty>],
+    ) {
         let def = &self.defs.file.structs[s];
         let mut map = HashMap::new();
         for arg in call.field_args() {
@@ -1879,6 +1937,8 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        let mut padded = sol.to_vec();
+        padded.resize(self.defs.struct_scopes[s].names.len(), None);
         for arg in call.field_args() {
             if let Some((name, _)) = &arg.name
                 && let Some(i) = def.fields.iter().position(|f| &f.name == name)
@@ -1887,7 +1947,7 @@ impl<'a> Checker<'a> {
                     self.defs
                         .prop_of(&def.fields[i].ty, &self.defs.struct_scopes[s], &[])
             {
-                let expected = subst_prop(&raw, &map);
+                let expected = subst_prop_ty(&subst_prop(&raw, &map), &padded);
                 self.check_proof_expr(body, &arg.value, &expected);
             }
         }

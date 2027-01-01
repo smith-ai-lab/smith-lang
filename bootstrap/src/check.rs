@@ -10421,6 +10421,13 @@ impl<'a> Typed<'a> {
             }
             sol
         };
+        if self
+            .types
+            .get(&addr(call))
+            .is_some_and(|t| defs.is_proof_ty(t))
+        {
+            return Callee::Unknown;
+        }
         if self.value_calls.contains(&addr(call)) {
             return Callee::Value;
         }
@@ -13248,7 +13255,7 @@ impl<'a> Checker<'a> {
             }
             Expr::Field { of, name, pos } => {
                 let ty = self.field_expr(body, of, name, *pos, want);
-                if let Some(Ty::Struct(s, _)) = self.types.get(&addr(&**of)).cloned() {
+                if let Some(Ty::Struct(s, type_args)) = self.types.get(&addr(&**of)).cloned() {
                     let def = &defs.file.structs[s];
                     if let Some(fi) = def.fields.iter().position(|f| f.name == *name)
                         && let Some(raw) =
@@ -13265,7 +13272,10 @@ impl<'a> Checker<'a> {
                                 },
                             );
                         }
-                        let prop = statements::subst_prop(&raw, &map);
+                        let mut sol: Vec<Option<Ty>> = type_args.into_iter().map(Some).collect();
+                        sol.resize(defs.struct_scopes[s].names.len(), None);
+                        let prop =
+                            statements::subst_prop_ty(&statements::subst_prop(&raw, &map), &sol);
                         body.expr_props.insert(addr(expr), prop);
                     }
                 }
