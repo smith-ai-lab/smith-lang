@@ -53,6 +53,10 @@ pub const ONCE: &[Test] = &[
         a_number_above_the_greatest_i128_is_above_every_negative_number_and_every_number_below_it,
     ),
     (
+        "a_wide_unsigned_number_compares_above_positive_signed_narrow_and_same_bit_negative_wide_numbers",
+        a_wide_unsigned_number_compares_above_positive_signed_narrow_and_same_bit_negative_wide_numbers,
+    ),
+    (
         "a_wide_number_divided_by_a_number_gives_the_quotient_and_the_remainder_exactly",
         a_wide_number_divided_by_a_number_gives_the_quotient_and_the_remainder_exactly,
     ),
@@ -473,6 +477,52 @@ fn a_number_above_the_greatest_i128_is_above_every_negative_number_and_every_num
         "false false false true true true\ntrue true false false false true\n.greater .less\n",
         "for\n{source}"
     );
+}
+
+/// A wide unsigned product above `i128::MAX` has no common 128-bit hull with a
+/// signed type, whether the signed value is narrow and positive (even when its
+/// value exceeds or equals the wide product's low 64-bit word) or wide and
+/// negative with the exact same 128-bit pattern.
+fn a_wide_unsigned_number_compares_above_positive_signed_narrow_and_same_bit_negative_wide_numbers()
+{
+    let source = with_header(
+        concat!(
+            "fn main() <Console, Alloc> {\n",
+            "  pa: u64 = 18446744073709551615\n",
+            "  pb: u64 = 18446744073709551615\n",
+            "  p = pa * pb\n",
+            "  qa: i16 = 32767\n",
+            "  qb: i16 = 32767\n",
+            "  q = qa + qb\n",
+            "  ra: i16 = 1\n",
+            "  rb: i16 = 0\n",
+            "  r = ra + rb\n",
+            "  s: -36893488147419103232..2 = -36893488147419103231\n",
+            "  print(\"{p < q} {p <= q} {p == q} {p > q} {p >= q} {p != q}\")\n",
+            "  print(\"{q < p} {q <= p} {q == p} {q > p} {q >= p} {q != p}\")\n",
+            "  print(\"{Ord.compare(p, q)} {Ord.compare(q, p)}\")\n",
+            "  print(\"{p < r} {p <= r} {p == r} {p > r} {p >= r} {p != r}\")\n",
+            "  print(\"{r < p} {r <= p} {r == p} {r > p} {r >= p} {r != p}\")\n",
+            "  print(\"{Ord.compare(p, r)} {Ord.compare(r, p)}\")\n",
+            "  print(\"{p < s} {p <= s} {p == s} {p > s} {p >= s} {p != s}\")\n",
+            "  print(\"{s < p} {s <= p} {s == p} {s > p} {s >= p} {s != p}\")\n",
+            "  print(\"{Ord.compare(p, s)} {Ord.compare(s, p)}\")\n",
+            "}\n",
+        )
+        .to_string(),
+    );
+    let expected = concat!(
+        "false false false true true true\n",
+        "true true false false false true\n",
+        ".greater .less\n",
+        "false false false true true true\n",
+        "true true false false false true\n",
+        ".greater .less\n",
+        "false false false true true true\n",
+        "true true false false false true\n",
+        ".greater .less\n",
+    );
+    assert_eq!(stdout(&source), expected, "for\n{source}");
 }
 
 /// A product that needs more than 64 bits, and the type of 64 bits or fewer it

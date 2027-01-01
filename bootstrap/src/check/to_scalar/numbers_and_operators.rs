@@ -396,16 +396,23 @@ impl<'a> Lowering<'a> {
         if let (Ty::Float(_), Ty::Float(_)) = (ta.strip_unit(), tb.strip_unit()) {
             return (self.typed.defs.bool_ty(), vec![out.float_equal(a[0], b[0])]);
         }
+        if let (Ty::Int(x), Ty::Int(y)) = (ta.strip_unit(), tb.strip_unit())
+            && (x.wide() || y.wide())
+        {
+            let (a, b) = (self.wide_from(out, *x, &a), self.wide_from(out, *y, &b));
+            // Each side is as signed as the range it was written with, not as
+            // the range both are taken at.
+            let signed = |side: &Expr| matches!(self.typed.type_of(side, env).strip_unit(), Ty::Int(t) if t.signed());
+            let sides = (signed(&call.args[0].value), signed(&call.args[1].value));
+            return (
+                self.typed.defs.bool_ty(),
+                vec![self.wide_equal(out, sides, &a, &b)],
+            );
+        }
         if let Some(mixed) = Mixed::of(&ta, &tb) {
             return (
                 self.typed.defs.bool_ty(),
                 vec![mixed.stand(out, a[0], b[0]).0],
-            );
-        }
-        if matches!(ta.strip_unit(), Ty::Int(t) if t.wide()) {
-            return (
-                self.typed.defs.bool_ty(),
-                vec![self.wide_equal(out, &a, &b)],
             );
         }
         (
@@ -469,18 +476,19 @@ impl<'a> Lowering<'a> {
         if let (Ty::Float(_), Ty::Float(_)) = (ty.strip_unit(), other.strip_unit()) {
             return self.float_comparison(out, answers, (a, b));
         }
-        if let Some(mixed) = Mixed::of(&ty, &other) {
-            return self.mixed_comparison(out, mixed, answers, (a, b));
-        }
-        if let Ty::Int(t) = ty.strip_unit()
-            && t.wide()
+        if let (Ty::Int(x_ty), Ty::Int(y_ty)) = (ty.strip_unit(), other.strip_unit())
+            && (x_ty.wide() || y_ty.wide())
         {
+            let (a_wide, b_wide) = (
+                self.wide_from(out, *x_ty, &a_all),
+                self.wide_from(out, *y_ty, &b_all),
+            );
             // `a <= b` is not `b < a`, and `a >= b` is not `a < b`.
             let (x, y, flip) = match answers {
-                [Some(true), Some(false), Some(false)] => (&a_all, &b_all, false),
-                [Some(false), Some(false), Some(true)] => (&b_all, &a_all, false),
-                [Some(true), Some(true), Some(false)] => (&b_all, &a_all, true),
-                [Some(false), Some(true), Some(true)] => (&a_all, &b_all, true),
+                [Some(true), Some(false), Some(false)] => (&a_wide, &b_wide, false),
+                [Some(false), Some(false), Some(true)] => (&b_wide, &a_wide, false),
+                [Some(true), Some(true), Some(false)] => (&b_wide, &a_wide, true),
+                [Some(false), Some(true), Some(true)] => (&a_wide, &b_wide, true),
                 _ => return None,
             };
             // Each side is as signed as the range it was written with: the range
@@ -488,7 +496,7 @@ impl<'a> Lowering<'a> {
             // 128 bits does and a negative one.
             let signed = |side: &Expr| matches!(self.typed.type_of(side, env).strip_unit(), Ty::Int(t) if t.signed());
             let (first, second) = (signed(&call.args[0].value), signed(&call.args[1].value));
-            let sides = if std::ptr::eq(x, &a_all) {
+            let sides = if std::ptr::eq(x, &a_wide) {
                 (first, second)
             } else {
                 (second, first)
@@ -499,6 +507,9 @@ impl<'a> Lowering<'a> {
             }
             let one = out.int(form::Bits::B8, 1);
             return Some(vec![out.binary(form::Binary::Xor, below, one)]);
+        }
+        if let Some(mixed) = Mixed::of(&ty, &other) {
+            return self.mixed_comparison(out, mixed, answers, (a, b));
         }
         let less = match ty.strip_unit() {
             Ty::Int(t) if t.signed() => form::Compare::LessS,
@@ -645,11 +656,11 @@ impl<'a> Lowering<'a> {
             unreachable!("checked")
         };
         let (a, b) = (self.wide_from(out, *x, &a), self.wide_from(out, *y, &b));
-        let equal = self.wide_equal(out, &a, &b);
         // Each side is as signed as the range it was written with, not as the
         // range both are taken at.
         let signed = |side: &Expr| matches!(self.typed.type_of(side, env).strip_unit(), Ty::Int(t) if t.signed());
         let sides = (signed(&call.args[0].value), signed(&call.args[1].value));
+        let equal = self.wide_equal(out, sides, &a, &b);
         let below = self.wide_less(out, sides, &a, &b);
         let case = |out: &mut Out<'a>, name: &str| {
             let k = defs.case_of(defs.order, name).expect("a case");
@@ -1870,7 +1881,7 @@ impl Mixed {
         let (Ty::Int(a), Ty::Int(b)) = (first.strip_unit(), second.strip_unit()) else {
             return None;
         };
-        if a == b || a.hull(*b).is_some() {
+        if a == b || a.wide() || b.wide() || a.hull(*b).is_some() {
             return None;
         }
         Some(Mixed {
@@ -2148,15 +2159,26 @@ impl<'a> Lowering<'a> {
         out.choose(differ, a_negative, ordered)
     }
 
-    /// Whether `a` and `b`, both two words, are the same number.
+    /// Whether `a` and `b`, both two words, are the same number, where each is
+    /// a signed number when its flag says so and is not negative otherwise.
     pub(super) fn wide_equal(
         &mut self,
         out: &mut Out<'a>,
+        (a_signed, b_signed): (bool, bool),
         a: &[form::Value],
         b: &[form::Value],
     ) -> form::Value {
         let low = out.compare(form::Compare::Equal, a[0], b[0]);
         let high = out.compare(form::Compare::Equal, a[1], b[1]);
-        out.binary(form::Binary::And, low, high)
+        let same = out.binary(form::Binary::And, low, high);
+        if a_signed == b_signed {
+            return same;
+        }
+        let signed = if a_signed { a } else { b };
+        let zero = out.int(form::Bits::B64, 0);
+        let negative = out.compare(form::Compare::LessS, signed[1], zero);
+        let one = out.int(form::Bits::B8, 1);
+        let not_negative = out.binary(form::Binary::Xor, negative, one);
+        out.binary(form::Binary::And, not_negative, same)
     }
 }
