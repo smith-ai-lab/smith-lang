@@ -62,6 +62,10 @@ pub const ONCE: &[Test] = &[
         "component_std_ui_measure_and_on_event_dispatch_runs_in_node",
         component_std_ui_measure_and_on_event_dispatch_runs_in_node,
     ),
+    (
+        "component_trait_method_with_handled_and_imported_effects",
+        component_trait_method_with_handled_and_imported_effects,
+    ),
 ];
 
 fn component_target() -> Target {
@@ -1321,3 +1325,83 @@ console.log(JSON.stringify(calls));
         );
     }
 }
+
+fn component_trait_method_with_handled_and_imported_effects() {
+    let handled_source = br#"
+use std.sql
+
+struct Item {
+  id: Int
+  name: str
+}
+
+pub fn run_handled() -> str <Alloc> {
+  sql.SqlRo(
+    query: fn(stmt) {
+      match stmt {
+        .fragment(frag) {
+          rendered = sql.render_fragment_sqlite(frag)
+          row = sql.RowData(columns: [
+            sql.ColumnValue(name: "id", value: .integer(7)),
+            sql.ColumnValue(name: "name", value: .text(rendered.sql)),
+          ])
+          .ok([row])
+        }
+        _ { .ok([]) }
+      }
+    },
+    body: {
+      f = sql.fragment("SELECT id, name FROM items")
+      res: Result[List[Item], sql.Error] = sql.query_fragment(f)
+      match res {
+        .ok(items) {
+          if items.size == 1 {
+            items[0].name
+          } else {
+            "empty"
+          }
+        }
+        .err(_) { "err" }
+      }
+    },
+  )
+}
+"#;
+    let handled = compile_component(handled_source).unwrap_or_else(|e| panic!("{e:?}"));
+    let validated = validate_component(&handled.bytes).expect("valid handled component");
+    assert_eq!(validated.exports, vec!["run-handled"]);
+    assert!(
+        !handled.wit.contains("import sql"),
+        "handled SqlRo should not become a WIT import:\n{}",
+        handled.wit
+    );
+
+    let imported_source = br#"
+effect Store {
+  fn read_key(k: str) -> str <Alloc>
+}
+
+trait Loader[T] {
+  fn load(k: str) -> T <Store, Alloc>
+}
+
+impl Loader[str] {
+  fn load(k: str) -> str <Store, Alloc> {
+    read_key(k)
+  }
+}
+
+pub fn get_value(k: str) -> str <Store, Alloc> {
+  load(k)
+}
+"#;
+    let imported = compile_component(imported_source).unwrap_or_else(|e| panic!("{e:?}"));
+    let validated = validate_component(&imported.bytes).expect("valid imported component");
+    assert_eq!(validated.exports, vec!["get-value"]);
+    assert!(
+        imported.wit.contains("read-key"),
+        "unhandled Store effect should be lowered to a WIT import:\n{}",
+        imported.wit
+    );
+}
+
