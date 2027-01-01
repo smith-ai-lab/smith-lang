@@ -48,6 +48,14 @@ pub const ONCE: &[Test] = &[
         "escaping_loop_values_option_str_aliased_from_helper_does_not_uaf",
         escaping_loop_values_option_str_aliased_from_helper_does_not_uaf,
     ),
+    (
+        "loop_with_readonly_copy_helper_and_match_break_reclaims",
+        loop_with_readonly_copy_helper_and_match_break_reclaims,
+    ),
+    (
+        "conditional_carry_ring_with_entry_root_and_struct_array_index_reclaims",
+        conditional_carry_ring_with_entry_root_and_struct_array_index_reclaims,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -480,3 +488,129 @@ fn main() <Console, Alloc> {
     assert!(out.status.success(), "program exited with {:?}", out.status);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "80 79.0\n");
 }
+
+/// Regression test for `#1983`: a loop calling a helper that copies a
+/// read-only input array into a fresh array and stores a `u64` parameter into a
+/// local buffer — inside an event-style `loop` with `match` + `break` and an
+/// inner loop — must NOT mark parameters as `arg_stored` or reject `CarryRing`
+/// on unreachable post-`break` continuations. Peak memory must stay constant.
+fn loop_with_readonly_copy_helper_and_match_break_reclaims() {
+    let make = |n: usize| {
+        format!(
+            r#"use std.console (Console, print)
+use std.int (wrapping_add)
+use std.list (push)
+
+fn copy_and_tag(src: [4, 4, 2]f32, tag: u64) -> ([4, 4, 2]f32, u64) <Alloc> {{
+  mut local: List[u64] = []
+  push(mut local, tag)
+  res: [4, 4, 2]f32 = for i, j, k {{ src[i, j, k] + float(tag % 5) }}
+  v = if local.size > 0 {{ local[0] }} else {{ 0 }}
+  (res, wrapping_add(v, 1))
+}}
+
+fn main() <Console, Alloc, Diverge> {{
+  mut buf: [4, 4, 2]f32 = for _i, _j, _k {{ 0.0 }}
+  mut step: u64 = 0
+  mut total: u64 = 0
+  loop {{
+    ev: Option[u64] = if step >= {n} {{ .none }} else {{ .some(step) }}
+    match ev {{
+      .none {{ break }}
+      .some(t) {{
+        mut inner_sum: u64 = 0
+        loop j in 0..3 {{
+          inner_sum = wrapping_add(inner_sum, j)
+        }}
+        (next_buf, next_tag) = copy_and_tag(buf, wrapping_add(t, inner_sum))
+        buf = next_buf
+        total = wrapping_add(total, next_tag)
+        step = wrapping_add(step, 1)
+      }}
+    }}
+  }}
+  print("{{step}}|{{total}}|{{buf[0, 0, 0]}}")
+}}
+"#
+        )
+    };
+    let (out_small, peak_small) = run_checked(&make(10));
+    let (out_large, peak_large) = run_checked(&make(80));
+    assert!(
+        String::from_utf8_lossy(&out_small).starts_with("10|"),
+        "unexpected small output: {:?}",
+        String::from_utf8_lossy(&out_small)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_large).starts_with("80|"),
+        "unexpected large output: {:?}",
+        String::from_utf8_lossy(&out_large)
+    );
+    assert_eq!(
+        peak_small, peak_large,
+        "peak memory grew with iterations: 10 rounds = {peak_small} B, 80 rounds = {peak_large} B"
+    );
+}
+
+/// Regression test for `#1983`:
+/// 1. A conditional `CarryRing` with multiple roots where one root remains at
+///    its pre-loop entry pointer (`new == entry`) while another root is updated
+///    every iteration must still rotate safely (reclaiming in constant peak
+///    memory without UAF under poisoned-frame checking).
+/// 2. Dynamically indexing a `[4]Struct` containing both `Address` (`str`) and
+///    `u64` fields inside the loop must not merge `Address` and `Int(B64)`
+///    equivalence classes through the aggregate stack frame.
+fn conditional_carry_ring_with_entry_root_and_struct_array_index_reclaims() {
+    let make = |n: usize| {
+        format!(
+            r#"use std.console (Console, print)
+use std.int (wrapping_add)
+
+struct Item {{
+  label: str
+  count: u64
+}}
+
+fn update_pair(a: [4, 4, 2]f32, b: [4, 4, 2]f32, touch_b: bool, step: u64) -> ([4, 4, 2]f32, [4, 4, 2]f32) <Alloc> {{
+  next_a: [4, 4, 2]f32 = for i, j, k {{ a[i, j, k] * 0.0 + float(step) + float(i + j + k) }}
+  next_b = if touch_b {{
+    for i, j, k {{ b[i, j, k] * 0.0 + float(step) }}
+  }} else {{
+    b
+  }}
+  (next_a, next_b)
+}}
+
+fn main() <Console, Alloc> {{
+  mut a: [4, 4, 2]f32 = for _i, _j, _k {{ 1.0 }}
+  mut b: [4, 4, 2]f32 = for _i, _j, _k {{ 2.0 }}
+  items: [4]Item = [
+    Item(label: "a", count: 1),
+    Item(label: "b", count: 2),
+    Item(label: "c", count: 3),
+    Item(label: "d", count: 4),
+  ]
+  mut acc: u64 = 0
+  loop i in 0..{n} {{
+    idx = i % 4
+    picked = items[idx]
+    acc = wrapping_add(acc, wrapping_add(picked.count, picked.label.size))
+    (na, nb) = update_pair(a, b, false, i)
+    a = na
+    b = nb
+  }}
+  print("{{acc}}|{{a[0, 0, 0]}}|{{b[0, 0, 0]}}")
+}}
+"#
+        )
+    };
+    let (out_small, peak_small) = run_checked(&make(10));
+    let (out_large, peak_large) = run_checked(&make(80));
+    assert_eq!(String::from_utf8_lossy(&out_small), "33|9.0|2.0\n");
+    assert_eq!(String::from_utf8_lossy(&out_large), "280|79.0|2.0\n");
+    assert_eq!(
+        peak_small, peak_large,
+        "peak memory grew with untouched entry root: 10 rounds = {peak_small} B, 80 rounds = {peak_large} B"
+    );
+}
+

@@ -35,6 +35,8 @@ struct FnMeta {
 /// allocations returned by a call.
 pub struct CallSummaries {
     meta: Vec<FnMeta>,
+    /// Per function: whether it is conservatively forced (e.g. a task poll).
+    forced: Vec<bool>,
     /// Flat `[a * nr + r]` per function: whether result `r` can alias or hold
     /// memory reachable from parameter `a`.
     arg_to_result: Vec<bool>,
@@ -44,6 +46,9 @@ pub struct CallSummaries {
     /// Flat `[a]` per function: whether the function (or a callee) stores an
     /// address or 64-bit word into memory reachable from parameter `a`.
     arg_stored: Vec<bool>,
+    /// Per function: parameter pairs `(a1, a2)` that share an equivalence group
+    /// inside the function and at least one of which is mutated (`arg_stored`).
+    mutated_arg_pairs: Vec<Vec<(usize, usize)>>,
     /// Flat `[r]` per function: whether result `r` (when `Type::Address`)
     /// cannot alias any input parameter of the function.
     result_fresh: Vec<bool>,
@@ -76,9 +81,11 @@ impl CallSummaries {
         }
         let mut summaries = CallSummaries {
             meta,
+            forced: forced.to_vec(),
             arg_to_result: vec![false; total_a2r],
             result_to_result: vec![false; total_r2r],
             arg_stored: vec![false; total_stored],
+            mutated_arg_pairs: vec![Vec::new(); nf],
             result_fresh: vec![false; total_fresh],
         };
         for (k, &is_forced) in forced.iter().enumerate() {
@@ -124,8 +131,14 @@ impl CallSummaries {
         }
 
         let holds_ty = |ty: Type| ty == Type::Address || ty == Type::Int(Bits::B64);
+        let is_opaque_runtime =
+            |f: &Function| f.name.starts_with("<gpu_") || f.name.starts_with("<window_");
         let mut dirty: Vec<bool> = (0..nf)
-            .map(|k| !forced[k] && !program.functions[k].blocks.is_empty())
+            .map(|k| {
+                !forced[k]
+                    && !program.functions[k].blocks.is_empty()
+                    && !is_opaque_runtime(&program.functions[k])
+            })
             .collect();
         let mut next_dirty = vec![false; nf];
         let mut return_groups: Vec<(usize, usize)> = Vec::new();
@@ -137,7 +150,8 @@ impl CallSummaries {
                     continue;
                 }
                 let mut fn_changed = false;
-                let (mut groups, constant, stored_groups) = grouped_with(f, Some(&summaries));
+                let (mut groups, constant, _) = grouped_with(f, Some(&summaries));
+                let mutated = mutated_values(f, &mut groups, &constant, &summaries);
                 let m_np = summaries.meta[k].np;
                 let m_nr = summaries.meta[k].nr;
                 let a2r_off = summaries.meta[k].a2r_off;
@@ -149,9 +163,20 @@ impl CallSummaries {
                         continue;
                     }
                     let ga = groups.find(p.0);
-                    if stored_groups[ga] && !summaries.arg_stored[stored_off + a] {
+                    if mutated[p.0] && !summaries.arg_stored[stored_off + a] {
                         summaries.arg_stored[stored_off + a] = true;
                         fn_changed = true;
+                    }
+                    if mutated[p.0] {
+                        for (b, pb) in params.iter().enumerate() {
+                            if b != a && holds_ty(f.types[pb.0]) && groups.find(pb.0) == ga {
+                                let pair = if a < b { (a, b) } else { (b, a) };
+                                if !summaries.mutated_arg_pairs[k].contains(&pair) {
+                                    summaries.mutated_arg_pairs[k].push(pair);
+                                    fn_changed = true;
+                                }
+                            }
+                        }
                     }
                     for block in &f.blocks {
                         if let End::Return(values) = &block.end {
@@ -208,7 +233,10 @@ impl CallSummaries {
                 if fn_changed {
                     any_changed = true;
                     for &caller in &caller_list[caller_offsets[k]..caller_offsets[k + 1]] {
-                        if !forced[caller] && !program.functions[caller].blocks.is_empty() {
+                        if !forced[caller]
+                            && !program.functions[caller].blocks.is_empty()
+                            && !is_opaque_runtime(&program.functions[caller])
+                        {
                             next_dirty[caller] = true;
                         }
                     }
@@ -220,7 +248,7 @@ impl CallSummaries {
             std::mem::swap(&mut dirty, &mut next_dirty);
         }
         for (k, f) in program.functions.iter().enumerate() {
-            if forced[k] || f.blocks.is_empty() {
+            if forced[k] || f.blocks.is_empty() || is_opaque_runtime(f) {
                 continue;
             }
             let m_np = summaries.meta[k].np;
@@ -236,6 +264,16 @@ impl CallSummaries {
             }
         }
         summaries
+    }
+
+    pub fn is_forced(&self, function: usize) -> bool {
+        self.forced.get(function).copied().unwrap_or(true)
+    }
+
+    pub fn mutated_arg_pairs(&self, function: usize) -> &[(usize, usize)] {
+        self.mutated_arg_pairs
+            .get(function)
+            .map_or(&[], Vec::as_slice)
     }
 
     pub fn result_is_fresh(&self, function: usize, result_idx: usize) -> bool {
@@ -942,6 +980,92 @@ fn grouped_with(f: &Function, summaries: Option<&CallSummaries>) -> (Groups, Vec
             constant[i.results[0].0] = true;
         }
     }
+    let mut frame_base: Vec<Option<usize>> = vec![None; f.types.len()];
+    let mut frame_bytes: Vec<u64> = vec![0; f.types.len()];
+    let mut frame_loaded = vec![false; f.types.len()];
+    let mut frame_addr_escapes = vec![false; f.types.len()];
+    for block in &f.blocks {
+        for i in &block.instructions {
+            match &i.op {
+                Op::Frame { bytes } => {
+                    frame_base[i.results[0].0] = Some(i.results[0].0);
+                    frame_bytes[i.results[0].0] = *bytes;
+                }
+                Op::Binary { a, .. } if f.types[i.results[0].0] == Type::Address => {
+                    frame_base[i.results[0].0] = frame_base[a.0];
+                }
+                _ => {}
+            }
+        }
+    }
+    for block in &f.blocks {
+        for i in &block.instructions {
+            match &i.op {
+                Op::Load { address, .. } => {
+                    if let Some(fb) = frame_base[address.0] {
+                        frame_loaded[fb] = true;
+                    }
+                }
+                Op::Store { value, .. } => {
+                    if let Some(fb) = frame_base[value.0] {
+                        frame_addr_escapes[fb] = true;
+                    }
+                }
+                Op::Choose {
+                    then, otherwise, ..
+                } => {
+                    if let Some(fb) = frame_base[then.0] {
+                        frame_addr_escapes[fb] = true;
+                    }
+                    if let Some(fb) = frame_base[otherwise.0] {
+                        frame_addr_escapes[fb] = true;
+                    }
+                }
+                Op::Call { function, args } => {
+                    for (a, arg) in args.iter().enumerate() {
+                        if let Some(fb) = frame_base[arg.0] {
+                            let escapes_call = match summaries {
+                                None => true,
+                                Some(s) => {
+                                    s.is_forced(*function)
+                                        || s.arg_stored(*function, a)
+                                        || (0..i.results.len())
+                                            .any(|r| s.arg_to_result(*function, a, r))
+                                }
+                            };
+                            if escapes_call {
+                                frame_addr_escapes[fb] = true;
+                            }
+                        }
+                    }
+                }
+                Op::System { args, .. } => {
+                    for arg in args {
+                        if let Some(fb) = frame_base[arg.0] {
+                            frame_addr_escapes[fb] = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for v in block.end.operands() {
+            if let Some(fb) = frame_base[v.0] {
+                frame_addr_escapes[fb] = true;
+            }
+        }
+    }
+    let is_write_only_frame =
+        |v: Value| frame_base[v.0].is_some_and(|fb| !frame_loaded[fb] && !frame_addr_escapes[fb]);
+    // A non-escaping `Op::Frame` larger than 8 bytes is a typed aggregate
+    // scratch buffer (e.g. dynamic array indexing `[N]Struct`), never an 8-byte
+    // `Address <-> Int(B64)` bitcast slot. Keep its `Int(B64)` accesses in a
+    // separate per-frame group from its `Address` accesses so scalar fields of
+    // a struct do not merge with heap-pointer fields.
+    let typed_local_frame =
+        |v: Value| frame_base[v.0].filter(|&fb| !frame_addr_escapes[fb] && frame_bytes[fb] > 8);
+    let mut frame_b64_rep: Vec<Option<Value>> = vec![None; f.types.len()];
+
     let mut stored_values: Vec<Value> = Vec::new();
     let mut join = |a: Value, b: Value| {
         if !constant[a.0] && !constant[b.0] {
@@ -960,18 +1084,40 @@ fn grouped_with(f: &Function, summaries: Option<&CallSummaries>) -> (Groups, Vec
                     join(i.results[0], *then);
                     join(i.results[0], *otherwise);
                 }
-                Op::Load { address, .. } if holds(&i.results[0]) => join(i.results[0], *address),
+                Op::Load { address, .. } if holds(&i.results[0]) => {
+                    if f.types[i.results[0].0] == Type::Int(Bits::B64)
+                        && let Some(fb) = typed_local_frame(*address)
+                    {
+                        if let Some(rep) = frame_b64_rep[fb] {
+                            join(i.results[0], rep);
+                        } else if !constant[i.results[0].0] {
+                            frame_b64_rep[fb] = Some(i.results[0]);
+                        }
+                    } else {
+                        join(i.results[0], *address);
+                    }
+                }
                 Op::Store { address, value, .. } if holds(value) => {
-                    join(*value, *address);
-                    if !constant[address.0] {
-                        stored_values.push(*address);
+                    if !is_write_only_frame(*address) {
+                        if f.types[value.0] == Type::Int(Bits::B64)
+                            && let Some(fb) = typed_local_frame(*address)
+                        {
+                            if let Some(rep) = frame_b64_rep[fb] {
+                                join(*value, rep);
+                            } else if !constant[value.0] {
+                                frame_b64_rep[fb] = Some(*value);
+                            }
+                        } else {
+                            join(*value, *address);
+                            if !constant[address.0] {
+                                stored_values.push(*address);
+                            }
+                        }
                     }
                 }
                 Op::Call { function, args } => {
                     if let Some(s) = summaries {
-                        let any_stored =
-                            (0..args.len()).any(|a| holds(&args[a]) && s.arg_stored(*function, a));
-                        if any_stored {
+                        if s.is_forced(*function) {
                             let mut first: Option<Value> = None;
                             for v in args.iter().chain(&i.results) {
                                 if holds(v) && !constant[v.0] {
@@ -988,7 +1134,19 @@ fn grouped_with(f: &Function, summaries: Option<&CallSummaries>) -> (Groups, Vec
                                 }
                             }
                         } else {
+                            for &(a1, a2) in s.mutated_arg_pairs(*function) {
+                                if a1 < args.len()
+                                    && a2 < args.len()
+                                    && holds(&args[a1])
+                                    && holds(&args[a2])
+                                {
+                                    join(args[a1], args[a2]);
+                                }
+                            }
                             for (a, arg) in args.iter().enumerate() {
+                                if s.arg_stored(*function, a) && !constant[arg.0] {
+                                    stored_values.push(*arg);
+                                }
                                 if !holds(arg) || constant[arg.0] {
                                     continue;
                                 }
@@ -1062,6 +1220,130 @@ fn grouped_with(f: &Function, summaries: Option<&CallSummaries>) -> (Groups, Vec
         stored_groups[groups.find(v.0)] = true;
     }
     (groups, constant, stored_groups)
+}
+
+/// Computes, for each value `v` of `f`, whether memory reachable from `v` can
+/// receive a store of an address or 64-bit word (directly, through a callee
+/// with `arg_stored`, or via a task/region move).
+///
+/// Unlike undirected union-find `groups`, this propagates strictly backward
+/// from store *address* operands (and through `Load` -> `Store` only when a
+/// loaded value itself flows into a mutated address), so storing a `u64`
+/// scalar parameter into a local stack frame or copying a read-only input array
+/// into a fresh allocation never marks the parameter as mutated.
+fn mutated_values(
+    f: &Function,
+    groups: &mut Groups,
+    constant: &[bool],
+    summaries: &CallSummaries,
+) -> Vec<bool> {
+    let n = f.types.len();
+    let holds = |v: &Value| f.types[v.0] == Type::Address || f.types[v.0] == Type::Int(Bits::B64);
+    let mut mutated = vec![false; n];
+    let mut loaded_mutated_group = vec![false; n];
+
+    for block in &f.blocks {
+        for i in &block.instructions {
+            match &i.op {
+                Op::Store { address, value, .. } if holds(value) && !constant[address.0] => {
+                    mutated[address.0] = true;
+                }
+                Op::Call { function, args } => {
+                    for (a, arg) in args.iter().enumerate() {
+                        if holds(arg) && !constant[arg.0] && summaries.arg_stored(*function, a) {
+                            mutated[arg.0] = true;
+                        }
+                    }
+                }
+                Op::System {
+                    call: System::RegionKeep | System::TaskMove | System::RegionMove,
+                    args,
+                } => {
+                    for arg in args {
+                        if holds(arg) && !constant[arg.0] {
+                            mutated[arg.0] = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn mark_val(mutated: &mut [bool], constant: &[bool], changed: &mut bool, v: Value) {
+        if !constant[v.0] && !mutated[v.0] {
+            mutated[v.0] = true;
+            *changed = true;
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        for block in &f.blocks {
+            for jump in jumps(&block.end) {
+                for (arg, param) in jump.args.iter().zip(&f.blocks[jump.block].params) {
+                    if holds(param) && mutated[param.0] && holds(arg) {
+                        mark_val(&mut mutated, constant, &mut changed, *arg);
+                    }
+                }
+            }
+            for i in block.instructions.iter().rev() {
+                match &i.op {
+                    Op::Binary { a, .. }
+                        if f.types[i.results[0].0] == Type::Address && mutated[i.results[0].0] =>
+                    {
+                        mark_val(&mut mutated, constant, &mut changed, *a);
+                    }
+                    Op::Choose {
+                        then, otherwise, ..
+                    } if holds(&i.results[0]) && mutated[i.results[0].0] => {
+                        mark_val(&mut mutated, constant, &mut changed, *then);
+                        mark_val(&mut mutated, constant, &mut changed, *otherwise);
+                    }
+                    Op::Load { address, .. } if holds(&i.results[0]) && mutated[i.results[0].0] => {
+                        mark_val(&mut mutated, constant, &mut changed, *address);
+                        if !constant[address.0] {
+                            let g = groups.find(address.0);
+                            if !loaded_mutated_group[g] {
+                                loaded_mutated_group[g] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                    Op::Store { address, value, .. }
+                        if holds(value)
+                            && !constant[address.0]
+                            && loaded_mutated_group[groups.find(address.0)] =>
+                    {
+                        mark_val(&mut mutated, constant, &mut changed, *value);
+                    }
+                    Op::System {
+                        call: System::OwnedFreeze,
+                        args,
+                    } if mutated[i.results[0].0] => {
+                        mark_val(&mut mutated, constant, &mut changed, args[0]);
+                    }
+                    Op::Call { function, args } => {
+                        for (r, res) in i.results.iter().enumerate() {
+                            if holds(res) && mutated[res.0] {
+                                for (a, arg) in args.iter().enumerate() {
+                                    if holds(arg) && summaries.arg_to_result(*function, a, r) {
+                                        mark_val(&mut mutated, constant, &mut changed, *arg);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    mutated
 }
 
 /// The rounds of the function's loops that end by releasing what they took.
@@ -1256,7 +1538,7 @@ pub fn carry_rings(
     if has_suspend_or_unwind {
         return Vec::new();
     }
-    let (loops, _) = natural_loops(f);
+    let (loops, dom) = natural_loops(f);
     if loops.is_empty() {
         return Vec::new();
     }
@@ -1341,11 +1623,15 @@ pub fn carry_rings(
         }
     }
 
-    // Precompute incoming edges per block for merge-block tracing.
+    // Precompute incoming edges from reachable blocks per block for merge-block
+    // tracing (unreachable post-`break` continuations are not in `l.blocks` and
+    // can never execute).
     let mut incoming: Vec<Vec<(usize, usize)>> = vec![Vec::new(); f.blocks.len()];
     for (b, block) in f.blocks.iter().enumerate() {
-        for (j, jump) in jumps(&block.end).iter().enumerate() {
-            incoming[jump.block].push((b, j));
+        if dom.tin[b] != 0 {
+            for (j, jump) in jumps(&block.end).iter().enumerate() {
+                incoming[jump.block].push((b, j));
+            }
         }
     }
 
@@ -1356,6 +1642,15 @@ pub fn carry_rings(
         summaries: &'a CallSummaries,
     }
 
+    fn combine_opt(a: Option<BackKind>, b: Option<BackKind>, self_idx: usize) -> Option<BackKind> {
+        match (a, b) {
+            (Some(x), Some(y)) => Some(combine_back_kind(x, y, self_idx)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn classify_arg(
         ctx: &ClassifyCtx<'_>,
         v: Value,
@@ -1364,69 +1659,117 @@ pub fn carry_rings(
         in_loop: &[u32],
         loop_stamp: u32,
         visiting: &mut Vec<usize>,
-    ) -> BackKind {
+        memo: &mut [(u32, BackKind)],
+        memo_stamp: u32,
+        hit_cycle: &mut bool,
+    ) -> Option<BackKind> {
+        if memo[v.0].0 == memo_stamp {
+            return Some(memo[v.0].1);
+        }
         if visiting.contains(&v.0) {
-            return BackKind::Unknown;
+            // Back-edge of an inner phi cycle inside `l`: contributes lattice
+            // bottom so the least fixed point is determined by the non-cyclic
+            // incoming paths (e.g. an inner `while`/`for` loop that leaves an
+            // outer loop-carried variable unchanged or conditionally updates it).
+            *hit_cycle = true;
+            return None;
         }
         let Some(def) = ctx.def_of[v.0] else {
-            return BackKind::Unknown;
+            return Some(BackKind::Unknown);
         };
-        match def {
+        let mut local_cycle = false;
+        let res = match def {
             Def::Param(b, pi) => {
                 if b == header {
-                    return BackKind::Same(pi);
-                }
-                if in_loop[b] != loop_stamp {
-                    return BackKind::Unknown;
-                }
-                visiting.push(v.0);
-                let mut acc: Option<BackKind> = None;
-                for &(pred, j) in &ctx.incoming[b] {
-                    if in_loop[pred] != loop_stamp {
-                        acc = Some(BackKind::Unknown);
-                        break;
+                    Some(BackKind::Same(pi))
+                } else if in_loop[b] != loop_stamp {
+                    Some(BackKind::Unknown)
+                } else {
+                    visiting.push(v.0);
+                    let mut acc: Option<BackKind> = None;
+                    for &(pred, j) in &ctx.incoming[b] {
+                        if in_loop[pred] != loop_stamp {
+                            acc = Some(BackKind::Unknown);
+                            break;
+                        }
+                        let jump = &jumps(&ctx.f.blocks[pred].end)[j];
+                        let k = classify_arg(
+                            ctx,
+                            jump.args[pi],
+                            self_idx,
+                            header,
+                            in_loop,
+                            loop_stamp,
+                            visiting,
+                            memo,
+                            memo_stamp,
+                            &mut local_cycle,
+                        );
+                        acc = combine_opt(acc, k, self_idx);
+                        if acc == Some(BackKind::Unknown) {
+                            break;
+                        }
                     }
-                    let jump = &jumps(&ctx.f.blocks[pred].end)[j];
-                    let k = classify_arg(
-                        ctx,
-                        jump.args[pi],
-                        self_idx,
-                        header,
-                        in_loop,
-                        loop_stamp,
-                        visiting,
-                    );
-                    acc = Some(match acc {
-                        None => k,
-                        Some(prev) => combine_back_kind(prev, k, self_idx),
-                    });
-                    if acc == Some(BackKind::Unknown) {
-                        break;
-                    }
+                    visiting.pop();
+                    acc
                 }
-                visiting.pop();
-                acc.unwrap_or(BackKind::Unknown)
             }
             Def::Inst(b, ii, ri) => {
                 let inst = &ctx.f.blocks[b].instructions[ii];
                 match &inst.op {
-                    Op::Constant(Constant::Data(_) | Constant::Null) => BackKind::Fresh,
+                    Op::Constant(Constant::Data(_) | Constant::Null) => Some(BackKind::Fresh),
                     Op::System {
                         call: System::Allocate | System::OwnedFreeze,
                         ..
-                    } if in_loop[b] == loop_stamp => BackKind::Fresh,
-                    Op::Call { function, .. }
-                        if in_loop[b] == loop_stamp
-                            && ctx.summaries.result_is_fresh(*function, ri) =>
-                    {
-                        BackKind::Fresh
+                    } if in_loop[b] == loop_stamp => Some(BackKind::Fresh),
+                    Op::Call { function, args } if in_loop[b] == loop_stamp => {
+                        if ctx.summaries.result_is_fresh(*function, ri) {
+                            Some(BackKind::Fresh)
+                        } else if !ctx.summaries.is_forced(*function) {
+                            visiting.push(v.0);
+                            let mut acc = Some(BackKind::Fresh);
+                            for (a, arg) in args.iter().enumerate() {
+                                if ctx.summaries.arg_to_result(*function, a, ri) {
+                                    let k = classify_arg(
+                                        ctx,
+                                        *arg,
+                                        self_idx,
+                                        header,
+                                        in_loop,
+                                        loop_stamp,
+                                        visiting,
+                                        memo,
+                                        memo_stamp,
+                                        &mut local_cycle,
+                                    );
+                                    acc = combine_opt(acc, k, self_idx);
+                                    if acc == Some(BackKind::Unknown) {
+                                        break;
+                                    }
+                                }
+                            }
+                            visiting.pop();
+                            acc
+                        } else {
+                            Some(BackKind::Unknown)
+                        }
                     }
                     Op::Binary { a, .. }
                         if in_loop[b] == loop_stamp && ctx.f.types[v.0] == Type::Address =>
                     {
                         visiting.push(v.0);
-                        let k =
-                            classify_arg(ctx, *a, self_idx, header, in_loop, loop_stamp, visiting);
+                        let k = classify_arg(
+                            ctx,
+                            *a,
+                            self_idx,
+                            header,
+                            in_loop,
+                            loop_stamp,
+                            visiting,
+                            memo,
+                            memo_stamp,
+                            &mut local_cycle,
+                        );
                         visiting.pop();
                         k
                     }
@@ -1435,18 +1778,42 @@ pub fn carry_rings(
                     } if in_loop[b] == loop_stamp => {
                         visiting.push(v.0);
                         let kt = classify_arg(
-                            ctx, *then, self_idx, header, in_loop, loop_stamp, visiting,
+                            ctx,
+                            *then,
+                            self_idx,
+                            header,
+                            in_loop,
+                            loop_stamp,
+                            visiting,
+                            memo,
+                            memo_stamp,
+                            &mut local_cycle,
                         );
                         let ko = classify_arg(
-                            ctx, *otherwise, self_idx, header, in_loop, loop_stamp, visiting,
+                            ctx,
+                            *otherwise,
+                            self_idx,
+                            header,
+                            in_loop,
+                            loop_stamp,
+                            visiting,
+                            memo,
+                            memo_stamp,
+                            &mut local_cycle,
                         );
                         visiting.pop();
-                        combine_back_kind(kt, ko, self_idx)
+                        combine_opt(kt, ko, self_idx)
                     }
-                    _ => BackKind::Unknown,
+                    _ => Some(BackKind::Unknown),
                 }
             }
+        };
+        if local_cycle {
+            *hit_cycle = true;
+        } else if let Some(k) = res {
+            memo[v.0] = (memo_stamp, k);
         }
+        res
     }
 
     let classify_ctx = ClassifyCtx {
@@ -1465,6 +1832,8 @@ pub fn carry_rings(
     let mut forbid_stamp = vec![0u32; n];
     let mut alloc_stamp = vec![0u32; n];
     let mut visiting = Vec::new();
+    let mut memo = vec![(0u32, BackKind::Unknown); n];
+    let mut memo_stamp = 0u32;
 
     for (li, l) in loops.iter().enumerate() {
         if l.entries.is_empty() || l.back_edges.is_empty() {
@@ -1489,13 +1858,27 @@ pub fn carry_rings(
 
         // Exclude any group that receives a store into memory NOT made in `l`
         // (e.g. storing into an outer mutable container) OR stores a non-constant
-        // `Type::Address` pointer into memory (which can chain allocations across
-        // iterations, as in recursive linked structures).
+        // `Type::Address` pointer into non-frame memory (which can chain
+        // allocations across iterations, as in recursive linked structures).
+        let is_local_frame = |mut v: Value| -> bool {
+            for _ in 0..8 {
+                match def_of[v.0] {
+                    Some(Def::Inst(b, ii, _)) => match &f.blocks[b].instructions[ii].op {
+                        Op::Frame { .. } => return in_loop[b] == loop_stamp,
+                        Op::Binary { a, .. } if f.types[v.0] == Type::Address => v = *a,
+                        _ => return false,
+                    },
+                    _ => return false,
+                }
+            }
+            false
+        };
         for &b in &l.blocks {
             for i in &f.blocks[b].instructions {
                 match &i.op {
                     Op::Store { address, value, .. }
                         if !constant[address.0]
+                            && !is_local_frame(*address)
                             && ((holds(value.0) && !oracle.is_made(address.0))
                                 || (f.types[value.0] == Type::Address && !constant[value.0])) =>
                     {
@@ -1581,10 +1964,12 @@ pub fn carry_rings(
             let mut per_param: Vec<Vec<BackKind>> = Vec::with_capacity(param_indices.len());
             let mut ok = true;
             for &pi in &param_indices {
+                memo_stamp += 1;
                 let mut kinds = Vec::with_capacity(l.back_edges.len());
                 for &(b, j) in &l.back_edges {
                     let jump = &jumps(&f.blocks[b].end)[j];
                     visiting.clear();
+                    let mut hit_cycle = false;
                     let k = classify_arg(
                         &classify_ctx,
                         jump.args[pi],
@@ -1593,7 +1978,11 @@ pub fn carry_rings(
                         &in_loop,
                         loop_stamp,
                         &mut visiting,
-                    );
+                        &mut memo,
+                        memo_stamp,
+                        &mut hit_cycle,
+                    )
+                    .unwrap_or(BackKind::Unknown);
                     if k == BackKind::Unknown {
                         ok = false;
                         break;
@@ -1697,8 +2086,9 @@ pub fn carry_rings(
         }
 
         // Drop any eligible group that shares a multi-result `Op::Call` with a
-        // non-eligible `Type::Address` result (since a call has one `results`
-        // stack parameter).
+        // non-eligible `Type::Address` result that escapes the iteration (or is
+        // forbidden), since a call has one `results` stack parameter. Non-escaping
+        // iteration-local sibling results are safe to allocate on the ring.
         loop {
             let elig_set: Vec<usize> = eligible.iter().map(|e| e.group).collect();
             let mut drop_group: Option<usize> = None;
@@ -1715,9 +2105,15 @@ pub fn carry_rings(
                             continue;
                         }
                         let any_in = addr_groups.iter().any(|g| elig_set.contains(g));
-                        let all_same = addr_groups.iter().all(|g| *g == addr_groups[0]);
-                        if any_in && !all_same {
-                            drop_group = addr_groups.into_iter().find(|g| elig_set.contains(g));
+                        if !any_in {
+                            continue;
+                        }
+                        let has_bad_non_elig = addr_groups.iter().any(|&g| {
+                            !elig_set.contains(&g)
+                                && (oracle.escapes_iter(g) || fn_escapes[g] || forbidden_group[g])
+                        });
+                        if has_bad_non_elig {
+                            drop_group = addr_groups.iter().copied().find(|g| elig_set.contains(g));
                             break 'check_calls;
                         }
                     }
@@ -1765,15 +2161,52 @@ pub fn carry_rings(
             par
         });
 
-        // Merge all unconditional 2-slot groups into one ring; give each
-        // remaining group its own ring (up to 6 rings per loop).
+        // Eligible groups that share a multi-result `Op::Call` must share one
+        // `CarryRing` (since the call takes one `results` stack). Build
+        // connected components over `eligible` indices.
+        let mut comp = Groups::new(eligible.len());
+        let elig_index: std::collections::HashMap<usize, usize> = eligible
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| (e.group, idx))
+            .collect();
+        for &b in &l.blocks {
+            for i in &f.blocks[b].instructions {
+                if let Op::Call { .. } = i.op {
+                    let mut first_idx: Option<usize> = None;
+                    for r in &i.results {
+                        if f.types[r.0] == Type::Address
+                            && !constant[r.0]
+                            && let Some(&idx) = elig_index.get(&groups.find(r.0))
+                        {
+                            if let Some(f0) = first_idx {
+                                comp.join(f0, idx);
+                            } else {
+                                first_idx = Some(idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut comp_buckets: std::collections::BTreeMap<usize, Vec<EligibleGroup>> =
+            std::collections::BTreeMap::new();
+        for (idx, e) in eligible.into_iter().enumerate() {
+            comp_buckets.entry(comp.find(idx)).or_default().push(e);
+        }
+
+        // Merge all unconditional 2-slot components into one ring; give each
+        // remaining component its own ring (up to 32 rings per loop).
         let mut uncond_groups: Vec<EligibleGroup> = Vec::new();
-        let mut other_groups: Vec<EligibleGroup> = Vec::new();
-        for e in eligible {
-            if e.slots == 2 && e.unconditional_back.iter().all(|&u| u) {
-                uncond_groups.push(e);
+        let mut other_components: Vec<Vec<EligibleGroup>> = Vec::new();
+        for (_, group_vec) in comp_buckets {
+            if group_vec
+                .iter()
+                .all(|e| e.slots == 2 && e.unconditional_back.iter().all(|&u| u))
+            {
+                uncond_groups.extend(group_vec);
             } else {
-                other_groups.push(e);
+                other_components.push(group_vec);
             }
         }
 
@@ -1781,9 +2214,9 @@ pub fn carry_rings(
         if !uncond_groups.is_empty() {
             buckets.push(uncond_groups);
         }
-        for e in other_groups {
-            if buckets.len() < 6 {
-                buckets.push(vec![e]);
+        for c in other_components {
+            if buckets.len() < 32 {
+                buckets.push(c);
             }
         }
 

@@ -597,10 +597,16 @@ fn with_state(
     for ring in carry {
         f.types.push(NEXT);
         let rf = Value(f.types.len() - 1);
+        let cond_ring = ring.unconditional_back.iter().any(|&u| !u);
+        let entry_bytes = if cond_ring {
+            8 * ring.roots.len() as u64
+        } else {
+            0
+        };
         block0_prefix.push(Instruction {
             results: vec![rf],
             op: Op::Frame {
-                bytes: 32 * ring.slots as u64,
+                bytes: 32 * ring.slots as u64 + entry_bytes,
             },
             at: Place::NONE,
         });
@@ -1367,7 +1373,15 @@ fn with_state(
                     });
                 }
                 for &ri in &entered_rings {
-                    emit_carry_init(&mut f, &mut tail, &carry[ri], ring_frames[ri], pool, ch);
+                    emit_carry_init(
+                        &mut f,
+                        &mut tail,
+                        &carry[ri],
+                        ring_frames[ri],
+                        pool,
+                        ch,
+                        &on.args,
+                    );
                 }
                 f.blocks[k].instructions.extend(tail);
                 on.args.splice(0..0, state.values());
@@ -1417,6 +1431,8 @@ fn with_state(
                         &mut f,
                         &mut cur_ins,
                         slot,
+                        ring_frames[ri],
+                        carry[ri].slots,
                         &carry[ri].roots,
                         &orig_params[carry[ri].header],
                         &on.args,
@@ -1461,7 +1477,15 @@ fn with_state(
                 }
             }
             for &ri in &entered_rings {
-                emit_carry_init(&mut f, &mut cur_ins, &carry[ri], ring_frames[ri], pool, ch);
+                emit_carry_init(
+                    &mut f,
+                    &mut cur_ins,
+                    &carry[ri],
+                    ring_frames[ri],
+                    pool,
+                    ch,
+                    &on.args,
+                );
             }
             on.args.splice(0..0, state.values());
             f.blocks[cur_b].instructions = cur_ins;
@@ -2507,7 +2531,10 @@ fn joining_functions(
 }
 
 /// Emits initialization of every generation slot of `ring` in `ring_frame` on
-/// loop entry, calling `<stack_new>(pool)` for each slot.
+/// loop entry, calling `<stack_new>(pool)` for each slot. For conditional
+/// rings, also saves each root's pre-loop entry pointer after the slot array
+/// so `emit_roots_changed` can treat an untouched root still pointing to
+/// pre-loop memory as safe to rotate past.
 fn emit_carry_init(
     f: &mut Function,
     out: &mut Vec<Instruction>,
@@ -2515,6 +2542,7 @@ fn emit_carry_init(
     ring_frame: Value,
     pool: Option<Value>,
     carry_helpers: usize,
+    entry_args: &[Value],
 ) {
     for s in 0..ring.slots {
         let pair = fresh(f);
@@ -2529,6 +2557,33 @@ fn emit_carry_init(
         let base_off = (s as u64) * 32;
         store_pair(f, out, ring_frame, base_off, pair);
         store_pair(f, out, ring_frame, base_off + 16, pair);
+    }
+    if ring.unconditional_back.iter().any(|&u| !u) {
+        let base = (ring.slots as u64) * 32;
+        for (idx, &ri) in ring.roots.iter().enumerate() {
+            let off = fresh_int(f, out, base + (idx as u64) * 8);
+            f.types.push(NEXT);
+            let addr = Value(f.types.len() - 1);
+            out.push(Instruction {
+                results: vec![addr],
+                op: Op::Binary {
+                    op: Binary::Add,
+                    a: ring_frame,
+                    b: off,
+                    secret: false,
+                },
+                at: Place::NONE,
+            });
+            out.push(Instruction {
+                results: Vec::new(),
+                op: Op::Store {
+                    ty: NEXT,
+                    address: addr,
+                    value: entry_args[ri],
+                },
+                at: Place::NONE,
+            });
+        }
     }
 }
 
@@ -2599,12 +2654,17 @@ fn emit_carry_cleanup(
     }
 }
 
-/// Emits a `B8` condition that is `1` iff every root in `roots` received a
-/// different address on this back-edge (`jump_args[r] != header_params[r]`).
+/// Emits a `B8` condition that is `1` iff every root in `roots` either
+/// received a different address on this back-edge (`new != old`) or still
+/// holds its pre-loop entry pointer (`new == entry`, which lies outside the
+/// ring's generation stacks and therefore cannot be freed by rotation).
+#[allow(clippy::too_many_arguments)]
 fn emit_roots_changed(
     f: &mut Function,
     out: &mut Vec<Instruction>,
     cmp_slot: Value,
+    ring_frame: Value,
+    slots: usize,
     roots: &[usize],
     header_params: &[Value],
     jump_args: &[Value],
@@ -2621,7 +2681,8 @@ fn emit_roots_changed(
     };
     let one = emit(f, out, Op::Constant(Constant::Int(1)), Type::Int(Bits::B8));
     let mut acc = one;
-    for &ri in roots {
+    let entry_base = (slots as u64) * 32;
+    for (idx, &ri) in roots.iter().enumerate() {
         let old_v = header_params[ri];
         let new_v = jump_args[ri];
         out.push(Instruction {
@@ -2660,7 +2721,28 @@ fn emit_roots_changed(
             },
             LEFT,
         );
-        let eq = emit(
+        let off = fresh_int(f, out, entry_base + (idx as u64) * 8);
+        let entry_addr = emit(
+            f,
+            out,
+            Op::Binary {
+                op: Binary::Add,
+                a: ring_frame,
+                b: off,
+                secret: false,
+            },
+            NEXT,
+        );
+        let entry_n = emit(
+            f,
+            out,
+            Op::Load {
+                ty: LEFT,
+                address: entry_addr,
+            },
+            LEFT,
+        );
+        let eq_old = emit(
             f,
             out,
             Op::Compare {
@@ -2671,13 +2753,35 @@ fn emit_roots_changed(
             },
             Type::Int(Bits::B8),
         );
-        let ne = emit(
+        let ne_old = emit(
             f,
             out,
             Op::Binary {
                 op: Binary::Xor,
-                a: eq,
+                a: eq_old,
                 b: one,
+                secret: false,
+            },
+            Type::Int(Bits::B8),
+        );
+        let eq_entry = emit(
+            f,
+            out,
+            Op::Compare {
+                op: Compare::Equal,
+                a: new_n,
+                b: entry_n,
+                secret: false,
+            },
+            Type::Int(Bits::B8),
+        );
+        let safe = emit(
+            f,
+            out,
+            Op::Binary {
+                op: Binary::Or,
+                a: ne_old,
+                b: eq_entry,
                 secret: false,
             },
             Type::Int(Bits::B8),
@@ -2688,7 +2792,7 @@ fn emit_roots_changed(
             Op::Binary {
                 op: Binary::And,
                 a: acc,
-                b: ne,
+                b: safe,
                 secret: false,
             },
             Type::Int(Bits::B8),

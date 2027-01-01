@@ -1411,6 +1411,50 @@ fn test_gpu_blit_buffer_to_texture_offscreen_parity_and_overlays() -> Result[(),
   expect { true }
 }
 
+fn test_hud_mem_formats_above_999_mb_without_clamp() -> Result[(), Failed] <Alloc> {
+  w = init_world(42)
+  body: [8]f32 = for _ { 0.5 }
+  obs = make_obs(make_gradient_rgb_48(false), body)
+  pred = make_obs(make_gradient_rgb_48(true), body)
+
+  t_mb = VizTelemetry(..default_telem(), mem_mb: 512.4)
+  t_gb_lo = VizTelemetry(..default_telem(), mem_mb: 1536.0)
+  t_gb_hi = VizTelemetry(..default_telem(), mem_mb: 18500.0)
+
+  v_mb = build_chrome_and_hud_vertices(w, obs, pred, true, t_mb)
+  v_gb_lo = build_chrome_and_hud_vertices(w, obs, pred, true, t_gb_lo)
+  v_gb_hi = build_chrome_and_hud_vertices(w, obs, pred, true, t_gb_hi)
+
+  try expect { vertices_valid(v_mb) and vertices_valid(v_gb_lo) and vertices_valid(v_gb_hi) }
+  try expect { v_gb_hi.size < 10000 }
+  try expect { scene_l1_diff(v_mb, v_gb_lo) > 0.1 }
+  // 1.5 GB vs 18.1 GB must produce distinct HUD geometry (no 999.0 MB clamp).
+  expect { scene_l1_diff(v_gb_lo, v_gb_hi) > 0.1 }
+}
+
+fn test_profile_frame_stages_rss_stays_bounded() -> Result[(), Failed] <Gpu, Alloc> {
+  // Warm up with 4 frames, then run 20 more frames at 160x120 and verify live
+  // RSS stays bounded (an unreclaimed per-frame leak grows linearly with frames).
+  _warm = gpu.cpu {
+    Time(
+      now: { instant(100) },
+      sleep: fn(_d) {},
+      body: { profile_frame_stages_res[120, 160](res_160x120(), 4, 42, false) },
+    )
+  }
+  rss_before = live_rss_mb()
+  rep = gpu.cpu {
+    Time(
+      now: { instant(100) },
+      sleep: fn(_d) {},
+      body: { profile_frame_stages_res[120, 160](res_160x120(), 20, 42, false) },
+    )
+  }
+  rss_after = live_rss_mb()
+  try expect { rep.frames == 20 }
+  expect { rss_after - rss_before < 30.0 }
+}
+
 
 
 
