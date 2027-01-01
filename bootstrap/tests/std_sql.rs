@@ -217,6 +217,10 @@ pub const ONCE: &[Test] = &[
         "sql_s3_list_pagination_percent_encoding_and_sync_replicator",
         sql_s3_list_pagination_percent_encoding_and_sync_replicator,
     ),
+    (
+        "sql_query_fragment_under_handlers",
+        sql_query_fragment_under_handlers,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -7634,3 +7638,92 @@ fn main() <Console, Alloc> {
     assert_eq!(lines[1], "s3_urls:true:true");
     assert_eq!(lines[2], "sync_idempotent:1:0:0");
 }
+
+fn sql_query_fragment_under_handlers() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs (memory as fs_memory)
+use std.sql
+
+struct Item {
+  id: Int
+  name: str
+}
+
+fn load_items() -> Result[List[Item], sql.Error] <sql.SqlRo, Alloc> {
+  f = sql.fragment("SELECT id, name FROM items WHERE id > ")
+    |> sql.param(0)
+  sql.query_fragment(f)
+}
+
+fn load_items_rw() -> Result[List[Item], sql.Error] <sql.Sql, Alloc> {
+  f = sql.fragment("SELECT id, name FROM items")
+  sql.query_fragment(f)
+}
+
+fn main() <Console, Alloc> {
+  mut calls: 0..100 = 0
+  sql.SqlRo(
+    query: fn(stmt) {
+      c = calls
+      if c < 99 {
+        calls = c + 1
+      }
+      match stmt {
+        .fragment(frag) {
+          rendered = sql.render_fragment_sqlite(frag)
+          row = sql.RowData(columns: [
+            sql.ColumnValue(name: "id", value: .integer(42)),
+            sql.ColumnValue(name: "name", value: .text(rendered.sql)),
+          ])
+          .ok([row])
+        }
+        _ { .ok([]) }
+      }
+    },
+    body: {
+      match load_items() {
+        .ok(items) {
+          if items.size == 1 {
+            print("custom:{items[0].id}:{items[0].name}")
+          } else {
+            print("custom:wrong:{items.size}")
+          }
+        }
+        .err(e) { print("custom:err:{e}") }
+      }
+    },
+  )
+  print("calls:{calls}")
+
+  with sql.memory()
+  match load_items_rw() {
+    .ok(_) { print("mem:ok") }
+    .err(e) { print("mem:err:{e}") }
+  }
+
+  with fs_memory([])
+  _ = sql.open("test.smdb") {
+    match load_items_rw() {
+      .ok(_) { print("open:ok") }
+      .err(e) { print("open:err:{e}") }
+    }
+  }
+}
+"#;
+    let out = run_eval(source);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "custom:42:SELECT id, name FROM items WHERE id > ?");
+    assert_eq!(lines[1], "calls:1");
+    assert!(
+        lines[2].starts_with("mem:err:"),
+        "expected sql.memory() to return an error for raw fragment, got: {}",
+        lines[2]
+    );
+    assert!(
+        lines[3].starts_with("open:err:"),
+        "expected sql.open() to return an error for raw fragment, got: {}",
+        lines[3]
+    );
+}
+

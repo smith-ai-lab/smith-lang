@@ -1623,12 +1623,17 @@ impl<'a> Lowering<'a> {
             Template::Free(f) if !defs.is_operation(f) => {
                 defs.signatures[f].effects.iter().collect()
             }
+            Template::Impl(i, fi) => {
+                let info = defs.impls[i]
+                    .as_ref()
+                    .expect("an implementation that is known");
+                defs.trait_sigs[info.of][fi].effects.iter().collect()
+            }
             // Operations and compiler-given trait functions (`Function.name`,
             // `Function.about`, `Deserialize`, `Describe`, etc.) never take
             // handler state in `function_with`. `Function.call` of a handled
             // function is already redirected to `Template::Free(f)` above.
             Template::Free(_) | Template::Given(..) => return self.copy_without_handlers(instance),
-            _ => Vec::new(),
         };
         for g in &named {
             effects.extend(defs.signatures[*g].effects.iter());
@@ -1651,8 +1656,15 @@ impl<'a> Lowering<'a> {
             .filter_map(|e| {
                 // An effect the target answers is handled where a handler is
                 // in force for it, and answered by the target where none is.
+                // In a component build, an unhandled user effect is lowered
+                // directly to a host import rather than passed via handler state.
                 let at = e.declared()?;
-                (defs.handled(e) || out.handlers.iter().any(|h| h.effect == at)).then_some(at)
+                let in_force = out.handlers.iter().any(|h| h.effect == at);
+                if self.component_imports.is_some() {
+                    in_force.then_some(at)
+                } else {
+                    (defs.handled(e) || in_force).then_some(at)
+                }
             })
             .collect();
         let polls = matches!(instance.template, Template::Free(f)

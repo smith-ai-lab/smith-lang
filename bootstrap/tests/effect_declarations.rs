@@ -56,6 +56,10 @@ pub const ONCE: &[Test] = &[
         "foreign_is_not_a_built_in_effect",
         foreign_is_not_a_built_in_effect,
     ),
+    (
+        "trait_method_carrying_handled_effect_runs_under_caller_handler",
+        trait_method_carrying_handled_effect_runs_under_caller_handler,
+    ),
 ];
 
 /// A parameter of an operation: its type, and whether it has a default.
@@ -533,3 +537,63 @@ fn foreign_is_not_a_built_in_effect() {
     let found = errors(user_defined);
     assert!(found.is_empty(), "{found:?}");
 }
+
+/// A trait method that carries a handled effect runs under the caller's
+/// handler and threads handler state back to the caller, both when called
+/// directly and through a generic function bounded by the trait.
+fn trait_method_carrying_handled_effect_runs_under_caller_handler() {
+    let source = r#"
+use std.console (Console, print)
+
+effect Counter {
+  fn next() -> 0..100
+}
+
+trait Fetch[T] {
+  fn fetch(seed: T) -> T <Counter>
+}
+
+impl Fetch[0..100] {
+  fn fetch(seed: 0..100) -> 0..100 <Counter> {
+    v = next()
+    if seed + v < 100 {
+      seed + v
+    } else {
+      v
+    }
+  }
+}
+
+fn fetch_via_bound[T](seed: T) -> T <Counter>
+  requires Fetch[T]
+{
+  fetch(seed)
+}
+
+fn main() <Console, Alloc> {
+  mut count: 0..100 = 0
+  Counter(
+    next: {
+      c = count
+      if c < 99 {
+        count = c + 1
+      }
+      c
+    },
+    body: {
+      s1: 0..100 = 10
+      s2: 0..100 = 20
+      a = fetch(s1)
+      b = fetch_via_bound(s2)
+      print("{a},{b}")
+    },
+  )
+  print("{count}")
+}
+"#;
+    let program = smith::lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let out = smith::scalar::run(&program);
+    assert_eq!(out.status, 0);
+    assert_eq!(out.stdout, b"10,21\n2\n");
+}
+
