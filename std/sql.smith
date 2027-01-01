@@ -1757,14 +1757,12 @@ struct LocalCodeBinding {
 }
 
 fn find_local_code(locals: List[LocalCodeBinding], name: str) -> Option[Code[()]] {
-  mut i = locals.size
-  loop _step in 0..locals.size {
-    if i == 0 {
-      break
-    }
-    i = i - 1
-    if locals[i].name == name {
-      return .some(locals[i].value)
+  loop k in 0..locals.size {
+    i = locals.size - 1 - k
+    if i < locals.size {
+      if locals[i].name == name {
+        return .some(locals[i].value)
+      }
     }
   }
   .none
@@ -1836,8 +1834,8 @@ fn lower_int_pattern_expr(fn_name: str, text: str) -> Code[Expr] {
     acc = acc * 10 + digit
   }
   if is_neg {
-    n_code: Code[Int] = __code_lit_int(acc)
-    code { lit_int(0 - run(n_code)) }
+    u_code: Code[u64] = __code_lit_int(acc)
+    code { lit_neg_int(run(u_code)) }
   } else {
     n_code: Code[Int] = __code_lit_int(acc)
     code { lit_int(run(n_code)) }
@@ -1929,18 +1927,18 @@ fn lower_assign_expr(
       }
       scrut = m_args[0]
       // Special case: 2-arm Option match `.some(v) { ... } .none { ... }` (in either order).
-      if m_pats.size == 2 {
+      if m_pats.size == 2 and m_bodies.size == 2 {
         (k0, v0) = m_pats[0]
         (k1, v1) = m_pats[1]
         is_opt_01 = k0 == "case_some" and k1 == "case" and v1 == ".none"
         is_opt_10 = k1 == "case_some" and k0 == "case" and v0 == ".none"
         if is_opt_01 or is_opt_10 {
-          some_idx: Nat = if is_opt_01 { 0 } else { 1 }
-          none_idx: Nat = if is_opt_01 { 1 } else { 0 }
+          some_body = if is_opt_01 { m_bodies[0] } else { m_bodies[1] }
+          none_body = if is_opt_01 { m_bodies[1] } else { m_bodies[0] }
           bind_name = if is_opt_01 { v0 } else { v1 }
           scrut_expr = lower_assign_expr(fn_name, scrut, existing_param, incoming_param, has_incoming, locals, fuel - 1)
-          none_val = lower_assign_expr(fn_name, m_bodies[none_idx], existing_param, incoming_param, has_incoming, locals, fuel - 1)
-          inner_some = unwrap_some_code(m_bodies[some_idx])
+          none_val = lower_assign_expr(fn_name, none_body, existing_param, incoming_param, has_incoming, locals, fuel - 1)
+          inner_some = unwrap_some_code(some_body)
           if bind_name != "_" and __code_kind(inner_some) == "name" and __code_label(inner_some) == bind_name {
             return code { coalesce_expr(run(scrut_expr), run(none_val)) }
           }
@@ -1949,7 +1947,7 @@ fn lower_assign_expr(
           } else {
             locals
           }
-          some_val = lower_assign_expr(fn_name, m_bodies[some_idx], existing_param, incoming_param, has_incoming, some_locals, fuel - 1)
+          some_val = lower_assign_expr(fn_name, some_body, existing_param, incoming_param, has_incoming, some_locals, fuel - 1)
           cond = code { cmp_expr(.ne, run(scrut_expr), lit_null()) }
           return code { case_when_expr(run(cond), run(some_val), run(none_val)) }
         }
@@ -2013,15 +2011,13 @@ fn lower_assign_expr(
         return __code_error("this `match` expression cannot be lowered to SQL inside `{fn_name}`")
       }
       mut acc = else_val
-      mut idx = conds.size
-      loop _step in 0..conds.size {
-        if idx == 0 {
-          break
+      loop k in 0..conds.size {
+        idx = conds.size - 1 - k
+        if idx < conds.size and idx < vals.size {
+          c = conds[idx]
+          v = vals[idx]
+          acc = code { case_when_expr(run(c), run(v), run(acc)) }
         }
-        idx = idx - 1
-        c = conds[idx]
-        v = vals[idx]
-        acc = code { case_when_expr(run(c), run(v), run(acc)) }
       }
       return acc
     }
@@ -2816,6 +2812,20 @@ fn lit_bool(v: bool) -> Expr {
 
 fn lit_int(v: Int) -> Expr {
   .literal(.integer(v))
+}
+
+fn lit_neg_int(n: u64) -> Expr {
+  v_opt: Option[Int] = narrow(n)
+  match v_opt {
+    .some(v) {
+      if v >= 0 {
+        .literal(.integer(0 - v))
+      } else {
+        .literal(.null)
+      }
+    }
+    .none { .literal(.null) }
+  }
 }
 
 fn lit_uint(v: u64) -> Expr {
