@@ -5,6 +5,7 @@
 //! ICD, [`VulkanContext::new`] returns `None` so callers fall back cleanly to
 //! CPU execution.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::ptr;
@@ -1200,12 +1201,53 @@ pub struct VulkanBuffer {
     buffer: VkBuffer,
     memory: VkDeviceMemory,
     size: usize,
+    alloc_len: usize,
+    usage: u32,
 }
 
 impl VulkanBuffer {
-    /// Size of the buffer in bytes.
+    /// Logical size of the buffer in bytes.
     pub fn byte_len(&self) -> usize {
         self.size
+    }
+}
+
+struct PooledVkBuffer {
+    buffer: VkBuffer,
+    memory: VkDeviceMemory,
+    alloc_len: usize,
+    usage: u32,
+}
+
+const VK_POOL_MIN_CLASS: usize = 256;
+const VK_POOL_DEFAULT_CAP: usize = 128;
+const VK_POOL_DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+fn vulkan_size_class(size: usize) -> usize {
+    size.max(VK_POOL_MIN_CLASS)
+        .checked_next_power_of_two()
+        .unwrap_or(size)
+}
+
+struct VulkanBufferPool {
+    ready: Vec<PooledVkBuffer>,
+    ready_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    driver_allocs: usize,
+    pool_hits: usize,
+}
+
+impl Default for VulkanBufferPool {
+    fn default() -> Self {
+        Self {
+            ready: Vec::new(),
+            ready_bytes: 0,
+            max_entries: VK_POOL_DEFAULT_CAP,
+            max_bytes: VK_POOL_DEFAULT_MAX_BYTES,
+            driver_allocs: 0,
+            pool_hits: 0,
+        }
     }
 }
 
@@ -1546,6 +1588,7 @@ pub struct VulkanContext {
     graphics_pipelines: HashMap<VulkanGraphicsPipelineKey, CachedVulkanGraphicsPipeline>,
     blit_rgb_pipeline: Option<VulkanPipeline>,
     render_pipeline_compiles: usize,
+    buffer_pool: RefCell<VulkanBufferPool>,
 }
 
 struct InstanceGuard(Option<(VkInstance, PfnDestroyInstance)>);
@@ -2332,6 +2375,7 @@ impl VulkanContext {
             graphics_pipelines: HashMap::new(),
             blit_rgb_pipeline: None,
             render_pipeline_compiles: 0,
+            buffer_pool: RefCell::new(VulkanBufferPool::default()),
         })
     }
 
@@ -2339,6 +2383,44 @@ impl VulkanContext {
     /// performed by this context (excludes cache hits).
     pub fn render_pipeline_compiles(&self) -> usize {
         self.render_pipeline_compiles
+    }
+
+    /// Number of idle `VkBuffer`s currently held in the ready recycling pool.
+    pub fn pooled_buffer_count(&self) -> usize {
+        self.buffer_pool.borrow().ready.len()
+    }
+
+    /// Total bytes of idle `VkBuffer`s currently held in the ready recycling pool.
+    pub fn pooled_bytes(&self) -> usize {
+        self.buffer_pool.borrow().ready_bytes
+    }
+
+    /// Total number of Vulkan driver `vkCreateBuffer`/`vkAllocateMemory` allocations performed.
+    pub fn driver_alloc_count(&self) -> usize {
+        self.buffer_pool.borrow().driver_allocs
+    }
+
+    /// Total number of buffer allocations satisfied from the recycling pool.
+    pub fn pool_hit_count(&self) -> usize {
+        self.buffer_pool.borrow().pool_hits
+    }
+
+    /// Updates the ready pool's maximum entry count and total byte budget,
+    /// immediately evicting the oldest entries if the pool exceeds the new limits.
+    pub fn set_pool_limits(&self, max_entries: usize, max_bytes: usize) {
+        let mut pool = self.buffer_pool.borrow_mut();
+        pool.max_entries = max_entries;
+        pool.max_bytes = max_bytes;
+        while !pool.ready.is_empty()
+            && (pool.ready.len() > pool.max_entries || pool.ready_bytes > pool.max_bytes)
+        {
+            let evicted = pool.ready.remove(0);
+            pool.ready_bytes = pool.ready_bytes.saturating_sub(evicted.alloc_len);
+            unsafe {
+                (self.destroy_buffer)(self.device, evicted.buffer, ptr::null());
+                (self.free_memory)(self.device, evicted.memory, ptr::null());
+            }
+        }
     }
 
     /// Whether the Vulkan device supports WSI swapchain presentation.
@@ -2378,64 +2460,10 @@ impl VulkanContext {
         })
     }
 
-    /// Allocates a device storage buffer of `byte_len` bytes (at least 4 bytes).
+    /// Allocates a device storage buffer of `byte_len` bytes, reusing an idle
+    /// size-class-matched buffer from the ready pool when available.
     pub fn alloc_buffer(&self, byte_len: usize) -> Result<VulkanBuffer, String> {
-        let alloc_size = byte_len.max(4) as VkDeviceSize;
-        let buf_info = VkBufferCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            size: alloc_size,
-            usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
-            queue_family_index_count: 0,
-            p_queue_family_indices: ptr::null(),
-        };
-        let mut buffer: VkBuffer = 0;
-        let res = unsafe { (self.create_buffer)(self.device, &buf_info, ptr::null(), &mut buffer) };
-        if res != VK_SUCCESS {
-            return Err(format!("vkCreateBuffer failed: {res}"));
-        }
-
-        let mut req = VkMemoryRequirements::default();
-        unsafe { (self.get_buffer_memory_requirements)(self.device, buffer, &mut req) };
-
-        let Some(mem_idx) = self.find_memory_type(
-            req.memory_type_bits,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        ) else {
-            unsafe { (self.destroy_buffer)(self.device, buffer, ptr::null()) };
-            return Err("no HOST_VISIBLE | HOST_COHERENT Vulkan memory type found".to_string());
-        };
-
-        let alloc_info = VkMemoryAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            p_next: ptr::null(),
-            allocation_size: req.size,
-            memory_type_index: mem_idx,
-        };
-        let mut memory: VkDeviceMemory = 0;
-        let res =
-            unsafe { (self.allocate_memory)(self.device, &alloc_info, ptr::null(), &mut memory) };
-        if res != VK_SUCCESS {
-            unsafe { (self.destroy_buffer)(self.device, buffer, ptr::null()) };
-            return Err(format!("vkAllocateMemory failed: {res}"));
-        }
-
-        let res = unsafe { (self.bind_buffer_memory)(self.device, buffer, memory, 0) };
-        if res != VK_SUCCESS {
-            unsafe {
-                (self.free_memory)(self.device, memory, ptr::null());
-                (self.destroy_buffer)(self.device, buffer, ptr::null());
-            }
-            return Err(format!("vkBindBufferMemory failed: {res}"));
-        }
-
-        Ok(VulkanBuffer {
-            buffer,
-            memory,
-            size: byte_len,
-        })
+        self.alloc_buffer_usage(byte_len, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
     }
 
     /// Uploads host bytes into a new resident device buffer.
@@ -2527,12 +2555,35 @@ impl VulkanContext {
         Ok(out)
     }
 
-    /// Destroys a device buffer and frees its device memory.
+    /// Recycles a device buffer into the bounded size-class LRU pool, evicting
+    /// oldest entries via `vkDestroyBuffer` + `vkFreeMemory` when over budget.
     pub fn destroy_buffer(&self, buf: VulkanBuffer) {
-        unsafe {
-            (self.destroy_buffer)(self.device, buf.buffer, ptr::null());
-            (self.free_memory)(self.device, buf.memory, ptr::null());
+        let mut pool = self.buffer_pool.borrow_mut();
+        if buf.alloc_len > pool.max_bytes || pool.max_entries == 0 {
+            unsafe {
+                (self.destroy_buffer)(self.device, buf.buffer, ptr::null());
+                (self.free_memory)(self.device, buf.memory, ptr::null());
+            }
+            return;
         }
+        while !pool.ready.is_empty()
+            && (pool.ready.len() >= pool.max_entries
+                || pool.ready_bytes.saturating_add(buf.alloc_len) > pool.max_bytes)
+        {
+            let evicted = pool.ready.remove(0);
+            pool.ready_bytes = pool.ready_bytes.saturating_sub(evicted.alloc_len);
+            unsafe {
+                (self.destroy_buffer)(self.device, evicted.buffer, ptr::null());
+                (self.free_memory)(self.device, evicted.memory, ptr::null());
+            }
+        }
+        pool.ready_bytes += buf.alloc_len;
+        pool.ready.push(PooledVkBuffer {
+            buffer: buf.buffer,
+            memory: buf.memory,
+            alloc_len: buf.alloc_len,
+            usage: buf.usage,
+        });
     }
 
     /// Compiles a SPIR-V 1.3 compute shader into a Vulkan compute pipeline.
@@ -2920,7 +2971,27 @@ impl VulkanContext {
     }
 
     fn alloc_buffer_usage(&self, size: usize, usage: u32) -> Result<VulkanBuffer, String> {
-        let alloc_bytes = size.max(4) as VkDeviceSize;
+        let alloc_len = vulkan_size_class(size);
+        {
+            let mut pool = self.buffer_pool.borrow_mut();
+            if let Some(pos) = pool
+                .ready
+                .iter()
+                .rposition(|e| e.alloc_len == alloc_len && e.usage == usage)
+            {
+                let entry = pool.ready.remove(pos);
+                pool.ready_bytes = pool.ready_bytes.saturating_sub(entry.alloc_len);
+                pool.pool_hits += 1;
+                return Ok(VulkanBuffer {
+                    buffer: entry.buffer,
+                    memory: entry.memory,
+                    size,
+                    alloc_len: entry.alloc_len,
+                    usage: entry.usage,
+                });
+            }
+        }
+        let alloc_bytes = alloc_len as VkDeviceSize;
         let buf_info = VkBufferCreateInfo {
             s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             p_next: ptr::null(),
@@ -2969,10 +3040,13 @@ impl VulkanContext {
             return Err(format!("vkBindBufferMemory failed: {res}"));
         }
 
+        self.buffer_pool.borrow_mut().driver_allocs += 1;
         Ok(VulkanBuffer {
             buffer,
             memory,
             size,
+            alloc_len,
+            usage,
         })
     }
 
@@ -5562,6 +5636,16 @@ fn shader_type_vk_format(st: ShaderType) -> u32 {
 
 impl Drop for VulkanContext {
     fn drop(&mut self) {
+        {
+            let mut pool = self.buffer_pool.borrow_mut();
+            for entry in pool.ready.drain(..) {
+                unsafe {
+                    (self.destroy_buffer)(self.device, entry.buffer, ptr::null());
+                    (self.free_memory)(self.device, entry.memory, ptr::null());
+                }
+            }
+            pool.ready_bytes = 0;
+        }
         if let Some(p) = self.blit_rgb_pipeline.take() {
             self.destroy_pipeline(p);
         }

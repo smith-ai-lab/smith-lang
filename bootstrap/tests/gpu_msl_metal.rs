@@ -54,6 +54,10 @@ pub const MACHINE: &[Test] = &[
         "metal_combined_msl_library_compiles_once_and_runs_all_kernels",
         metal_combined_msl_library_compiles_once_and_runs_all_kernels,
     ),
+    (
+        "metal_buffer_pool_reuses_size_classes_and_evicts_lru",
+        metal_buffer_pool_reuses_size_classes_and_evicts_lru,
+    ),
 ];
 
 fn f32_slice_to_bytes(xs: &[f32]) -> Vec<u8> {
@@ -1215,3 +1219,113 @@ fn metal_combined_msl_library_compiles_once_and_runs_all_kernels() {
     }
     assert_close(&mm_out, &mm_expected, 1e-4, "combined library matmul");
 }
+
+fn metal_buffer_pool_reuses_size_classes_and_evicts_lru() {
+    let Some(mut ctx) = MetalContext::new() else {
+        return;
+    };
+
+    let source = r#"fn scale_add(xs: [8]f32) -> [8]f32 <Gpu> {
+  with device(gpu)
+  for i { xs[i] * 2.0 + 3.0 }
+}
+
+fn main() <Gpu> {
+  xs: [8]f32 = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+  _ = scale_add(xs)
+}
+"#;
+    let kernels = emit_gpu_msl_kernels(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let pipe = ctx
+        .compile_pipeline(&kernels[0])
+        .expect("compile scale_add Metal pipeline");
+    let tpg = (
+        kernels[0].spec.local_size[0],
+        kernels[0].spec.local_size[1],
+        kernels[0].spec.local_size[2],
+    );
+
+    // 1. Batched dispatch safety + zero steady-state driver allocations:
+    //    buffers freed while a batch is open stay in `pending_free` until `flush()`
+    //    (never handed to a host `upload` while in flight).
+    let mut allocs_after_warmup = 0usize;
+    for step in 0..48usize {
+        let base = step as f32;
+        let xs: Vec<f32> = (0..8).map(|i| base + i as f32).collect();
+        let expected: Vec<f32> = xs.iter().map(|&x| x * 2.0 + 3.0).collect();
+
+        let in_buf = ctx.upload(&f32_slice_to_bytes(&xs)).expect("upload xs");
+        let mut out_buf = ctx
+            .alloc_gpu_output_buffer(8 * 4)
+            .expect("alloc gpu output");
+        ctx.dispatch_batched(&pipe, &[&in_buf], &mut out_buf, kernels[0].dispatch_groups(), tpg)
+            .expect("dispatch_batched scale_add");
+        // Freeing `in_buf` while the batch is open must defer it to `pending_free`.
+        ctx.destroy_buffer(in_buf);
+        assert!(
+            ctx.pending_free_count() >= 1,
+            "freed input buffer during open batch must stay in pending_free until flush"
+        );
+
+        let got = bytes_to_f32_vec(&ctx.download(&out_buf).expect("download out"));
+        assert_eq!(
+            ctx.pending_free_count(),
+            0,
+            "download flushes batch and drains pending_free into ready pool"
+        );
+        assert_close(&got, &expected, 1e-5, "metal pooled hot loop");
+        ctx.destroy_buffer(out_buf);
+
+        if step == 1 {
+            allocs_after_warmup = ctx.driver_alloc_count();
+        }
+    }
+    assert_eq!(
+        ctx.driver_alloc_count(),
+        allocs_after_warmup,
+        "steady-state hot loop must reuse pooled Metal buffers with zero new driver allocations"
+    );
+    assert!(
+        ctx.pool_hit_count() >= 90,
+        "expected >= 90 pool hits across 48 iterations, got {}",
+        ctx.pool_hit_count()
+    );
+    ctx.destroy_pipeline(pipe);
+
+    // 2. Size-class reuse: 16 B and 200 B share the 256-byte size class.
+    let before = ctx.driver_alloc_count();
+    let b1 = ctx.upload(&[1u8; 16]).expect("upload 16B");
+    assert_eq!(b1.byte_len(), 16);
+    ctx.destroy_buffer(b1);
+    let b2 = ctx.upload(&[2u8; 200]).expect("upload 200B");
+    assert_eq!(b2.byte_len(), 200);
+    assert_eq!(ctx.download(&b2).expect("download 200B"), vec![2u8; 200]);
+    ctx.destroy_buffer(b2);
+    assert_eq!(
+        ctx.driver_alloc_count(),
+        before,
+        "different sizes within the 256-byte size class must reuse the pooled Metal buffer"
+    );
+
+    // 3. Bounded pool + LRU eviction: cap to 4 entries and 2048 bytes total.
+    ctx.set_pool_limits(4, 2048);
+    assert!(ctx.pooled_buffer_count() <= 4);
+    assert!(ctx.pooled_bytes() <= 2048);
+
+    for i in 0..8usize {
+        let len = if i % 2 == 0 { 512 } else { 1024 };
+        let buf = ctx.alloc_buffer(len).expect("alloc bounded");
+        ctx.destroy_buffer(buf);
+        assert!(ctx.pooled_buffer_count() <= 4);
+        assert!(ctx.pooled_bytes() <= 2048);
+    }
+
+    // Oversized buffer (> max_bytes) is released immediately without evicting pooled entries.
+    let count_before_huge = ctx.pooled_buffer_count();
+    let bytes_before_huge = ctx.pooled_bytes();
+    let huge = ctx.alloc_buffer(4096).expect("alloc oversized");
+    ctx.destroy_buffer(huge);
+    assert_eq!(ctx.pooled_buffer_count(), count_before_huge);
+    assert_eq!(ctx.pooled_bytes(), bytes_before_huge);
+}
+

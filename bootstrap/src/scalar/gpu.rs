@@ -38,7 +38,6 @@ const OFF_SEL_REGISTER: u64 = 40;
 const OFF_OBJC_MSG_SEND: u64 = 48;
 const OFF_AUTORELEASE_PUSH: u64 = 56;
 const OFF_AUTORELEASE_POP: u64 = 64;
-const OFF_SEL_NEW_BUF_BYTES: u64 = 72;
 const OFF_SEL_NEW_BUF_LEN: u64 = 80;
 const OFF_SEL_CONTENTS: u64 = 88;
 const OFF_SEL_RELEASE: u64 = 96;
@@ -143,8 +142,13 @@ const OFF_SEL_SET_STORAGE: u64 = 864;
 const OFF_SEL_NEW_TEX_IOSURF: u64 = 872;
 const OFF_SEL_SET_TEX: u64 = 880;
 const OFF_MTL_TEX_CACHE_NEXT: u64 = 888;
+const OFF_MTL_POOL_BYTES: u64 = 896;
+const OFF_VK_POOL_COUNT: u64 = 904;
+const OFF_VK_POOL_BYTES: u64 = 912;
 const MTL_BATCH_MAX: u64 = 256;
 const MTL_SET_BYTES_MAX: u64 = 4096;
+const GPU_POOL_MIN_CLASS: u64 = 256;
+const GPU_POOL_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 // Pipeline cache table: 256 entries * 80 bytes = 20480 bytes (1024..21504).
 const OFF_PIPE_TABLE: u64 = 1024;
@@ -158,15 +162,23 @@ const PIPE_STRIDE: u64 = 80;
 const OFF_BUF_TABLE: u64 = 22528;
 const BUF_CAP: u64 = 1024;
 const BUF_STRIDE: u64 = 32;
-// Entry layout: +0 in_use, +8 vk_buf, +16 vk_mem, +24 size.
+// Entry layout: +0 in_use, +8 vk_buf, +16 vk_mem, +24 alloc_len.
 
 // Metal buffer recycling pools (55296..63488, within CTX_SIZE = 65536).
-// Each entry is 16 bytes: +0 mtl_buffer_ptr (u64), +8 byte_len (u64).
+// Each entry is 16 bytes: +0 mtl_buffer_ptr (u64), +8 alloc_len (u64).
+// `OFF_MTL_POOL` is kept in LRU-to-MRU order (index 0 is oldest).
 const OFF_MTL_POOL: u64 = 55296;
 const MTL_POOL_CAP: u64 = 128; // 128 * 16 = 2048 bytes (55296..57344)
 const OFF_MTL_PEND: u64 = 57344;
 const MTL_PEND_CAP: u64 = 384; // 384 * 16 = 6144 bytes (57344..63488)
 const MTL_POOL_STRIDE: u64 = 16;
+
+// Vulkan buffer recycling pool (55296..58368; mutually exclusive with Metal pools).
+// Each entry is 24 bytes: +0 vk_buf (u64), +8 vk_mem (u64), +16 alloc_len (u64).
+// Kept in LRU-to-MRU order (index 0 is oldest).
+const OFF_VK_POOL: u64 = 55296;
+const VK_POOL_CAP: u64 = 128; // 128 * 24 = 3072 bytes (55296..58368)
+const VK_POOL_STRIDE: u64 = 24;
 
 // Metal IOSurface-backed texture cache: 32 entries * 40 bytes = 1280 bytes (63488..64768).
 // Entry layout: +0 tex_id (u64), +8 width (u32), +12 height (u32),
@@ -329,6 +341,220 @@ fn vk_proc(
 ) -> Value {
     store_bytes(b, str_buf, name);
     call_c(b, arg_buf, get_proc, &[owner, str_buf])
+}
+
+/// Rounds `byte_len` up to the smallest power-of-two size class >= `GPU_POOL_MIN_CLASS`
+/// (256 bytes), returning `byte_len` verbatim if it exceeds `1 << 62`.
+fn emit_size_class(b: &mut Builder, byte_len: Value) -> Value {
+    let min_cls = b.int(Bits::B64, GPU_POOL_MIN_CLASS);
+    let max_pow2 = b.int(Bits::B64, 1u64 << 62);
+    let one64 = b.int(Bits::B64, 1);
+    let (sc_loop, sc_p) = b.block(&[U64]);
+    let [cap] = sc_p[..] else { unreachable!() };
+    let (sc_step, _) = b.block(&[]);
+    let (sc_done, _) = b.block(&[]);
+    b.jump(sc_loop, vec![min_cls]);
+
+    b.at(sc_loop);
+    let too_small = b.compare(Compare::LessU, cap, byte_len);
+    let can_double = b.compare(Compare::LessU, cap, max_pow2);
+    let keep_going = b.binary(Binary::And, too_small, can_double);
+    branch(b, keep_going, sc_step, vec![], sc_done, vec![]);
+
+    b.at(sc_step);
+    let doubled = b.binary(Binary::ShiftLeft, cap, one64);
+    b.jump(sc_loop, vec![doubled]);
+
+    b.at(sc_done);
+    let still_small = b.compare(Compare::LessU, cap, byte_len);
+    b.choose(still_small, byte_len, cap)
+}
+
+/// Pushes `(handle, buf_len)` into the bounded LRU-ordered Metal ready pool
+/// (`OFF_MTL_POOL`), evicting oldest entries via `[buf release]` when either
+/// `MTL_POOL_CAP` or `GPU_POOL_MAX_BYTES` would be exceeded, then jumps to `next_blk`.
+fn emit_mtl_pool_push(
+    b: &mut Builder,
+    ctx: Value,
+    arg_buf: Value,
+    msg_send: Value,
+    handle: Value,
+    buf_len: Value,
+    next_blk: usize,
+) {
+    let zero64 = b.int(Bits::B64, 0);
+    let one64 = b.int(Bits::B64, 1);
+    let max_bytes = b.int(Bits::B64, GPU_POOL_MAX_BYTES);
+    let pool_cap = b.int(Bits::B64, MTL_POOL_CAP);
+    let stride16 = b.int(Bits::B64, MTL_POOL_STRIDE);
+    let pool_base = at_off(b, ctx, OFF_MTL_POOL);
+    let sel_rel = load_off(b, U64, ctx, OFF_SEL_RELEASE);
+
+    let too_big = b.compare(Compare::LessU, max_bytes, buf_len);
+    let (rel_in_blk, _) = b.block(&[]);
+    let (evict_chk, _) = b.block(&[]);
+    let (evict_need_chk, _) = b.block(&[]);
+    let (evict_do, _) = b.block(&[]);
+    let (shift_loop, sp) = b.block(&[U64]);
+    let [si] = sp[..] else { unreachable!() };
+    let (shift_body, _) = b.block(&[]);
+    let (push_blk, _) = b.block(&[]);
+
+    branch(b, too_big, rel_in_blk, vec![], evict_chk, vec![]);
+
+    b.at(rel_in_blk);
+    let _ = call_c(b, arg_buf, msg_send, &[handle, sel_rel]);
+    b.jump(next_blk, vec![]);
+
+    b.at(evict_chk);
+    let cnt = load_off(b, U64, ctx, OFF_MTL_POOL_COUNT);
+    let is_empty = b.compare(Compare::Equal, cnt, zero64);
+    branch(b, is_empty, push_blk, vec![], evict_need_chk, vec![]);
+
+    b.at(evict_need_chk);
+    let pbytes = load_off(b, U64, ctx, OFF_MTL_POOL_BYTES);
+    let new_bytes = b.binary(Binary::Add, pbytes, buf_len);
+    let over_bytes = b.compare(Compare::LessU, max_bytes, new_bytes);
+    let under_cnt = b.compare(Compare::LessU, cnt, pool_cap);
+    let (chk_cnt, _) = b.block(&[]);
+    branch(b, over_bytes, evict_do, vec![], chk_cnt, vec![]);
+
+    b.at(chk_cnt);
+    branch(b, under_cnt, push_blk, vec![], evict_do, vec![]);
+
+    b.at(evict_do);
+    let ev_h = b.load(U64, pool_base);
+    let ev_len = load_off(b, U64, pool_base, 8);
+    let _ = call_c(b, arg_buf, msg_send, &[ev_h, sel_rel]);
+    let rem_bytes = b.binary(Binary::Sub, pbytes, ev_len);
+    store_off(b, ctx, OFF_MTL_POOL_BYTES, rem_bytes);
+    let new_cnt = b.binary(Binary::Sub, cnt, one64);
+    store_off(b, ctx, OFF_MTL_POOL_COUNT, new_cnt);
+    b.jump(shift_loop, vec![zero64]);
+
+    b.at(shift_loop);
+    let s_more = b.compare(Compare::LessU, si, new_cnt);
+    branch(b, s_more, shift_body, vec![], evict_chk, vec![]);
+
+    b.at(shift_body);
+    let next_si = b.binary(Binary::Add, si, one64);
+    let src_ent = idx_addr(b, pool_base, next_si, stride16);
+    let dst_ent = idx_addr(b, pool_base, si, stride16);
+    let sh = b.load(U64, src_ent);
+    let sl = load_off(b, U64, src_ent, 8);
+    b.store(dst_ent, sh);
+    store_off(b, dst_ent, 8, sl);
+    b.jump(shift_loop, vec![next_si]);
+
+    b.at(push_blk);
+    let p_cnt = load_off(b, U64, ctx, OFF_MTL_POOL_COUNT);
+    let p_bytes = load_off(b, U64, ctx, OFF_MTL_POOL_BYTES);
+    let dst = idx_addr(b, pool_base, p_cnt, stride16);
+    b.store(dst, handle);
+    store_off(b, dst, 8, buf_len);
+    let next_pcnt = b.binary(Binary::Add, p_cnt, one64);
+    let next_pbytes = b.binary(Binary::Add, p_bytes, buf_len);
+    store_off(b, ctx, OFF_MTL_POOL_COUNT, next_pcnt);
+    store_off(b, ctx, OFF_MTL_POOL_BYTES, next_pbytes);
+    b.jump(next_blk, vec![]);
+}
+
+/// Pushes `(vk_buf, vk_mem, alloc_len)` into the bounded LRU-ordered Vulkan
+/// ready pool (`OFF_VK_POOL`), evicting oldest entries via
+/// `vkDestroyBuffer` + `vkFreeMemory` when either `VK_POOL_CAP` or
+/// `GPU_POOL_MAX_BYTES` would be exceeded, then jumps to `next_blk`.
+fn emit_vk_pool_push(
+    b: &mut Builder,
+    ctx: Value,
+    arg_buf: Value,
+    vk_buf: Value,
+    vk_mem: Value,
+    alloc_len: Value,
+    next_blk: usize,
+) {
+    let zero64 = b.int(Bits::B64, 0);
+    let one64 = b.int(Bits::B64, 1);
+    let max_bytes = b.int(Bits::B64, GPU_POOL_MAX_BYTES);
+    let pool_cap = b.int(Bits::B64, VK_POOL_CAP);
+    let stride24 = b.int(Bits::B64, VK_POOL_STRIDE);
+    let pool_base = at_off(b, ctx, OFF_VK_POOL);
+    let vk_dev = load_off(b, U64, ctx, OFF_VK_DEVICE);
+    let vk_destroy_buf = load_off(b, U64, ctx, OFF_VK_DESTROY_BUFFER);
+    let vk_free_mem = load_off(b, U64, ctx, OFF_VK_FREE_MEM);
+
+    let too_big = b.compare(Compare::LessU, max_bytes, alloc_len);
+    let (rel_in_blk, _) = b.block(&[]);
+    let (evict_chk, _) = b.block(&[]);
+    let (evict_need_chk, _) = b.block(&[]);
+    let (evict_do, _) = b.block(&[]);
+    let (shift_loop, sp) = b.block(&[U64]);
+    let [si] = sp[..] else { unreachable!() };
+    let (shift_body, _) = b.block(&[]);
+    let (push_blk, _) = b.block(&[]);
+
+    branch(b, too_big, rel_in_blk, vec![], evict_chk, vec![]);
+
+    b.at(rel_in_blk);
+    let _ = call_c(b, arg_buf, vk_destroy_buf, &[vk_dev, vk_buf, zero64]);
+    let _ = call_c(b, arg_buf, vk_free_mem, &[vk_dev, vk_mem, zero64]);
+    b.jump(next_blk, vec![]);
+
+    b.at(evict_chk);
+    let cnt = load_off(b, U64, ctx, OFF_VK_POOL_COUNT);
+    let is_empty = b.compare(Compare::Equal, cnt, zero64);
+    branch(b, is_empty, push_blk, vec![], evict_need_chk, vec![]);
+
+    b.at(evict_need_chk);
+    let pbytes = load_off(b, U64, ctx, OFF_VK_POOL_BYTES);
+    let new_bytes = b.binary(Binary::Add, pbytes, alloc_len);
+    let over_bytes = b.compare(Compare::LessU, max_bytes, new_bytes);
+    let under_cnt = b.compare(Compare::LessU, cnt, pool_cap);
+    let (chk_cnt, _) = b.block(&[]);
+    branch(b, over_bytes, evict_do, vec![], chk_cnt, vec![]);
+
+    b.at(chk_cnt);
+    branch(b, under_cnt, push_blk, vec![], evict_do, vec![]);
+
+    b.at(evict_do);
+    let ev_buf = b.load(U64, pool_base);
+    let ev_mem = load_off(b, U64, pool_base, 8);
+    let ev_len = load_off(b, U64, pool_base, 16);
+    let _ = call_c(b, arg_buf, vk_destroy_buf, &[vk_dev, ev_buf, zero64]);
+    let _ = call_c(b, arg_buf, vk_free_mem, &[vk_dev, ev_mem, zero64]);
+    let rem_bytes = b.binary(Binary::Sub, pbytes, ev_len);
+    store_off(b, ctx, OFF_VK_POOL_BYTES, rem_bytes);
+    let new_cnt = b.binary(Binary::Sub, cnt, one64);
+    store_off(b, ctx, OFF_VK_POOL_COUNT, new_cnt);
+    b.jump(shift_loop, vec![zero64]);
+
+    b.at(shift_loop);
+    let s_more = b.compare(Compare::LessU, si, new_cnt);
+    branch(b, s_more, shift_body, vec![], evict_chk, vec![]);
+
+    b.at(shift_body);
+    let next_si = b.binary(Binary::Add, si, one64);
+    let src_ent = idx_addr(b, pool_base, next_si, stride24);
+    let dst_ent = idx_addr(b, pool_base, si, stride24);
+    let sb = b.load(U64, src_ent);
+    let sm = load_off(b, U64, src_ent, 8);
+    let sl = load_off(b, U64, src_ent, 16);
+    b.store(dst_ent, sb);
+    store_off(b, dst_ent, 8, sm);
+    store_off(b, dst_ent, 16, sl);
+    b.jump(shift_loop, vec![next_si]);
+
+    b.at(push_blk);
+    let p_cnt = load_off(b, U64, ctx, OFF_VK_POOL_COUNT);
+    let p_bytes = load_off(b, U64, ctx, OFF_VK_POOL_BYTES);
+    let dst = idx_addr(b, pool_base, p_cnt, stride24);
+    b.store(dst, vk_buf);
+    store_off(b, dst, 8, vk_mem);
+    store_off(b, dst, 16, alloc_len);
+    let next_pcnt = b.binary(Binary::Add, p_cnt, one64);
+    let next_pbytes = b.binary(Binary::Add, p_bytes, alloc_len);
+    store_off(b, ctx, OFF_VK_POOL_COUNT, next_pcnt);
+    store_off(b, ctx, OFF_VK_POOL_BYTES, next_pbytes);
+    b.jump(next_blk, vec![]);
 }
 
 /// Enters explicit CPU execution mode (`with gpu.cpu()`).
@@ -778,10 +1004,6 @@ pub(super) fn init_metal() -> Function {
     b.store(a, ar_pop);
 
     let sels: &[(u64, &[u8])] = &[
-        (
-            OFF_SEL_NEW_BUF_BYTES,
-            b"newBufferWithBytes:length:options:\0",
-        ),
         (OFF_SEL_NEW_BUF_LEN, b"newBufferWithLength:options:\0"),
         (OFF_SEL_CONTENTS, b"contents\0"),
         (OFF_SEL_RELEASE, b"release\0"),
@@ -826,6 +1048,7 @@ pub(super) fn init_metal() -> Function {
     store_off(&mut b, ctx, OFF_MTL_BATCH_ENC, zero64);
     store_off(&mut b, ctx, OFF_MTL_BATCH_COUNT, zero64);
     store_off(&mut b, ctx, OFF_MTL_POOL_COUNT, zero64);
+    store_off(&mut b, ctx, OFF_MTL_POOL_BYTES, zero64);
     store_off(&mut b, ctx, OFF_MTL_PEND_COUNT, zero64);
     store_off(&mut b, ctx, OFF_MTL_SHARED_LIB, zero64);
     store_off(&mut b, ctx, OFF_MTL_BLIT_INIT, zero64);
@@ -915,20 +1138,16 @@ pub(super) fn flush_metal(fail_metal_fn: usize) -> Function {
     b.at(rel_cmd_blk);
     let _ = call_c(&mut b, arg_buf, msg_send, &[cmd, sel_rel]);
 
-    // Move buffers freed while `cmd` was open into the ready pool (or release overflow).
+    // Move buffers freed while `cmd` was open into the ready pool (evicting LRU entries if over budget).
     let pend_cnt = load_off(&mut b, U64, ctx, OFF_MTL_PEND_COUNT);
     store_off(&mut b, ctx, OFF_MTL_PEND_COUNT, zero64);
     let pend_base = at_off(&mut b, ctx, OFF_MTL_PEND);
-    let pool_base = at_off(&mut b, ctx, OFF_MTL_POOL);
     let stride16 = b.int(Bits::B64, MTL_POOL_STRIDE);
     let one64 = b.int(Bits::B64, 1);
-    let pool_cap = b.int(Bits::B64, MTL_POOL_CAP);
 
     let (drain_loop, dp) = b.block(&[U64]);
     let [di] = dp[..] else { unreachable!() };
     let (drain_body, _) = b.block(&[]);
-    let (drain_push, _) = b.block(&[]);
-    let (drain_rel, _) = b.block(&[]);
     let (drain_next, _) = b.block(&[]);
     let (pop_pool_blk, _) = b.block(&[]);
     b.jump(drain_loop, vec![zero64]);
@@ -941,21 +1160,7 @@ pub(super) fn flush_metal(fail_metal_fn: usize) -> Function {
     let p_ent = idx_addr(&mut b, pend_base, di, stride16);
     let ph = b.load(U64, p_ent);
     let plen = load_off(&mut b, U64, p_ent, 8);
-    let pcnt = load_off(&mut b, U64, ctx, OFF_MTL_POOL_COUNT);
-    let has_room = b.compare(Compare::LessU, pcnt, pool_cap);
-    branch(&mut b, has_room, drain_push, vec![], drain_rel, vec![]);
-
-    b.at(drain_push);
-    let dst = idx_addr(&mut b, pool_base, pcnt, stride16);
-    b.store(dst, ph);
-    store_off(&mut b, dst, 8, plen);
-    let next_pcnt = b.binary(Binary::Add, pcnt, one64);
-    store_off(&mut b, ctx, OFF_MTL_POOL_COUNT, next_pcnt);
-    b.jump(drain_next, vec![]);
-
-    b.at(drain_rel);
-    let _ = call_c(&mut b, arg_buf, msg_send, &[ph, sel_rel]);
-    b.jump(drain_next, vec![]);
+    emit_mtl_pool_push(&mut b, ctx, arg_buf, msg_send, ph, plen, drain_next);
 
     b.at(drain_next);
     let next_di = b.binary(Binary::Add, di, one64);
@@ -1399,6 +1604,9 @@ pub(super) fn init_vulkan() -> Function {
         b.store(addr, p);
     }
 
+    store_off(&mut b, ctx, OFF_VK_POOL_COUNT, zero64);
+    store_off(&mut b, ctx, OFF_VK_POOL_BYTES, zero64);
+
     let one8 = b.int(Bits::B8, 1);
     b.ret(vec![one8]);
 
@@ -1565,12 +1773,9 @@ pub(super) fn upload(
     let is_null_data = b.compare(Compare::Equal, data_u64, zero64);
     let is_zero_len = b.compare(Compare::Equal, byte_len, zero64);
     let use_len_only = b.binary(Binary::Or, is_null_data, is_zero_len);
-    let four64 = b.int(Bits::B64, 4);
-    let small = b.compare(Compare::LessU, byte_len, four64);
-    let alloc_len = b.choose(small, four64, byte_len);
-    let want_len = b.choose(use_len_only, alloc_len, byte_len);
+    let alloc_len = emit_size_class(&mut b, byte_len);
 
-    // Scan ready pool for an exact `want_len` match to avoid kernel allocations.
+    // Scan ready pool MRU-first (backwards) for an `alloc_len` match to avoid driver allocations.
     let pool_cnt = load_off(&mut b, U64, ctx, OFF_MTL_POOL_COUNT);
     let pool_base = at_off(&mut b, ctx, OFF_MTL_POOL);
     let stride16 = b.int(Bits::B64, MTL_POOL_STRIDE);
@@ -1578,8 +1783,12 @@ pub(super) fn upload(
     let (pool_loop, pp) = b.block(&[U64]);
     let [pi] = pp[..] else { unreachable!() };
     let (pool_body, _) = b.block(&[]);
-    let (pool_hit, php) = b.block(&[ADDR]);
-    let [hit_ent] = php[..] else { unreachable!() };
+    let (pool_hit, php) = b.block(&[U64]);
+    let [hit_idx] = php[..] else { unreachable!() };
+    let (pool_shift_loop, psp) = b.block(&[U64]);
+    let [psi] = psp[..] else { unreachable!() };
+    let (pool_shift_body, _) = b.block(&[]);
+    let (pool_hit_done, _) = b.block(&[]);
     let (pool_copy, pcp) = b.block(&[U64]);
     let [copy_h] = pcp[..] else { unreachable!() };
     let (pool_contents_err, _) = b.block(&[]);
@@ -1587,40 +1796,64 @@ pub(super) fn upload(
     let [dst_u64] = pdp[..] else { unreachable!() };
     let (pool_miss, _) = b.block(&[]);
     let (mtl_len_blk, _) = b.block(&[]);
-    let (mtl_bytes_blk, _) = b.block(&[]);
+    let (mtl_new_ok, mnp) = b.block(&[U64]);
+    let [new_h] = mnp[..] else { unreachable!() };
     let (mtl_check_h, mhp) = b.block(&[U64]);
     let [mtl_h] = mhp[..] else { unreachable!() };
     let (mtl_alloc_err, _) = b.block(&[]);
     let (mtl_ret_ok, _) = b.block(&[]);
-    b.jump(pool_loop, vec![zero64]);
+    b.jump(pool_loop, vec![pool_cnt]);
 
     b.at(pool_loop);
-    let p_more = b.compare(Compare::LessU, pi, pool_cnt);
+    let p_more = b.compare(Compare::LessU, zero64, pi);
     branch(&mut b, p_more, pool_body, vec![], pool_miss, vec![]);
 
     b.at(pool_body);
-    let p_ent = idx_addr(&mut b, pool_base, pi, stride16);
+    let cur_idx = b.binary(Binary::Sub, pi, one64);
+    let p_ent = idx_addr(&mut b, pool_base, cur_idx, stride16);
     let p_len = load_off(&mut b, U64, p_ent, 8);
-    let len_eq = b.compare(Compare::Equal, p_len, want_len);
-    let next_pi = b.binary(Binary::Add, pi, one64);
+    let len_eq = b.compare(Compare::Equal, p_len, alloc_len);
     branch(
         &mut b,
         len_eq,
         pool_hit,
-        vec![p_ent],
+        vec![cur_idx],
         pool_loop,
-        vec![next_pi],
+        vec![cur_idx],
     );
 
     b.at(pool_hit);
+    let hit_ent = idx_addr(&mut b, pool_base, hit_idx, stride16);
     let hit_h = b.load(U64, hit_ent);
     let last_idx = b.binary(Binary::Sub, pool_cnt, one64);
-    let last_ent = idx_addr(&mut b, pool_base, last_idx, stride16);
-    let last_h = b.load(U64, last_ent);
-    let last_len = load_off(&mut b, U64, last_ent, 8);
-    b.store(hit_ent, last_h);
-    store_off(&mut b, hit_ent, 8, last_len);
     store_off(&mut b, ctx, OFF_MTL_POOL_COUNT, last_idx);
+    let old_pbytes = load_off(&mut b, U64, ctx, OFF_MTL_POOL_BYTES);
+    let new_pbytes = b.binary(Binary::Sub, old_pbytes, alloc_len);
+    store_off(&mut b, ctx, OFF_MTL_POOL_BYTES, new_pbytes);
+    b.jump(pool_shift_loop, vec![hit_idx]);
+
+    b.at(pool_shift_loop);
+    let ps_more = b.compare(Compare::LessU, psi, last_idx);
+    branch(
+        &mut b,
+        ps_more,
+        pool_shift_body,
+        vec![],
+        pool_hit_done,
+        vec![],
+    );
+
+    b.at(pool_shift_body);
+    let next_psi = b.binary(Binary::Add, psi, one64);
+    let ps_src = idx_addr(&mut b, pool_base, next_psi, stride16);
+    let ps_dst = idx_addr(&mut b, pool_base, psi, stride16);
+    let ps_h = b.load(U64, ps_src);
+    let ps_l = load_off(&mut b, U64, ps_src, 8);
+    b.store(ps_dst, ps_h);
+    store_off(&mut b, ps_dst, 8, ps_l);
+    b.jump(pool_shift_loop, vec![next_psi]);
+
+    b.at(pool_hit_done);
     branch(
         &mut b,
         use_len_only,
@@ -1669,15 +1902,7 @@ pub(super) fn upload(
     let [pend_hit_ent] = pend_hp[..] else {
         unreachable!()
     };
-    let (mtl_alloc_branch, _) = b.block(&[]);
-    branch(
-        &mut b,
-        is_null_data,
-        pend_init,
-        vec![],
-        mtl_alloc_branch,
-        vec![],
-    );
+    branch(&mut b, is_null_data, pend_init, vec![], mtl_len_blk, vec![]);
 
     b.at(pend_init);
     let pend_cnt = load_off(&mut b, U64, ctx, OFF_MTL_PEND_COUNT);
@@ -1691,7 +1916,7 @@ pub(super) fn upload(
     b.at(pend_body);
     let q_ent = idx_addr(&mut b, pend_base, qi, stride16);
     let q_len = load_off(&mut b, U64, q_ent, 8);
-    let q_eq = b.compare(Compare::Equal, q_len, want_len);
+    let q_eq = b.compare(Compare::Equal, q_len, alloc_len);
     let next_qi = b.binary(Binary::Add, qi, one64);
     branch(
         &mut b,
@@ -1713,16 +1938,6 @@ pub(super) fn upload(
     store_off(&mut b, ctx, OFF_MTL_PEND_COUNT, pend_last_idx);
     b.jump(mtl_check_h, vec![pend_h]);
 
-    b.at(mtl_alloc_branch);
-    branch(
-        &mut b,
-        use_len_only,
-        mtl_len_blk,
-        vec![],
-        mtl_bytes_blk,
-        vec![],
-    );
-
     b.at(mtl_len_blk);
     let sel_len = load_off(&mut b, U64, ctx, OFF_SEL_NEW_BUF_LEN);
     let h_len = call_c(
@@ -1731,17 +1946,25 @@ pub(super) fn upload(
         msg_send,
         &[device, sel_len, alloc_len, zero64],
     );
-    b.jump(mtl_check_h, vec![h_len]);
-
-    b.at(mtl_bytes_blk);
-    let sel_bytes = load_off(&mut b, U64, ctx, OFF_SEL_NEW_BUF_BYTES);
-    let h_bytes = call_c(
+    let new_is_null = b.compare(Compare::Equal, h_len, zero64);
+    branch(
         &mut b,
-        arg_buf,
-        msg_send,
-        &[device, sel_bytes, data_u64, byte_len, zero64],
+        new_is_null,
+        mtl_alloc_err,
+        vec![],
+        mtl_new_ok,
+        vec![h_len],
     );
-    b.jump(mtl_check_h, vec![h_bytes]);
+
+    b.at(mtl_new_ok);
+    branch(
+        &mut b,
+        use_len_only,
+        mtl_check_h,
+        vec![new_h],
+        pool_copy,
+        vec![new_h],
+    );
 
     b.at(mtl_check_h);
     let is_null_h = b.compare(Compare::Equal, mtl_h, zero64);
@@ -1797,10 +2020,81 @@ pub(super) fn upload(
     );
 
     b.at(slot_found);
-    let four64_v = b.int(Bits::B64, 4);
-    let is_sm = b.compare(Compare::LessU, byte_len, four64_v);
-    let buf_sz = b.choose(is_sm, four64_v, byte_len);
+    let buf_sz = emit_size_class(&mut b, byte_len);
 
+    // Scan Vulkan ready pool MRU-first (backwards) for a `buf_sz` match.
+    let vk_pool_cnt = load_off(&mut b, U64, ctx, OFF_VK_POOL_COUNT);
+    let vk_pool_base = at_off(&mut b, ctx, OFF_VK_POOL);
+    let vk_stride24 = b.int(Bits::B64, VK_POOL_STRIDE);
+
+    let (vp_loop, vpp) = b.block(&[U64]);
+    let [vi] = vpp[..] else { unreachable!() };
+    let (vp_body, _) = b.block(&[]);
+    let (vp_hit, vhp) = b.block(&[U64]);
+    let [vhit_idx] = vhp[..] else { unreachable!() };
+    let (vp_shift_loop, vsp) = b.block(&[U64]);
+    let [vsi] = vsp[..] else { unreachable!() };
+    let (vp_shift_body, _) = b.block(&[]);
+    let (vp_miss, _) = b.block(&[]);
+    let (vk_have_buf, vhb_p) = b.block(&[U64, U64]);
+    let [cur_vk_buf, cur_vk_mem] = vhb_p[..] else {
+        unreachable!()
+    };
+    b.jump(vp_loop, vec![vk_pool_cnt]);
+
+    b.at(vp_loop);
+    let vp_more = b.compare(Compare::LessU, zero64, vi);
+    branch(&mut b, vp_more, vp_body, vec![], vp_miss, vec![]);
+
+    b.at(vp_body);
+    let vcur_idx = b.binary(Binary::Sub, vi, one64);
+    let vp_ent = idx_addr(&mut b, vk_pool_base, vcur_idx, vk_stride24);
+    let vp_len = load_off(&mut b, U64, vp_ent, 16);
+    let vp_eq = b.compare(Compare::Equal, vp_len, buf_sz);
+    branch(
+        &mut b,
+        vp_eq,
+        vp_hit,
+        vec![vcur_idx],
+        vp_loop,
+        vec![vcur_idx],
+    );
+
+    b.at(vp_hit);
+    let vhit_ent = idx_addr(&mut b, vk_pool_base, vhit_idx, vk_stride24);
+    let vhit_buf = b.load(U64, vhit_ent);
+    let vhit_mem = load_off(&mut b, U64, vhit_ent, 8);
+    let vlast_idx = b.binary(Binary::Sub, vk_pool_cnt, one64);
+    store_off(&mut b, ctx, OFF_VK_POOL_COUNT, vlast_idx);
+    let vold_bytes = load_off(&mut b, U64, ctx, OFF_VK_POOL_BYTES);
+    let vnew_bytes = b.binary(Binary::Sub, vold_bytes, buf_sz);
+    store_off(&mut b, ctx, OFF_VK_POOL_BYTES, vnew_bytes);
+    b.jump(vp_shift_loop, vec![vhit_idx]);
+
+    b.at(vp_shift_loop);
+    let vs_more = b.compare(Compare::LessU, vsi, vlast_idx);
+    branch(
+        &mut b,
+        vs_more,
+        vp_shift_body,
+        vec![],
+        vk_have_buf,
+        vec![vhit_buf, vhit_mem],
+    );
+
+    b.at(vp_shift_body);
+    let next_vsi = b.binary(Binary::Add, vsi, one64);
+    let vs_src = idx_addr(&mut b, vk_pool_base, next_vsi, vk_stride24);
+    let vs_dst = idx_addr(&mut b, vk_pool_base, vsi, vk_stride24);
+    let vs_b = b.load(U64, vs_src);
+    let vs_m = load_off(&mut b, U64, vs_src, 8);
+    let vs_l = load_off(&mut b, U64, vs_src, 16);
+    b.store(vs_dst, vs_b);
+    store_off(&mut b, vs_dst, 8, vs_m);
+    store_off(&mut b, vs_dst, 16, vs_l);
+    b.jump(vp_shift_loop, vec![next_vsi]);
+
+    b.at(vp_miss);
     let bci = frame(&mut b, 56);
     zero_mem(&mut b, bci, 56);
     let stype_buf = b.int(Bits::B32, 12);
@@ -1895,7 +2189,9 @@ pub(super) fn upload(
         vk_bind_mem,
         &[vk_dev, vk_buf, vk_mem, zero64],
     );
+    b.jump(vk_have_buf, vec![vk_buf, vk_mem]);
 
+    b.at(vk_have_buf);
     // If data_ptr != NULL && byte_len > 0, map + copy + unmap.
     let d_slot = frame(&mut b, 8);
     let d_u64 = addr_to_u64(&mut b, d_slot, data_ptr);
@@ -1912,11 +2208,11 @@ pub(super) fn upload(
         &mut b,
         arg_buf_v,
         vk_map_mem,
-        &[vk_dev, vk_mem, zero64, byte_len, zero64, mapped_out],
+        &[vk_dev, cur_vk_mem, zero64, byte_len, zero64, mapped_out],
     );
     let mapped = b.load(ADDR, mapped_out);
     let _ = b.call(copy_fn, vec![mapped, data_ptr, byte_len], &[]);
-    let _ = call_c(&mut b, arg_buf_v, vk_unmap_mem, &[vk_dev, vk_mem]);
+    let _ = call_c(&mut b, arg_buf_v, vk_unmap_mem, &[vk_dev, cur_vk_mem]);
     b.jump(vk_store_blk, vec![]);
 
     b.at(vk_store_blk);
@@ -1924,8 +2220,8 @@ pub(super) fn upload(
     let buf_tbl_a = at_off(&mut b, ctx, OFF_BUF_TABLE);
     let ent_a = b.binary(Binary::Add, buf_tbl_a, ent_off);
     b.store(ent_a, one64);
-    store_off(&mut b, ent_a, 8, vk_buf);
-    store_off(&mut b, ent_a, 16, vk_mem);
+    store_off(&mut b, ent_a, 8, cur_vk_buf);
+    store_off(&mut b, ent_a, 16, cur_vk_mem);
     store_off(&mut b, ent_a, 24, buf_sz);
     let handle = b.binary(Binary::Add, slot_idx, one64); // 1-based handle
     b.ret(vec![handle]);
@@ -2023,34 +2319,7 @@ pub(super) fn download(
     branch(&mut b, free_after, mtl_free, vec![], mtl_done, vec![]);
 
     b.at(mtl_free);
-    let pcnt = load_off(&mut b, U64, ctx, OFF_MTL_POOL_COUNT);
-    let pool_cap = b.int(Bits::B64, MTL_POOL_CAP);
-    let has_room = b.compare(Compare::LessU, pcnt, pool_cap);
-    let (mtl_pool_push, _) = b.block(&[]);
-    let (mtl_pool_rel, _) = b.block(&[]);
-    branch(
-        &mut b,
-        has_room,
-        mtl_pool_push,
-        vec![],
-        mtl_pool_rel,
-        vec![],
-    );
-
-    b.at(mtl_pool_push);
-    let stride16 = b.int(Bits::B64, MTL_POOL_STRIDE);
-    let pool_base = at_off(&mut b, ctx, OFF_MTL_POOL);
-    let dst = idx_addr(&mut b, pool_base, pcnt, stride16);
-    b.store(dst, handle);
-    store_off(&mut b, dst, 8, buf_len);
-    let next_pcnt = b.binary(Binary::Add, pcnt, one64);
-    store_off(&mut b, ctx, OFF_MTL_POOL_COUNT, next_pcnt);
-    b.jump(mtl_done, vec![]);
-
-    b.at(mtl_pool_rel);
-    let sel_rel = load_off(&mut b, U64, ctx, OFF_SEL_RELEASE);
-    let _ = call_c(&mut b, arg_buf, msg_send, &[handle, sel_rel]);
-    b.jump(mtl_done, vec![]);
+    emit_mtl_pool_push(&mut b, ctx, arg_buf, msg_send, handle, buf_len, mtl_done);
 
     b.at(mtl_done);
     let one8 = b.int(Bits::B8, 1);
@@ -2065,6 +2334,7 @@ pub(super) fn download(
     let ent_a = idx_addr(&mut b, buf_tbl_a, slot_idx, stride);
     let vk_buf = load_off(&mut b, U64, ent_a, 8);
     let vk_mem = load_off(&mut b, U64, ent_a, 16);
+    let vk_alloc_len = load_off(&mut b, U64, ent_a, 24);
     let vk_dev = load_off(&mut b, U64, ctx, OFF_VK_DEVICE);
     let vk_map = load_off(&mut b, U64, ctx, OFF_VK_MAP_MEM);
     let vk_unmap = load_off(&mut b, U64, ctx, OFF_VK_UNMAP_MEM);
@@ -2093,12 +2363,16 @@ pub(super) fn download(
     branch(&mut b, free_after, vk_free, vec![], vk_done, vec![]);
 
     b.at(vk_free);
-    let vk_destroy_buf = load_off(&mut b, U64, ctx, OFF_VK_DESTROY_BUFFER);
-    let vk_free_mem = load_off(&mut b, U64, ctx, OFF_VK_FREE_MEM);
-    let _ = call_c(&mut b, arg_buf_v, vk_destroy_buf, &[vk_dev, vk_buf, zero64]);
-    let _ = call_c(&mut b, arg_buf_v, vk_free_mem, &[vk_dev, vk_mem, zero64]);
     b.store(ent_a, zero64);
-    b.jump(vk_done, vec![]);
+    emit_vk_pool_push(
+        &mut b,
+        ctx,
+        arg_buf_v,
+        vk_buf,
+        vk_mem,
+        vk_alloc_len,
+        vk_done,
+    );
 
     b.at(vk_done);
     let one8_v = b.int(Bits::B8, 1);
@@ -2154,47 +2428,50 @@ pub(super) fn free(init_fn: usize, flush_metal_fn: usize) -> Function {
     let buf_len = call_c(&mut b, arg_buf, msg_send, &[handle, sel_length]);
     let batch_cmd = load_off(&mut b, U64, ctx, OFF_MTL_BATCH_CMD);
     let in_batch = b.compare(Compare::LessU, zero64, batch_cmd);
-    let pend_cnt_off = b.int(Bits::B64, OFF_MTL_PEND_COUNT);
-    let pool_cnt_off = b.int(Bits::B64, OFF_MTL_POOL_COUNT);
-    let pend_tbl_off = b.int(Bits::B64, OFF_MTL_PEND);
-    let pool_tbl_off = b.int(Bits::B64, OFF_MTL_POOL);
-    let pend_cap = b.int(Bits::B64, MTL_PEND_CAP);
-    let pool_cap = b.int(Bits::B64, MTL_POOL_CAP);
-    let cnt_off = b.choose(in_batch, pend_cnt_off, pool_cnt_off);
-    let tbl_off = b.choose(in_batch, pend_tbl_off, pool_tbl_off);
-    let cap = b.choose(in_batch, pend_cap, pool_cap);
-    let cnt_addr = b.binary(Binary::Add, ctx, cnt_off);
-    let cnt = b.load(U64, cnt_addr);
-    let has_room = b.compare(Compare::LessU, cnt, cap);
-    let (mtl_push, _) = b.block(&[]);
-    let (mtl_overflow, _) = b.block(&[]);
+    let (mtl_in_batch, _) = b.block(&[]);
+    let (mtl_pend_push, _) = b.block(&[]);
     let (mtl_flush_pend, _) = b.block(&[]);
-    let (mtl_rel, _) = b.block(&[]);
-    branch(&mut b, has_room, mtl_push, vec![], mtl_overflow, vec![]);
+    let (mtl_ready_push, _) = b.block(&[]);
+    branch(
+        &mut b,
+        in_batch,
+        mtl_in_batch,
+        vec![],
+        mtl_ready_push,
+        vec![],
+    );
 
-    b.at(mtl_push);
-    let tbl_base = b.binary(Binary::Add, ctx, tbl_off);
+    b.at(mtl_in_batch);
+    let pend_cnt = load_off(&mut b, U64, ctx, OFF_MTL_PEND_COUNT);
+    let pend_cap = b.int(Bits::B64, MTL_PEND_CAP);
+    let pend_room = b.compare(Compare::LessU, pend_cnt, pend_cap);
+    branch(
+        &mut b,
+        pend_room,
+        mtl_pend_push,
+        vec![],
+        mtl_flush_pend,
+        vec![],
+    );
+
+    b.at(mtl_pend_push);
+    let pend_base = at_off(&mut b, ctx, OFF_MTL_PEND);
     let stride16 = b.int(Bits::B64, MTL_POOL_STRIDE);
-    let dst = idx_addr(&mut b, tbl_base, cnt, stride16);
+    let dst = idx_addr(&mut b, pend_base, pend_cnt, stride16);
     b.store(dst, handle);
     store_off(&mut b, dst, 8, buf_len);
-    let next_cnt = b.binary(Binary::Add, cnt, one64);
-    b.store(cnt_addr, next_cnt);
+    let next_cnt = b.binary(Binary::Add, pend_cnt, one64);
+    store_off(&mut b, ctx, OFF_MTL_PEND_COUNT, next_cnt);
     b.jump(done_blk, vec![]);
-
-    b.at(mtl_overflow);
-    // When `OFF_MTL_PEND` is full during an active batch, flush the batch first
-    // so the unretained command buffer completes before releasing `handle`.
-    branch(&mut b, in_batch, mtl_flush_pend, vec![], mtl_rel, vec![]);
 
     b.at(mtl_flush_pend);
+    // When `OFF_MTL_PEND` is full during an active batch, flush the batch first
+    // so the unretained command buffer completes before pooling/releasing `handle`.
     let _ = b.call(flush_metal_fn, vec![ctx], &[]);
-    b.jump(mtl_rel, vec![]);
+    b.jump(mtl_ready_push, vec![]);
 
-    b.at(mtl_rel);
-    let sel_rel = load_off(&mut b, U64, ctx, OFF_SEL_RELEASE);
-    let _ = call_c(&mut b, arg_buf, msg_send, &[handle, sel_rel]);
-    b.jump(done_blk, vec![]);
+    b.at(mtl_ready_push);
+    emit_mtl_pool_push(&mut b, ctx, arg_buf, msg_send, handle, buf_len, done_blk);
 
     b.at(vk_blk);
     let arg_buf_v = frame(&mut b, 64);
@@ -2204,13 +2481,17 @@ pub(super) fn free(init_fn: usize, flush_metal_fn: usize) -> Function {
     let ent_a = idx_addr(&mut b, buf_tbl_a, slot_idx, stride);
     let vk_buf = load_off(&mut b, U64, ent_a, 8);
     let vk_mem = load_off(&mut b, U64, ent_a, 16);
-    let vk_dev = load_off(&mut b, U64, ctx, OFF_VK_DEVICE);
-    let vk_destroy_buf = load_off(&mut b, U64, ctx, OFF_VK_DESTROY_BUFFER);
-    let vk_free_mem = load_off(&mut b, U64, ctx, OFF_VK_FREE_MEM);
-    let _ = call_c(&mut b, arg_buf_v, vk_destroy_buf, &[vk_dev, vk_buf, zero64]);
-    let _ = call_c(&mut b, arg_buf_v, vk_free_mem, &[vk_dev, vk_mem, zero64]);
+    let vk_alloc_len = load_off(&mut b, U64, ent_a, 24);
     b.store(ent_a, zero64);
-    b.jump(done_blk, vec![]);
+    emit_vk_pool_push(
+        &mut b,
+        ctx,
+        arg_buf_v,
+        vk_buf,
+        vk_mem,
+        vk_alloc_len,
+        done_blk,
+    );
 
     b.at(done_blk);
     b.ret(vec![]);
@@ -4050,6 +4331,7 @@ pub(super) fn blit_shared_surface(init_fn: usize, flush_metal_fn: usize) -> Func
     b.jump(encode_blit, vec![prev_enc]);
 
     b.at(encode_blit);
+    let blit_pool = call_c(&mut b, arg_buf_d, ar_push_d, &[]);
     let pso_d = load_off(&mut b, U64, ctx, OFF_MTL_BLIT_PSO);
     let sel_spso = load_off(&mut b, U64, ctx, OFF_SEL_SET_PSO);
     let sel_sbuf = load_off(&mut b, U64, ctx, OFF_SEL_SET_BUF);
@@ -4109,6 +4391,7 @@ pub(super) fn blit_shared_surface(init_fn: usize, flush_metal_fn: usize) -> Func
     // Flush the Metal compute batch so all preceding compute kernels and this
     // IOSurface write complete on the GPU before the window server samples it.
     let _ = b.call(flush_metal_fn, vec![ctx], &[]);
+    let _ = call_c(&mut b, arg_buf_d, ar_pop_d, &[blit_pool]);
 
     let sid64 = b.widen(false, surf_id, Bits::B64);
     let kind_shifted = b.int(

@@ -3632,6 +3632,7 @@ mod platform {
             height: u32,
             rgba8: &[u8],
         ) -> Result<(), String> {
+            let _pool = AutoreleasePool::new(&self.libs);
             let Some(ref mut mtl) = self.metal else {
                 return Ok(());
             };
@@ -3655,6 +3656,7 @@ mod platform {
             height: u32,
             rgb_f32: &[u8],
         ) -> Result<(), String> {
+            let _pool = AutoreleasePool::new(&self.libs);
             let Some(ref mut mtl) = self.metal else {
                 return Ok(());
             };
@@ -3691,6 +3693,7 @@ mod platform {
             surface_kind: u32,
             surface_id: u32,
         ) -> Result<bool, String> {
+            let _pool = AutoreleasePool::new(&self.libs);
             if surface_kind != crate::target::window_runtime::SHARED_SURFACE_IOSURFACE
                 || surface_id == 0
                 || width == 0
@@ -3714,6 +3717,7 @@ mod platform {
         }
 
         pub fn present_frame(&mut self, frame: &WindowFrame<'_>) -> Result<(), String> {
+            let _pool = AutoreleasePool::new(&self.libs);
             if let Some(ref mut mtl) = self.metal
                 && !self.metal_layer.is_null()
             {
