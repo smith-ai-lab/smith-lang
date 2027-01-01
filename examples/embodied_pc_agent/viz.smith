@@ -500,51 +500,11 @@ pub fn push_nat(
 }
 
 fn f32_to_nat_rounded(x: f32) -> Nat {
-  if is_nan(x) or not is_finite(x) {
+  if is_nan(x) or not is_finite(x) or x <= 0.0 {
     return 0
   }
-  mut rem = clamp(x + 0.5, 0.0, 1023.0)
-  mut acc: Nat = 0
-  if rem >= 512.0 {
-    acc = acc + 512
-    rem = rem - 512.0
-  }
-  if rem >= 256.0 {
-    acc = acc + 256
-    rem = rem - 256.0
-  }
-  if rem >= 128.0 {
-    acc = acc + 128
-    rem = rem - 128.0
-  }
-  if rem >= 64.0 {
-    acc = acc + 64
-    rem = rem - 64.0
-  }
-  if rem >= 32.0 {
-    acc = acc + 32
-    rem = rem - 32.0
-  }
-  if rem >= 16.0 {
-    acc = acc + 16
-    rem = rem - 16.0
-  }
-  if rem >= 8.0 {
-    acc = acc + 8
-    rem = rem - 8.0
-  }
-  if rem >= 4.0 {
-    acc = acc + 4
-    rem = rem - 4.0
-  }
-  if rem >= 2.0 {
-    acc = acc + 2
-    rem = rem - 2.0
-  }
-  if rem >= 1.0 {
-    acc = acc + 1
-  }
-  acc
+  clamped: u32 = int.clamp(floor(x + 0.5))
+  clamped
 }
 
 fn nat_digits(value: Nat) -> 1..11 {
@@ -575,7 +535,7 @@ pub fn push_fixed_f32(
   color: Vec3,
 ) -> f32 <Alloc> {
   adv = 4.0 * px_w
-  v: f32 = if is_nan(value) or not is_finite(value) { 0.0 } else { clamp(value, 0.0, 999.0) }
+  v: f32 = if is_nan(value) or not is_finite(value) or value < 0.0 { 0.0 } else { value }
   if decimals == 0 {
     n = f32_to_nat_rounded(v)
     push_nat(mut verts, x, y, px_w, px_h, n, color)
@@ -598,9 +558,9 @@ pub fn push_fixed_f32(
   int_f = floor(v)
   mut whole: Nat = f32_to_nat_rounded(int_f)
   mut frac: Nat = f32_to_nat_rounded((v - int_f) * scale_f)
-  if frac >= scale_n and whole < 1024 {
+  if frac >= scale_n {
     frac = 0
-    whole = whole + 1
+    whole = wrapping_add(whole, 1)
   }
   push_nat(mut verts, x, y, px_w, px_h, whole, color)
   mut cx = x + float(nat_digits(whole)) * adv
@@ -1295,8 +1255,13 @@ fn push_bottom_hud(
   c_hud = profiler_stage_color(3)
 
   push_text(mut verts, -0.968, row3_y, spw, sph, "MEM:", label_c)
-  mem_end = push_fixed_f32(mut verts, -0.920, row3_y, spw, sph, telem.mem_mb, 1, vec3(0.98, 0.84, 0.36))
-  push_text(mut verts, mem_end + 0.004, row3_y, spw, sph, "MB", label_c)
+  if telem.mem_mb >= 1024.0 {
+    mem_end = push_fixed_f32(mut verts, -0.920, row3_y, spw, sph, telem.mem_mb / 1024.0, 1, vec3(0.98, 0.84, 0.36))
+    push_text(mut verts, mem_end + 0.004, row3_y, spw, sph, "GB", label_c)
+  } else {
+    mem_end = push_fixed_f32(mut verts, -0.920, row3_y, spw, sph, telem.mem_mb, 1, vec3(0.98, 0.84, 0.36))
+    push_text(mut verts, mem_end + 0.004, row3_y, spw, sph, "MB", label_c)
+  }
 
   push_rect(mut verts, -0.735, row3_y + 0.006, -0.723, row3_y + 0.038, c_obs)
   push_text(mut verts, -0.718, row3_y, spw, sph, "OBS", label_c)
