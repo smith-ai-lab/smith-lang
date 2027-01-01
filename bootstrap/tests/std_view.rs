@@ -65,6 +65,10 @@ pub const ONCE: &[Test] = &[
         "view_morph_and_ui_control_state_ops",
         view_morph_and_ui_control_state_ops,
     ),
+    (
+        "view_with_ui_handles_history_dialog_and_popover_ops",
+        view_with_ui_handles_history_dialog_and_popover_ops,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -1029,5 +1033,79 @@ fn main() <Console, Alloc> {
         "init:true:done:false:open=true:.morph:.outer_morph\n"
     );
 }
+
+fn view_with_ui_handles_history_dialog_and_popover_ops() {
+    let source = r##"use std.console (Console, print)
+use std.ui (Ui)
+use std.ui
+use std.view
+
+fn has_attr_on(node: view.Node, target_id: str, attr_name: str) -> bool {
+  match node {
+    .element(el) {
+      loop c in el.children {
+        match c {
+          .element(_) {
+            match view.attr(c, "id") {
+              .some(id) {
+                if id == target_id {
+                  return match view.attr(c, attr_name) {
+                    .some(_) { true }
+                    .none { false }
+                  }
+                }
+              }
+              .none { }
+            }
+          }
+          .text(_) { }
+        }
+      }
+      false
+    }
+    .text(_) { false }
+  }
+}
+
+fn run_shell_ops() -> str <Ui, Alloc> {
+  ui.render("<div id=\"root\"><dialog id=\"dlg\">Modal</dialog><div id=\"pop\">Menu</div></div>")
+  l0 = ui.location()
+  ui.push_url("/tasks")
+  l1 = ui.location()
+  ui.replace_url("/tasks?filter=open")
+  l2 = ui.location()
+  ui.focus("#dlg")
+  ui.blur("#dlg")
+  ui.scroll_into_view("#pop")
+  ui.show_modal("#dlg")
+  ui.show_popover("#pop")
+  ui.hide_popover("#pop")
+  ui.toggle_popover("#pop")
+  "{l0}|{l1}|{l2}"
+}
+
+fn main() <Console, Alloc> {
+  seed = match view.parse("<div></div>") {
+    .ok(n) { n }
+    .err(_) { .text("") }
+  }
+  (doc, locs) = view.with_ui(seed) { run_shell_ops() }
+  dlg_open = has_attr_on(doc, "dlg", "open")
+  pop_open = has_attr_on(doc, "pop", "data-popover-open")
+  (doc2, _) = view.with_ui(doc) {
+    ui.close_dialog("#dlg")
+    ui.toggle_popover("#pop")
+  }
+  dlg_after = has_attr_on(doc2, "dlg", "open")
+  pop_after = has_attr_on(doc2, "pop", "data-popover-open")
+  print("{locs}:{dlg_open}:{pop_open}:{dlg_after}:{pop_after}")
+}
+"##;
+    assert_eq!(
+        eval_stdout(source),
+        "/|/tasks|/tasks?filter=open:true:true:false:false\n"
+    );
+}
+
 
 

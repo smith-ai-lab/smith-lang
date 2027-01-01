@@ -95,7 +95,7 @@ fn main() <Console, Alloc> {
 
 ## Native `std.ui.Ui` effect handler
 
-`with_ui[R](root: Node, body: fn() -> R <Ui, Alloc>) -> (Node, R) <Alloc>` handles [`std.ui`](ui.md)'s `Ui` effect (`render`, `swap`, `set_attr`, `measure`, `get_value`, `set_value`, `get_checked`, `set_checked`) directly against a `std.view.Node` tree and returns `(updated_root, result)` with zero web browser and zero JavaScript.
+`with_ui[R](root: Node, body: fn() -> R <Ui, Alloc>) -> (Node, R) <Alloc>` handles [`std.ui`](ui.md)'s `Ui` effect (`render`, `swap`, `set_attr`, `measure`, `get_value`, `set_value`, `get_checked`, `set_checked`, `push_url`, `replace_url`, `location`, `focus`, `blur`, `scroll_into_view`, `show_modal`, `close_dialog`, `show_popover`, `hide_popover`, `toggle_popover`) directly against a `std.view.Node` tree and returns `(updated_root, result)` with zero web browser and zero JavaScript.
 
 ## The forms
 

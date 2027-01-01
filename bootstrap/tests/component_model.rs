@@ -67,6 +67,10 @@ pub const ONCE: &[Test] = &[
         component_std_ui_controls_and_morph_run_in_node,
     ),
     (
+        "component_std_ui_history_focus_dialog_and_oob_run_in_node",
+        component_std_ui_history_focus_dialog_and_oob_run_in_node,
+    ),
+    (
         "component_trait_method_with_handled_and_imported_effects",
         component_trait_method_with_handled_and_imported_effects,
     ),
@@ -1559,5 +1563,141 @@ console.log(JSON.stringify(calls));
         );
     }
 }
+
+fn component_std_ui_history_focus_dialog_and_oob_run_in_node() {
+    let source = br##"use std.ui (PopstateEvent, ToggleEvent, Ui, blur, close_dialog, dispatch_event, focus, hide_popover, location, push_url, replace_url, scroll_into_view, show_modal, show_popover, swap, toggle_popover)
+
+pub fn on_event(id: str, payload: str) <Ui, Alloc> {
+  match id {
+    "route" {
+      _ = dispatch_event(payload) { ev: PopstateEvent ->
+        prev = location()
+        push_url(ev.url)
+        replace_url("{ev.url}&seen=1")
+        swap("#main", .inner, "<p>{prev}->{ev.url}</p><span id=\"badge\" data-smith-oob=\"inner:#badge\">7</span>")
+        scroll_into_view("#main")
+      }
+    }
+    "overlay" {
+      _ = dispatch_event(payload) { ev: ToggleEvent ->
+        if ev.open {
+          show_modal("#dlg")
+          focus("#dlg-input")
+          show_popover("#tip")
+        } else {
+          blur("#dlg-input")
+          close_dialog("#dlg")
+          hide_popover("#tip")
+          toggle_popover("#tip")
+        }
+      }
+    }
+    _ { }
+  }
+}
+"##;
+    let compiled = compile_component(source).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(compiled.bytes.starts_with(&COMPONENT_HEADER));
+    for expected in [
+        "push-url: func(url: string);",
+        "replace-url: func(url: string);",
+        "location: func() -> string;",
+        "focus: func(target: string);",
+        "blur: func(target: string);",
+        "scroll-into-view: func(target: string);",
+        "show-modal: func(target: string);",
+        "close-dialog: func(target: string);",
+        "show-popover: func(target: string);",
+        "hide-popover: func(target: string);",
+        "toggle-popover: func(target: string);",
+    ] {
+        assert!(
+            compiled.wit.contains(expected),
+            "WIT missing `{expected}`:\n{}",
+            compiled.wit
+        );
+    }
+
+    let validated = validate_component(&compiled.bytes).expect("valid component binary");
+    assert_eq!(validated.imports, vec!["ui"]);
+    assert_eq!(validated.exports, vec!["on-event"]);
+
+    if node() {
+        let dir = folder("component_std_ui_shell_controls");
+        for (i, core) in validated.core_modules.iter().enumerate() {
+            std::fs::write(dir.join(format!("core_{i}.bin")), core).unwrap();
+        }
+        let out = run_node_script(
+            &dir,
+            r##"
+const fs = require("fs");
+const mainMod = new WebAssembly.Module(fs.readFileSync("core_0.bin"));
+let inst;
+const calls = [];
+let curLoc = "/start";
+const dec = new TextDecoder("utf-8");
+const enc = new TextEncoder();
+function readStr(p, l) {
+  return dec.decode(new Uint8Array(inst.exports.memory.buffer, p, l));
+}
+function writeStr(s) {
+  const bytes = enc.encode(s);
+  const ptr = inst.exports.cabi_realloc(0, 0, 1, bytes.length);
+  if (bytes.length > 0) new Uint8Array(inst.exports.memory.buffer, ptr, bytes.length).set(bytes);
+  return [ptr, bytes.length];
+}
+inst = new WebAssembly.Instance(mainMod, {
+  ui: {
+    "push-url"(p, l) { curLoc = readStr(p, l); calls.push(["push-url", curLoc]); },
+    "replace-url"(p, l) { curLoc = readStr(p, l); calls.push(["replace-url", curLoc]); },
+    location(retPtr) {
+      calls.push(["location", curLoc]);
+      const [p, l] = writeStr(curLoc);
+      const dv = new DataView(inst.exports.memory.buffer);
+      dv.setUint32(retPtr + 0, p, true);
+      dv.setUint32(retPtr + 4, l, true);
+    },
+    focus(p, l) { calls.push(["focus", readStr(p, l)]); },
+    blur(p, l) { calls.push(["blur", readStr(p, l)]); },
+    "scroll-into-view"(p, l) { calls.push(["scroll-into-view", readStr(p, l)]); },
+    "show-modal"(p, l) { calls.push(["show-modal", readStr(p, l)]); },
+    "close-dialog"(p, l) { calls.push(["close-dialog", readStr(p, l)]); },
+    "show-popover"(p, l) { calls.push(["show-popover", readStr(p, l)]); },
+    "hide-popover"(p, l) { calls.push(["hide-popover", readStr(p, l)]); },
+    "toggle-popover"(p, l) { calls.push(["toggle-popover", readStr(p, l)]); },
+    swap(tP, tL, mode, hP, hL) { calls.push(["swap", readStr(tP, tL), mode, readStr(hP, hL)]); },
+  },
+});
+function callEvent(id, payload) {
+  const [iP, iL] = writeStr(id);
+  const [pP, pL] = writeStr(payload);
+  inst.exports["on-event"](iP, iL, pP, pL);
+}
+callEvent("route", JSON.stringify({ url: "/tasks?filter=open" }));
+callEvent("overlay", JSON.stringify({ new_state: "open", old_state: "closed", open: true }));
+callEvent("overlay", JSON.stringify({ new_state: "closed", old_state: "open", open: false }));
+console.log(JSON.stringify(calls));
+"##,
+        );
+        assert_eq!(
+            out.trim(),
+            concat!(
+                r##"[["location","/start"],"##,
+                r##"["push-url","/tasks?filter=open"],"##,
+                r##"["replace-url","/tasks?filter=open&seen=1"],"##,
+                r##"["swap","#main",0,"<p>/start->/tasks?filter=open</p><span id=\"badge\" data-smith-oob=\"inner:#badge\">7</span>"],"##,
+                r##"["scroll-into-view","#main"],"##,
+                r##"["show-modal","#dlg"],"##,
+                r##"["focus","#dlg-input"],"##,
+                r##"["show-popover","#tip"],"##,
+                r##"["blur","#dlg-input"],"##,
+                r##"["close-dialog","#dlg"],"##,
+                r##"["hide-popover","#tip"],"##,
+                r##"["toggle-popover","#tip"]]"##,
+            )
+        );
+    }
+}
+
 
 

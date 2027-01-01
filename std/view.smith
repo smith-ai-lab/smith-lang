@@ -4338,10 +4338,14 @@ fn remove_node_attr_rec(node: Node, target_id: str, name: str, depth: Nat) -> No
 }
 
 // Handles `std.ui.Ui` (`render`, `swap`, `set_attr`, `measure`, `get_value`,
-// `set_value`, `get_checked`, `set_checked`) directly against a live `std.view.Node`
-// tree, returning `(updated_root, result)` with zero web browser and zero JavaScript.
+// `set_value`, `get_checked`, `set_checked`, `push_url`, `replace_url`,
+// `location`, `focus`, `blur`, `scroll_into_view`, `show_modal`,
+// `close_dialog`, `show_popover`, `hide_popover`, `toggle_popover`) directly
+// against a live `std.view.Node` tree, returning `(updated_root, result)` with
+// zero web browser and zero JavaScript.
 pub fn with_ui[R](root: Node, body: fn() -> R <Ui, Alloc>) -> (Node, R) <Alloc> {
   mut cur = clone_node(root)
+  mut cur_location = "/"
   res = Ui(
     render: fn(html) {
       match parse(html) {
@@ -4399,6 +4403,45 @@ pub fn with_ui[R](root: Node, body: fn() -> R <Ui, Alloc>) -> (Node, R) <Alloc> 
           cur = set_node_attr(cur, target, "checked", "")
         } else {
           cur = remove_node_attr_rec(cur, target_id, "checked", 256)
+        }
+      }
+    },
+    push_url: fn(url) {
+      cur_location = url
+    },
+    replace_url: fn(url) {
+      cur_location = url
+    },
+    location: {
+      cur_location
+    },
+    focus: fn(_target) { },
+    blur: fn(_target) { },
+    scroll_into_view: fn(_target) { },
+    show_modal: fn(target) {
+      cur = set_node_attr(cur, target, "open", "")
+    },
+    close_dialog: fn(target) {
+      target_id = normalize_selector_id(target)
+      if target_id.size > 0 {
+        cur = remove_node_attr_rec(cur, target_id, "open", 256)
+      }
+    },
+    show_popover: fn(target) {
+      cur = set_node_attr(cur, target, "data-popover-open", "true")
+    },
+    hide_popover: fn(target) {
+      target_id = normalize_selector_id(target)
+      if target_id.size > 0 {
+        cur = remove_node_attr_rec(cur, target_id, "data-popover-open", 256)
+      }
+    },
+    toggle_popover: fn(target) {
+      target_id = normalize_selector_id(target)
+      if target_id.size > 0 {
+        match find_node_attr_rec(cur, target_id, "data-popover-open", 256) {
+          .some(_) { cur = remove_node_attr_rec(cur, target_id, "data-popover-open", 256) }
+          .none { cur = set_node_attr(cur, target, "data-popover-open", "true") }
         }
       }
     },
