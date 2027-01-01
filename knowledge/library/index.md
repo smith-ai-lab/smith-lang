@@ -38,6 +38,7 @@ The modules of the standard library, one file each, named for the module. A modu
 - [message.md](message.md): `std.message`, which holds what a request and a response share: the method, a header's name and value, and a payload whose content type and length come only from how it was made.
 - [cloudflare.md](cloudflare.md): `std.cloudflare`, with which a program runs as a Cloudflare Worker: `durable`, which answers `store`, and `worker`, which writes what Cloudflare needs beside a built module.
 - [html.md](html.md): `std.html`, with which a page is written as calls of plain functions that write it as they run, with every text escaped.
+- [markdown.md](markdown.md): `std.markdown`, an XSS-hardened CommonMark-essentials-to-HTML renderer (`render_html`, `render`, `write`) built on `std.html`.
 - [ui.md](ui.md): `std.ui`, with the client `Ui` effect (`render`, `swap`, `set_attr`), in-memory `capture` handler, `SwapMode`, and declarative hypermedia helpers (`on_click`, `post`, `get`, `sse`) built on `std.html`.
 - [project.md](project.md): `std.project`, whose `Package` names the package a `project.smith` describes.
 - [test.md](test.md): `std.test`, with `expect`, the check of a test, and `Failed`, which says where a check failed and what each side of a comparison was.

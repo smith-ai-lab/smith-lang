@@ -1,0 +1,1157 @@
+use std.html (Html, Markup, a, check_link, el, h1, h2, h3, h4, insert, li, p, render as render_page, strong, table, tbody, td, text, th, thead, tr, ul, void_el)
+use std.list (push)
+use std.text (Text, append, finish, from_utf8, is_digit, is_letter, new as new_text)
+
+// Maximum nesting depth for recursive blockquotes and inline formatting,
+// preventing stack or arena exhaustion on adversarially nested input.
+fn max_depth() -> Nat { 16 }
+
+fn is_space_or_tab(b: Byte) -> bool {
+  b == ' ' or b == '\t'
+}
+
+fn is_alnum(b: Byte) -> bool {
+  is_letter(b) or is_digit(b)
+}
+
+fn is_ascii_punct(b: Byte) -> bool {
+  (b >= '!' and b <= '/') or (b >= ':' and b <= '@') or (b >= '[' and b <= '`') or (b >= '{' and b <= '~')
+}
+
+// Zero-copy UTF-8-checked slice of `s` from `from` up to `end`.
+fn slice_str(s: str, from: Nat, end: Nat) -> str {
+  bytes = s.bytes
+  if from >= end or from > bytes.size { return "" }
+  if end <= bytes.size {
+    match from_utf8(bytes[from..end]) {
+      .ok(part) { part }
+      .err(_) { "" }
+    }
+  } else {
+    match from_utf8(bytes[from..bytes.size]) {
+      .ok(part) { part }
+      .err(_) { "" }
+    }
+  }
+}
+
+// Trims leading spaces and tabs from a line.
+fn trim_start_hws(s: str) -> str {
+  mut start: Nat = 0
+  loop i in 0..s.size
+    invariant start == i
+    invariant boundary(s, start)
+  {
+    b = s[i]
+    if b == ' ' or b == '\t' {
+      start = i + 1
+    } else {
+      return s[start..]
+    }
+  }
+  ""
+}
+
+// Trims trailing spaces and tabs from a line.
+fn trim_end_hws(s: str) -> str {
+  mut end: Nat = s.size
+  loop i in 0..s.size
+    invariant end == s.size - i
+    invariant boundary(s, end)
+  {
+    idx = end - 1
+    b = s[idx]
+    if b == ' ' or b == '\t' {
+      end = idx
+    } else {
+      return s[..end]
+    }
+  }
+  ""
+}
+
+// Trims leading and trailing spaces and tabs.
+fn trim_hws(s: str) -> str {
+  trim_end_hws(trim_start_hws(s))
+}
+
+// Whether a line contains only spaces and tabs.
+fn is_blank(line: str) -> bool {
+  loop i in 0..line.size {
+    if not is_space_or_tab(line[i]) {
+      return false
+    }
+  }
+  true
+}
+
+// Counts up to 3 leading spaces, returning the byte index after them.
+fn skip_indent(line: str) -> i: Nat
+  ensures i <= line.size
+{
+  mut pos: Nat = 0
+  loop k in 0..3 {
+    if pos < line.size and line[pos] == ' ' {
+      pos = pos + 1
+    } else {
+      break
+    }
+  }
+  if pos <= line.size { pos } else { line.size }
+}
+
+// Splits `src` into lines, normalizing `\r\n` and bare `\r` endings.
+fn split_lines(src: str) -> List[str] <Alloc> {
+  mut lines: List[str] = []
+  mut start: Nat = 0
+  mut pos: Nat = 0
+  loop decreases src.size - pos {
+    if pos >= src.size {
+      break
+    }
+    b = src[pos]
+    if b == '\n' {
+      push(mut lines, slice_str(src, start, pos))
+      pos = pos + 1
+      start = pos
+    } else if b == 13 {
+      push(mut lines, slice_str(src, start, pos))
+      if pos + 1 < src.size and src[pos + 1] == '\n' {
+        pos = pos + 2
+      } else {
+        pos = pos + 1
+      }
+      start = pos
+    } else {
+      pos = pos + 1
+    }
+  }
+  if start < src.size {
+    push(mut lines, slice_str(src, start, src.size))
+  }
+  lines
+}
+
+// --- Block-level recognizers ---
+
+struct FenceOpen {
+  ch: Byte
+  len: Nat
+  lang: str
+}
+
+// Extracts the first whitespace-delimited word of `s`.
+fn first_word(s: str) -> str {
+  t = trim_start_hws(s)
+  loop i in 0..t.size {
+    if is_space_or_tab(t[i]) {
+      return slice_str(t, 0, i)
+    }
+  }
+  t
+}
+
+// Recognizes a fenced code block opener (3+ backticks or tildes).
+fn parse_fence_open(line: str) -> Option[FenceOpen] {
+  start = skip_indent(line)
+  if start >= line.size { return .none }
+  ch = line[start]
+  if ch != '`' and ch != '~' { return .none }
+  mut pos = start
+  loop decreases line.size - pos {
+    if pos < line.size and line[pos] == ch {
+      pos = pos + 1
+    } else {
+      break
+    }
+  }
+  if pos < start { return .none }
+  fence_len = pos - start
+  if fence_len < 3 { return .none }
+  rest = slice_str(line, pos, line.size)
+  // Backtick info strings may not contain backticks (CommonMark).
+  if ch == '`' {
+    loop i in 0..rest.size {
+      if rest[i] == '`' { return .none }
+    }
+  }
+  .some(FenceOpen(ch: ch, len: fence_len, lang: first_word(rest)))
+}
+
+// Whether `line` closes a fenced code block opened with `ch` of length `min_len`.
+fn is_fence_close(line: str, ch: Byte, min_len: Nat) -> bool {
+  start = skip_indent(line)
+  mut pos = start
+  loop decreases line.size - pos {
+    if pos < line.size and line[pos] == ch {
+      pos = pos + 1
+    } else {
+      break
+    }
+  }
+  if pos < start or pos - start < min_len { return false }
+  if pos > line.size { return false }
+  loop i in pos..line.size {
+    if not is_space_or_tab(line[i]) { return false }
+  }
+  true
+}
+
+struct Heading {
+  level: 1..7
+  content: str
+}
+
+// Strips optional closing `#` sequence from an ATX heading body.
+fn strip_closing_hashes(s: str) -> str {
+  t = trim_end_hws(s)
+  if t.size == 0 { return "" }
+  mut end: Nat = t.size
+  loop i in 0..t.size
+    invariant end == t.size - i
+  {
+    idx = end - 1
+    if t[idx] == '#' {
+      end = idx
+    } else {
+      break
+    }
+  }
+  if end == t.size {
+    t
+  } else if end == 0 {
+    ""
+  } else if end <= t.size and is_space_or_tab(t[end - 1]) {
+    trim_end_hws(slice_str(t, 0, end))
+  } else {
+    t
+  }
+}
+
+// Recognizes an ATX heading (`#` through `######` followed by space, tab, or EOL).
+fn parse_heading(line: str) -> Option[Heading] {
+  start = skip_indent(line)
+  mut pos = start
+  mut count: Nat = 0
+  loop decreases line.size - pos {
+    if pos < line.size and line[pos] == '#' and count < 7 {
+      pos = pos + 1
+      count = count + 1
+    } else {
+      break
+    }
+  }
+  if count < 1 or count > 6 { return .none }
+  if pos < line.size and not is_space_or_tab(line[pos]) { return .none }
+  rest = trim_start_hws(slice_str(line, pos, line.size))
+  content = strip_closing_hashes(rest)
+  .some(Heading(level: count, content: content))
+}
+
+// Recognizes a thematic break (`---`, `***`, or `___` with optional spaces/tabs).
+fn is_hr(line: str) -> bool {
+  start = skip_indent(line)
+  if start >= line.size { return false }
+  ch = line[start]
+  if ch != '-' and ch != '*' and ch != '_' { return false }
+  mut count: Nat = 0
+  loop i in start..line.size {
+    b = line[i]
+    if b == ch {
+      if count < 3 { count = count + 1 }
+    } else if not is_space_or_tab(b) {
+      return false
+    }
+  }
+  count >= 3
+}
+
+// Whether `line` begins a blockquote (`>` after up to 3 spaces).
+fn is_blockquote(line: str) -> bool {
+  start = skip_indent(line)
+  start < line.size and line[start] == '>'
+}
+
+// Strips the leading `>` and one optional space from a blockquote line.
+fn strip_blockquote_prefix(line: str) -> str {
+  start = skip_indent(line)
+  if start < line.size and line[start] == '>' {
+    after = start + 1
+    if after < line.size and line[after] == ' ' {
+      slice_str(line, after + 1, line.size)
+    } else {
+      slice_str(line, after, line.size)
+    }
+  } else {
+    line
+  }
+}
+
+// Recognizes an unordered list item (`- `, `* `, `+ `), returning its content.
+fn parse_ul_item(line: str) -> Option[str] {
+  if is_hr(line) { return .none }
+  start = skip_indent(line)
+  if start >= line.size { return .none }
+  b = line[start]
+  if b != '-' and b != '*' and b != '+' { return .none }
+  after = start + 1
+  if after == line.size {
+    return .some("")
+  }
+  if is_space_or_tab(line[after]) {
+    return .some(trim_start_hws(slice_str(line, after + 1, line.size)))
+  }
+  .none
+}
+
+// Recognizes an ordered list item (`1. `, `2) `, etc.), returning its content.
+fn parse_ol_item(line: str) -> Option[str] {
+  start = skip_indent(line)
+  mut pos = start
+  mut digits: Nat = 0
+  loop decreases line.size - pos {
+    if pos < line.size and is_digit(line[pos]) and digits < 10 {
+      pos = pos + 1
+      digits = digits + 1
+    } else {
+      break
+    }
+  }
+  if digits < 1 or digits > 9 { return .none }
+  if pos >= line.size { return .none }
+  delim = line[pos]
+  if delim != '.' and delim != ')' { return .none }
+  after = pos + 1
+  if after == line.size {
+    return .some("")
+  }
+  if is_space_or_tab(line[after]) {
+    return .some(trim_start_hws(slice_str(line, after + 1, line.size)))
+  }
+  .none
+}
+
+// Whether `s` contains an unescaped `|` character.
+fn has_pipe(s: str) -> bool {
+  mut escaped = false
+  loop i in 0..s.size {
+    b = s[i]
+    if escaped {
+      escaped = false
+    } else if b == '\\' {
+      escaped = true
+    } else if b == '|' {
+      return true
+    }
+  }
+  false
+}
+
+// Splits a GFM pipe-table row into trimmed cell texts.
+fn split_table_cells(line: str) -> List[str] <Alloc> {
+  t = trim_hws(line)
+  start: Nat = if t.size > 0 and t[0] == '|' { 1 } else { 0 }
+  mut end: Nat = t.size
+  if end > start and t[end - 1] == '|' {
+    // Only strip a trailing `|` when it is not escaped.
+    if end >= 2 and t[end - 2] == '\\' {
+      end = t.size
+    } else {
+      end = end - 1
+    }
+  }
+  mut cells: List[str] = []
+  mut cell_start: Nat = start
+  mut pos: Nat = start
+  mut escaped = false
+  loop decreases end - pos {
+    if pos >= end or pos >= t.size { break }
+    b = t[pos]
+    if escaped {
+      escaped = false
+      pos = pos + 1
+    } else if b == '\\' {
+      escaped = true
+      pos = pos + 1
+    } else if b == '|' {
+      push(mut cells, trim_hws(slice_str(t, cell_start, pos)))
+      pos = pos + 1
+      cell_start = pos
+    } else {
+      pos = pos + 1
+    }
+  }
+  push(mut cells, trim_hws(slice_str(t, cell_start, end)))
+  cells
+}
+
+// Whether a single table delimiter cell matches `:?-+?:?` (at least one `-`).
+fn is_delim_cell(cell: str) -> bool {
+  if cell.size == 0 { return false }
+  mut i: Nat = 0
+  if cell[0] == ':' { i = 1 }
+  mut end: Nat = cell.size
+  if end > i and cell[end - 1] == ':' { end = end - 1 }
+  if i >= end { return false }
+  loop k in i..end {
+    if cell[k] != '-' { return false }
+  }
+  true
+}
+
+// Whether `header` and `delim` form a valid GFM pipe table header.
+fn is_table_start(header: str, delim: str) -> bool <Alloc> {
+  if not has_pipe(header) or not has_pipe(delim) { return false }
+  hcells = split_table_cells(header)
+  dcells = split_table_cells(delim)
+  if hcells.size == 0 or hcells.size != dcells.size { return false }
+  loop i in 0..dcells.size {
+    if not is_delim_cell(dcells[i]) { return false }
+  }
+  true
+}
+
+// Whether `line` interrupts a paragraph.
+fn interrupts_paragraph(lines: List[str], idx: Nat) -> bool <Alloc>
+  requires idx < lines.size
+{
+  line = lines[idx]
+  if is_blank(line) { return true }
+  match parse_fence_open(line) {
+    .some(_) { return true }
+    .none { }
+  }
+  match parse_heading(line) {
+    .some(_) { return true }
+    .none { }
+  }
+  if is_hr(line) { return true }
+  if is_blockquote(line) { return true }
+  match parse_ul_item(line) {
+    .some(_) { return true }
+    .none { }
+  }
+  match parse_ol_item(line) {
+    .some(_) { return true }
+    .none { }
+  }
+  if idx + 1 < lines.size and is_table_start(line, lines[idx + 1]) {
+    return true
+  }
+  false
+}
+
+// --- Inline parsing helpers ---
+
+// Counts consecutive occurrences of ASCII byte `ch` starting at `from`.
+fn count_run(s: str, from: Nat, ch: Byte) -> n: Nat
+  requires from <= s.size
+  ensures from + n <= s.size
+{
+  mut pos = from
+  loop decreases s.size - pos {
+    if pos < s.size and s[pos] == ch {
+      pos = pos + 1
+    } else {
+      break
+    }
+  }
+  if pos >= from and pos <= s.size { pos - from } else { 0 }
+}
+
+// Finds a closing run of exactly `tick_len` backticks starting at or after `from`.
+fn find_closing_ticks(s: str, from: Nat, tick_len: Nat) -> r: Option[Nat]
+  requires from <= s.size and tick_len >= 1
+  ensures match r {
+    .some(found) { found >= from and found + tick_len <= s.size }
+    .none { true }
+  }
+{
+  mut pos = from
+  loop decreases s.size - pos {
+    if pos >= s.size { return .none }
+    if s[pos] == '`' {
+      run_len = count_run(s, pos, '`')
+      if run_len == tick_len and pos >= from {
+        return .some(pos)
+      }
+      if run_len == 0 {
+        pos = pos + 1
+      } else {
+        pos = pos + run_len
+      }
+    } else {
+      pos = pos + 1
+    }
+  }
+  .none
+}
+
+// Strips one leading and one trailing space from a code span if both are
+// present and the span is not all spaces (CommonMark rule).
+fn strip_code_padding(s: str) -> str {
+  if s.size >= 2 and s[0] == ' ' and s[s.size - 1] == ' ' {
+    mut all_spaces = true
+    loop i in 0..s.size {
+      if s[i] != ' ' {
+        all_spaces = false
+        break
+      }
+    }
+    if not all_spaces {
+      return slice_str(s, 1, s.size - 1)
+    }
+  }
+  s
+}
+
+// Finds a closing double delimiter (`**`, `__`, or `~~`) starting at `from`.
+fn find_closing_double(s: str, from: Nat, ch: Byte) -> r: Option[Nat]
+  requires from <= s.size
+  ensures match r {
+    .some(found) { found > from and found + 2 <= s.size }
+    .none { true }
+  }
+{
+  if from >= s.size { return .none }
+  if is_space_or_tab(s[from]) { return .none }
+  mut pos = from
+  loop decreases s.size - pos {
+    if pos + 1 >= s.size { return .none }
+    b = s[pos]
+    if b == '\\' {
+      pos = pos + 2
+    } else if b == '`' {
+      tlen = count_run(s, pos, '`')
+      if tlen >= 1 {
+        match find_closing_ticks(s, pos + tlen, tlen) {
+          .some(end_tick) { pos = end_tick + tlen }
+          .none { pos = pos + tlen }
+        }
+      } else {
+        pos = pos + 1
+      }
+    } else if b == ch and s[pos + 1] == ch and pos > from {
+      // For `***bold italic***`, prefer the last two delimiters in a run of 3+.
+      mut close: Nat = pos
+      if ch == '*' and close + 2 < s.size and s[close + 2] == '*' {
+        close = close + 1
+      }
+      if close > from and close + 2 <= s.size {
+        prev = s[close - 1]
+        ok_space = not is_space_or_tab(prev)
+        ok_word = if ch == '_' {
+          close + 2 == s.size or not is_alnum(s[close + 2])
+        } else {
+          true
+        }
+        if ok_space and ok_word and s[close] == ch and s[close + 1] == ch {
+          return .some(close)
+        }
+      }
+      pos = pos + 1
+    } else {
+      pos = pos + 1
+    }
+  }
+  .none
+}
+
+// Finds a closing single delimiter (`*` or `_`) starting at `from`.
+fn find_closing_single(s: str, from: Nat, ch: Byte) -> r: Option[Nat]
+  requires from <= s.size
+  ensures match r {
+    .some(found) { found > from and found + 1 <= s.size }
+    .none { true }
+  }
+{
+  if from >= s.size { return .none }
+  if is_space_or_tab(s[from]) { return .none }
+  mut pos = from
+  loop decreases s.size - pos {
+    if pos >= s.size { return .none }
+    b = s[pos]
+    if b == '\\' and pos + 1 < s.size {
+      pos = pos + 2
+    } else if b == '`' {
+      tlen = count_run(s, pos, '`')
+      if tlen >= 1 {
+        match find_closing_ticks(s, pos + tlen, tlen) {
+          .some(end_tick) { pos = end_tick + tlen }
+          .none { pos = pos + tlen }
+        }
+      } else {
+        pos = pos + 1
+      }
+    } else if b == ch and pos + 1 < s.size and s[pos + 1] == ch {
+      // Skip nested double delimiters (e.g. `*a **b** c*`).
+      pos = pos + 2
+    } else if b == ch and pos > from {
+      prev = s[pos - 1]
+      ok_space = not is_space_or_tab(prev)
+      ok_word = if ch == '_' {
+        pos + 1 == s.size or not is_alnum(s[pos + 1])
+      } else {
+        true
+      }
+      if ok_space and ok_word {
+        return .some(pos)
+      }
+      pos = pos + 1
+    } else {
+      pos = pos + 1
+    }
+  }
+  .none
+}
+
+struct ParsedLink {
+  label: str
+  url: str
+  next: Nat
+}
+
+// Parses `[label](url)` starting at `open_bracket` where `s[open_bracket] == '['`.
+fn parse_link_at(s: str, open_bracket: Nat) -> Option[ParsedLink]
+  requires open_bracket < s.size
+{
+  label_start = open_bracket + 1
+  mut pos = label_start
+  mut bracket_depth: Nat = 0
+  mut close_bracket: Nat = 0
+  mut found_bracket = false
+  loop decreases s.size - pos {
+    if pos >= s.size { break }
+    b = s[pos]
+    if b == '\\' and pos + 1 < s.size {
+      pos = pos + 2
+    } else if b == '`' {
+      tlen = count_run(s, pos, '`')
+      if tlen >= 1 {
+        match find_closing_ticks(s, pos + tlen, tlen) {
+          .some(end_tick) { pos = end_tick + tlen }
+          .none { pos = pos + tlen }
+        }
+      } else {
+        pos = pos + 1
+      }
+    } else if b == '[' {
+      if bracket_depth < s.size { bracket_depth = bracket_depth + 1 }
+      pos = pos + 1
+    } else if b == ']' {
+      if bracket_depth == 0 {
+        close_bracket = pos
+        found_bracket = true
+        break
+      }
+      bracket_depth = bracket_depth - 1
+      pos = pos + 1
+    } else {
+      pos = pos + 1
+    }
+  }
+  if not found_bracket { return .none }
+  if close_bracket + 1 >= s.size or s[close_bracket + 1] != '(' { return .none }
+  if close_bracket < label_start { return .none }
+  url_start = close_bracket + 2
+  mut upos = url_start
+  mut paren_depth: Nat = 0
+  mut close_paren: Nat = 0
+  mut found_paren = false
+  loop decreases s.size - upos {
+    if upos >= s.size { break }
+    b = s[upos]
+    if b == '\\' and upos + 1 < s.size {
+      upos = upos + 2
+    } else if b == '(' {
+      if paren_depth < s.size { paren_depth = paren_depth + 1 }
+      upos = upos + 1
+    } else if b == ')' {
+      if paren_depth == 0 {
+        close_paren = upos
+        found_paren = true
+        break
+      }
+      paren_depth = paren_depth - 1
+      upos = upos + 1
+    } else {
+      upos = upos + 1
+    }
+  }
+  if not found_paren or close_paren < url_start or close_paren >= s.size { return .none }
+  next_pos = close_paren + 1
+  if next_pos <= open_bracket or next_pos > s.size { return .none }
+  label = slice_str(s, label_start, close_bracket)
+  raw_url = trim_hws(slice_str(s, url_start, close_paren))
+  clean_url = if raw_url.size >= 2 and raw_url[0] == '<' and raw_url[raw_url.size - 1] == '>' {
+    slice_str(raw_url, 1, raw_url.size - 1)
+  } else {
+    raw_url
+  }
+  .some(ParsedLink(label: label, url: clean_url, next: next_pos))
+}
+
+// Joins a list of `Html` fragments into one `Html` through `std.html.render`.
+fn join_html(parts: List[Html]) -> Html <Alloc> {
+  render_page() {
+    loop part in parts {
+      insert(part)
+    }
+  }
+}
+
+// --- Inline renderer ---
+
+// Renders inline Markdown into a safe `Html` fragment.
+fn render_inline(s: str, depth: Nat) -> Html <Alloc>
+  decreases depth
+{
+  mut parts: List[Html] = []
+  mut text_start: Nat = 0
+  mut pos: Nat = 0
+  loop decreases s.size - pos {
+    if pos >= s.size { break }
+    b = s[pos]
+    if b == '\\' and pos + 1 < s.size and is_ascii_punct(s[pos + 1]) {
+      if pos > text_start {
+        chunk = slice_str(s, text_start, pos)
+        push(mut parts, render_page() { text(chunk) })
+      }
+      escaped_ch = slice_str(s, pos + 1, pos + 2)
+      push(mut parts, render_page() { text(escaped_ch) })
+      pos = pos + 2
+      text_start = pos
+    } else if b == '`' {
+      tlen = count_run(s, pos, '`')
+      if tlen >= 1 {
+        match find_closing_ticks(s, pos + tlen, tlen) {
+          .some(end_tick) {
+            if pos > text_start {
+              chunk = slice_str(s, text_start, pos)
+              push(mut parts, render_page() { text(chunk) })
+            }
+            code_body = strip_code_padding(slice_str(s, pos + tlen, end_tick))
+            push(mut parts, render_page() { el("code") { text(code_body) } })
+            pos = end_tick + tlen
+            text_start = pos
+          }
+          .none {
+            pos = pos + tlen
+          }
+        }
+      } else {
+        pos = pos + 1
+      }
+    } else if b == '[' {
+      match parse_link_at(s, pos) {
+        .some(lk) {
+          if pos > text_start {
+            chunk = slice_str(s, text_start, pos)
+            push(mut parts, render_page() { text(chunk) })
+          }
+          label_html = if depth > 0 {
+            render_inline(lk.label, depth - 1)
+          } else {
+            render_page() { text(lk.label) }
+          }
+          if lk.url.size > 0 {
+            match check_link(lk.url) {
+              .ok(safe_to) {
+                push(mut parts, render_page() { a(href: safe_to) { insert(label_html) } })
+              }
+              .err(_) {
+                // Unsafe scheme or control characters: render label safely as text.
+                push(mut parts, label_html)
+              }
+            }
+          } else {
+            push(mut parts, label_html)
+          }
+          if lk.next > pos and lk.next <= s.size {
+            pos = lk.next
+          } else {
+            pos = pos + 1
+          }
+          text_start = pos
+        }
+        .none {
+          pos = pos + 1
+        }
+      }
+    } else if b == '~' and pos + 1 < s.size and s[pos + 1] == '~' and depth > 0 {
+      match find_closing_double(s, pos + 2, '~') {
+        .some(end_pos) {
+          if pos > text_start {
+            chunk = slice_str(s, text_start, pos)
+            push(mut parts, render_page() { text(chunk) })
+          }
+          inner = slice_str(s, pos + 2, end_pos)
+          inner_html = render_inline(inner, depth - 1)
+          push(mut parts, render_page() { el("del") { insert(inner_html) } })
+          pos = end_pos + 2
+          text_start = pos
+        }
+        .none {
+          pos = pos + 2
+        }
+      }
+    } else if (b == '*' or b == '_') and pos + 1 < s.size and s[pos + 1] == b and depth > 0 {
+      can_open = if b == '_' {
+        pos == 0 or not is_alnum(s[pos - 1])
+      } else {
+        true
+      }
+      if can_open {
+        match find_closing_double(s, pos + 2, b) {
+          .some(end_pos) {
+            if pos > text_start {
+              chunk = slice_str(s, text_start, pos)
+              push(mut parts, render_page() { text(chunk) })
+            }
+            inner = slice_str(s, pos + 2, end_pos)
+            inner_html = render_inline(inner, depth - 1)
+            push(mut parts, render_page() { strong { insert(inner_html) } })
+            pos = end_pos + 2
+            text_start = pos
+          }
+          .none {
+            pos = pos + 1
+          }
+        }
+      } else {
+        pos = pos + 1
+      }
+    } else if (b == '*' or b == '_') and depth > 0 {
+      can_open = if b == '_' {
+        pos == 0 or not is_alnum(s[pos - 1])
+      } else {
+        true
+      }
+      if can_open {
+        match find_closing_single(s, pos + 1, b) {
+          .some(end_pos) {
+            if pos > text_start {
+              chunk = slice_str(s, text_start, pos)
+              push(mut parts, render_page() { text(chunk) })
+            }
+            inner = slice_str(s, pos + 1, end_pos)
+            inner_html = render_inline(inner, depth - 1)
+            push(mut parts, render_page() { el("em") { insert(inner_html) } })
+            pos = end_pos + 1
+            text_start = pos
+          }
+          .none {
+            pos = pos + 1
+          }
+        }
+      } else {
+        pos = pos + 1
+      }
+    } else {
+      pos = pos + 1
+    }
+  }
+  if text_start < s.size {
+    tail = slice_str(s, text_start, s.size)
+    push(mut parts, render_page() { text(tail) })
+  }
+  join_html(parts)
+}
+
+// --- Block renderer ---
+
+fn render_heading(level: 1..7, content: str) -> Html <Alloc> {
+  inner = render_inline(content, max_depth())
+  render_page() {
+    if level == 1 {
+      h1 { insert(inner) }
+    } else if level == 2 {
+      h2 { insert(inner) }
+    } else if level == 3 {
+      h3 { insert(inner) }
+    } else if level == 4 {
+      h4 { insert(inner) }
+    } else if level == 5 {
+      el("h5") { insert(inner) }
+    } else {
+      el("h6") { insert(inner) }
+    }
+  }
+}
+
+fn join_lines(parts: List[str], trailing_newline: bool) -> str <Alloc> {
+  mut acc = new_text()
+  loop i in 0..parts.size {
+    if i > 0 { append(mut acc, "\n") }
+    append(mut acc, parts[i])
+  }
+  if trailing_newline and parts.size > 0 {
+    append(mut acc, "\n")
+  }
+  finish(take acc)
+}
+
+fn consume_fenced_code(lines: List[str], start: Nat, fence: FenceOpen) -> (Html, Nat) <Alloc>
+  requires start < lines.size
+{
+  mut body_lines: List[str] = []
+  mut next_i: Nat = start + 1
+  loop decreases lines.size - next_i {
+    if next_i >= lines.size { break }
+    if is_fence_close(lines[next_i], fence.ch, fence.len) {
+      next_i = next_i + 1
+      break
+    }
+    push(mut body_lines, lines[next_i])
+    next_i = next_i + 1
+  }
+  code_text = join_lines(body_lines, true)
+  block_html = if fence.lang.size > 0 {
+    render_page() {
+      el("pre") {
+        el("code", class: "language-{fence.lang}") {
+          text(code_text)
+        }
+      }
+    }
+  } else {
+    render_page() {
+      el("pre") {
+        el("code") {
+          text(code_text)
+        }
+      }
+    }
+  }
+  (block_html, next_i)
+}
+
+fn collect_blockquote_lines(lines: List[str], start: Nat) -> (List[str], Nat) <Alloc>
+  requires start < lines.size
+{
+  mut q_lines: List[str] = []
+  push(mut q_lines, strip_blockquote_prefix(lines[start]))
+  mut next_i: Nat = start + 1
+  loop decreases lines.size - next_i {
+    if next_i >= lines.size or not is_blockquote(lines[next_i]) { break }
+    push(mut q_lines, strip_blockquote_prefix(lines[next_i]))
+    next_i = next_i + 1
+  }
+  (q_lines, next_i)
+}
+
+fn consume_table(lines: List[str], start: Nat) -> (Html, Nat) <Alloc>
+  requires start < lines.size
+{
+  headers = split_table_cells(lines[start])
+  col_count = headers.size
+  mut next_i: Nat = start + 2
+  mut body_rows: List[List[str]] = []
+  loop decreases lines.size - next_i {
+    if next_i >= lines.size { break }
+    rline = lines[next_i]
+    if is_blank(rline) or not has_pipe(rline) { break }
+    if is_hr(rline) or is_blockquote(rline) { break }
+    match parse_fence_open(rline) {
+      .some(_) { break }
+      .none { }
+    }
+    match parse_heading(rline) {
+      .some(_) { break }
+      .none { }
+    }
+    push(mut body_rows, split_table_cells(rline))
+    next_i = next_i + 1
+  }
+  tbl_html = render_page() {
+    table {
+      thead {
+        tr {
+          loop c in 0..col_count {
+            cell_html = render_inline(headers[c], max_depth())
+            th { insert(cell_html) }
+          }
+        }
+      }
+      if body_rows.size > 0 {
+        tbody {
+          loop r in 0..body_rows.size {
+            row = body_rows[r]
+            tr {
+              loop c in 0..col_count {
+                cell = if c < row.size { row[c] } else { "" }
+                cell_html = render_inline(cell, max_depth())
+                td { insert(cell_html) }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  (tbl_html, next_i)
+}
+
+fn consume_ul(lines: List[str], start: Nat, first_item: str) -> (Html, Nat) <Alloc>
+  requires start < lines.size
+{
+  mut items: List[str] = []
+  push(mut items, first_item)
+  mut next_i: Nat = start + 1
+  loop decreases lines.size - next_i {
+    if next_i >= lines.size { break }
+    match parse_ul_item(lines[next_i]) {
+      .some(item) {
+        push(mut items, item)
+        next_i = next_i + 1
+      }
+      .none { break }
+    }
+  }
+  list_html = render_page() {
+    ul {
+      loop i in 0..items.size {
+        item_html = render_inline(items[i], max_depth())
+        li { insert(item_html) }
+      }
+    }
+  }
+  (list_html, next_i)
+}
+
+fn consume_ol(lines: List[str], start: Nat, first_item: str) -> (Html, Nat) <Alloc>
+  requires start < lines.size
+{
+  mut items: List[str] = []
+  push(mut items, first_item)
+  mut next_i: Nat = start + 1
+  loop decreases lines.size - next_i {
+    if next_i >= lines.size { break }
+    match parse_ol_item(lines[next_i]) {
+      .some(item) {
+        push(mut items, item)
+        next_i = next_i + 1
+      }
+      .none { break }
+    }
+  }
+  list_html = render_page() {
+    el("ol") {
+      loop i in 0..items.size {
+        item_html = render_inline(items[i], max_depth())
+        li { insert(item_html) }
+      }
+    }
+  }
+  (list_html, next_i)
+}
+
+fn consume_paragraph(lines: List[str], start: Nat) -> (Html, Nat) <Alloc>
+  requires start < lines.size
+{
+  mut para_lines: List[str] = []
+  push(mut para_lines, trim_hws(lines[start]))
+  mut next_i: Nat = start + 1
+  loop decreases lines.size - next_i {
+    if next_i >= lines.size { break }
+    if interrupts_paragraph(lines, next_i) { break }
+    push(mut para_lines, trim_hws(lines[next_i]))
+    next_i = next_i + 1
+  }
+  para_html = render_inline(join_lines(para_lines, false), max_depth())
+  (render_page() { p { insert(para_html) } }, next_i)
+}
+
+fn render_blocks(lines: List[str], depth: Nat) -> Html <Alloc>
+  decreases depth
+{
+  mut blocks: List[Html] = []
+  mut idx: Nat = 0
+  loop decreases lines.size - idx {
+    if idx >= lines.size { break }
+    start_idx = idx
+    line = lines[start_idx]
+    mut next_idx: Nat = start_idx + 1
+
+    if is_blank(line) {
+      next_idx = start_idx + 1
+    } else if is_hr(line) {
+      push(mut blocks, render_page() { void_el("hr") })
+    } else if is_blockquote(line) {
+      (q_lines, q_next) = collect_blockquote_lines(lines, start_idx)
+      inner_html = if depth > 0 {
+        render_blocks(q_lines, depth - 1)
+      } else {
+        q_inline = render_inline(join_lines(q_lines, false), max_depth())
+        render_page() { p { insert(q_inline) } }
+      }
+      push(mut blocks, render_page() { el("blockquote") { insert(inner_html) } })
+      next_idx = q_next
+    } else if start_idx + 1 < lines.size and is_table_start(line, lines[start_idx + 1]) {
+      (tbl_html, t_next) = consume_table(lines, start_idx)
+      push(mut blocks, tbl_html)
+      next_idx = t_next
+    } else {
+      match parse_fence_open(line) {
+        .some(fence) {
+          (code_html, f_next) = consume_fenced_code(lines, start_idx, fence)
+          push(mut blocks, code_html)
+          next_idx = f_next
+        }
+        .none {
+          match parse_heading(line) {
+            .some(hd) {
+              push(mut blocks, render_heading(hd.level, hd.content))
+            }
+            .none {
+              match parse_ul_item(line) {
+                .some(first_item) {
+                  (list_html, u_next) = consume_ul(lines, start_idx, first_item)
+                  push(mut blocks, list_html)
+                  next_idx = u_next
+                }
+                .none {
+                  match parse_ol_item(line) {
+                    .some(first_item) {
+                      (list_html, o_next) = consume_ol(lines, start_idx, first_item)
+                      push(mut blocks, list_html)
+                      next_idx = o_next
+                    }
+                    .none {
+                      (para_html, p_next) = consume_paragraph(lines, start_idx)
+                      push(mut blocks, para_html)
+                      next_idx = p_next
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if next_idx > start_idx and next_idx <= lines.size {
+      idx = next_idx
+    } else {
+      idx = start_idx + 1
+    }
+  }
+  join_html(blocks)
+}
+
+// Writes rendered, XSS-hardened Markdown directly through the `Markup` effect.
+pub fn write(src: str) <Markup, Alloc> {
+  insert(render(src))
+}
+
+// Renders Markdown into a safe `std.html.Html` document fragment.
+pub fn render(src: str) -> Html <Alloc> {
+  lines = split_lines(src)
+  render_blocks(lines, max_depth())
+}
+
+// Renders Markdown into an XSS-hardened HTML string.
+pub fn render_html(src: str) -> str <Alloc> {
+  page = render(src)
+  "{page}"
+}
