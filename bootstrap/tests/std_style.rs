@@ -30,6 +30,26 @@ pub const ONCE: &[Test] = &[
         "style_resolves_concrete_light_and_dark_values_for_std_view",
         style_resolves_concrete_light_and_dark_values_for_std_view,
     ),
+    (
+        "style_emits_per_side_borders_flex_wrap_baseline_and_order",
+        style_emits_per_side_borders_flex_wrap_baseline_and_order,
+    ),
+    (
+        "style_emits_typography_fields_truncate_and_outline_offset",
+        style_emits_typography_fields_truncate_and_outline_offset,
+    ),
+    (
+        "style_supports_configurable_theme_attribute_selectors",
+        style_supports_configurable_theme_attribute_selectors,
+    ),
+    (
+        "style_emits_fluid_lengths_keyframes_animation_and_supports",
+        style_emits_fluid_lengths_keyframes_animation_and_supports,
+    ),
+    (
+        "style_sanitizes_css_injection_in_values_and_identifiers",
+        style_sanitizes_css_injection_in_values_and_identifiers,
+    ),
 ];
 
 fn eval_stdout(source: &str) -> String {
@@ -414,5 +434,373 @@ fn main() <Console, Alloc> {
     assert!(
         out.contains("DARK:24,24,27,255|244,244,245|op=1.0"),
         "out:\n{out}"
+    );
+}
+
+fn style_emits_per_side_borders_flex_wrap_baseline_and_order() {
+    let source = r##"use std.console (Console, print)
+use std.style (Style, VariantStyle, class_of, css, css_color, hex, new_sheet, px, to_view_style)
+
+fn main() <Console, Alloc> {
+  line = css_color("--line", hex("#e4e4e7"))
+  mut sheet = new_sheet()
+
+  row = Style(
+    display: .some(.flex),
+    flex_wrap: .some(.wrap),
+    align: .some(.baseline),
+    border_top_width: .some(px(1.0)),
+    border_right_width: .some(px(2.0)),
+    border_bottom_width: .some(px(3.0)),
+    border_left_width: .some(px(4.0)),
+    border_color: .some(line),
+    order: .some(-1),
+    md: .some(VariantStyle(flex_wrap: .some(.wrap_reverse), order: .some(2))),
+  )
+  cls = class_of(mut sheet, row)
+  _ = to_view_style(row)
+  print("CLS:{cls}")
+  print("{css(sheet)}")
+}
+"##;
+
+    let out = eval_stdout(source);
+    let cls = out
+        .lines()
+        .find_map(|l| l.strip_prefix("CLS:"))
+        .expect("CLS line");
+
+    assert!(cls.contains("flex-wrap"), "cls: {cls}");
+    assert!(cls.contains("items-baseline"), "cls: {cls}");
+    assert!(cls.contains("order-neg-1"), "cls: {cls}");
+    assert!(cls.contains("border-t-w-1px"), "cls: {cls}");
+    assert!(cls.contains("border-r-w-2px"), "cls: {cls}");
+    assert!(cls.contains("border-b-w-3px"), "cls: {cls}");
+    assert!(cls.contains("border-l-w-4px"), "cls: {cls}");
+    assert!(cls.contains("md:flex-wrap-reverse"), "cls: {cls}");
+    assert!(cls.contains("md:order-2"), "cls: {cls}");
+
+    assert!(
+        out.contains(".flex-wrap { flex-wrap: wrap; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".items-baseline { align-items: baseline; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".order-neg-1 { order: -1; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".border-t-w-1px { border-top-width: 1px; border-top-style: solid; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".border-r-w-2px { border-right-width: 2px; border-right-style: solid; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".border-b-w-3px { border-bottom-width: 3px; border-bottom-style: solid; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".border-l-w-4px { border-left-width: 4px; border-left-style: solid; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains("  .md\\:flex-wrap-reverse { flex-wrap: wrap-reverse; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains("  .md\\:order-2 { order: 2; }"),
+        "out:\n{out}"
+    );
+}
+
+fn style_emits_typography_fields_truncate_and_outline_offset() {
+    let source = r##"use std.console (Console, print)
+use std.style (Style, VariantStyle, class_of, css, em, new_sheet, px)
+
+fn main() <Console, Alloc> {
+  mut sheet = new_sheet()
+  heading = Style(
+    font_family: .some("var(--font-serif), Georgia, serif"),
+    letter_spacing: .some(em(0.04)),
+    font_variant_numeric: .some(.tabular_nums),
+    text_transform: .some(.uppercase),
+    text_decoration: .some(.underline),
+    text_wrap: .some(.balance),
+    truncate: true,
+    focus_visible: .some(VariantStyle(
+      outline_width: .some(px(2.0)),
+      outline_offset: .some(px(3.0)),
+    )),
+  )
+  cls1 = class_of(mut sheet, heading)
+  cls2 = class_of(mut sheet, Style(truncate: true, text_wrap: .some(.pretty), text_decoration: .some(.line_through)))
+  print("CLS1:{cls1}")
+  print("CLS2:{cls2}")
+  print("{css(sheet)}")
+}
+"##;
+
+    let out = eval_stdout(source);
+    let cls1 = out
+        .lines()
+        .find_map(|l| l.strip_prefix("CLS1:"))
+        .expect("CLS1 line");
+
+    assert!(cls1.contains("font-fam-"), "cls1: {cls1}");
+    assert!(cls1.contains("tracking-0_04em"), "cls1: {cls1}");
+    assert!(cls1.contains("tabular-nums"), "cls1: {cls1}");
+    assert!(cls1.contains("uppercase"), "cls1: {cls1}");
+    assert!(cls1.contains("underline"), "cls1: {cls1}");
+    assert!(cls1.contains("text-balance"), "cls1: {cls1}");
+    assert!(cls1.contains("truncate"), "cls1: {cls1}");
+    assert!(
+        cls1.contains("focus-visible:outline-offset-3px"),
+        "cls1: {cls1}"
+    );
+
+    assert!(
+        out.contains("font-family: var(--font-serif), Georgia, serif;"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".tracking-0_04em { letter-spacing: 0.04em; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".tabular-nums { font-variant-numeric: tabular-nums; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".uppercase { text-transform: uppercase; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".underline { text-decoration: underline; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".line-through { text-decoration: line-through; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".text-balance { text-wrap: balance; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".text-pretty { text-wrap: pretty; }"),
+        "out:\n{out}"
+    );
+    assert_eq!(
+        out.matches(
+            ".truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }"
+        )
+        .count(),
+        1,
+        "expected deduplicated .truncate rule in:\n{out}"
+    );
+    assert!(
+        out.contains(".focus-visible\\:outline-offset-3px:focus-visible { outline-offset: 3px; }"),
+        "out:\n{out}"
+    );
+}
+
+fn style_supports_configurable_theme_attribute_selectors() {
+    let source = r##"use std.console (Console, print)
+use std.style (Style, VariantStyle, class_of, css, css_color, hex, new_sheet)
+
+fn main() <Console, Alloc> {
+  surface = css_color("--surface", hex("#ffffff"), dark: .some(hex("#09090b")))
+  accent = css_color("--accent", hex("#2563eb"), dark: .some(hex("#60a5fa")))
+
+  mut sheet = new_sheet(theme_attr: "data-theme")
+  _ = class_of(mut sheet, Style(
+    bg: .some(surface),
+    dark: .some(VariantStyle(color: .some(accent))),
+  ))
+  print("{css(sheet)}")
+}
+"##;
+
+    let out = eval_stdout(source);
+    assert!(
+        out.contains(
+            "@media (prefers-color-scheme: dark) {\n  :root:not([data-theme=\"light\"]) {\n    --surface: #09090b;"
+        ),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(":root[data-theme=\"dark\"] {\n  --surface: #09090b;"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(
+            "@media (prefers-color-scheme: dark) {\n  :root:not([data-theme=\"light\"]) .dark\\:text-accent { color: var(--accent); }\n}"
+        ),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(":root[data-theme=\"dark\"] .dark\\:text-accent { color: var(--accent); }"),
+        "out:\n{out}"
+    );
+    assert!(
+        !out.contains(":root.dark"),
+        "configured theme_attr should replace :root.dark:\n{out}"
+    );
+}
+
+fn style_emits_fluid_lengths_keyframes_animation_and_supports() {
+    let source = r##"use std.console (Console, print)
+use std.style (
+  Style, VariantStyle, calc, clamp, class_of, css, dvh, em, env, keyframe, keyframes,
+  max_len, min_len, new_sheet, px, rem, supports_class_of, svh, vh, vw
+)
+
+hero_fs = clamp(rem(2.0), vw(5.0), rem(4.5))
+safe_pad = env("safe-area-inset-bottom", fallback: .some(px(16.0)))
+container_w = min_len(px(1200.0), calc("100% - 2rem"))
+
+fn main() <Console, Alloc> {
+  mut sheet = new_sheet()
+  keyframes(mut sheet, "fade-up", [
+    keyframe("from", VariantStyle(opacity: .some(0.0), scale: .some(0.96))),
+    keyframe("to", VariantStyle(opacity: .some(1.0), scale: .some(1.0))),
+  ])
+  // Duplicate registration must deduplicate.
+  keyframes(mut sheet, "fade-up", [
+    keyframe("from", VariantStyle(opacity: .some(0.0))),
+  ])
+
+  base_cls = class_of(mut sheet, Style(
+    font_size: .some(hero_fs),
+    min_height: .some(svh(100.0)),
+    max_height: .some(dvh(100.0)),
+    height: .some(vh(50.0)),
+    width: .some(container_w),
+    min_width: .some(max_len(rem(20.0), em(18.0))),
+    bottom: .some(safe_pad),
+    animation: .some("fade-up 400ms ease both"),
+  ))
+  sup_cls = supports_class_of(
+    mut sheet,
+    "(animation-timeline: view())",
+    VariantStyle(
+      animation: .some("fade-up linear both"),
+      animation_timeline: .some("view()"),
+    ),
+  )
+  print("BASE:{base_cls}")
+  print("SUP:{sup_cls}")
+  print("{css(sheet)}")
+}
+"##;
+
+    let out = eval_stdout(source);
+    let sup_cls = out
+        .lines()
+        .find_map(|l| l.strip_prefix("SUP:"))
+        .expect("SUP line");
+    assert!(sup_cls.contains("supports-"), "sup_cls: {sup_cls}");
+
+    assert!(
+        out.contains("font-size: clamp(2rem, 5vw, 4.5rem);"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".min-h-100svh { min-height: 100svh; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".max-h-100dvh { max-height: 100dvh; }"),
+        "out:\n{out}"
+    );
+    assert!(out.contains(".h-50vh { height: 50vh; }"), "out:\n{out}");
+    assert!(
+        out.contains("width: min(1200px, calc(100% - 2rem));"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains("min-width: max(20rem, 18em);"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains("bottom: env(safe-area-inset-bottom, 16px);"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains("animation: fade-up 400ms ease both;"),
+        "out:\n{out}"
+    );
+    assert_eq!(
+        out.matches("@keyframes fade-up {").count(),
+        1,
+        "expected deduplicated @keyframes fade-up in:\n{out}"
+    );
+    assert!(
+        out.contains("  from { opacity: 0; transform: scale(0.96); }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains("  to { opacity: 1; transform: scale(1); }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains("@supports (animation-timeline: view()) {"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains("animation-timeline: view();"),
+        "out:\n{out}"
+    );
+}
+
+fn style_sanitizes_css_injection_in_values_and_identifiers() {
+    let source = r##"use std.console (Console, print)
+use std.style (
+  Style, VariantStyle, calc, class_of, css, env, keyframe, keyframes, new_sheet, supports_class_of
+)
+
+fn main() <Console, Alloc> {
+  mut sheet = new_sheet(theme_attr: "data-theme\"];\}</style><script>")
+  keyframes(mut sheet, "spin\{\}/*x*/</style>", [
+    keyframe("0%\}body\{color:red", VariantStyle(opacity: .some(0.0))),
+  ])
+  _ = class_of(mut sheet, Style(
+    font_family: .some("Inter; \} </style><script>alert(1)</script>"),
+    width: .some(calc("100% - 1rem; \} body \{ display: none \} /*comment*/")),
+    bottom: .some(env("safe-area-inset-bottom); \}</style>")),
+    animation: .some("spin 1s linear; \} </style>"),
+    box_shadow: .some(.custom("0 1px 2px black; \} </style>")),
+  ))
+  _ = supports_class_of(
+    mut sheet,
+    "(display: grid) \{ body \{ color: red \} \}</style>",
+    VariantStyle(animation_timeline: .some("view(); \}</style>")),
+  )
+  print("{css(sheet)}")
+}
+"##;
+
+    let out = eval_stdout(source);
+    assert!(!out.contains("</style>"), "CSS injection leaked </style>:\n{out}");
+    assert!(!out.contains("<script>"), "CSS injection leaked <script>:\n{out}");
+    assert!(!out.contains("/*"), "CSS injection leaked comment start:\n{out}");
+    assert!(!out.contains("*/"), "CSS injection leaked comment end:\n{out}");
+    // Every injected declaration must stay inside a single rule with no extra braces or semicolons.
+    assert!(
+        !out.contains("body { display: none }"),
+        "CSS injection broke out of calc:\n{out}"
+    );
+    assert!(
+        !out.contains("body{color:red"),
+        "CSS injection broke out of keyframe offset:\n{out}"
+    );
+    assert!(
+        out.contains("env(safe-area-inset-bottomstyle)"),
+        "env name should be sanitized to CSS ident:\n{out}"
     );
 }

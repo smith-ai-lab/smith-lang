@@ -1,6 +1,6 @@
 use std.bits (bit_and, bit_xor, shift_right)
 use std.int (wrapping_mul)
-use std.list (push)
+use std.list (freeze, push)
 use std.set (Set, insert as set_insert)
 use std.text (Text, append, append_ascii, finish, from_utf8, new as new_text)
 use std.view
@@ -170,12 +170,38 @@ pub fn css_color(name: str, light: Color; dark: Option[Color] = .none) -> Color 
 
 // --- Length types and tokens ---
 
+pub enum LengthAtom {
+  px: f32
+  rem: f32
+  em: f32
+  pct: f32
+  vw: f32
+  vh: f32
+  svh: f32
+  dvh: f32
+  auto_len
+  zero
+  calc: str
+  env_var: str
+  var_ref: str
+}
+
 pub enum LengthVal {
   px: f32
   rem: f32
+  em: f32
   pct: f32
+  vw: f32
+  vh: f32
+  svh: f32
+  dvh: f32
   auto_len
   zero
+  calc: str
+  env: (str, Option[LengthAtom])
+  clamp: (LengthAtom, LengthAtom, LengthAtom)
+  min_len: (LengthAtom, LengthAtom)
+  max_len: (LengthAtom, LengthAtom)
 }
 
 pub struct LengthToken {
@@ -196,8 +222,28 @@ pub fn rem(n: f32) -> Length {
   .val(.rem(n))
 }
 
+pub fn em(n: f32) -> Length {
+  .val(.em(n))
+}
+
 pub fn pct(n: f32) -> Length {
   .val(.pct(n))
+}
+
+pub fn vw(n: f32) -> Length {
+  .val(.vw(n))
+}
+
+pub fn vh(n: f32) -> Length {
+  .val(.vh(n))
+}
+
+pub fn svh(n: f32) -> Length {
+  .val(.svh(n))
+}
+
+pub fn dvh(n: f32) -> Length {
+  .val(.dvh(n))
 }
 
 pub fn auto_len() -> Length {
@@ -206,6 +252,58 @@ pub fn auto_len() -> Length {
 
 pub fn zero() -> Length {
   .val(.zero)
+}
+
+fn to_length_atom(l: Length) -> LengthAtom {
+  match l {
+    .token(tok) { .var_ref(tok.name) }
+    .val(v) {
+      match v {
+        .px(n) { .px(n) }
+        .rem(n) { .rem(n) }
+        .em(n) { .em(n) }
+        .pct(n) { .pct(n) }
+        .vw(n) { .vw(n) }
+        .vh(n) { .vh(n) }
+        .svh(n) { .svh(n) }
+        .dvh(n) { .dvh(n) }
+        .auto_len { .auto_len }
+        .zero { .zero }
+        .calc(expr) { .calc(expr) }
+        .env(pair) {
+          (name, _) = pair
+          .env_var(name)
+        }
+        .clamp(_) { .zero }
+        .min_len(_) { .zero }
+        .max_len(_) { .zero }
+      }
+    }
+  }
+}
+
+pub fn calc(expr: str) -> Length {
+  .val(.calc(expr))
+}
+
+pub fn env(name: str; fallback: Option[Length] = .none) -> Length {
+  fb: Option[LengthAtom] = match fallback {
+    .some(l) { .some(to_length_atom(l)) }
+    .none { .none }
+  }
+  .val(.env((name, fb)))
+}
+
+pub fn clamp(min: Length, preferred: Length, max: Length) -> Length {
+  .val(.clamp((to_length_atom(min), to_length_atom(preferred), to_length_atom(max))))
+}
+
+pub fn min_len(a: Length, b: Length) -> Length {
+  .val(.min_len((to_length_atom(a), to_length_atom(b))))
+}
+
+pub fn max_len(a: Length, b: Length) -> Length {
+  .val(.max_len((to_length_atom(a), to_length_atom(b))))
 }
 
 fn unwrap_length_val(l: Length) -> LengthVal {
@@ -224,8 +322,18 @@ pub fn resolve_length_px(l: Length; root_px: f32 = 16.0) -> Option[f32] {
     .px(v) { .some(v) }
     .rem(v) { .some(v * root_px) }
     .zero { .some(0.0) }
+    .em(_) { .none }
     .pct(_) { .none }
+    .vw(_) { .none }
+    .vh(_) { .none }
+    .svh(_) { .none }
+    .dvh(_) { .none }
     .auto_len { .none }
+    .calc(_) { .none }
+    .env(_) { .none }
+    .clamp(_) { .none }
+    .min_len(_) { .none }
+    .max_len(_) { .none }
   }
 }
 
@@ -265,6 +373,12 @@ pub enum FlexDir {
   column
 }
 
+pub enum FlexWrap {
+  nowrap
+  wrap
+  wrap_reverse
+}
+
 pub enum Justify {
   start
   center
@@ -278,6 +392,7 @@ pub enum Align {
   center
   end
   stretch
+  baseline
 }
 
 pub enum Position {
@@ -301,6 +416,35 @@ pub enum FontWeight {
   semibold
   bold
   num: u16
+}
+
+pub enum FontVariantNumeric {
+  normal
+  tabular_nums
+  oldstyle_nums
+  slashed_zero
+  lining_nums
+}
+
+pub enum TextTransform {
+  none
+  uppercase
+  lowercase
+  capitalize
+}
+
+pub enum TextDecoration {
+  none
+  underline
+  line_through
+  overline
+}
+
+pub enum TextWrap {
+  wrap
+  nowrap
+  balance
+  pretty
 }
 
 pub enum Filter {
@@ -343,8 +487,10 @@ pub enum Transition {
 pub struct VariantStyle {
   pub display: Option[Display] = .none
   pub flex_dir: Option[FlexDir] = .none
+  pub flex_wrap: Option[FlexWrap] = .none
   pub justify: Option[Justify] = .none
   pub align: Option[Align] = .none
+  pub order: Option[i32] = .none
   pub gap: Option[Length] = .none
   pub flex_grow: Option[f32] = .none
   pub flex_shrink: Option[f32] = .none
@@ -366,12 +512,23 @@ pub struct VariantStyle {
   pub z_index: Option[i32] = .none
   pub overflow_x: Option[Overflow] = .none
   pub overflow_y: Option[Overflow] = .none
+  pub font_family: Option[str] = .none
   pub font_size: Option[Length] = .none
   pub font_weight: Option[FontWeight] = .none
   pub line_height: Option[f32] = .none
+  pub letter_spacing: Option[Length] = .none
+  pub font_variant_numeric: Option[FontVariantNumeric] = .none
+  pub text_transform: Option[TextTransform] = .none
+  pub text_decoration: Option[TextDecoration] = .none
+  pub text_wrap: Option[TextWrap] = .none
+  pub truncate: bool = false
   pub color: Option[Color] = .none
   pub bg: Option[Color] = .none
   pub border_width: Option[Length] = .none
+  pub border_top_width: Option[Length] = .none
+  pub border_right_width: Option[Length] = .none
+  pub border_bottom_width: Option[Length] = .none
+  pub border_left_width: Option[Length] = .none
   pub border_color: Option[Color] = .none
   pub radius: Option[Length] = .none
   pub opacity: Option[f32] = .none
@@ -379,15 +536,20 @@ pub struct VariantStyle {
   pub box_shadow: Option[Shadow] = .none
   pub scale: Option[f32] = .none
   pub transition: Option[Transition] = .none
+  pub animation: Option[str] = .none
+  pub animation_timeline: Option[str] = .none
   pub outline_width: Option[Length] = .none
   pub outline_color: Option[Color] = .none
+  pub outline_offset: Option[Length] = .none
 }
 
 pub struct Style {
   pub display: Option[Display] = .none
   pub flex_dir: Option[FlexDir] = .none
+  pub flex_wrap: Option[FlexWrap] = .none
   pub justify: Option[Justify] = .none
   pub align: Option[Align] = .none
+  pub order: Option[i32] = .none
   pub gap: Option[Length] = .none
   pub flex_grow: Option[f32] = .none
   pub flex_shrink: Option[f32] = .none
@@ -409,12 +571,23 @@ pub struct Style {
   pub z_index: Option[i32] = .none
   pub overflow_x: Option[Overflow] = .none
   pub overflow_y: Option[Overflow] = .none
+  pub font_family: Option[str] = .none
   pub font_size: Option[Length] = .none
   pub font_weight: Option[FontWeight] = .none
   pub line_height: Option[f32] = .none
+  pub letter_spacing: Option[Length] = .none
+  pub font_variant_numeric: Option[FontVariantNumeric] = .none
+  pub text_transform: Option[TextTransform] = .none
+  pub text_decoration: Option[TextDecoration] = .none
+  pub text_wrap: Option[TextWrap] = .none
+  pub truncate: bool = false
   pub color: Option[Color] = .none
   pub bg: Option[Color] = .none
   pub border_width: Option[Length] = .none
+  pub border_top_width: Option[Length] = .none
+  pub border_right_width: Option[Length] = .none
+  pub border_bottom_width: Option[Length] = .none
+  pub border_left_width: Option[Length] = .none
   pub border_color: Option[Color] = .none
   pub radius: Option[Length] = .none
   pub opacity: Option[f32] = .none
@@ -422,8 +595,11 @@ pub struct Style {
   pub box_shadow: Option[Shadow] = .none
   pub scale: Option[f32] = .none
   pub transition: Option[Transition] = .none
+  pub animation: Option[str] = .none
+  pub animation_timeline: Option[str] = .none
   pub outline_width: Option[Length] = .none
   pub outline_color: Option[Color] = .none
+  pub outline_offset: Option[Length] = .none
   pub hover: Option[VariantStyle] = .none
   pub focus: Option[VariantStyle] = .none
   pub focus_visible: Option[VariantStyle] = .none
@@ -433,6 +609,15 @@ pub struct Style {
   pub sm: Option[VariantStyle] = .none
   pub md: Option[VariantStyle] = .none
   pub lg: Option[VariantStyle] = .none
+}
+
+pub struct KeyframeStop {
+  pub offset: str
+  pub style: VariantStyle
+}
+
+pub fn keyframe(offset: str, style: VariantStyle) -> KeyframeStop {
+  KeyframeStop(offset: offset, style: style)
 }
 
 // --- Sheet internals ---
@@ -462,6 +647,17 @@ struct ModeDecl {
   value: str
 }
 
+struct KeyframeDecl {
+  name: str
+  body: str
+}
+
+struct SupportsRule {
+  condition: str
+  class_name: str
+  decl: str
+}
+
 struct AtomicRule {
   variant: VariantKind
   class_name: str
@@ -471,24 +667,38 @@ struct AtomicRule {
 pub struct Sheet {
   layer: str
   prefix: str
+  theme_attr: str
   tokens: List[TokenDecl]
   seen_tokens: Set[str]
   modes: List[ModeDecl]
   seen_modes: Set[str]
+  keyframes_list: List[KeyframeDecl]
+  seen_keyframes: Set[str]
   rules: List[AtomicRule]
   seen_rules: Set[str]
+  supports_rules: List[SupportsRule]
+  seen_supports: Set[str]
+  capture_decls: bool
+  captured_decls: List[(str, str)]
 }
 
-pub fn new_sheet(; layer: str = "", prefix: str = "") -> Sheet {
+pub fn new_sheet(; layer: str = "", prefix: str = "", theme_attr: str = "") -> Sheet {
   Sheet(
     layer: layer,
     prefix: prefix,
+    theme_attr: theme_attr,
     tokens: [],
     seen_tokens: [],
     modes: [],
     seen_modes: [],
+    keyframes_list: [],
+    seen_keyframes: [],
     rules: [],
     seen_rules: [],
+    supports_rules: [],
+    seen_supports: [],
+    capture_decls: false,
+    captured_decls: [],
   )
 }
 
@@ -598,13 +808,103 @@ fn token_slug(raw: str) -> str <Alloc> {
   finish(take t)
 }
 
+fn is_css_comment_edge(bs: Slice[Byte], i: Nat) -> bool {
+  if i < bs.size {
+    b = bs[i]
+    if b == '/' {
+      (i + 1 < bs.size and bs[i + 1] == '*') or (i > 0 and bs[i - 1] == '*')
+    } else if b == '*' {
+      (i + 1 < bs.size and bs[i + 1] == '/') or (i > 0 and bs[i - 1] == '/')
+    } else {
+      false
+    }
+  } else {
+    false
+  }
+}
+
+fn sanitize_css_value(raw: str) -> str <Alloc> {
+  bs = raw.bytes
+  mut buf: List[Byte] = []
+  loop i in 0..bs.size {
+    b = bs[i]
+    if b == '{' or b == '}' or b == ';' or b == '<' or b == '>' or b == '\\' or b == '\r' or b == '\n' or b == 0 {
+      // drop unsafe CSS control/delimiter bytes
+    } else if is_css_comment_edge(bs, i) {
+      // drop CSS comment delimiters
+    } else {
+      push(mut buf, b)
+    }
+  }
+  match from_utf8(freeze(take buf)) {
+    .ok(s) { s }
+    .err(_) { "" }
+  }
+}
+
+fn sanitize_css_ident(raw: str) -> str <Alloc> {
+  bs = raw.bytes
+  mut t = new_text()
+  loop i in 0..bs.size {
+    b = bs[i]
+    if (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '-' or b == '_' {
+      append_ascii(mut t, b)
+    }
+  }
+  finish(take t)
+}
+
+fn format_length_atom_css(a: LengthAtom) -> str <Alloc> {
+  match a {
+    .px(n) { "{format_num_css(n)}px" }
+    .rem(n) { "{format_num_css(n)}rem" }
+    .em(n) { "{format_num_css(n)}em" }
+    .pct(n) { "{format_num_css(n)}%" }
+    .vw(n) { "{format_num_css(n)}vw" }
+    .vh(n) { "{format_num_css(n)}vh" }
+    .svh(n) { "{format_num_css(n)}svh" }
+    .dvh(n) { "{format_num_css(n)}dvh" }
+    .auto_len { "auto" }
+    .zero { "0" }
+    .calc(expr) { "calc({sanitize_css_value(expr)})" }
+    .env_var(name) { "env({sanitize_css_ident(name)})" }
+    .var_ref(name) { "var({normalize_prop_name(sanitize_css_ident(name))})" }
+  }
+}
+
 fn format_length_val_css(v: LengthVal) -> str <Alloc> {
   match v {
     .px(n) { "{format_num_css(n)}px" }
     .rem(n) { "{format_num_css(n)}rem" }
+    .em(n) { "{format_num_css(n)}em" }
     .pct(n) { "{format_num_css(n)}%" }
+    .vw(n) { "{format_num_css(n)}vw" }
+    .vh(n) { "{format_num_css(n)}vh" }
+    .svh(n) { "{format_num_css(n)}svh" }
+    .dvh(n) { "{format_num_css(n)}dvh" }
     .auto_len { "auto" }
     .zero { "0" }
+    .calc(expr) { "calc({sanitize_css_value(expr)})" }
+    .env(pair) {
+      (name, fb) = pair
+      safe_name = sanitize_css_ident(name)
+      match fb {
+        .some(a) { "env({safe_name}, {format_length_atom_css(a)})" }
+        .none { "env({safe_name})" }
+      }
+    }
+    .clamp(triple) {
+      (lo, pref, hi) = triple
+      "clamp({format_length_atom_css(lo)}, {format_length_atom_css(pref)}, {format_length_atom_css(hi)})"
+    }
+    .min_len(pair) {
+      (a, b) = pair
+      "min({format_length_atom_css(a)}, {format_length_atom_css(b)})"
+    }
+    .max_len(pair) {
+      (a, b) = pair
+      "max({format_length_atom_css(a)}, {format_length_atom_css(b)})"
+    }
   }
 }
 
@@ -612,9 +912,19 @@ fn format_length_val_class(v: LengthVal) -> str <Alloc> {
   match v {
     .px(n) { "{format_num_class(n)}px" }
     .rem(n) { "{format_num_class(n)}rem" }
+    .em(n) { "{format_num_class(n)}em" }
     .pct(n) { "{format_num_class(n)}pct" }
+    .vw(n) { "{format_num_class(n)}vw" }
+    .vh(n) { "{format_num_class(n)}vh" }
+    .svh(n) { "{format_num_class(n)}svh" }
+    .dvh(n) { "{format_num_class(n)}dvh" }
     .auto_len { "auto" }
     .zero { "0" }
+    .calc(_) { "calc-{fnv1a_hex(format_length_val_css(v))}" }
+    .env(_) { "env-{fnv1a_hex(format_length_val_css(v))}" }
+    .clamp(_) { "clamp-{fnv1a_hex(format_length_val_css(v))}" }
+    .min_len(_) { "min-{fnv1a_hex(format_length_val_css(v))}" }
+    .max_len(_) { "max-{fnv1a_hex(format_length_val_css(v))}" }
   }
 }
 
@@ -697,6 +1007,10 @@ fn variant_key(v: VariantKind) -> str {
 }
 
 fn add_rule(s: mut Sheet, classes: mut List[str], variant: VariantKind, raw_name: str, decl: str) <Alloc> {
+  if s.capture_decls {
+    push(mut s.captured_decls, (raw_name, decl))
+    return
+  }
   vp = variant_prefix(variant)
   cls = "{vp}{s.prefix}{raw_name}"
   key = "{variant_key(variant)}|{cls}"
@@ -760,6 +1074,12 @@ fn emit_variant_fields(s: mut Sheet, classes: mut List[str], variant: VariantKin
     .some(.column) { add_rule(mut s, mut classes, variant, "flex-col", "flex-direction: column") }
     .none { }
   }
+  match v.flex_wrap {
+    .some(.nowrap) { add_rule(mut s, mut classes, variant, "flex-nowrap", "flex-wrap: nowrap") }
+    .some(.wrap) { add_rule(mut s, mut classes, variant, "flex-wrap", "flex-wrap: wrap") }
+    .some(.wrap_reverse) { add_rule(mut s, mut classes, variant, "flex-wrap-reverse", "flex-wrap: wrap-reverse") }
+    .none { }
+  }
   match v.justify {
     .some(.start) { add_rule(mut s, mut classes, variant, "justify-start", "justify-content: flex-start") }
     .some(.center) { add_rule(mut s, mut classes, variant, "justify-center", "justify-content: center") }
@@ -773,6 +1093,14 @@ fn emit_variant_fields(s: mut Sheet, classes: mut List[str], variant: VariantKin
     .some(.center) { add_rule(mut s, mut classes, variant, "items-center", "align-items: center") }
     .some(.end) { add_rule(mut s, mut classes, variant, "items-end", "align-items: flex-end") }
     .some(.stretch) { add_rule(mut s, mut classes, variant, "items-stretch", "align-items: stretch") }
+    .some(.baseline) { add_rule(mut s, mut classes, variant, "items-baseline", "align-items: baseline") }
+    .none { }
+  }
+  match v.order {
+    .some(ord) {
+      ocls = if ord < 0 { "order-neg-{-ord}" } else { "order-{ord}" }
+      add_rule(mut s, mut classes, variant, ocls, "order: {ord}")
+    }
     .none { }
   }
   match v.gap {
@@ -872,6 +1200,15 @@ fn emit_variant_fields(s: mut Sheet, classes: mut List[str], variant: VariantKin
     }
     .none { }
   }
+  match v.font_family {
+    .some(raw) {
+      safe = sanitize_css_value(raw)
+      if safe.size > 0 {
+        add_rule(mut s, mut classes, variant, "font-fam-{fnv1a_hex(safe)}", "font-family: {safe}")
+      }
+    }
+    .none { }
+  }
   match v.font_size {
     .some(l) { add_length_rule(mut s, mut classes, variant, "fs-", "font-size", l) }
     .none { }
@@ -888,6 +1225,42 @@ fn emit_variant_fields(s: mut Sheet, classes: mut List[str], variant: VariantKin
     .some(lh) { add_rule(mut s, mut classes, variant, "leading-{format_num_class(lh)}", "line-height: {format_num_css(lh)}") }
     .none { }
   }
+  match v.letter_spacing {
+    .some(l) { add_length_rule(mut s, mut classes, variant, "tracking-", "letter-spacing", l) }
+    .none { }
+  }
+  match v.font_variant_numeric {
+    .some(.normal) { add_rule(mut s, mut classes, variant, "normal-nums", "font-variant-numeric: normal") }
+    .some(.tabular_nums) { add_rule(mut s, mut classes, variant, "tabular-nums", "font-variant-numeric: tabular-nums") }
+    .some(.oldstyle_nums) { add_rule(mut s, mut classes, variant, "oldstyle-nums", "font-variant-numeric: oldstyle-nums") }
+    .some(.slashed_zero) { add_rule(mut s, mut classes, variant, "slashed-zero", "font-variant-numeric: slashed-zero") }
+    .some(.lining_nums) { add_rule(mut s, mut classes, variant, "lining-nums", "font-variant-numeric: lining-nums") }
+    .none { }
+  }
+  match v.text_transform {
+    .some(.none) { add_rule(mut s, mut classes, variant, "normal-case", "text-transform: none") }
+    .some(.uppercase) { add_rule(mut s, mut classes, variant, "uppercase", "text-transform: uppercase") }
+    .some(.lowercase) { add_rule(mut s, mut classes, variant, "lowercase", "text-transform: lowercase") }
+    .some(.capitalize) { add_rule(mut s, mut classes, variant, "capitalize", "text-transform: capitalize") }
+    .none { }
+  }
+  match v.text_decoration {
+    .some(.none) { add_rule(mut s, mut classes, variant, "no-underline", "text-decoration: none") }
+    .some(.underline) { add_rule(mut s, mut classes, variant, "underline", "text-decoration: underline") }
+    .some(.line_through) { add_rule(mut s, mut classes, variant, "line-through", "text-decoration: line-through") }
+    .some(.overline) { add_rule(mut s, mut classes, variant, "overline", "text-decoration: overline") }
+    .none { }
+  }
+  match v.text_wrap {
+    .some(.wrap) { add_rule(mut s, mut classes, variant, "text-wrap", "text-wrap: wrap") }
+    .some(.nowrap) { add_rule(mut s, mut classes, variant, "text-nowrap", "text-wrap: nowrap") }
+    .some(.balance) { add_rule(mut s, mut classes, variant, "text-balance", "text-wrap: balance") }
+    .some(.pretty) { add_rule(mut s, mut classes, variant, "text-pretty", "text-wrap: pretty") }
+    .none { }
+  }
+  if v.truncate {
+    add_rule(mut s, mut classes, variant, "truncate", "overflow: hidden; text-overflow: ellipsis; white-space: nowrap")
+  }
   match v.color {
     .some(col) { add_color_rule(mut s, mut classes, variant, "text-", "color", col) }
     .none { }
@@ -901,6 +1274,38 @@ fn emit_variant_fields(s: mut Sheet, classes: mut List[str], variant: VariantKin
       pair = length_pair(mut s, l)
       (c, val) = pair
       add_rule(mut s, mut classes, variant, "border-w-{c}", "border-width: {val}; border-style: solid")
+    }
+    .none { }
+  }
+  match v.border_top_width {
+    .some(l) {
+      pair = length_pair(mut s, l)
+      (c, val) = pair
+      add_rule(mut s, mut classes, variant, "border-t-w-{c}", "border-top-width: {val}; border-top-style: solid")
+    }
+    .none { }
+  }
+  match v.border_right_width {
+    .some(l) {
+      pair = length_pair(mut s, l)
+      (c, val) = pair
+      add_rule(mut s, mut classes, variant, "border-r-w-{c}", "border-right-width: {val}; border-right-style: solid")
+    }
+    .none { }
+  }
+  match v.border_bottom_width {
+    .some(l) {
+      pair = length_pair(mut s, l)
+      (c, val) = pair
+      add_rule(mut s, mut classes, variant, "border-b-w-{c}", "border-bottom-width: {val}; border-bottom-style: solid")
+    }
+    .none { }
+  }
+  match v.border_left_width {
+    .some(l) {
+      pair = length_pair(mut s, l)
+      (c, val) = pair
+      add_rule(mut s, mut classes, variant, "border-l-w-{c}", "border-left-width: {val}; border-left-style: solid")
     }
     .none { }
   }
@@ -941,7 +1346,12 @@ fn emit_variant_fields(s: mut Sheet, classes: mut List[str], variant: VariantKin
     .some(.md) { add_rule(mut s, mut classes, variant, "shadow-md", "box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1)") }
     .some(.lg) { add_rule(mut s, mut classes, variant, "shadow-lg", "box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.15)") }
     .some(.glass) { add_rule(mut s, mut classes, variant, "shadow-glass", "box-shadow: 0 8px 32px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.12)") }
-    .some(.custom(raw)) { add_rule(mut s, mut classes, variant, "shadow-{fnv1a_hex(raw)}", "box-shadow: {raw}") }
+    .some(.custom(raw)) {
+      safe = sanitize_css_value(raw)
+      if safe.size > 0 {
+        add_rule(mut s, mut classes, variant, "shadow-{fnv1a_hex(safe)}", "box-shadow: {safe}")
+      }
+    }
     .none { }
   }
   match v.scale {
@@ -956,6 +1366,24 @@ fn emit_variant_fields(s: mut Sheet, classes: mut List[str], variant: VariantKin
     .some(.opacity(ms)) { add_rule(mut s, mut classes, variant, "transition-opacity-{ms}ms", "transition: opacity {ms}ms ease") }
     .none { }
   }
+  match v.animation {
+    .some(raw) {
+      safe = sanitize_css_value(raw)
+      if safe.size > 0 {
+        add_rule(mut s, mut classes, variant, "animate-{fnv1a_hex(safe)}", "animation: {safe}")
+      }
+    }
+    .none { }
+  }
+  match v.animation_timeline {
+    .some(raw) {
+      safe = sanitize_css_value(raw)
+      if safe.size > 0 {
+        add_rule(mut s, mut classes, variant, "anim-timeline-{fnv1a_hex(safe)}", "animation-timeline: {safe}")
+      }
+    }
+    .none { }
+  }
   match v.outline_width {
     .some(l) {
       pair = length_pair(mut s, l)
@@ -968,14 +1396,20 @@ fn emit_variant_fields(s: mut Sheet, classes: mut List[str], variant: VariantKin
     .some(col) { add_color_rule(mut s, mut classes, variant, "outline-", "outline-color", col) }
     .none { }
   }
+  match v.outline_offset {
+    .some(l) { add_length_rule(mut s, mut classes, variant, "outline-offset-", "outline-offset", l) }
+    .none { }
+  }
 }
 
 fn style_base_variant(st: Style) -> VariantStyle {
   VariantStyle(
     display: st.display,
     flex_dir: st.flex_dir,
+    flex_wrap: st.flex_wrap,
     justify: st.justify,
     align: st.align,
+    order: st.order,
     gap: st.gap,
     flex_grow: st.flex_grow,
     flex_shrink: st.flex_shrink,
@@ -997,12 +1431,23 @@ fn style_base_variant(st: Style) -> VariantStyle {
     z_index: st.z_index,
     overflow_x: st.overflow_x,
     overflow_y: st.overflow_y,
+    font_family: st.font_family,
     font_size: st.font_size,
     font_weight: st.font_weight,
     line_height: st.line_height,
+    letter_spacing: st.letter_spacing,
+    font_variant_numeric: st.font_variant_numeric,
+    text_transform: st.text_transform,
+    text_decoration: st.text_decoration,
+    text_wrap: st.text_wrap,
+    truncate: st.truncate,
     color: st.color,
     bg: st.bg,
     border_width: st.border_width,
+    border_top_width: st.border_top_width,
+    border_right_width: st.border_right_width,
+    border_bottom_width: st.border_bottom_width,
+    border_left_width: st.border_left_width,
     border_color: st.border_color,
     radius: st.radius,
     opacity: st.opacity,
@@ -1010,8 +1455,11 @@ fn style_base_variant(st: Style) -> VariantStyle {
     box_shadow: st.box_shadow,
     scale: st.scale,
     transition: st.transition,
+    animation: st.animation,
+    animation_timeline: st.animation_timeline,
     outline_width: st.outline_width,
     outline_color: st.outline_color,
+    outline_offset: st.outline_offset,
   )
 }
 
@@ -1094,6 +1542,80 @@ pub fn mode_length(s: mut Sheet, selector: str, token: Length, value: Length) <A
   }
 }
 
+pub fn keyframes(s: mut Sheet, name: str, stops: List[KeyframeStop]) <Alloc> {
+  safe_name = sanitize_css_ident(name)
+  if safe_name.size == 0 {
+    return
+  }
+  added = set_insert(mut s.seen_keyframes, safe_name)
+  if not added {
+    return
+  }
+  mut body = new_text()
+  loop stop in stops {
+    safe_offset = sanitize_css_value(stop.offset)
+    if safe_offset.size > 0 {
+      s.capture_decls = true
+      s.captured_decls = []
+      mut dummy: List[str] = []
+      emit_variant_fields(mut s, mut dummy, .base, stop.style)
+      s.capture_decls = false
+      if s.captured_decls.size > 0 {
+        append(mut body, "  ")
+        append(mut body, safe_offset)
+        append(mut body, " \{ ")
+        loop i in 0..s.captured_decls.size {
+          if i > 0 {
+            append(mut body, "; ")
+          }
+          pair = s.captured_decls[i]
+          (_, decl) = pair
+          append(mut body, decl)
+        }
+        append(mut body, "; \}\n")
+      }
+      s.captured_decls = []
+    }
+  }
+  push(mut s.keyframes_list, KeyframeDecl(name: safe_name, body: finish(take body)))
+}
+
+pub fn supports_class_of(s: mut Sheet, condition: str, style: VariantStyle) -> str <Alloc> {
+  safe_cond = sanitize_css_value(condition)
+  if safe_cond.size == 0 {
+    return ""
+  }
+  cond_hash = fnv1a_hex(safe_cond)
+  s.capture_decls = true
+  s.captured_decls = []
+  mut dummy: List[str] = []
+  emit_variant_fields(mut s, mut dummy, .base, style)
+  s.capture_decls = false
+
+  mut classes: List[str] = []
+  loop i in 0..s.captured_decls.size {
+    pair = s.captured_decls[i]
+    (raw_name, decl) = pair
+    cls = "supports-{cond_hash}:{s.prefix}{raw_name}"
+    key = "{safe_cond}|{cls}"
+    added = set_insert(mut s.seen_supports, key)
+    if added {
+      push(mut s.supports_rules, SupportsRule(condition: safe_cond, class_name: cls, decl: decl))
+    }
+    push(mut classes, cls)
+  }
+  s.captured_decls = []
+
+  mut t = new_text()
+  loop i in 0..classes.size {
+    if i > 0 {
+      append_ascii(mut t, ' ')
+    }
+    append(mut t, classes[i])
+  }
+  finish(take t)
+}
+
 // --- CSS emission and escaping ---
 
 fn append_escaped_selector(t: mut Text, cls: str) <Alloc> {
@@ -1134,14 +1656,16 @@ fn has_rules_for(rules: List[AtomicRule], kind: VariantKind) -> bool {
   found
 }
 
-fn emit_media_rules(t: mut Text, rules: List[AtomicRule], kind: VariantKind, query: str) <Alloc> {
+fn emit_media_rules_with_prefix(t: mut Text, rules: List[AtomicRule], kind: VariantKind, query: str, prefix_sel: str) <Alloc> {
   if has_rules_for(rules, kind) {
     append(mut t, "@media ")
     append(mut t, query)
     append(mut t, " \{\n")
     loop r in rules {
       if r.variant == kind {
-        append(mut t, "  .")
+        append(mut t, "  ")
+        append(mut t, prefix_sel)
+        append_ascii(mut t, '.')
         append_escaped_selector(mut t, r.class_name)
         append(mut t, " \{ ")
         append(mut t, r.decl)
@@ -1152,7 +1676,29 @@ fn emit_media_rules(t: mut Text, rules: List[AtomicRule], kind: VariantKind, que
   }
 }
 
+fn emit_media_rules(t: mut Text, rules: List[AtomicRule], kind: VariantKind, query: str) <Alloc> {
+  emit_media_rules_with_prefix(mut t, rules, kind, query, "")
+}
+
 fn emit_sheet_body(t: mut Text, s: Sheet) <Alloc> {
+  theme_attr = sanitize_css_ident(s.theme_attr)
+  media_dark_root = if theme_attr.size > 0 {
+    ":root:not([{theme_attr}=\"light\"])"
+  } else {
+    ":root"
+  }
+  explicit_dark_root = if theme_attr.size > 0 {
+    ":root[{theme_attr}=\"dark\"]"
+  } else {
+    ":root.dark"
+  }
+  media_dark_prefix = if theme_attr.size > 0 {
+    ":root:not([{theme_attr}=\"light\"]) "
+  } else {
+    ""
+  }
+  explicit_dark_prefix = "{explicit_dark_root} "
+
   if s.tokens.size > 0 {
     append(mut t, ":root \{\n")
     loop tok in s.tokens {
@@ -1175,7 +1721,9 @@ fn emit_sheet_body(t: mut Text, s: Sheet) <Alloc> {
       }
     }
     if has_dark_tokens {
-      append(mut t, "@media (prefers-color-scheme: dark) \{\n  :root \{\n")
+      append(mut t, "@media (prefers-color-scheme: dark) \{\n  ")
+      append(mut t, media_dark_root)
+      append(mut t, " \{\n")
       loop tok in s.tokens {
         match tok.dark_css {
           .some(d) {
@@ -1188,7 +1736,9 @@ fn emit_sheet_body(t: mut Text, s: Sheet) <Alloc> {
           .none { }
         }
       }
-      append(mut t, "  \}\n\}\n:root.dark \{\n")
+      append(mut t, "  \}\n\}\n")
+      append(mut t, explicit_dark_root)
+      append(mut t, " \{\n")
       loop tok in s.tokens {
         match tok.dark_css {
           .some(d) {
@@ -1221,14 +1771,42 @@ fn emit_sheet_body(t: mut Text, s: Sheet) <Alloc> {
   emit_rules_for(mut t, s.rules, .active, ":active", "")
 
   if has_rules_for(s.rules, .dark) {
-    emit_media_rules(mut t, s.rules, .dark, "(prefers-color-scheme: dark)")
-    emit_rules_for(mut t, s.rules, .dark, "", ":root.dark ")
+    emit_media_rules_with_prefix(mut t, s.rules, .dark, "(prefers-color-scheme: dark)", media_dark_prefix)
+    emit_rules_for(mut t, s.rules, .dark, "", explicit_dark_prefix)
   }
 
   emit_media_rules(mut t, s.rules, .reduced_motion, "(prefers-reduced-motion: reduce)")
   emit_media_rules(mut t, s.rules, .sm, "(min-width: 640px)")
   emit_media_rules(mut t, s.rules, .md, "(min-width: 768px)")
   emit_media_rules(mut t, s.rules, .lg, "(min-width: 1024px)")
+
+  loop kf in s.keyframes_list {
+    append(mut t, "@keyframes ")
+    append(mut t, kf.name)
+    append(mut t, " \{\n")
+    append(mut t, kf.body)
+    append(mut t, "\}\n")
+  }
+
+  mut emitted_conds: Set[str] = []
+  loop sr in s.supports_rules {
+    first = set_insert(mut emitted_conds, sr.condition)
+    if first {
+      append(mut t, "@supports ")
+      append(mut t, sr.condition)
+      append(mut t, " \{\n")
+      loop r2 in s.supports_rules {
+        if r2.condition == sr.condition {
+          append(mut t, "  .")
+          append_escaped_selector(mut t, r2.class_name)
+          append(mut t, " \{ ")
+          append(mut t, r2.decl)
+          append(mut t, "; \}\n")
+        }
+      }
+      append(mut t, "\}\n")
+    }
+  }
 }
 
 pub fn css(s: Sheet) -> str <Alloc> {
@@ -1349,6 +1927,7 @@ pub fn to_view_style(style: Style; dark: bool = false, root_px: f32 = 16.0) -> v
     .some(.center) { view.AlignItems.center }
     .some(.end) { view.AlignItems.end }
     .some(.stretch) { view.AlignItems.stretch }
+    .some(.baseline) { view.AlignItems.start }
     .none { view.AlignItems.stretch }
   }
 
