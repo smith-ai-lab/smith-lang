@@ -3638,6 +3638,7 @@ mod platform {
             if let Some(existing) = self.textures.get_mut(&tex_id)
                 && existing.width() == width
                 && existing.height() == height
+                && existing.iosurface_id().is_none()
             {
                 return mtl.update_texture_rgba8(existing, rgba8);
             }
@@ -3658,7 +3659,11 @@ mod platform {
                 return Ok(());
             };
             let needs_create = match self.textures.get(&tex_id) {
-                Some(existing) => existing.width() != width || existing.height() != height,
+                Some(existing) => {
+                    existing.width() != width
+                        || existing.height() != height
+                        || existing.iosurface_id().is_some()
+                }
                 None => true,
             };
             if needs_create {
