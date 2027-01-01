@@ -280,7 +280,7 @@ impl CallSummaries {
                                 }
                                 Op::Call { function, .. } => {
                                     for (ri, r) in i.results.iter().enumerate() {
-                                        if f.types[r.0] == Type::Address
+                                        if holds_ty(f.types[r.0])
                                             && !constant[r.0]
                                             && summaries.result_allocs(*function, ri)
                                         {
@@ -297,7 +297,7 @@ impl CallSummaries {
                         for block in &f.blocks {
                             if let End::Return(values) = &block.end {
                                 for (r, rv) in values.iter().enumerate() {
-                                    if f.types[rv.0] == Type::Address
+                                    if holds_ty(f.types[rv.0])
                                         && !constant[rv.0]
                                         && alloc_group[groups.find(rv.0)]
                                         && !summaries.result_allocs[fresh_off + r]
@@ -2289,7 +2289,8 @@ pub fn carry_rings_with_skips(
                             .iter()
                             .enumerate()
                             .filter(|&(ri, r)| {
-                                f.types[r.0] == Type::Address
+                                (f.types[r.0] == Type::Address
+                                    || f.types[r.0] == Type::Int(Bits::B64))
                                     && !constant[r.0]
                                     && summaries.result_allocs(function, ri)
                             })
@@ -2682,7 +2683,7 @@ pub fn diagnose_unbounded_loops(
                     _ => continue,
                 };
                 for (ri, r) in i.results.iter().enumerate() {
-                    if f.types[r.0] != Type::Address || constant[r.0] {
+                    if !holds(r.0) || constant[r.0] {
                         continue;
                     }
                     if let Some(func) = callee_idx
