@@ -349,6 +349,7 @@ pub fn truncate_bytes(s: str, max_bytes: Nat) -> str {
     }
     end = end - 1
   }
+  if end > s.size { return "" }
   match from_utf8(s.bytes[..end]) {
     .ok(t) { t }
     .err(_) { "" }
@@ -390,7 +391,7 @@ pub fn slice_chars(s: str, start: Nat, end: Nat) -> str {
       seen = seen + 1
     }
   }
-  if byte_start >= byte_end { return "" }
+  if byte_start >= byte_end or byte_end > s.size { return "" }
   if byte_start == 0 and byte_end == s.size { return s }
   match from_utf8(s.bytes[byte_start..byte_end]) {
     .ok(t) { t }
