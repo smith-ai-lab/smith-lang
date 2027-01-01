@@ -3861,14 +3861,37 @@ pub(super) fn blit_shared_surface(init_fn: usize, flush_metal_fn: usize) -> Func
         fn_cf_dict_a,
         &[zero64, keys_buf, vals_buf, six64, key_cbs, val_cbs],
     );
-    let new_surf = call_c(&mut b, arg_buf_a, fn_ios_create_a, &[dict]);
-    // Release temporary CFDictionary & CFNumbers regardless of outcome.
-    let _ = call_c(&mut b, arg_buf_a, cf_rel_a, &[dict]);
-    let _ = call_c(&mut b, arg_buf_a, cf_rel_a, &[cf_nw]);
-    let _ = call_c(&mut b, arg_buf_a, cf_rel_a, &[cf_nh]);
-    let _ = call_c(&mut b, arg_buf_a, cf_rel_a, &[cf_nbpe]);
-    let _ = call_c(&mut b, arg_buf_a, cf_rel_a, &[cf_nbpr]);
-    let _ = call_c(&mut b, arg_buf_a, cf_rel_a, &[cf_nalloc]);
+    let has_dict = b.compare(Compare::LessU, zero64, dict);
+    let (do_ios_create, _) = b.block(&[]);
+    let (after_ios_create, surf_p) = b.block(&[U64]);
+    let [new_surf] = surf_p[..] else {
+        unreachable!()
+    };
+    branch(
+        &mut b,
+        has_dict,
+        do_ios_create,
+        vec![],
+        after_ios_create,
+        vec![zero64],
+    );
+
+    b.at(do_ios_create);
+    let created_surf = call_c(&mut b, arg_buf_a, fn_ios_create_a, &[dict]);
+    b.jump(after_ios_create, vec![created_surf]);
+
+    b.at(after_ios_create);
+    // Release temporary CFDictionary & CFNumbers safely (guarding against NULL on OOM).
+    for cf_obj in [dict, cf_nw, cf_nh, cf_nbpe, cf_nbpr, cf_nalloc] {
+        let non_null = b.compare(Compare::LessU, zero64, cf_obj);
+        let (rel_blk, _) = b.block(&[]);
+        let (next_blk, _) = b.block(&[]);
+        branch(&mut b, non_null, rel_blk, vec![], next_blk, vec![]);
+        b.at(rel_blk);
+        let _ = call_c(&mut b, arg_buf_a, cf_rel_a, &[cf_obj]);
+        b.jump(next_blk, vec![]);
+        b.at(next_blk);
+    }
 
     let no_surf = b.compare(Compare::Equal, new_surf, zero64);
     let (create_mtl_tex, _) = b.block(&[]);
@@ -3877,6 +3900,23 @@ pub(super) fn blit_shared_surface(init_fn: usize, flush_metal_fn: usize) -> Func
     b.at(create_mtl_tex);
     let new_sid64 = call_c(&mut b, arg_buf_a, fn_ios_get_id_a, &[new_surf]);
     let new_sid32 = b.narrow(new_sid64, Bits::B32);
+    let zero_sid = b.compare(Compare::Equal, new_sid32, zero32);
+    let (zero_sid_fail, _) = b.block(&[]);
+    let (have_sid_blk, _) = b.block(&[]);
+    branch(
+        &mut b,
+        zero_sid,
+        zero_sid_fail,
+        vec![],
+        have_sid_blk,
+        vec![],
+    );
+
+    b.at(zero_sid_fail);
+    let _ = call_c(&mut b, arg_buf_a, cf_rel_a, &[new_surf]);
+    b.jump(fail_ret, vec![]);
+
+    b.at(have_sid_blk);
     let ar_push_a = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_PUSH);
     let ar_pop_a = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_POP);
     let pool_a = call_c(&mut b, arg_buf_a, ar_push_a, &[]);
