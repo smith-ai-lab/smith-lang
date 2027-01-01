@@ -1,7 +1,7 @@
 ---
 type: specification
 title: Text functions
-description: The std.text module: building a Text, trimming, splitting and walking words, UTF-8 conversion and character encoding/decoding, number bases, ASCII predicates and case helpers, and reading values from text with FromText, ReadText, and parse.
+description: The std.text module: building a Text, trimming, slicing and truncating, splitting and walking words, UTF-8 conversion and character encoding/decoding, number bases, ASCII predicates and case helpers, and reading values from text with FromText, ReadText, and parse.
 status: built
 ---
 
@@ -9,7 +9,7 @@ status: built
 
 The `size` of a [`str`](../language/text.md) is below 2 to the 48, as that of a [`List`](list.md) is, so a `loop` over one has fewer than 2 to the 48 passes, and a sum of its bytes is below 2 to the 56.
 
-The module `std.text` holds the functions and types for working with text: building a `Text`, trimming and cutting a text into pieces or words, UTF-8 conversion and character encoding/decoding, formatting whole numbers in base 16 or base 2, ASCII byte predicates and case helpers, and reading values from text. A search or a comparison of text is a [list function](list-functions.md), since a [`str`](../language/text.md) is used as its bytes.
+The module `std.text` holds the functions and types for working with text: building a `Text`, trimming, slicing, truncating, and cutting a text into pieces or words, UTF-8 conversion and character encoding/decoding, formatting whole numbers in base 16 or base 2, ASCII byte predicates and case helpers, and reading values from text. A search or a comparison of text is a [list function](list-functions.md), since a [`str`](../language/text.md) is used as its bytes.
 
 ```
 fn contains(haystack: str, needle: str) -> bool
@@ -21,6 +21,10 @@ fn strip_prefix(s: str, prefix: str) -> Option[str]
 fn trim(s: str) -> str
 fn trim_start(s: str) -> str
 fn trim_end(s: str) -> str
+fn truncate_bytes(s: str, max_bytes: Nat) -> str
+fn char_count(s: str) -> Nat
+fn slice_chars(s: str, start: Nat, end: Nat) -> str
+fn take_chars(s: str, count: Nat) -> str
 fn next_word(s: str) -> Option[(str, str)]
 fn words(s: str) -> Words
 fn split_whitespace(s: str) -> List[str] <Alloc>
@@ -92,6 +96,26 @@ fn clean(line: str) -> str { trim(line) }
 ```
 
 `clean("  \t\nhello world\n ")` is `"hello world"`, `trim_start("  hi  ")` is `"hi  "`, and `trim_end("  hi  ")` is `"  hi"`. When `s` is empty or holds only ASCII whitespace, all three give `""`. Non-ASCII whitespace is left untouched, and multi-byte UTF-8 characters are never split: `trim("  café  ")` is `"café"`.
+
+## Slicing and truncating
+
+`truncate_bytes`, `char_count`, `slice_chars`, and `take_chars` slice and measure a text on UTF-8 character boundaries without requiring callers to prove `boundary`, with no `Alloc`.
+
+`truncate_bytes(s, max_bytes)` gives the longest valid UTF-8 prefix of `s` whose byte length is at most `max_bytes`, sharing the memory of `s`. When `max_bytes >= s.size`, it gives `s`; when `max_bytes == 0`, it gives `""`. It never splits a multi-byte character.
+
+`char_count(s)` gives the number of Unicode scalar values in `s`, ensuring `n <= s.size`.
+
+`slice_chars(s, start, end)` gives the piece of `s` spanning Unicode scalar values from `start` up to `end`, clamping both bounds to `[0, char_count(s)]` and giving `""` when `start >= end`. `take_chars(s, count)` gives the prefix of at most `count` Unicode scalar values, equal to `slice_chars(s, 0, count)`.
+
+```
+use std.text (char_count, slice_chars, take_chars, truncate_bytes)
+
+fn preview(s: str) -> (str, str, str, Nat) {
+  (truncate_bytes(s, 4), slice_chars(s, 1, 3), take_chars(s, 2), char_count(s))
+}
+```
+
+`preview("aé中😀")` is `("aé", "é中", "aé", 4)`: `"a"` is 1 byte, `"é"` is 2 bytes, `"中"` is 3 bytes, and `"😀"` is 4 bytes, so `truncate_bytes("aé中😀", 4)` stops before `"中"` at 3 bytes rather than splitting it.
 
 ## Words
 
@@ -321,6 +345,10 @@ fn id_of(part: str) -> Option[u64] {
 | `trim(s)` | `s` without leading or trailing ASCII whitespace, with no `Alloc` |
 | `trim_start(s)` | `s` without leading ASCII whitespace, with no `Alloc` |
 | `trim_end(s)` | `s` without trailing ASCII whitespace, with no `Alloc` |
+| `truncate_bytes(s, max_bytes)` | The longest valid UTF-8 prefix of `s` of at most `max_bytes` bytes, with no `Alloc` |
+| `char_count(s)` | The number of Unicode scalar values in `s`, with no `Alloc` |
+| `slice_chars(s, start, end)` | The piece of `s` spanning Unicode scalar values `[start, end)`, clamped, with no `Alloc` |
+| `take_chars(s, count)` | The prefix of `s` of at most `count` Unicode scalar values, with no `Alloc` |
 | `next_word(s)` | `.some` of the next non-empty word and the text after it, skipping leading ASCII whitespace, or `.none` |
 | `words(s)` | A `Words` over `s` implementing `Iterate` for `str`, walking each ASCII-whitespace-separated word with no `Alloc` |
 | `split_whitespace(s)` | The `List[str]` of all ASCII-whitespace-separated words of `s` in order, with `Alloc` |
