@@ -6,7 +6,7 @@ status: partial
 built:
   - "`std.serialize`, with `Serialize` and `Writer`, which a program imports with `use` and which the prelude does not hold"
   - "`Serialize`, which a whole number, `bool`, `str`, `()`, and every struct, enum, tuple, list, or `Option` is given unless a part lacks it, which `without Serialize for T` takes away, and which a type's own `impl` replaces, written part by part to a `Writer` with no value built between"
-  - "not a float, and so not `Writer`'s `float`, which waits for `f64`; not `Slice`, an array, or `Map`"
+  - "not a float, and so not `Writer`'s `float`, which waits for `f64`; not `Slice` or an array; `Map[str, T]` has `Serialize` in `std.map`"
 ---
 
 # Serialize

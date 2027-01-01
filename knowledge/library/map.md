@@ -9,6 +9,7 @@ built:
   - "`update(mut m, k, initial, f)` in `std.map`, updating an existing value in place with `f` or inserting `initial` in one lookup"
   - "`insert_if_absent(mut m, k, v)` and `get_or_insert(mut m, k, initial)` in `std.map`, probing once and keeping insertion order"
   - "`impl[K, V] Iterate[Map[K, V], (K, V)]` in `std.map` (with `Discard[K]` and `Discard[V]`), walking `(key, value)` pairs in insertion order with no allocation"
+  - "`impl[T] Serialize[Map[str, T]]` (with `Serialize[T]`) and `impl[T] Deserialize[Map[str, T]]` (with `Deserialize[T]` and `Discard[T]`) in `std.map`, writing and reading maps with string keys in insertion order"
 ---
 
 # Map

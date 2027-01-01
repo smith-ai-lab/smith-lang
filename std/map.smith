@@ -1,6 +1,8 @@
 use std.bits (bit_and, shift_right)
+use std.deserialize (Deserialize, MapReader, ReadError, Reader)
 use std.int (wrapping_add, wrapping_mul)
 use std.list (push)
+use std.serialize (Serialize, Writer)
 
 pub struct Map[K, V] {
   pub size: Nat
@@ -261,5 +263,76 @@ impl[K, V] Iterate[Map[K, V], (K, V)]
       try body((c.keys[i], c.values[i]))
     }
     .go
+  }
+}
+
+impl[T] Serialize[Map[str, T]]
+  requires Serialize[T]
+{
+  fn write[W: Writer](value: Map[str, T], to: mut W) <Alloc> {
+    Writer.map(mut to, value.size)
+    loop i in 0..value.keys.size {
+      Writer.text(mut to, value.keys[i])
+      Serialize.write(value.values[i], mut to)
+    }
+    Writer.end_map(mut to)
+  }
+}
+
+trait ReadMap[R] {
+  fn begin_map(from: mut R) -> Result[(), ReadError] <Alloc>
+  fn next_map_key(from: mut R) -> Result[Option[str], ReadError] <Alloc>
+}
+
+impl[R: Reader] ReadMap[R] {
+  fn begin_map(from: mut R) -> Result[(), ReadError] <Alloc> {
+    Reader.structure(mut from, "Map")
+  }
+  fn next_map_key(from: mut R) -> Result[Option[str], ReadError] <Alloc> {
+    Reader.field(mut from)
+  }
+}
+
+impl[R: Reader] ReadMap[R]
+  requires MapReader[R]
+{
+  fn begin_map(from: mut R) -> Result[(), ReadError] <Alloc> {
+    MapReader.map(mut from)
+  }
+  fn next_map_key(from: mut R) -> Result[Option[str], ReadError] <Alloc> {
+    MapReader.map_key(mut from)
+  }
+}
+
+impl[T] Deserialize[Map[str, T]]
+  requires Deserialize[T]
+  requires Discard[T]
+{
+  fn read[R: Reader](from: mut R) -> Result[Map[str, T], ReadError] <Alloc> {
+    began = ReadMap[R].begin_map(mut from)
+    match began {
+      .err(e) { return Result.err(e) }
+      .ok(_) { }
+    }
+    mut m: Map[str, T] = []
+    loop _ in 0..4294967296 {
+      got = ReadMap[R].next_map_key(mut from)
+      match got {
+        .err(e) { return Result.err(e) }
+        .ok(next) {
+          match next {
+            .none { break }
+            .some(key) {
+              val: Result[T, ReadError] = Deserialize.read(mut from)
+              match val {
+                .err(e) { return Result.err(e) }
+                .ok(v) { insert(mut m, key, take v) }
+              }
+            }
+          }
+        }
+      }
+    }
+    Result.ok(m)
   }
 }

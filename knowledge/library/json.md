@@ -9,7 +9,8 @@ built:
   - "`from_json` and `from_json_as` of any type that has `Deserialize` and `Discard`, which read the text with a `Reader` written in Smith, with `unknown`, a parameter of `from_json_as`, the errors with their line, column, and path, `describe`, and `RawJson` with its `Deserialize`, and nothing is built between the text and the value"
   - "`RawJson` written with `encode` as the bytes it holds, with `raw` of `Writer` and `Reader`, and under `value` where a case that is written with a tag holds it, `raw` and `raw_text`, and bytes that are not JSON, or not a text, written as a text"
   - "`string(s)` and `written_member(name, json)`, which give a text as a string of JSON and a field's name as `encode_as` writes it, for a format built on `std.json`, as [JSON Schema](jsonschema.md)"
-  - "not a float, which waits for `f64`, not a `Map`, which is not built, and not `JsonValue`"
+  - "`Map[str, T]` with `Serialize` and `Deserialize` (and `MapReader` for `std.json`'s reader), written and read as a JSON object with verbatim keys"
+  - "not a float, which waits for `f64`, and not `JsonValue`"
 ---
 
 # JSON
@@ -45,6 +46,7 @@ This prints `{"x":3,"y":4}`. The text has no spaces and no line breaks.
 | A sequence | An array |
 | A tuple | An array |
 | A struct | An object, with a member for each field, in the order of the fields |
+| A map (`Map[str, T]`) | An object, with a member for each entry in insertion order, keys written verbatim |
 | A case of an enum | As [the settings](#settings) say |
 
 An `Option` in an `Option` writes `null` for `.none` and for `.some(.none)`, as JSON has one `null`.
@@ -176,6 +178,7 @@ fn from_json_as[T](text: str, json: Json; unknown: Unknown = .ignore) -> Result[
 | A sequence | An array |
 | A tuple | An array of exactly its size |
 | A struct | An object, with a member for each field, in any order |
+| A map (`Map[str, T]`) | An object, with keys read verbatim (duplicate keys overwrite in order) |
 | A case of an enum | As [the settings](#settings) say |
 
 **Nothing is converted.** `"5"` for a `u64`, `5.5` or `2e3` for a whole number, and `null` for anything that is not an `Option` or `()` are errors, and so is a number that the type cannot hold, as `300` for a `u8`. A `null` where an `Option` is read is `.none`, so `.some(.none)` is read back as `.none`, as it is written the same.
