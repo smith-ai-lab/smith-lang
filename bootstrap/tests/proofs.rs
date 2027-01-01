@@ -75,6 +75,10 @@ pub const ONCE: &[Test] = &[
         "size_of_append_is_proven_by_induction_on_b_and_its_caller_has_the_fact",
         size_of_append_is_proven_by_induction_on_b_and_its_caller_has_the_fact,
     ),
+    (
+        "unclosed_effect_list_on_generic_function_reports_error_without_panicking",
+        unclosed_effect_list_on_generic_function_reports_error_without_panicking,
+    ),
 ];
 
 fn messages(source: &str) -> Vec<String> {
@@ -681,3 +685,35 @@ fn main() <Console, Alloc> {\n  xs: List[Byte] = [1, 2]\n  ys: Slice[Byte] = fre
     assert_eq!(unplaced(format!("{with:?}")), unplaced(format!("{alone:?}")));
 }
 
+/// Regression test for seeded fuzzer panic (SMITH_SEED=10088841885225906210):
+/// an unclosed effect list after a return type on a generic function is parsed
+/// as a comparison statement, and calling that function must report a normal
+/// diagnostic error with a valid source position instead of panicking in
+/// `check_prop_call_args` when fitting `Ty::Param`.
+fn unclosed_effect_list_on_generic_function_reports_error_without_panicking() {
+    let source = "\
+use std.console (Console, print)
+
+struct Box[T] {
+  item: T
+}
+
+fn f1[T](a: T) -> Box[str] <Console
+  requires Copy[T]
+  requires Discard[T]
+{
+  x1: T = a
+  Box(item: \"hello\")
+}
+
+fn main() <Console> {
+  y1 = f1(\"hello\")
+}
+";
+    let errors = check(source.as_bytes()).expect_err("malformed unclosed effect list must fail");
+    assert!(!errors.is_empty(), "expected at least one diagnostic");
+    for e in &errors {
+        assert!(e.pos.line >= 1 && e.pos.col >= 1, "invalid pos: {e:?}");
+        assert!(!e.message.is_empty(), "empty message: {e:?}");
+    }
+}

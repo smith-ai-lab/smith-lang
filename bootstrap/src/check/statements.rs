@@ -1007,7 +1007,10 @@ impl<'a> Checker<'a> {
         call: &Call,
         fn_prop: &Prop,
     ) -> Option<Prop> {
-        let (res, _) = self.check_prop_call_args(body, call, fn_prop)?;
+        let mut sol: Vec<Option<Ty>> = (0..body.scope.names.len())
+            .map(|i| Some(Ty::Param(i)))
+            .collect();
+        let (res, _) = self.check_prop_call_args(body, call, fn_prop, body.scope, &mut sol)?;
         let res = self.evaluate_prop(body, &res);
         self.assume_prop(body, &res);
         body.expr_props.insert(addr(call), res.clone());
@@ -1024,7 +1027,9 @@ impl<'a> Checker<'a> {
         f: usize,
     ) -> Option<Prop> {
         let fn_prop = self.defs.fn_prop_for_call(f)?;
-        let (res, map) = self.check_prop_call_args(body, call, &fn_prop)?;
+        let sig = &self.defs.signatures[f];
+        let mut sol = vec![None; sig.scope.names.len()];
+        let (res, map) = self.check_prop_call_args(body, call, &fn_prop, &sig.scope, &mut sol)?;
         let def = &self.defs.file.functions[f];
         let proof_params = def
             .params
@@ -1035,7 +1040,6 @@ impl<'a> Checker<'a> {
             let goal = subst_expr(req, &map);
             self.prove_bool_with_arith(body, call.pos, &goal);
         }
-        let sig = &self.defs.signatures[f];
         self.call_decreases(body, call, f, sig);
         let res = self.evaluate_prop(body, &res);
         self.assume_prop(body, &res);
@@ -1048,6 +1052,8 @@ impl<'a> Checker<'a> {
         body: &mut Body<'a>,
         call: &Call,
         fn_prop: &Prop,
+        vars: &Scope,
+        sol: &mut [Option<Ty>],
     ) -> Option<(Prop, HashMap<String, Expr>)> {
         let Prop::Fn { params, result } = fn_prop else {
             return None;
@@ -1069,22 +1075,15 @@ impl<'a> Checker<'a> {
                 let expected = subst_prop(param_prop, &map);
                 self.check_proof_expr(body, &arg.value, &expected);
             } else {
-                let wanted = if param.ty.unknown() {
+                let expected = param.ty.partial(sol);
+                let wanted = if expected.unknown() {
                     Want::Any
                 } else {
-                    Want::Ty(param.ty.clone())
+                    Want::Ty(expected)
                 };
                 let gives = self.expr(body, &arg.value, &wanted);
                 if !gives.unknown() && !param.ty.unknown() {
-                    let mut sol = Vec::new();
-                    self.fit(
-                        body,
-                        &arg.value,
-                        &gives,
-                        &param.ty,
-                        &mut sol,
-                        &Scope::default(),
-                    );
+                    self.fit(body, &arg.value, &gives, &param.ty, sol, vars);
                 }
                 // A statement names no `mut`.
                 if let Some(name) = &param.name {
