@@ -71,14 +71,16 @@ fn hidden() -> &'static [Hidden] {
                 let generic = head[name.len()..].starts_with('[');
                 let kept = !generic && !resources.contains(&name.as_str());
                 let mut fields = Vec::new();
-                for line in lines.by_ref().take_while(|l| !l.starts_with('}')) {
-                    let line = line.trim();
-                    let (public, line) = match line.strip_prefix("pub ") {
-                        Some(rest) => (true, rest),
-                        None => (false, line),
-                    };
-                    if let Some((field, ty)) = line.split_once(": ") {
-                        fields.push((public, field.to_string(), ty.trim().to_string()));
+                if !head.contains('}') {
+                    for line in lines.by_ref().take_while(|l| !l.starts_with('}')) {
+                        let line = line.trim();
+                        let (public, line) = match line.strip_prefix("pub ") {
+                            Some(rest) => (true, rest),
+                            None => (false, line),
+                        };
+                        if let Some((field, ty)) = line.split_once(": ") {
+                            fields.push((public, field.to_string(), ty.trim().to_string()));
+                        }
                     }
                 }
                 if kept && fields.iter().any(|(public, ..)| !public) {
