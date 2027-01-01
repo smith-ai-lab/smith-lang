@@ -3,7 +3,7 @@ use std.float (abs, is_nan)
 use std.int (wrapping_add)
 use std.list (copy, freeze, push)
 use std.random (Words, threefry)
-use std.text (from_utf8)
+use std.text (append, finish, from_utf8, new)
 
 // What a check of a test that failed says: the file and the place of the
 // `expect`, the check as it is written, and, when the check is a comparison,
@@ -766,6 +766,51 @@ fn draw_more(tape: mut ChoiceTape, want_more: bool) -> bool <Alloc> {
   want_more
 }
 
+// Draws an index in `0..weights.size` proportionally to `weights`, skipping
+// zero-weight entries. Returns `.none` if `weights` is empty, all weights are
+// zero, or (during replay) the replayed index has weight zero or the tape is
+// exhausted. Shrinks toward lower indices.
+pub fn draw_weighted(tape: mut ChoiceTape, weights: List[Nat]) -> Option[Nat] <Alloc> {
+  if weights.size == 0 { return .none }
+  if tape.replaying {
+    idx = draw_u64(mut tape, weights.size - 1)
+    if tape.exhausted { return .none }
+    pos = idx % weights.size
+    if weights[pos] == 0 { return .none }
+    return .some(pos)
+  }
+  mut total: u64 = 0
+  loop i in 0..weights.size {
+    w: u64 = weights[i]
+    next = wrapping_add(total, w)
+    if next < total {
+      total = 0xFFFFFFFFFFFFFFFF
+    } else {
+      total = next
+    }
+  }
+  if total == 0 { return .none }
+  r = draw_raw_below(mut tape, total - 1)
+  mut acc: u64 = 0
+  mut picked: Nat = 0
+  mut found = false
+  loop i in 0..weights.size {
+    w: u64 = weights[i]
+    if w > 0 {
+      next = wrapping_add(acc, w)
+      if next < acc or r < next {
+        picked = i
+        found = true
+        break
+      }
+      acc = next
+    }
+  }
+  if not found { return .none }
+  push(mut tape.choices, picked)
+  .some(picked)
+}
+
 // Marks the start of a removable item span (such as a list element or text
 // character) on the choice tape.
 pub fn begin_span(tape: ChoiceTape) -> Nat {
@@ -1496,6 +1541,523 @@ pub fn forall[G: Gen[G, T], T](
     } else {
       .err(Failed(path: "", line: 0, column: 0, check: "", sides: .none))
     }
+  }
+}
+
+// ============================================================================
+// Stateful command-sequence testing and trace shrinking
+// ============================================================================
+
+// A stateful model and system under test driven by generated command sequences.
+// `next_command` draws a command conditioned on `state` from `tape` (for
+// example using `draw_weighted` and `Gen` generators); `precondition` guards
+// whether a command is valid in `state` (re-checked during shrinking); `step`
+// executes the command and checks step postconditions; `check_invariant` is checked
+// on the initial state and after every step.
+pub trait StateMachine[M, out State, out Cmd] {
+  fn init(m: M) -> State <Alloc>
+  fn next_command(m: M, state: State, tape: mut ChoiceTape) -> Option[Cmd] <Alloc>
+  fn precondition(m: M, state: State, cmd: Cmd) -> bool
+  fn step(m: M, state: mut State, cmd: Cmd) -> Result[(), Failed] <Alloc>
+  fn check_invariant(m: M, state: State) -> Result[(), Failed] <Alloc>
+}
+
+struct StepTrace {
+  choices: List[u64]
+  spans: List[ChoiceSpan]
+}
+
+struct StatefulHit {
+  steps: List[StepTrace]
+  failed: Failed
+}
+
+fn copy_step(st: StepTrace) -> StepTrace <Alloc> {
+  StepTrace(choices: copy(st.choices), spans: copy(st.spans))
+}
+
+fn delete_steps(steps: List[StepTrace], from: Nat, to: Nat) -> List[StepTrace] <Alloc> {
+  mut made: List[StepTrace] = []
+  loop i in 0..steps.size {
+    if i < from or i >= to {
+      push(mut made, copy_step(steps[i]))
+    }
+  }
+  made
+}
+
+fn with_step_choices(
+  steps: List[StepTrace],
+  idx: Nat,
+  new_choices: List[u64],
+) -> List[StepTrace] <Alloc> {
+  mut made: List[StepTrace] = []
+  loop i in 0..steps.size {
+    if i == idx {
+      push(mut made, StepTrace(choices: copy(new_choices), spans: []))
+    } else {
+      push(mut made, copy_step(steps[i]))
+    }
+  }
+  made
+}
+
+fn with_step_choice_at(
+  steps: List[StepTrace],
+  step_idx: Nat,
+  choice_idx: Nat,
+  val: u64,
+) -> List[StepTrace] <Alloc> {
+  mut made: List[StepTrace] = []
+  loop i in 0..steps.size {
+    if i == step_idx {
+      push(mut made, StepTrace(
+        choices: with_choice_at(steps[i].choices, choice_idx, val),
+        spans: [],
+      ))
+    } else {
+      push(mut made, copy_step(steps[i]))
+    }
+  }
+  made
+}
+
+fn choice_at(choices: List[u64], ci: Nat) -> Option[u64] {
+  if ci >= choices.size { return .none }
+  .some(choices[ci])
+}
+
+fn step_choice_at(steps: List[StepTrace], si: Nat, ci: Nat) -> Option[u64] {
+  if si >= steps.size { return .none }
+  choice_at(steps[si].choices, ci)
+}
+
+fn format_trace(items: List[str]) -> str <Alloc> {
+  mut buf = new()
+  append(mut buf, "[")
+  loop i in 0..items.size {
+    if i > 0 {
+      append(mut buf, ", ")
+    }
+    append(mut buf, items[i])
+  }
+  append(mut buf, "]")
+  finish(take buf)
+}
+
+fn format_stateful_failure(
+  inner: Failed,
+  seed: u64,
+  trial: Nat,
+  steps: Nat,
+  shrinks: Nat,
+  trace: str,
+) -> Failed <Alloc> {
+  if inner.check == "" {
+    Failed(
+      path: inner.path,
+      line: inner.line,
+      column: inner.column,
+      check: "stateful test failed after {trial} trial(s) (seed: {seed}, steps: {steps}, shrinks: {shrinks}); trace: {trace}",
+      sides: inner.sides,
+    )
+  } else {
+    Failed(
+      path: inner.path,
+      line: inner.line,
+      column: inner.column,
+      check: "{inner.check} (seed: {seed}, trial: {trial}, steps: {steps}, shrinks: {shrinks}, trace: {trace})",
+      sides: inner.sides,
+    )
+  }
+}
+
+fn try_replay_stateful[M: StateMachine[M, State, Cmd], State, Cmd](
+  machine: M,
+  candidate: List[StepTrace],
+) -> Option[StatefulHit] <Alloc>
+  requires Discard[State]
+  requires Discard[Cmd]
+{
+  mut state = StateMachine.init(machine)
+  match StateMachine.check_invariant(machine, state) {
+    .ok(_) {}
+    .err(f) {
+      return .some(StatefulHit(steps: [], failed: f))
+    }
+  }
+  mut replayed: List[StepTrace] = []
+  loop i in 0..candidate.size {
+    mut step_tape = replay_tape(copy(candidate[i].choices))
+    cmd_res = StateMachine.next_command(machine, state, mut step_tape)
+    match cmd_res {
+      .none { return .none }
+      .some(cmd) {
+        if step_tape.exhausted { return .none }
+        if not StateMachine.precondition(machine, state, cmd) { return .none }
+        trimmed = truncate_u64(step_tape.choices, step_tape.cursor)
+        push(mut replayed, StepTrace(choices: trimmed, spans: step_tape.spans))
+        step_res = StateMachine.step(machine, mut state, cmd)
+        match step_res {
+          .ok(_) {}
+          .err(f) {
+            return .some(StatefulHit(steps: replayed, failed: f))
+          }
+        }
+        match StateMachine.check_invariant(machine, state) {
+          .ok(_) {}
+          .err(f) {
+            return .some(StatefulHit(steps: replayed, failed: f))
+          }
+        }
+      }
+    }
+  }
+  .none
+}
+
+fn materialize_trace[M: StateMachine[M, State, Cmd], State, Cmd](
+  machine: M,
+  steps: List[StepTrace],
+) -> str <Alloc>
+  requires Repr[Cmd]
+  requires Discard[State]
+  requires Discard[Cmd]
+{
+  mut state = StateMachine.init(machine)
+  mut rendered: List[str] = []
+  loop i in 0..steps.size {
+    mut step_tape = replay_tape(copy(steps[i].choices))
+    cmd_res = StateMachine.next_command(machine, state, mut step_tape)
+    match cmd_res {
+      .none { break }
+      .some(cmd) {
+        if step_tape.exhausted { break }
+        if not StateMachine.precondition(machine, state, cmd) { break }
+        push(mut rendered, Repr.repr(cmd))
+        step_res = StateMachine.step(machine, mut state, cmd)
+        match step_res {
+          .ok(_) {}
+          .err(_) { break }
+        }
+        match StateMachine.check_invariant(machine, state) {
+          .ok(_) {}
+          .err(_) { break }
+        }
+      }
+    }
+  }
+  format_trace(rendered)
+}
+
+fn stateful_inner[M: StateMachine[M, State, Cmd], State, Cmd](
+  machine: M,
+  trials: Nat,
+  max_steps: Nat,
+  seed: u64,
+) -> Result[(), Failed] <Alloc>
+  requires Repr[Cmd]
+  requires Discard[State]
+  requires Discard[Cmd]
+{
+  base = threefry(Words(first: 5, second: 0), Words(first: seed, second: 0))
+  mut found = false
+  mut failed_trial: Nat = 0
+  mut best_steps: List[StepTrace] = []
+  mut best_failed = Failed(path: "", line: 0, column: 0, check: "", sides: .none)
+
+  loop t in 0..trials {
+    tw = threefry(Words(first: 6, second: t), base)
+    mut state = StateMachine.init(machine)
+    match StateMachine.check_invariant(machine, state) {
+      .ok(_) {}
+      .err(f) {
+        return .err(format_stateful_failure(f, seed, t + 1, 0, 0, "[]"))
+      }
+    }
+    mut trace: List[StepTrace] = []
+    loop s in 0..max_steps {
+      mut step_ok = false
+      loop a in 0..16 {
+        sw = threefry(Words(first: s, second: a), tw)
+        mut step_tape = new_tape(sw.first, sw.second)
+        cmd_res = StateMachine.next_command(machine, state, mut step_tape)
+        match cmd_res {
+          .none {}
+          .some(cmd) {
+            if StateMachine.precondition(machine, state, cmd) {
+              push(mut trace, StepTrace(choices: step_tape.choices, spans: step_tape.spans))
+              step_res = StateMachine.step(machine, mut state, cmd)
+              match step_res {
+                .ok(_) {
+                  match StateMachine.check_invariant(machine, state) {
+                    .ok(_) {
+                      step_ok = true
+                      break
+                    }
+                    .err(f) {
+                      found = true
+                      failed_trial = t + 1
+                      best_failed = f
+                      break
+                    }
+                  }
+                }
+                .err(f) {
+                  found = true
+                  failed_trial = t + 1
+                  best_failed = f
+                  break
+                }
+              }
+            }
+          }
+        }
+      }
+      if found { break }
+      if not step_ok { break }
+    }
+    if found {
+      best_steps = trace
+      break
+    }
+  }
+
+  if not found {
+    return .ok(())
+  }
+
+  mut shrinks: Nat = 0
+  mut evals: Nat = 0
+  max_evals: Nat = 384
+
+  loop _round in 0..12 {
+    if evals >= max_evals { break }
+    mut progressed = false
+
+    // Pass 1: ddmin-style step deletion (chunks from half down to single steps).
+    if best_steps.size > 0 and evals < max_evals {
+      mut chunk: Nat = best_steps.size / 2
+      if chunk == 0 { chunk = 1 }
+      loop _step in 0..16 {
+        if best_steps.size == 0 or evals >= max_evals { break }
+        mut idx: Nat = 0
+        loop _walk in 0..256 {
+          if idx >= best_steps.size or evals >= max_evals { break }
+          cand = delete_steps(best_steps, idx, wrapping_add(idx, chunk))
+          if cand.size < best_steps.size {
+            evals = wrapping_add(evals, 1)
+            match try_replay_stateful(machine, cand) {
+              .some(hit) {
+                best_steps = hit.steps
+                best_failed = hit.failed
+                shrinks = wrapping_add(shrinks, 1)
+                progressed = true
+              }
+              .none {
+                idx = wrapping_add(idx, chunk)
+              }
+            }
+          } else {
+            idx = wrapping_add(idx, chunk)
+          }
+        }
+        if chunk <= 1 { break }
+        chunk = chunk / 2
+      }
+    }
+
+    // Pass 2: shrink variable-length spans inside individual step arguments.
+    mut si_span: Nat = 0
+    loop _s_span in 0..64 {
+      if si_span >= best_steps.size or evals >= max_evals { break }
+      if best_steps[si_span].spans.size > 0 {
+        all_del = delete_spans(
+          best_steps[si_span].choices,
+          best_steps[si_span].spans,
+          0,
+          best_steps[si_span].spans.size,
+        )
+        if all_del.size < best_steps[si_span].choices.size and evals < max_evals {
+          evals = wrapping_add(evals, 1)
+          cand = with_step_choices(best_steps, si_span, all_del)
+          match try_replay_stateful(machine, cand) {
+            .some(hit) {
+              shorter_trace = hit.steps.size < best_steps.size
+              best_steps = hit.steps
+              best_failed = hit.failed
+              shrinks = wrapping_add(shrinks, 1)
+              progressed = true
+              if shorter_trace { break }
+            }
+            .none {}
+          }
+        }
+        if si_span < best_steps.size and best_steps[si_span].spans.size > 0 and evals < max_evals {
+          mut sp_chunk: Nat = best_steps[si_span].spans.size / 2
+          if sp_chunk == 0 { sp_chunk = 1 }
+          mut broke_outer = false
+          loop _sp_step in 0..16 {
+            if si_span >= best_steps.size or best_steps[si_span].spans.size == 0 or evals >= max_evals {
+              break
+            }
+            mut sp_idx: Nat = 0
+            loop _sp_walk in 0..128 {
+              if si_span >= best_steps.size or sp_idx >= best_steps[si_span].spans.size or evals >= max_evals {
+                break
+              }
+              sub = delete_spans(
+                best_steps[si_span].choices,
+                best_steps[si_span].spans,
+                sp_idx,
+                wrapping_add(sp_idx, sp_chunk),
+              )
+              if sub.size < best_steps[si_span].choices.size {
+                evals = wrapping_add(evals, 1)
+                cand = with_step_choices(best_steps, si_span, sub)
+                match try_replay_stateful(machine, cand) {
+                  .some(hit) {
+                    shorter_trace = hit.steps.size < best_steps.size
+                    best_steps = hit.steps
+                    best_failed = hit.failed
+                    shrinks = wrapping_add(shrinks, 1)
+                    progressed = true
+                    if shorter_trace {
+                      broke_outer = true
+                      break
+                    }
+                  }
+                  .none {
+                    sp_idx = wrapping_add(sp_idx, sp_chunk)
+                  }
+                }
+              } else {
+                sp_idx = wrapping_add(sp_idx, sp_chunk)
+              }
+            }
+            if broke_outer { break }
+            if sp_chunk <= 1 { break }
+            sp_chunk = sp_chunk / 2
+          }
+          if broke_outer { break }
+        }
+      }
+      si_span = wrapping_add(si_span, 1)
+    }
+
+    // Pass 3: minimize each remaining choice in each step toward 0 via binary search.
+    mut si: Nat = 0
+    loop _s_choice in 0..64 {
+      if si >= best_steps.size or evals >= max_evals { break }
+      mut ci: Nat = 0
+      mut trace_shrank = false
+      loop _ci_step in 0..128 {
+        if si >= best_steps.size or evals >= max_evals { break }
+        cur = match step_choice_at(best_steps, si, ci) {
+          .some(v) { v }
+          .none { break }
+        }
+        if cur > 0 {
+          evals = wrapping_add(evals, 1)
+          z_cand = with_step_choice_at(best_steps, si, ci, 0)
+          match try_replay_stateful(machine, z_cand) {
+            .some(hit) {
+              shorter_trace = hit.steps.size < best_steps.size
+              shorter_step = if not shorter_trace and si < hit.steps.size and si < best_steps.size {
+                hit.steps[si].choices.size < best_steps[si].choices.size
+              } else {
+                false
+              }
+              best_steps = hit.steps
+              best_failed = hit.failed
+              shrinks = wrapping_add(shrinks, 1)
+              progressed = true
+              if shorter_trace {
+                trace_shrank = true
+                break
+              }
+              if shorter_step { break }
+            }
+            .none {
+              mut lo: u64 = 0
+              mut hi: u64 = cur
+              mut restarted = false
+              loop _bs in 0..64 {
+                if evals >= max_evals { break }
+                if hi - lo <= 1 { break }
+                mid: u64 = lo + (hi - lo) / 2
+                evals = wrapping_add(evals, 1)
+                m_cand = with_step_choice_at(best_steps, si, ci, mid)
+                match try_replay_stateful(machine, m_cand) {
+                  .some(hit) {
+                    shorter_trace = hit.steps.size < best_steps.size
+                    shorter_step = if not shorter_trace and si < hit.steps.size and si < best_steps.size {
+                      hit.steps[si].choices.size < best_steps[si].choices.size
+                    } else {
+                      false
+                    }
+                    hi = mid
+                    best_steps = hit.steps
+                    best_failed = hit.failed
+                    shrinks = wrapping_add(shrinks, 1)
+                    progressed = true
+                    if shorter_trace {
+                      trace_shrank = true
+                      restarted = true
+                      break
+                    }
+                    if shorter_step {
+                      restarted = true
+                      break
+                    }
+                  }
+                  .none {
+                    lo = mid
+                  }
+                }
+              }
+              if restarted { break }
+            }
+          }
+        }
+        ci = wrapping_add(ci, 1)
+      }
+      if trace_shrank { break }
+      si = wrapping_add(si, 1)
+    }
+
+    if not progressed { break }
+  }
+
+  trace_str = materialize_trace(machine, best_steps)
+  .err(format_stateful_failure(
+    best_failed,
+    seed,
+    failed_trial,
+    best_steps.size,
+    shrinks,
+    trace_str,
+  ))
+}
+
+// Runs stateful command-sequence tests against `machine` for up to `trials`
+// seeded runs of up to `max_steps` commands each. Checks `check_invariant` initially
+// and after every step, and `precondition` before every step. On failure,
+// shrinks the failing sequence to a minimal valid trace (removing redundant
+// steps and minimizing per-step arguments) and reports the seed, trial, step
+// count, shrink count, and trace.
+pub fn stateful[M: StateMachine[M, State, Cmd], State, Cmd](
+  machine: M;
+  trials: Nat = 50,
+  max_steps: Nat = 30,
+  seed: u64 = 1,
+) -> Result[(), Failed]
+  requires Repr[Cmd]
+  requires Discard[State]
+  requires Discard[Cmd]
+{
+  Alloc {
+    stateful_inner(machine, trials, max_steps, seed)
   }
 }
 
