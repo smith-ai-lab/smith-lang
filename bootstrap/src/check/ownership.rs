@@ -1189,6 +1189,38 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// Whether any arm of `m` yields a newly-owned value (a made expression or
+    /// a binding introduced inside the arm) rather than only lending an outer
+    /// place.
+    fn match_produces_owned(&self, m: &Match) -> bool {
+        m.arms.iter().any(|arm| {
+            matches!(
+                arm.body.last(),
+                Some(Stmt::Expr(tail)) if self.expr_produces_owned(tail)
+            )
+        })
+    }
+
+    fn expr_produces_owned(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Match(inner) => self.match_produces_owned(inner),
+            Expr::Call(_) | Expr::Tuple { .. } | Expr::List { .. } | Expr::Case { .. } => true,
+            Expr::Field { of, .. } => {
+                if let Some((root, _)) = self.place(e) {
+                    !self.visible.iter().any(|(n, _)| *n == root)
+                        && !self.f.params.iter().any(|p| p.name == root)
+                } else {
+                    self.expr_produces_owned(of)
+                }
+            }
+            Expr::Name { .. } => self.place(e).is_some_and(|(root, _)| {
+                !self.visible.iter().any(|(n, _)| *n == root)
+                    && !self.f.params.iter().any(|p| p.name == root)
+            }),
+            _ => false,
+        }
+    }
+
     /// Reports each other field of the value `of`, which is not bound to a name,
     /// that has no `Discard`, as the field `name` is taken and what is left of
     /// the value is dropped.
@@ -1492,7 +1524,13 @@ impl<'a> Walk<'a> {
         // its number, so that reads it too.
         let of_child = matches!(e, Expr::Field { of, .. }
             if matches!(self.types.get(&addr(&**of)), Some(Ty::Struct(s, _)) if Some(*s) == self.defs.task));
-        if !matches!(flow, Flow::Lend) || of_child || self.given_back.contains(&addr(e)) {
+        let holds_value = of_child
+            || self
+                .value_type(e)
+                .is_some_and(|ty| !copies(self.defs, self.scope, ty) && self.holds(ty));
+        if holds_value
+            && (!matches!(flow, Flow::Lend) || of_child || self.given_back.contains(&addr(e)))
+        {
             let aliased = self.alias.contains_key(&path.0);
             let root = self.alias.get(&path.0).unwrap_or(&path.0).clone();
             if aliased {
@@ -1745,7 +1783,8 @@ impl<'a> Walk<'a> {
             }
             Expr::Name { .. } => Eval::none(),
             Expr::Field { of, name, .. } => {
-                let made = Self::made_root(of);
+                let made = Self::made_root(of)
+                    || matches!(&**of, Expr::Match(m) if self.match_produces_owned(m));
                 let is_list_size =
                     name == "size" && matches!(self.types.get(&addr(&**of)), Some(Ty::List(_)));
                 let read_only = is_list_size
@@ -1821,7 +1860,26 @@ impl<'a> Walk<'a> {
                     borrows,
                 }
             }
-            Expr::Match(m) => self.matching(st, m, flow),
+            Expr::Match(m) => {
+                let owns_result = matches!(flow, Flow::Lend)
+                    && self.value_type(e).is_some_and(|ty| self.holds(ty))
+                    && self.match_produces_owned(m);
+                let arm_flow = if owns_result { Flow::Bind } else { flow };
+                let out = self.matching(st, m, arm_flow);
+                if owns_result && !projected && out.lent.is_none() {
+                    if let Some(ty) = self.value_type(e)
+                        && let Some(cause) = undiscardable(self.defs, self.scope, ty)
+                    {
+                        let (why, fix) = why_dropped(self.defs, self.scope, ty, cause);
+                        let message = format!("this value is dropped, as nothing takes it{why}");
+                        if let Some(error) = self.error(e.pos(), message) {
+                            error.fix = Some(fix);
+                        }
+                    }
+                    self.drops.temps.insert(addr(e));
+                }
+                out
+            }
             Expr::Arith { left, right, .. } => {
                 self.eval(st, left, Flow::Lend);
                 self.eval(st, right, Flow::Lend);
