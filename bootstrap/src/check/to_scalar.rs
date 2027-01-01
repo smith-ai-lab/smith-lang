@@ -1211,6 +1211,12 @@ struct Lowering<'a> {
     /// Resident GPU buffer handles allocated inside the current `std.gpu.run`
     /// scope that should be freed on exit if not retained as the new buffer.
     gpu_run_temp_handles: Vec<form::Value>,
+    /// Pre-allocated GPU workspace `(ws_handle, static_byte_offset, planned_bytes)`
+    /// target for the current `OUT_WORKSPACE` intermediate `for` expression inside `std.gpu.run`.
+    gpu_workspace_target: Option<(form::Value, u64, u64)>,
+    /// Static byte offset inside the GPU workspace buffer for `last_gpu_handle`
+    /// (0 for standalone resident buffers).
+    last_gpu_offset: u64,
     /// Nesting depth inside `std.gpu.run` / `std.gpu.run_f16` body lowering,
     /// where `gpu_run_call` itself manages resident handle lifetimes.
     in_gpu_run: usize,
@@ -1306,6 +1312,8 @@ impl<'a> Lowering<'a> {
             last_gpu_handle_borrowed: false,
             last_gpu_handle_owner: None,
             gpu_run_temp_handles: Vec::new(),
+            gpu_workspace_target: None,
+            last_gpu_offset: 0,
             in_gpu_run: 0,
             inlining_gpu_helpers: HashSet::new(),
             allow_boxed_arrays,
@@ -1391,6 +1399,9 @@ struct Out<'a> {
     /// Resident GPU buffer handles (`u64`) for local array bindings inside
     /// `with device(gpu)` and `std.gpu.run`.
     gpu_handles: HashMap<String, form::Value>,
+    /// Compile-time static byte offsets inside a planned GPU workspace buffer
+    /// for local array bindings (absent or 0 for standalone resident buffers).
+    gpu_offsets: HashMap<String, u64>,
     /// Local array bindings whose resident GPU buffer handle holds `f16` (2 bytes/elem) storage.
     gpu_f16_handles: HashSet<String>,
     /// Owned cleanup handle (`u64`, possibly conditionally zeroed) pushed to
@@ -1781,6 +1792,7 @@ impl<'a> Out<'a> {
             roots: Vec::new(),
             homed: HashMap::new(),
             gpu_handles: HashMap::new(),
+            gpu_offsets: HashMap::new(),
             gpu_f16_handles: HashSet::new(),
             gpu_handle_owners: HashMap::new(),
             gpu_downloaded: HashMap::new(),
@@ -3978,6 +3990,7 @@ impl<'a> Lowering<'a> {
                     }
                     let comptime_fixed = self.last_comptime_fixed.take();
                     let gpu_handle = self.last_gpu_handle.take();
+                    let gpu_offset = std::mem::take(&mut self.last_gpu_offset);
                     let gpu_handle_is_f16 = std::mem::take(&mut self.last_gpu_handle_is_f16);
                     let gpu_handle_borrowed = std::mem::take(&mut self.last_gpu_handle_borrowed);
                     let gpu_handle_owner = self.last_gpu_handle_owner.take();
@@ -4016,6 +4029,11 @@ impl<'a> Lowering<'a> {
                     out.loop_gpu_aliases.remove(key.as_ref());
                     if let Some(h) = gpu_handle {
                         out.gpu_handles.insert(key.to_string(), h);
+                        if gpu_offset > 0 {
+                            out.gpu_offsets.insert(key.to_string(), gpu_offset);
+                        } else {
+                            out.gpu_offsets.remove(key.as_ref());
+                        }
                         if rhs_is_resident_name && let Some(root) = rhs_carried_root {
                             out.loop_gpu_aliases.insert(key.to_string(), root);
                         }

@@ -10,7 +10,11 @@ use super::functions_calls_and_lambdas::used_names;
 use super::*;
 use crate::parser::{ArithOp, Expr, For, Stmt};
 use crate::scalar::runtime::Runtime;
-use crate::target::gpu_runtime::{BINDING_INLINE, BINDING_RESIDENT, OUT_INLINE, OUT_RESIDENT};
+use crate::scalar::workspace::{GPU_WORKSPACE_ALIGN, WorkspaceAlloc, plan_workspace};
+use crate::target::gpu_runtime::{
+    BINDING_INLINE, BINDING_RESIDENT, BINDING_RESIDENT_OFFSET, OUT_INLINE, OUT_RESIDENT,
+    OUT_WORKSPACE,
+};
 use crate::target::spirv::{
     BufferBinding, DEFAULT_LOCAL_SIZE, ElementType, GEMM_TILE, GemmSpec, KernelSpec, ReductionKind,
 };
@@ -140,15 +144,44 @@ impl<'a> Lowering<'a> {
                 }
             };
             let (kernel_id, datum_idx) = self.embed_gpu_kernel_blob(spec, expr.pos());
-            let out_mode = if is_resident {
+            let elem_stride = u64::from(spec.output.element.byte_stride());
+            let out_bytes = u64::from(spec.output.len) * elem_stride;
+            let ws_target = if is_resident {
+                self.gpu_workspace_target
+                    .filter(|&(_, _, planned)| out_bytes <= planned)
+            } else {
+                None
+            };
+            let out_mode = if ws_target.is_some() {
+                OUT_WORKSPACE
+            } else if is_resident {
                 OUT_RESIDENT
             } else {
                 OUT_INLINE
             };
-            let elem_stride = u64::from(spec.output.element.byte_stride());
-            let out_bytes = u64::from(spec.output.len) * elem_stride;
             let needs_narrow = !is_resident && home.stride != elem_stride;
-            let recv_frame = if needs_narrow {
+            let recv_frame = if let Some((ws_h, ws_off, _)) = ws_target {
+                let ws_slot = out.emit(form::Op::Frame { bytes: 16 }, vec![form::Type::Address])[0];
+                out.emit(
+                    form::Op::Store {
+                        ty: form::Type::Int(form::Bits::B64),
+                        address: ws_slot,
+                        value: ws_h,
+                    },
+                    Vec::new(),
+                );
+                let off_addr = out.moved(ws_slot, 8);
+                let ws_off_val = out.int(form::Bits::B64, i128::from(ws_off));
+                out.emit(
+                    form::Op::Store {
+                        ty: form::Type::Int(form::Bits::B64),
+                        address: off_addr,
+                        value: ws_off_val,
+                    },
+                    Vec::new(),
+                );
+                ws_slot
+            } else if needs_narrow {
                 if boxed {
                     let bytes = out.int(form::Bits::B64, i128::from(out_bytes.max(8)));
                     out.emit(
@@ -342,8 +375,9 @@ impl<'a> Lowering<'a> {
 
                 out.current = done_blk;
                 self.last_gpu_handle = Some(out_handle);
+                self.last_gpu_offset = ws_target.map_or(0, |(_, off, _)| off);
                 self.last_gpu_handle_is_f16 = spec.output.element == ElementType::F16;
-                if self.in_gpu_run > 0 {
+                if self.in_gpu_run > 0 && ws_target.is_none() {
                     self.gpu_run_temp_handles.push(out_handle);
                 }
                 return (ty.clone(), done_params);
@@ -3763,7 +3797,15 @@ impl<'a> Lowering<'a> {
                 out.switch_to(is_zero, vec![res_blk, inl_blk]);
 
                 out.current = res_blk;
-                let k_res = out.int(form::Bits::B32, i128::from(BINDING_RESIDENT));
+                let ws_off = out.gpu_offsets.get(&inp.name).copied().unwrap_or(0);
+                let k_res = out.int(
+                    form::Bits::B32,
+                    i128::from(if ws_off > 0 {
+                        BINDING_RESIDENT_OFFSET
+                    } else {
+                        BINDING_RESIDENT
+                    }),
+                );
                 out.emit(
                     form::Op::Store {
                         ty: form::Type::Int(form::Bits::B32),
@@ -3780,6 +3822,17 @@ impl<'a> Lowering<'a> {
                     },
                     Vec::new(),
                 );
+                if ws_off > 0 {
+                    let ws_off_v = out.int(form::Bits::B64, i128::from(ws_off));
+                    out.emit(
+                        form::Op::Store {
+                            ty: form::Type::Int(form::Bits::B64),
+                            address: off16,
+                            value: ws_off_v,
+                        },
+                        Vec::new(),
+                    );
+                }
                 out.blocks[out.current].end = form::End::Jump(form::Jump {
                     block: next_blk,
                     args: Vec::new(),
@@ -4236,6 +4289,151 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// Returns the static GPU buffer byte length for a fixed-shape array or
+    /// matrix type (`Ty::Array` / `Ty::Matrix`) if all dimensions are known at
+    /// compile time and the leaf element type is GPU-supported.
+    fn static_gpu_array_byte_len(ty: &Ty, is_f16: bool) -> Option<u64> {
+        match ty {
+            Ty::Array(of, n) if of.len() == 1 => {
+                let elem_bytes = Self::static_gpu_array_byte_len(&of[0], is_f16)?;
+                n.checked_mul(elem_bytes)
+            }
+            Ty::Matrix(of, shape) if of.len() == 1 => {
+                let elem_bytes = Self::static_gpu_array_byte_len(&of[0], is_f16)?;
+                let mut total = 1u64;
+                for &d in shape {
+                    total = total.checked_mul(d)?;
+                }
+                total.checked_mul(elem_bytes)
+            }
+            Ty::Float(Float::F32) => Some(if is_f16 { 2 } else { 4 }),
+            Ty::Float(Float::F64) => Some(8),
+            Ty::Int(int) => {
+                let bits = int.bits();
+                Some(if bits <= 32 { 4 } else { 8 })
+            }
+            _ => None,
+        }
+    }
+
+    /// Plans a single static GPU workspace buffer for pure intermediate `for`
+    /// bindings inside `std.gpu.run` / `std.gpu.run_f16` using the unified
+    /// interval liveness & offset-coloring planner (`scalar::workspace::plan_workspace`).
+    ///
+    /// Returns `Some((peak_bytes, stmt_idx -> (static_byte_offset, byte_len)))`
+    /// when at least two pure intermediate buffers can share one workspace
+    /// buffer.
+    #[allow(clippy::type_complexity)]
+    fn plan_gpu_run_workspace(
+        &self,
+        init: &'a [Stmt],
+        item0: &'a Expr,
+        item1: &'a Expr,
+        is_f16: bool,
+        env: &[Ty],
+    ) -> Option<(u64, HashMap<usize, (u64, u64)>)> {
+        let mut allocs: Vec<WorkspaceAlloc> = Vec::new();
+        let mut stmt_indices: Vec<(usize, u64)> = Vec::new();
+
+        for (idx, stmt) in init.iter().enumerate() {
+            let Stmt::Define {
+                name,
+                var,
+                value: rhs @ Expr::For(_),
+                ..
+            } = stmt
+            else {
+                continue;
+            };
+            if *var {
+                continue;
+            }
+            // If `name` is returned directly as `items[0]`, it becomes the
+            // persistent owned handle of `buf` and must not live in scratch.
+            if matches!(item0, Expr::Name { name: n, .. } if n == name) {
+                continue;
+            }
+            // Skip if shadowed or redefined later in `init`.
+            let shadowed = init[(idx + 1)..]
+                .iter()
+                .any(|s| matches!(s, Stmt::Define { name: d, .. } if d == name));
+            if shadowed {
+                continue;
+            }
+            // Must not be referenced in `items[1]` (the host return value)
+            // because `items[1]` may download or read on CPU.
+            let mut g_item1 = 0usize;
+            let mut c_item1 = 0usize;
+            self.count_gpu_vs_cpu_uses_in_expr(name, item1, env, false, &mut g_item1, &mut c_item1);
+            if g_item1 > 0 || c_item1 > 0 {
+                continue;
+            }
+            // Must have zero CPU uses across remaining statements and `items[0]`.
+            let mut cpu_uses = 0usize;
+            let mut last_use = idx;
+            for (j, later) in init.iter().enumerate().skip(idx + 1) {
+                let mut g = 0usize;
+                let mut c = 0usize;
+                self.count_gpu_vs_cpu_uses_in_stmts(
+                    name,
+                    std::slice::from_ref(later),
+                    env,
+                    false,
+                    &mut g,
+                    &mut c,
+                );
+                if c > 0 {
+                    cpu_uses += c;
+                    break;
+                }
+                if g > 0 {
+                    last_use = j;
+                }
+            }
+            if cpu_uses > 0 {
+                continue;
+            }
+            let mut g0 = 0usize;
+            let mut c0 = 0usize;
+            self.count_gpu_vs_cpu_uses_in_expr(name, item0, env, false, &mut g0, &mut c0);
+            if c0 > 0 {
+                continue;
+            }
+            if g0 > 0 {
+                last_use = init.len();
+            }
+            let ty = self.typed.type_of(rhs, env);
+            let Some(byte_len) = Self::static_gpu_array_byte_len(&ty, is_f16) else {
+                continue;
+            };
+            if byte_len == 0 {
+                continue;
+            }
+            let alloc_id = allocs.len();
+            allocs.push(WorkspaceAlloc {
+                id: alloc_id,
+                size: byte_len,
+                align: GPU_WORKSPACE_ALIGN,
+                start: idx,
+                end: last_use,
+            });
+            stmt_indices.push((idx, byte_len));
+        }
+
+        if allocs.len() < 2 {
+            return None;
+        }
+        let plan = plan_workspace(&allocs);
+        if plan.peak_bytes == 0 {
+            return None;
+        }
+        let mut by_stmt = HashMap::with_capacity(stmt_indices.len());
+        for (k, &(stmt_idx, byte_len)) in stmt_indices.iter().enumerate() {
+            by_stmt.insert(stmt_idx, (plan.offsets[k], byte_len));
+        }
+        Some((plan.peak_bytes, by_stmt))
+    }
+
     /// Lowers `std.gpu.run(mut buf) { w -> (next, result) }` keeping `buf`
     /// resident in device memory across iterations of host loops.
     pub(super) fn gpu_run_call(
@@ -4275,9 +4473,11 @@ impl<'a> Lowering<'a> {
 
         let saved_names_len = out.names().len();
         let saved_gpu_handles = std::mem::take(&mut out.gpu_handles);
+        let saved_gpu_offsets = std::mem::take(&mut out.gpu_offsets);
         let saved_gpu_f16_handles = std::mem::take(&mut out.gpu_f16_handles);
         let saved_gpu_downloaded = std::mem::take(&mut out.gpu_downloaded);
         let prev_resident = self.resident_for_addr;
+        let prev_ws_target = self.gpu_workspace_target;
         let saved_temps = std::mem::take(&mut self.gpu_run_temp_handles);
 
         let w_name = &lambda.params[0].0;
@@ -4297,17 +4497,36 @@ impl<'a> Lowering<'a> {
         self.in_device += 1;
         self.in_gpu_run += 1;
         self.last_gpu_handle = None;
+        self.last_gpu_offset = 0;
 
-        let (next_vals, result_vals, kept_handle) = if let Some((last, init)) =
+        let (next_vals, result_vals, kept_handle, ws_handle) = if let Some((last, init)) =
             lambda.body.split_last()
             && let Stmt::Expr(Expr::Tuple { items, .. }) = last
             && items.len() == 2
         {
+            // Plan a single static GPU workspace buffer for all pure
+            // intermediate `for` bindings in `init` so non-overlapping stages
+            // share one pre-allocated MTLBuffer/VkBuffer at static byte offsets.
+            let ws_plan = self.plan_gpu_run_workspace(init, &items[0], &items[1], false, env);
+            let (ws_handle, ws_offsets) = if let Some((peak_bytes, offsets)) = ws_plan {
+                let null_ptr = out.constant(form::Constant::Null, form::Type::Address);
+                let sz_val = out.int(form::Bits::B64, i128::from(peak_bytes));
+                let h = self.call_runtime(
+                    out,
+                    Runtime::GpuUpload,
+                    vec![null_ptr, sz_val],
+                    vec![form::Type::Int(form::Bits::B64)],
+                )[0];
+                (Some(h), offsets)
+            } else {
+                (None, HashMap::new())
+            };
+
             // Lower statements preceding the returned `(next, result)` tuple.
             // Only a top-level `x = for ...` binding may keep its output
             // resident on the GPU; any host read of `x` will materialize it
             // via `OP_DOWNLOAD_PEEK`.
-            for stmt in init {
+            for (stmt_idx, stmt) in init.iter().enumerate() {
                 self.resident_for_addr = match stmt {
                     Stmt::Define {
                         value: rhs @ Expr::For(_),
@@ -4315,7 +4534,10 @@ impl<'a> Lowering<'a> {
                     } => Some(addr(rhs)),
                     _ => None,
                 };
+                self.gpu_workspace_target = ws_handle
+                    .and_then(|h| ws_offsets.get(&stmt_idx).map(|&(off, sz)| (h, off, sz)));
                 let _ = self.block(out, std::slice::from_ref(stmt), env);
+                self.gpu_workspace_target = None;
                 self.resident_for_addr = None;
             }
 
@@ -4349,7 +4571,7 @@ impl<'a> Lowering<'a> {
             self.resident_for_addr = None;
             let (res_ty, res_raw) = self.expr(out, &items[1], env);
             let res_vals = self.held_as(out, &res_ty, &r_ty, res_raw);
-            (next_vals, res_vals, item0_handle)
+            (next_vals, res_vals, item0_handle, ws_handle)
         } else {
             self.resident_for_addr = None;
             let raw_pair_vals = self.block(out, &lambda.body, env);
@@ -4359,9 +4581,12 @@ impl<'a> Lowering<'a> {
                 self.in_gpu_run -= 1;
                 self.in_device -= 1;
                 self.resident_for_addr = prev_resident;
+                self.gpu_workspace_target = prev_ws_target;
                 self.last_gpu_handle = None;
+                self.last_gpu_offset = 0;
                 out.names_mut().truncate(saved_names_len);
                 out.gpu_handles = saved_gpu_handles;
+                out.gpu_offsets = saved_gpu_offsets;
                 out.gpu_f16_handles = saved_gpu_f16_handles;
                 out.gpu_downloaded = saved_gpu_downloaded;
                 self.gpu_run_temp_handles = saved_temps;
@@ -4371,16 +4596,20 @@ impl<'a> Lowering<'a> {
                 pair_vals[..inner_scalar_count].to_vec(),
                 pair_vals[inner_scalar_count..].to_vec(),
                 None,
+                None,
             )
         };
 
         self.in_gpu_run -= 1;
         self.in_device -= 1;
         self.resident_for_addr = prev_resident;
+        self.gpu_workspace_target = prev_ws_target;
         self.last_gpu_handle = None;
+        self.last_gpu_offset = 0;
         self.last_gpu_handle_borrowed = false;
 
         // Free any intermediate resident GPU buffers created during this step,
+        // release the single static workspace buffer back to the GPU pool,
         // and free `old_handle` if replaced by a new buffer. Only `old_handle`
         // or a freshly created handle in `temps` may be adopted as the new
         // owned handle of `buf`; a borrowed handle from `std.gpu.read` must not
@@ -4400,6 +4629,9 @@ impl<'a> Lowering<'a> {
                 let _ = self.call_runtime(out, Runtime::GpuFree, vec![h], Vec::new());
             }
         }
+        if let Some(ws_h) = ws_handle {
+            let _ = self.call_runtime(out, Runtime::GpuFree, vec![ws_h], Vec::new());
+        }
         if Some(old_handle) != kept_handle {
             let _ = self.call_runtime(out, Runtime::GpuFree, vec![old_handle], Vec::new());
         }
@@ -4412,6 +4644,7 @@ impl<'a> Lowering<'a> {
 
         out.names_mut().truncate(saved_names_len);
         out.gpu_handles = saved_gpu_handles;
+        out.gpu_offsets = saved_gpu_offsets;
         out.gpu_f16_handles = saved_gpu_f16_handles;
         out.gpu_downloaded = saved_gpu_downloaded;
 
@@ -4766,9 +4999,11 @@ impl<'a> Lowering<'a> {
 
         let saved_names_len = out.names().len();
         let saved_gpu_handles = std::mem::take(&mut out.gpu_handles);
+        let saved_gpu_offsets = std::mem::take(&mut out.gpu_offsets);
         let saved_gpu_f16_handles = std::mem::take(&mut out.gpu_f16_handles);
         let saved_gpu_downloaded = std::mem::take(&mut out.gpu_downloaded);
         let prev_resident = self.resident_for_addr;
+        let prev_ws_target = self.gpu_workspace_target;
         let saved_temps = std::mem::take(&mut self.gpu_run_temp_handles);
 
         let w_name = &lambda.params[0].0;
@@ -4790,14 +5025,30 @@ impl<'a> Lowering<'a> {
         self.in_gpu_run += 1;
         self.in_f16_device += 1;
         self.last_gpu_handle = None;
+        self.last_gpu_offset = 0;
         self.last_gpu_handle_is_f16 = false;
 
-        let (next_f32_vals, result_vals, kept_handle) = if let Some((last, init)) =
+        let (next_f32_vals, result_vals, kept_handle, ws_handle) = if let Some((last, init)) =
             lambda.body.split_last()
             && let Stmt::Expr(Expr::Tuple { items, .. }) = last
             && items.len() == 2
         {
-            for stmt in init {
+            let ws_plan = self.plan_gpu_run_workspace(init, &items[0], &items[1], true, env);
+            let (ws_handle, ws_offsets) = if let Some((peak_bytes, offsets)) = ws_plan {
+                let null_ptr = out.constant(form::Constant::Null, form::Type::Address);
+                let sz_val = out.int(form::Bits::B64, i128::from(peak_bytes));
+                let h = self.call_runtime(
+                    out,
+                    Runtime::GpuUpload,
+                    vec![null_ptr, sz_val],
+                    vec![form::Type::Int(form::Bits::B64)],
+                )[0];
+                (Some(h), offsets)
+            } else {
+                (None, HashMap::new())
+            };
+
+            for (stmt_idx, stmt) in init.iter().enumerate() {
                 self.resident_for_addr = match stmt {
                     Stmt::Define {
                         value: rhs @ Expr::For(_),
@@ -4805,7 +5056,10 @@ impl<'a> Lowering<'a> {
                     } => Some(addr(rhs)),
                     _ => None,
                 };
+                self.gpu_workspace_target = ws_handle
+                    .and_then(|h| ws_offsets.get(&stmt_idx).map(|&(off, sz)| (h, off, sz)));
                 let _ = self.block(out, std::slice::from_ref(stmt), env);
+                self.gpu_workspace_target = None;
                 self.resident_for_addr = None;
             }
             let (next_vals, item0_handle) = match &items[0] {
@@ -4850,7 +5104,7 @@ impl<'a> Lowering<'a> {
             self.resident_for_addr = None;
             let (res_ty, res_raw) = self.expr(out, &items[1], env);
             let res_vals = self.held_as(out, &res_ty, &r_ty, res_raw);
-            (next_vals, res_vals, item0_handle)
+            (next_vals, res_vals, item0_handle, ws_handle)
         } else {
             self.resident_for_addr = None;
             let raw_pair_vals = self.block(out, &lambda.body, env);
@@ -4861,10 +5115,13 @@ impl<'a> Lowering<'a> {
                 self.in_gpu_run -= 1;
                 self.in_device -= 1;
                 self.resident_for_addr = prev_resident;
+                self.gpu_workspace_target = prev_ws_target;
                 self.last_gpu_handle = None;
+                self.last_gpu_offset = 0;
                 self.last_gpu_handle_is_f16 = false;
                 out.names_mut().truncate(saved_names_len);
                 out.gpu_handles = saved_gpu_handles;
+                out.gpu_offsets = saved_gpu_offsets;
                 out.gpu_f16_handles = saved_gpu_f16_handles;
                 out.gpu_downloaded = saved_gpu_downloaded;
                 self.gpu_run_temp_handles = saved_temps;
@@ -4874,6 +5131,7 @@ impl<'a> Lowering<'a> {
                 pair_vals[..f32_scalar_count].to_vec(),
                 pair_vals[f32_scalar_count..].to_vec(),
                 None,
+                None,
             )
         };
 
@@ -4881,11 +5139,14 @@ impl<'a> Lowering<'a> {
         self.in_gpu_run -= 1;
         self.in_device -= 1;
         self.resident_for_addr = prev_resident;
+        self.gpu_workspace_target = prev_ws_target;
         self.last_gpu_handle = None;
+        self.last_gpu_offset = 0;
         self.last_gpu_handle_is_f16 = false;
 
         out.names_mut().truncate(saved_names_len);
         out.gpu_handles = saved_gpu_handles;
+        out.gpu_offsets = saved_gpu_offsets;
         out.gpu_f16_handles = saved_gpu_f16_handles;
         out.gpu_downloaded = saved_gpu_downloaded;
 
@@ -4894,6 +5155,9 @@ impl<'a> Lowering<'a> {
             if Some(h) != kept_handle {
                 let _ = self.call_runtime(out, Runtime::GpuFree, vec![h], Vec::new());
             }
+        }
+        if let Some(ws_h) = ws_handle {
+            let _ = self.call_runtime(out, Runtime::GpuFree, vec![ws_h], Vec::new());
         }
         if Some(old_handle) != kept_handle {
             let _ = self.call_runtime(out, Runtime::GpuFree, vec![old_handle], Vec::new());

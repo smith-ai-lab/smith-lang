@@ -40,10 +40,17 @@ pub const SHADER_KIND_MSL: u32 = 1;
 /// Binding kind in `OP_DISPATCH`.
 pub const BINDING_INLINE: u32 = 0;
 pub const BINDING_RESIDENT: u32 = 1;
+/// Resident GPU buffer bound at a static 64-bit byte offset stored in the
+/// binding entry's `+16` word (used by the unified static workspace planner).
+pub const BINDING_RESIDENT_OFFSET: u32 = 2;
 
 /// Output mode in `OP_DISPATCH`.
 pub const OUT_INLINE: u32 = 0;
 pub const OUT_RESIDENT: u32 = 1;
+/// Output written into a pre-allocated workspace GPU buffer at a compile-time
+/// static byte offset. `out_ptr` points to a 16-byte `[ws_handle: u64, byte_offset: u64]`
+/// pair, avoiding any per-dispatch GPU buffer allocation.
+pub const OUT_WORKSPACE: u32 = 2;
 
 /// Encodes a compiled GPU compute kernel (`KernelSpec`) into the exact
 /// `OP_REGISTER_KERNEL` payload embedded into a native executable's read-only

@@ -1886,6 +1886,91 @@ mod imp {
             Ok(())
         }
 
+        /// Dispatches `pipeline` binding each `(buffer, byte_offset)` pair at
+        /// its binding index `0..buffers.len()`.
+        ///
+        /// Multiple bindings (including both inputs and output) may reference
+        /// disjoint byte ranges of a single pre-allocated workspace `MTLBuffer`
+        /// planned by `scalar::workspace::plan_workspace`.
+        pub fn dispatch_with_offsets(
+            &mut self,
+            pipeline: &MetalPipeline,
+            buffers: &[(&MetalBuffer, usize)],
+            groups: (u32, u32, u32),
+            threads_per_group: (u32, u32, u32),
+        ) -> Result<(), String> {
+            let total_bindings = buffers.len() as u32;
+            if total_bindings != pipeline.binding_count {
+                return Err(format!(
+                    "pipeline expects {} buffer bindings, got {}",
+                    pipeline.binding_count, total_bindings
+                ));
+            }
+            if groups.0 == 0 || groups.1 == 0 || groups.2 == 0 {
+                return Err(format!(
+                    "Metal dispatch groups must all be > 0, got {groups:?}"
+                ));
+            }
+            if threads_per_group.0 == 0 || threads_per_group.1 == 0 || threads_per_group.2 == 0 {
+                return Err(format!(
+                    "Metal threads_per_group must all be > 0, got {threads_per_group:?}"
+                ));
+            }
+            self.flush()?;
+            let _pool = AutoreleasePool::new(&self.libs);
+
+            let cmd_buf = unsafe {
+                self.libs
+                    .msg_id(self.command_queue, self.sel_cmd_buf_unretained)
+            };
+            if cmd_buf.is_null() {
+                return Err("MTLCommandQueue commandBuffer returned nil".to_string());
+            }
+
+            let encoder = unsafe { self.libs.msg_id(cmd_buf, self.sel_comp_enc) };
+            if encoder.is_null() {
+                return Err("MTLCommandBuffer computeCommandEncoder returned nil".to_string());
+            }
+
+            unsafe {
+                self.libs
+                    .msg_void_id(encoder, self.sel_set_pso, pipeline.state);
+                for (i, &(buf, offset)) in buffers.iter().enumerate() {
+                    self.libs
+                        .msg_set_buffer(encoder, self.sel_set_buf, buf.buffer, offset, i);
+                }
+                self.libs.msg_dispatch_threadgroups(
+                    encoder,
+                    self.sel_dispatch,
+                    MtlSize {
+                        width: groups.0 as usize,
+                        height: groups.1 as usize,
+                        depth: groups.2 as usize,
+                    },
+                    MtlSize {
+                        width: threads_per_group.0 as usize,
+                        height: threads_per_group.1 as usize,
+                        depth: threads_per_group.2 as usize,
+                    },
+                );
+                self.libs.msg_void(encoder, self.sel_end_enc);
+                self.libs.msg_void(cmd_buf, self.sel_commit);
+                self.libs.msg_void(cmd_buf, self.sel_wait);
+            }
+
+            let status = unsafe { self.libs.msg_usize(cmd_buf, self.sel_status) };
+            if status == MTL_COMMAND_BUFFER_STATUS_ERROR {
+                let err = unsafe { self.libs.msg_id(cmd_buf, self.sel_error) };
+                return Err(format!(
+                    "Metal command buffer execution failed: {}",
+                    self.libs.error_description(err)
+                ));
+            }
+
+            self.stats.dispatches += 1;
+            Ok(())
+        }
+
         /// Convenience one-shot execution: populates shared input buffers, compiles
         /// and dispatches `kernel`, reads back the output buffer, and releases all
         /// temporary resources.
