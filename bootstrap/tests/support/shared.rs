@@ -18,7 +18,7 @@
 //! few of them, as the time check's second run does, has them all wait for it.
 
 use std::cell::Cell;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 thread_local! {
@@ -90,10 +90,87 @@ impl<T> Once<T> {
     }
 }
 
+enum SlotState<V> {
+    Empty,
+    Building(Option<crate::clock::Progress>),
+    Ready(V),
+}
+
+struct Slot<V> {
+    state: Mutex<SlotState<V>>,
+    ready: Condvar,
+}
+
+impl<V: Clone> Slot<V> {
+    fn new() -> Slot<V> {
+        Slot {
+            state: Mutex::new(SlotState::Empty),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn get_ready(&self) -> Option<V> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            SlotState::Ready(v) => Some(v.clone()),
+            _ => None,
+        }
+    }
+
+    fn get_or_init(&self, make: impl FnOnce() -> V) -> V {
+        let mut last_seen: Option<Instant> = None;
+        let heartbeat = (crate::clock::hang() / 2)
+            .min(Duration::from_millis(500))
+            .max(Duration::from_millis(1));
+        loop {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match &*guard {
+                SlotState::Ready(v) => return v.clone(),
+                SlotState::Empty => {
+                    *guard = SlotState::Building(crate::clock::current_progress());
+                    drop(guard);
+                    struct ResetOnPanic<'a, V>(&'a Slot<V>, bool);
+                    impl<V> Drop for ResetOnPanic<'_, V> {
+                        fn drop(&mut self) {
+                            if !self.1 {
+                                let mut g = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                                *g = SlotState::Empty;
+                                self.0.ready.notify_all();
+                            }
+                        }
+                    }
+                    let mut reset = ResetOnPanic(self, false);
+                    let value = made(make);
+                    let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    *g = SlotState::Ready(value.clone());
+                    reset.1 = true;
+                    self.ready.notify_all();
+                    return value;
+                }
+                SlotState::Building(builder_progress) => {
+                    let builder_progress = builder_progress.clone();
+                    let (g, _) = self
+                        .ready
+                        .wait_timeout(guard, heartbeat)
+                        .unwrap_or_else(|e| e.into_inner());
+                    drop(g);
+                    if let Some(progress) = builder_progress {
+                        let ts = *progress.lock().unwrap_or_else(|e| e.into_inner());
+                        if last_seen.is_none_or(|prev| ts > prev) {
+                            last_seen = Some(ts);
+                            crate::clock::progressed();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Values made once in a run for each key, by the first test that asks for
 /// the key. A test that asks while another makes the value of the same key
 /// waits for it, and one that asks for another key does not.
-pub struct Keyed<K, V>(Mutex<Vec<(K, Arc<OnceLock<V>>)>>);
+pub struct Keyed<K, V>(Mutex<Vec<(K, Arc<Slot<V>>)>>);
 
 impl<K: PartialEq, V: Clone> Keyed<K, V> {
     pub const fn new() -> Keyed<K, V> {
@@ -107,16 +184,16 @@ impl<K: PartialEq, V: Clone> Keyed<K, V> {
             match all.iter().find(|(k, _)| *k == key) {
                 Some((_, cell)) => cell.clone(),
                 None => {
-                    let cell = Arc::new(OnceLock::new());
+                    let cell = Arc::new(Slot::new());
                     all.push((key, cell.clone()));
                     cell
                 }
             }
         };
-        if let Some(value) = cell.get() {
-            return value.clone();
+        if let Some(value) = cell.get_ready() {
+            return value;
         }
-        timed(|| cell.get_or_init(|| made(make)).clone())
+        timed(|| cell.get_or_init(make))
     }
 }
 

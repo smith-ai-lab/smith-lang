@@ -521,6 +521,12 @@ pub fn run(bytes: &[u8]) -> Outcome {
     run_with(bytes, None, |path| std::process::Command::new(path))
 }
 
+/// Runs an executable for this machine with `input` as its standard input and
+/// gives what it did.
+pub fn run_given(bytes: &[u8], input: &[u8]) -> Outcome {
+    run_with(bytes, Some(input), |path| std::process::Command::new(path))
+}
+
 /// Builds `source` once for `target` and checks that its executable, given
 /// each input to read as its standard input, does what `said` says of that
 /// input, or, for a fingerprint, notes each with its input.

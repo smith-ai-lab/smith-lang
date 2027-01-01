@@ -37,6 +37,11 @@ pub fn progressed() {
     });
 }
 
+/// The progress timestamp the run watches for the calling thread, if any.
+pub fn current_progress() -> Option<Progress> {
+    WATCHED.with(|w| w.borrow().clone())
+}
+
 /// The processor time the calling thread has used so far, which a busy
 /// machine does not stretch as it does the wall. Where the machine gives none,
 /// the time since the first call.
