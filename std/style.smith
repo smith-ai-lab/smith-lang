@@ -1594,15 +1594,17 @@ pub fn supports_class_of(s: mut Sheet, condition: str, style: VariantStyle) -> s
 
   mut classes: List[str] = []
   loop i in 0..s.captured_decls.size {
-    pair = s.captured_decls[i]
-    (raw_name, decl) = pair
-    cls = "supports-{cond_hash}:{s.prefix}{raw_name}"
-    key = "{safe_cond}|{cls}"
-    added = set_insert(mut s.seen_supports, key)
-    if added {
-      push(mut s.supports_rules, SupportsRule(condition: safe_cond, class_name: cls, decl: decl))
+    if i < s.captured_decls.size {
+      pair = s.captured_decls[i]
+      (raw_name, decl) = pair
+      cls = "supports-{cond_hash}:{s.prefix}{raw_name}"
+      key = "{safe_cond}|{cls}"
+      added = set_insert(mut s.seen_supports, key)
+      if added {
+        push(mut s.supports_rules, SupportsRule(condition: safe_cond, class_name: cls, decl: decl))
+      }
+      push(mut classes, cls)
     }
-    push(mut classes, cls)
   }
   s.captured_decls = []
 
