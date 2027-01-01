@@ -4815,6 +4815,13 @@ fn check_file(
         let mut hit_limit = true;
         let mut last_pos = Pos::START;
         let mut body_cache = BodySpliceCache::default();
+        let mut pos_counter = 0usize;
+        let mut splice_origins: Vec<(usize, usize, Pos)> = Vec::new();
+        let remap_errors = |errs: &mut [Error], origins: &[(usize, usize, Pos)]| {
+            for e in errs {
+                e.pos = code::resolve_splice_origin(e.pos, origins);
+            }
+        };
         for _ in 0..16 {
             let (splices, back_res) = {
                 let n = rebuild_names(&file);
@@ -4849,12 +4856,24 @@ fn check_file(
                     if checker.errors.iter().any(|e| !of_prelude(e.pos)) {
                         checker.errors.retain(|e| !of_prelude(e.pos));
                     }
+                    remap_errors(&mut checker.errors, &splice_origins);
                     return Err(checker.errors);
                 }
                 let splices = if checker.code_calls.is_empty() {
                     Vec::new()
                 } else {
-                    code::evaluate_calls(&defs, &checker)?
+                    match code::evaluate_calls(
+                        &defs,
+                        &checker,
+                        &mut pos_counter,
+                        &mut splice_origins,
+                    ) {
+                        Ok(splices) => splices,
+                        Err(mut errs) => {
+                            remap_errors(&mut errs, &splice_origins);
+                            return Err(errs);
+                        }
+                    }
                 };
                 drop(checker);
                 (splices, defs.resolution)
@@ -4865,7 +4884,7 @@ fn check_file(
                 break;
             }
             if let Some(first) = splices.first() {
-                last_pos = first.call_pos;
+                last_pos = code::resolve_splice_origin(first.call_pos, &splice_origins);
             }
             for splice in &splices {
                 if let Template::Free(f) = splice.owner
@@ -4902,7 +4921,7 @@ fn check_file(
             refused_qualified,
             &mut errors,
         );
-        return finish_check_file(
+        return match finish_check_file(
             &file,
             &defs,
             errors,
@@ -4918,7 +4937,19 @@ fn check_file(
             (whole, want_core, want_gpu, want_component, build),
             Some(&mut body_cache),
             newly_verified,
-        );
+        ) {
+            Ok(mut checked) => {
+                remap_errors(&mut checked.warnings, &splice_origins);
+                for hole in &mut checked.holes {
+                    hole.report.pos = code::resolve_splice_origin(hole.report.pos, &splice_origins);
+                }
+                Ok(checked)
+            }
+            Err(mut errs) => {
+                remap_errors(&mut errs, &splice_origins);
+                Err(errs)
+            }
+        };
     }
 
     let defs = build_defs(
@@ -6929,6 +6960,7 @@ fn module_names(labels: &[(usize, String)], library: &Library) -> Vec<(usize, St
 /// The errors with a place in a module, given as that module and the place
 /// in its file. `labels` are the modules read, each by its number.
 fn localize(errors: Vec<Error>, labels: &[(usize, String)]) -> Vec<Error> {
+    const SYNTHETIC_COL: usize = 1 << 24;
     errors
         .into_iter()
         .map(|mut e| {
@@ -6937,6 +6969,9 @@ fn localize(errors: Vec<Error>, labels: &[(usize, String)]) -> Vec<Error> {
             {
                 e.module = Some(label.clone());
                 e.pos.line %= STEP;
+            }
+            if e.pos.col >= SYNTHETIC_COL {
+                e.pos.col = 1;
             }
             e
         })
