@@ -12,9 +12,10 @@
 
 use super::{Binary, Bits, Builder, Compare, FloatBits, Function, Op, Raw, System, Type, Value};
 use crate::target::window_runtime::{
-    OP_WIN_BEGIN_FRAME, OP_WIN_BLIT_BUFFER_TO_TEXTURE, OP_WIN_CLEAR, OP_WIN_CLOSE, OP_WIN_CREATE,
-    OP_WIN_DRAW, OP_WIN_DRAW_TEXTURE, OP_WIN_END_FRAME, OP_WIN_NEXT_EVENT, OP_WIN_REQUEST_REDRAW,
-    OP_WIN_UPDATE_TEXTURE, OP_WIN_UPLOAD_MESH, OP_WIN_UPLOAD_TEXTURE, WINDOW_FD,
+    OP_WIN_BEGIN_FRAME, OP_WIN_BLIT_BUFFER_TO_TEXTURE, OP_WIN_BLIT_SHARED_SURFACE, OP_WIN_CLEAR,
+    OP_WIN_CLOSE, OP_WIN_CREATE, OP_WIN_DRAW, OP_WIN_DRAW_TEXTURE, OP_WIN_END_FRAME,
+    OP_WIN_FREE_MESH, OP_WIN_NEXT_EVENT, OP_WIN_REQUEST_REDRAW, OP_WIN_UPDATE_TEXTURE,
+    OP_WIN_UPLOAD_MESH, OP_WIN_UPLOAD_TEXTURE, WINDOW_FD,
 };
 
 const ADDR: Type = Type::Address;
@@ -903,13 +904,17 @@ pub(super) fn update_texture(enabled_fn: usize, write_fn: usize, read_fn: usize)
 
 /// `OP_WIN_BLIT_BUFFER_TO_TEXTURE(tex_id, buf_handle, host_ptr, width, height, byte_len) -> u8`.
 ///
-/// Returns `1` if the native window channel handled the blit (via Metal/Vulkan
-/// compute blit), or `0` if headless/offscreen/CPU fallback is needed.
+/// On Metal, first attempts a zero-copy GPU-to-GPU compute blit into a shared
+/// `IOSurface` (`OP_WIN_BLIT_SHARED_SURFACE`, 0 pixel bytes over IPC, 0 CPU
+/// readback). Falls back cleanly to `OP_WIN_BLIT_BUFFER_TO_TEXTURE` when
+/// running on non-Metal backends or when the host backend does not accept
+/// shared surfaces, and returns `0` when headless/offscreen CPU fallback is needed.
 pub(super) fn blit_buffer_to_texture(
     enabled_fn: usize,
     write_fn: usize,
     read_fn: usize,
     gpu_download_fn: usize,
+    gpu_blit_shared_fn: usize,
 ) -> Function {
     let mut b = Builder::new();
     let [tex_id, buf_handle, host_ptr, width, height, byte_len] =
@@ -919,6 +924,12 @@ pub(super) fn blit_buffer_to_texture(
     };
     let (check_en_blk, _) = b.block(&[]);
     let (check_buf_blk, _) = b.block(&[]);
+    let (try_shared_blk, _) = b.block(&[]);
+    let (send_shared_blk, shared_params) = b.block(&[U64]);
+    let [packed_surf] = shared_params[..] else {
+        unreachable!()
+    };
+    let (read_shared_blk, _) = b.block(&[]);
     let (dl_blk, _) = b.block(&[]);
     let (send_hdr_blk, send_params) = b.block(&[ADDR, ADDR, U8]);
     let [src_ptr, alloc_ptr, has_alloc] = send_params[..] else {
@@ -938,6 +949,7 @@ pub(super) fn blit_buffer_to_texture(
     let (done_false_blk, _) = b.block(&[]);
 
     let zero64 = b.int(Bits::B64, 0);
+    let zero32 = b.int(Bits::B32, 0);
     let zero8 = b.int(Bits::B8, 0);
     let one8 = b.int(Bits::B8, 1);
     let null_ptr = b.null();
@@ -956,9 +968,55 @@ pub(super) fn blit_buffer_to_texture(
         no_handle,
         send_hdr_blk,
         vec![host_ptr, null_ptr, zero8],
+        try_shared_blk,
+        vec![],
+    );
+
+    b.at(try_shared_blk);
+    let packed = b.call(
+        gpu_blit_shared_fn,
+        vec![tex_id, buf_handle, width, height, byte_len],
+        &[U64],
+    )[0];
+    let has_shared = b.compare(Compare::LessU, zero64, packed);
+    branch(
+        &mut b,
+        has_shared,
+        send_shared_blk,
+        vec![packed],
         dl_blk,
         vec![],
     );
+
+    b.at(send_shared_blk);
+    let shdr = frame(&mut b, 28);
+    let sop = b.int(Bits::B32, u64::from(OP_WIN_BLIT_SHARED_SURFACE));
+    let shift32 = b.int(Bits::B64, 32);
+    let skind64 = b.binary(Binary::ShiftRightU, packed_surf, shift32);
+    let skind32 = b.narrow(skind64, Bits::B32);
+    let sid32 = b.narrow(packed_surf, Bits::B32);
+    b.store(shdr, sop);
+    let sh4 = at_off(&mut b, shdr, 4);
+    b.store(sh4, tex_id);
+    let sh12 = at_off(&mut b, shdr, 12);
+    b.store(sh12, width);
+    let sh16 = at_off(&mut b, shdr, 16);
+    b.store(sh16, height);
+    let sh20 = at_off(&mut b, shdr, 20);
+    b.store(sh20, skind32);
+    let sh24 = at_off(&mut b, shdr, 24);
+    b.store(sh24, sid32);
+    let twenty_eight = b.int(Bits::B64, 28);
+    let ok_sw = b.call(write_fn, vec![shdr, twenty_eight], &[U8])[0];
+    branch(&mut b, ok_sw, read_shared_blk, vec![], dl_blk, vec![]);
+
+    b.at(read_shared_blk);
+    let four_s = b.int(Bits::B64, 4);
+    let ok_sr = b.call(read_fn, vec![shdr, four_s], &[U8])[0];
+    let sresp = b.load(U32, shdr);
+    let sresp_ok = b.compare(Compare::LessU, zero32, sresp);
+    let shared_handled = b.choose(ok_sr, sresp_ok, zero8);
+    branch(&mut b, shared_handled, ret_blk, vec![one8], dl_blk, vec![]);
 
     b.at(dl_blk);
     let (tmp_ptr, _tmp_cap) = b.owned_alloc(byte_len);
@@ -995,7 +1053,6 @@ pub(super) fn blit_buffer_to_texture(
     let four = b.int(Bits::B64, 4);
     let ok3 = b.call(read_fn, vec![hdr, four], &[U8])[0];
     let resp = b.load(U32, hdr);
-    let zero32 = b.int(Bits::B32, 0);
     let resp_ok = b.compare(Compare::LessU, zero32, resp);
     let ok_final = b.choose(ok3, resp_ok, zero8);
     b.jump(cleanup_blk, vec![ok_final]);
@@ -1021,6 +1078,46 @@ pub(super) fn blit_buffer_to_texture(
     b.ret(vec![zero8]);
 
     b.finish(&[U8])
+}
+
+/// `OP_WIN_FREE_MESH(mesh_id: u64) -> ()`.
+pub(super) fn free_mesh(enabled_fn: usize, write_fn: usize, read_fn: usize) -> Function {
+    let mut b = Builder::new();
+    let [mesh_id] = b.params(&[U64])[..] else {
+        unreachable!()
+    };
+    let (check_en_blk, _) = b.block(&[]);
+    let (send_blk, _) = b.block(&[]);
+    let (read_blk, _) = b.block(&[]);
+    let (done_blk, _) = b.block(&[]);
+
+    let zero64 = b.int(Bits::B64, 0);
+    let no_mesh = b.compare(Compare::Equal, mesh_id, zero64);
+    branch(&mut b, no_mesh, done_blk, vec![], check_en_blk, vec![]);
+
+    b.at(check_en_blk);
+    let en = b.call(enabled_fn, vec![], &[U8])[0];
+    branch(&mut b, en, send_blk, vec![], done_blk, vec![]);
+
+    b.at(send_blk);
+    let hdr = frame(&mut b, 12);
+    let op = b.int(Bits::B32, u64::from(OP_WIN_FREE_MESH));
+    b.store(hdr, op);
+    let h4 = at_off(&mut b, hdr, 4);
+    b.store(h4, mesh_id);
+    let twelve = b.int(Bits::B64, 12);
+    let ok = b.call(write_fn, vec![hdr, twelve], &[U8])[0];
+    branch(&mut b, ok, read_blk, vec![], done_blk, vec![]);
+
+    b.at(read_blk);
+    let four = b.int(Bits::B64, 4);
+    let _ = b.call(read_fn, vec![hdr, four], &[U8])[0];
+    b.jump(done_blk, vec![]);
+
+    b.at(done_blk);
+    b.ret(vec![]);
+
+    b.finish(&[])
 }
 
 /// `OP_WIN_DRAW_TEXTURE(tex_id, min_x, min_y, max_x, max_y) -> ()`.

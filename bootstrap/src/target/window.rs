@@ -2094,13 +2094,14 @@ mod platform {
     use super::wayland::WaylandConnection;
     use super::{WindowConfig, WindowEvent, WindowFrame};
     use crate::target::vulkan::{
-        OffscreenDraw, VulkanContext, VulkanFrameOp, VulkanTexture, VulkanTextureDraw,
+        OffscreenDraw, VulkanBuffer, VulkanContext, VulkanFrameOp, VulkanTexture, VulkanTextureDraw,
     };
 
     pub struct NativeWindow {
         wayland: WaylandConnection,
         vulkan: VulkanContext,
         textures: HashMap<u64, VulkanTexture>,
+        blit_staging: HashMap<u64, VulkanBuffer>,
     }
 
     impl NativeWindow {
@@ -2114,6 +2115,7 @@ mod platform {
                 wayland,
                 vulkan,
                 textures: HashMap::new(),
+                blit_staging: HashMap::new(),
             })
         }
 
@@ -2177,11 +2179,33 @@ mod platform {
                 let tex = self.vulkan.create_texture_rgba8(width, height, &zeros)?;
                 self.textures.insert(tex_id, tex);
             }
-            let buf = self.vulkan.upload(rgb_f32)?;
+            let needs_staging = match self.blit_staging.get(&tex_id) {
+                Some(existing) => existing.byte_len() != rgb_f32.len(),
+                None => true,
+            };
+            if needs_staging {
+                if let Some(old) = self.blit_staging.remove(&tex_id) {
+                    self.vulkan.destroy_buffer(old);
+                }
+                let buf = self.vulkan.upload(rgb_f32)?;
+                self.blit_staging.insert(tex_id, buf);
+            } else if let Some(buf) = self.blit_staging.get(&tex_id) {
+                self.vulkan.update_buffer(buf, rgb_f32)?;
+            }
+            let buf = self.blit_staging.get(&tex_id).expect("inserted above");
             let tex = self.textures.get_mut(&tex_id).expect("inserted above");
-            let res = self.vulkan.blit_buffer_to_texture(tex, &buf);
-            self.vulkan.destroy_buffer(buf);
-            res
+            self.vulkan.blit_buffer_to_texture(tex, buf)
+        }
+
+        pub fn bind_shared_surface(
+            &mut self,
+            _tex_id: u64,
+            _width: u32,
+            _height: u32,
+            _surface_kind: u32,
+            _surface_id: u32,
+        ) -> Result<bool, String> {
+            Ok(false)
         }
 
         pub fn render<F>(&mut self, body: F) -> Result<(), String>
@@ -2255,6 +2279,9 @@ mod platform {
 
     impl Drop for NativeWindow {
         fn drop(&mut self) {
+            for (_, buf) in self.blit_staging.drain() {
+                self.vulkan.destroy_buffer(buf);
+            }
             for (_, tex) in self.textures.drain() {
                 self.vulkan.destroy_texture(tex);
             }
@@ -2273,7 +2300,7 @@ mod platform {
 
     use super::{PointerButton, WindowConfig, WindowEvent, WindowFrame, WindowKey};
     use crate::target::vulkan::{
-        OffscreenDraw, VulkanContext, VulkanFrameOp, VulkanSwapchain, VulkanTexture,
+        OffscreenDraw, VulkanBuffer, VulkanContext, VulkanFrameOp, VulkanSwapchain, VulkanTexture,
         VulkanTextureDraw,
     };
 
@@ -2592,6 +2619,7 @@ mod platform {
         vulkan: VulkanContext,
         swapchain: Option<VulkanSwapchain>,
         textures: HashMap<u64, VulkanTexture>,
+        blit_staging: HashMap<u64, VulkanBuffer>,
     }
 
     impl NativeWindow {
@@ -2707,6 +2735,7 @@ mod platform {
                 vulkan,
                 swapchain: Some(swapchain),
                 textures: HashMap::new(),
+                blit_staging: HashMap::new(),
             })
         }
 
@@ -2813,11 +2842,33 @@ mod platform {
                 let tex = self.vulkan.create_texture_rgba8(width, height, &zeros)?;
                 self.textures.insert(tex_id, tex);
             }
-            let buf = self.vulkan.upload(rgb_f32)?;
+            let needs_staging = match self.blit_staging.get(&tex_id) {
+                Some(existing) => existing.byte_len() != rgb_f32.len(),
+                None => true,
+            };
+            if needs_staging {
+                if let Some(old) = self.blit_staging.remove(&tex_id) {
+                    self.vulkan.destroy_buffer(old);
+                }
+                let buf = self.vulkan.upload(rgb_f32)?;
+                self.blit_staging.insert(tex_id, buf);
+            } else if let Some(buf) = self.blit_staging.get(&tex_id) {
+                self.vulkan.update_buffer(buf, rgb_f32)?;
+            }
+            let buf = self.blit_staging.get(&tex_id).expect("inserted above");
             let tex = self.textures.get_mut(&tex_id).expect("inserted above");
-            let res = self.vulkan.blit_buffer_to_texture(tex, &buf);
-            self.vulkan.destroy_buffer(buf);
-            res
+            self.vulkan.blit_buffer_to_texture(tex, buf)
+        }
+
+        pub fn bind_shared_surface(
+            &mut self,
+            _tex_id: u64,
+            _width: u32,
+            _height: u32,
+            _surface_kind: u32,
+            _surface_id: u32,
+        ) -> Result<bool, String> {
+            Ok(false)
         }
 
         pub fn present_frame(&mut self, frame: &WindowFrame<'_>) -> Result<(), String> {
@@ -2880,6 +2931,9 @@ mod platform {
 
     impl Drop for NativeWindow {
         fn drop(&mut self) {
+            for (_, buf) in self.blit_staging.drain() {
+                self.vulkan.destroy_buffer(buf);
+            }
             for (_, tex) in self.textures.drain() {
                 self.vulkan.destroy_texture(tex);
             }
@@ -3624,6 +3678,36 @@ mod platform {
             res
         }
 
+        pub fn bind_shared_surface(
+            &mut self,
+            tex_id: u64,
+            width: u32,
+            height: u32,
+            surface_kind: u32,
+            surface_id: u32,
+        ) -> Result<bool, String> {
+            if surface_kind != crate::target::window_runtime::SHARED_SURFACE_IOSURFACE
+                || surface_id == 0
+                || width == 0
+                || height == 0
+            {
+                return Ok(false);
+            }
+            let Some(ref mut mtl) = self.metal else {
+                return Ok(false);
+            };
+            if let Some(existing) = self.textures.get(&tex_id)
+                && existing.width() == width
+                && existing.height() == height
+                && existing.iosurface_id() == Some(surface_id)
+            {
+                return Ok(true);
+            }
+            let tex = mtl.create_texture_from_iosurface(width, height, surface_id)?;
+            self.textures.insert(tex_id, tex);
+            Ok(true)
+        }
+
         pub fn present_frame(&mut self, frame: &WindowFrame<'_>) -> Result<(), String> {
             if let Some(ref mut mtl) = self.metal
                 && !self.metal_layer.is_null()
@@ -3780,6 +3864,17 @@ mod platform {
             _rgb_f32: &[u8],
         ) -> Result<(), String> {
             Ok(())
+        }
+
+        pub fn bind_shared_surface(
+            &mut self,
+            _tex_id: u64,
+            _width: u32,
+            _height: u32,
+            _surface_kind: u32,
+            _surface_id: u32,
+        ) -> Result<bool, String> {
+            Ok(false)
         }
 
         pub fn render<F>(&mut self, body: F) -> Result<(), String>

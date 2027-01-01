@@ -1961,6 +1961,7 @@ struct Defs<'a> {
     /// file's structs, when the program has that module.
     gpu_buffer: Option<usize>,
     gpu_half_buffer: Option<usize>,
+    gpu_mesh: Option<usize>,
     /// The structs of `std.net` that hold a handle the system opened, by their
     /// places in the file's structs, and the operation of `net` that ends each.
     handles: Vec<(usize, &'static str)>,
@@ -5305,6 +5306,7 @@ fn build_defs<'a>(
         task: library_item(file, items, "std.task", Kind::Struct, "Task"),
         gpu_buffer: library_item(file, items, "std.gpu", Kind::Struct, "Buffer"),
         gpu_half_buffer: library_item(file, items, "std.gpu", Kind::Struct, "HalfBuffer"),
+        gpu_mesh: library_item(file, items, "std.gpu", Kind::Struct, "Mesh"),
         handles: [
             ("Listener", "stop"),
             ("Connection", "close"),

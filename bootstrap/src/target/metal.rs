@@ -258,16 +258,22 @@ mod imp {
     type FnSelRegisterName = unsafe extern "C" fn(*const c_char) -> Sel;
     type FnAutoreleasePush = unsafe extern "C" fn() -> *mut c_void;
     type FnAutoreleasePop = unsafe extern "C" fn(*mut c_void);
+    type FnIoSurfaceLookup = unsafe extern "C" fn(u32) -> *mut c_void;
+    type FnCfRelease = unsafe extern "C" fn(*mut c_void);
 
     struct MetalLibs {
         metal_handle: *mut c_void,
         objc_handle: *mut c_void,
+        iosurface_handle: *mut c_void,
+        cf_handle: *mut c_void,
         create_system_default_device: FnCreateSystemDefaultDevice,
         objc_get_class: FnObjcGetClass,
         sel_register_name: FnSelRegisterName,
         objc_msg_send: *const c_void,
         autorelease_push: FnAutoreleasePush,
         autorelease_pop: FnAutoreleasePop,
+        iosurface_lookup: Option<FnIoSurfaceLookup>,
+        cf_release: Option<FnCfRelease>,
         sel_release: Sel,
     }
 
@@ -310,6 +316,39 @@ mod imp {
                 return None;
             }
 
+            let iosurface_handle = unsafe {
+                dlopen(
+                    c"/System/Library/Frameworks/IOSurface.framework/IOSurface".as_ptr(),
+                    RTLD_NOW,
+                )
+            };
+            let cf_handle = unsafe {
+                dlopen(
+                    c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation".as_ptr(),
+                    RTLD_NOW,
+                )
+            };
+            let iosurface_lookup = if !iosurface_handle.is_null() {
+                let raw = unsafe { dlsym(iosurface_handle, c"IOSurfaceLookup".as_ptr()) };
+                if raw.is_null() {
+                    None
+                } else {
+                    Some(unsafe { std::mem::transmute::<*mut c_void, FnIoSurfaceLookup>(raw) })
+                }
+            } else {
+                None
+            };
+            let cf_release = if !cf_handle.is_null() {
+                let raw = unsafe { dlsym(cf_handle, c"CFRelease".as_ptr()) };
+                if raw.is_null() {
+                    None
+                } else {
+                    Some(unsafe { std::mem::transmute::<*mut c_void, FnCfRelease>(raw) })
+                }
+            } else {
+                None
+            };
+
             let sel_register_name =
                 unsafe { std::mem::transmute::<*mut c_void, FnSelRegisterName>(sel_reg_raw) };
             let sel_release = unsafe { sel_register_name(c"release".as_ptr()) };
@@ -317,6 +356,8 @@ mod imp {
             Some(Arc::new(Self {
                 metal_handle,
                 objc_handle,
+                iosurface_handle,
+                cf_handle,
                 create_system_default_device: unsafe {
                     std::mem::transmute::<*mut c_void, FnCreateSystemDefaultDevice>(create_raw)
                 },
@@ -331,6 +372,8 @@ mod imp {
                 autorelease_pop: unsafe {
                     std::mem::transmute::<*mut c_void, FnAutoreleasePop>(pop_raw)
                 },
+                iosurface_lookup,
+                cf_release,
                 sel_release,
             }))
         }
@@ -556,6 +599,23 @@ mod imp {
             unsafe { f(cls, sel, pixel_format, width, height, mipmapped) }
         }
 
+        unsafe fn msg_new_tex_iosurface(
+            &self,
+            device: Id,
+            sel: Sel,
+            desc: Id,
+            iosurface: *mut c_void,
+            plane: usize,
+        ) -> Id {
+            let f = unsafe {
+                std::mem::transmute::<
+                    *const c_void,
+                    unsafe extern "C" fn(Id, Sel, Id, *mut c_void, usize) -> Id,
+                >(self.objc_msg_send)
+            };
+            unsafe { f(device, sel, desc, iosurface, plane) }
+        }
+
         unsafe fn msg_set_clear_color(&self, obj: Id, sel: Sel, color: MtlClearColor) {
             let f = unsafe {
                 std::mem::transmute::<*const c_void, unsafe extern "C" fn(Id, Sel, MtlClearColor)>(
@@ -706,6 +766,12 @@ mod imp {
     impl Drop for MetalLibs {
         fn drop(&mut self) {
             unsafe {
+                if !self.cf_handle.is_null() {
+                    dlclose(self.cf_handle);
+                }
+                if !self.iosurface_handle.is_null() {
+                    dlclose(self.iosurface_handle);
+                }
                 dlclose(self.objc_handle);
                 dlclose(self.metal_handle);
             }
@@ -836,6 +902,7 @@ mod imp {
         texture: Id,
         width: u32,
         height: u32,
+        iosurface_id: Option<u32>,
         libs: Arc<MetalLibs>,
     }
 
@@ -846,6 +913,10 @@ mod imp {
 
         pub fn height(&self) -> u32 {
             self.height
+        }
+
+        pub fn iosurface_id(&self) -> Option<u32> {
+            self.iosurface_id
         }
     }
 
@@ -1671,10 +1742,94 @@ mod imp {
                 texture,
                 width,
                 height,
+                iosurface_id: None,
                 libs: Arc::clone(&self.libs),
             };
             self.update_texture_rgba8(&mut tex, rgba8)?;
             Ok(tex)
+        }
+
+        /// Imports a cross-process `IOSurface` by global ID as a zero-copy 2D
+        /// `RGBA8Unorm` `MTLTexture` (`MTLStorageModeShared`, shader-readable).
+        pub fn create_texture_from_iosurface(
+            &mut self,
+            width: u32,
+            height: u32,
+            iosurface_id: u32,
+        ) -> Result<MetalTexture, String> {
+            if width == 0 || height == 0 || iosurface_id == 0 {
+                return Err(
+                    "IOSurface texture requires positive dimensions and non-zero ID".to_string(),
+                );
+            }
+            let (Some(lookup), Some(cf_release)) =
+                (self.libs.iosurface_lookup, self.libs.cf_release)
+            else {
+                return Err("IOSurfaceLookup/CFRelease unavailable".to_string());
+            };
+            let surface = unsafe { lookup(iosurface_id) };
+            if surface.is_null() {
+                return Err(format!("IOSurfaceLookup({iosurface_id}) returned null"));
+            }
+            let pool_libs = Arc::clone(&self.libs);
+            let _pool = AutoreleasePool::new(&pool_libs);
+
+            let tex_desc_cls = self.libs.class(c"MTLTextureDescriptor");
+            if tex_desc_cls.is_null() {
+                unsafe { cf_release(surface) };
+                return Err("MTLTextureDescriptor class not found".to_string());
+            }
+            let sel_tex2d = self
+                .libs
+                .sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:");
+            let tex_desc = unsafe {
+                self.libs.msg_tex2d_desc(
+                    tex_desc_cls,
+                    sel_tex2d,
+                    MTL_PIXEL_FORMAT_RGBA8_UNORM,
+                    width as usize,
+                    height as usize,
+                    0,
+                )
+            };
+            if tex_desc.is_null() {
+                unsafe { cf_release(surface) };
+                return Err("MTLTextureDescriptor creation returned nil".to_string());
+            }
+            unsafe {
+                self.libs.msg_void_usize(
+                    tex_desc,
+                    self.libs.sel(c"setUsage:"),
+                    MTL_TEXTURE_USAGE_SHADER_READ,
+                );
+                self.libs.msg_void_usize(
+                    tex_desc,
+                    self.libs.sel(c"setStorageMode:"),
+                    MTL_STORAGE_MODE_SHARED,
+                );
+            }
+            let texture = unsafe {
+                self.libs.msg_new_tex_iosurface(
+                    self.device,
+                    self.libs.sel(c"newTextureWithDescriptor:iosurface:plane:"),
+                    tex_desc,
+                    surface,
+                    0,
+                )
+            };
+            unsafe { cf_release(surface) };
+            if texture.is_null() {
+                return Err(
+                    "MTLDevice newTextureWithDescriptor:iosurface:plane: returned nil".to_string(),
+                );
+            }
+            Ok(MetalTexture {
+                texture,
+                width,
+                height,
+                iosurface_id: Some(iosurface_id),
+                libs: Arc::clone(&self.libs),
+            })
         }
 
         /// Replaces the contents of an existing 2D RGBA8 `MTLTexture` in place.
@@ -2736,6 +2891,10 @@ mod imp {
         pub fn height(&self) -> u32 {
             0
         }
+
+        pub fn iosurface_id(&self) -> Option<u32> {
+            None
+        }
     }
 
     /// Live Metal compute context (unavailable on non-macOS platforms).
@@ -2802,6 +2961,15 @@ mod imp {
             _width: u32,
             _height: u32,
             _rgba8: &[u8],
+        ) -> Result<MetalTexture, String> {
+            Err("Metal is only available on macOS".to_string())
+        }
+
+        pub fn create_texture_from_iosurface(
+            &mut self,
+            _width: u32,
+            _height: u32,
+            _iosurface_id: u32,
         ) -> Result<MetalTexture, String> {
             Err("Metal is only available on macOS".to_string())
         }

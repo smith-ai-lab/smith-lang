@@ -2857,7 +2857,8 @@ impl<'a> Lowering<'a> {
             Ty::Struct(s, _)
                 if Some(*s) == defs.task
                     || Some(*s) == defs.gpu_buffer
-                    || Some(*s) == defs.gpu_half_buffer =>
+                    || Some(*s) == defs.gpu_half_buffer
+                    || Some(*s) == defs.gpu_mesh =>
             {
                 return true;
             }
@@ -3093,6 +3094,14 @@ impl<'a> Lowering<'a> {
         {
             self.free_gpu_buffer_handle(out, handle);
         }
+        if matches!(ty, Ty::Struct(s, _) if Some(*s) == defs.gpu_mesh)
+            && !except
+                .iter()
+                .any(|e| e.first().map(String::as_str) == Some("id"))
+            && let Some(&mesh_id) = values.first()
+        {
+            self.free_window_mesh_handle(out, mesh_id);
+        }
         let parts: Vec<(String, Ty)> = match ty {
             Ty::Struct(s, args) => (defs.file.structs[*s].fields.iter())
                 .zip(&defs.fields[*s])
@@ -3131,6 +3140,26 @@ impl<'a> Lowering<'a> {
         out.join(&[], vec![(free_end, Vec::new()), (skip_end, Vec::new())]);
     }
 
+    /// Frees a host-uploaded GPU mesh handle when non-zero (headless/offscreen
+    /// handles are `0` and skipped without touching the window runtime).
+    fn free_window_mesh_handle(&mut self, out: &mut Out<'a>, mesh_id: form::Value) {
+        let zero = out.int(form::Bits::B64, 0);
+        let is_zero = out.compare(form::Compare::Equal, mesh_id, zero);
+        let arms = out.switch(is_zero, 2);
+        let (free_block, skip_block) = (arms[0], arms[1]);
+        out.current = free_block;
+        let _ = self.call_runtime(
+            out,
+            runtime::Runtime::WindowFreeMesh,
+            vec![mesh_id],
+            Vec::new(),
+        );
+        let free_end = out.current;
+        out.current = skip_block;
+        let skip_end = out.current;
+        out.join(&[], vec![(free_end, Vec::new()), (skip_end, Vec::new())]);
+    }
+
     /// Detaches each child a value holds, as it is dropped, with the function
     /// the compiler writes for its type.
     fn drop_value(&mut self, out: &mut Out<'a>, ty: &Ty, values: &[form::Value]) {
@@ -3152,6 +3181,15 @@ impl<'a> Lowering<'a> {
             let opened = self.open(out, ty, values);
             if let Some(&handle) = opened.first() {
                 self.free_gpu_buffer_handle(out, handle);
+            }
+            return;
+        }
+        if let Ty::Struct(s, _) = ty
+            && Some(*s) == defs.gpu_mesh
+        {
+            let opened = self.open(out, ty, values);
+            if let Some(&mesh_id) = opened.first() {
+                self.free_window_mesh_handle(out, mesh_id);
             }
             return;
         }
@@ -3205,6 +3243,12 @@ impl<'a> Lowering<'a> {
                     && !self.holds_none(&inner_ty)
                 {
                     self.call_detach(out, &inner_ty, &values[1..]);
+                }
+                return;
+            }
+            Ty::Struct(s, _) if Some(*s) == defs.gpu_mesh => {
+                if let Some(&mesh_id) = values.first() {
+                    self.free_window_mesh_handle(out, mesh_id);
                 }
                 return;
             }

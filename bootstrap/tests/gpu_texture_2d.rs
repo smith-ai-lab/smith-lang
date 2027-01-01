@@ -22,9 +22,11 @@ use smith::target::vulkan::{
 };
 use smith::target::window::{WindowConfig, WindowEvent};
 use smith::target::window_runtime::{
-    HostDraw, HostFrameOp, OP_WIN_BEGIN_FRAME, OP_WIN_CLEAR, OP_WIN_CREATE, OP_WIN_DRAW_TEXTURE,
-    OP_WIN_END_FRAME, OP_WIN_UPDATE_TEXTURE, OP_WIN_UPLOAD_TEXTURE, WINDOW_FD, WindowBackend,
-    rgb_f32_bytes_to_rgba8, serve_stream_with_backend,
+    HostDraw, HostFrameOp, MAX_CACHED_MESH_BYTES, OP_WIN_BEGIN_FRAME,
+    OP_WIN_BLIT_BUFFER_TO_TEXTURE, OP_WIN_BLIT_SHARED_SURFACE, OP_WIN_CLEAR, OP_WIN_CREATE,
+    OP_WIN_DRAW, OP_WIN_DRAW_TEXTURE, OP_WIN_END_FRAME, OP_WIN_FREE_MESH, OP_WIN_UPDATE_TEXTURE,
+    OP_WIN_UPLOAD_MESH, OP_WIN_UPLOAD_TEXTURE, SHARED_SURFACE_IOSURFACE, WINDOW_FD, WindowBackend,
+    encode_graphics_pipeline_blob, rgb_f32_bytes_to_rgba8, serve_stream_with_backend,
 };
 use smith::target::Target;
 use smith::{check, compile, lower, scalar};
@@ -55,6 +57,14 @@ pub const ONCE: &[Test] = &[
     (
         "blit_buffer_to_texture_native_ir_and_all_targets",
         blit_buffer_to_texture_native_ir_and_all_targets,
+    ),
+    (
+        "blit_shared_surface_and_zero_cpu_rgba8_wire_protocol",
+        blit_shared_surface_and_zero_cpu_rgba8_wire_protocol,
+    ),
+    (
+        "window_mesh_free_and_lru_eviction_wire_protocol",
+        window_mesh_free_and_lru_eviction_wire_protocol,
     ),
 ];
 
@@ -1648,5 +1658,344 @@ fn main() <Window, Gpu, Diverge> {
         }
     }
 }
+
+struct SharedSurfaceTestBackend {
+    accept_shared: bool,
+    skip_cpu_rgba8: bool,
+    shared_blits: Vec<(u64, u32, u32, u32, u32)>,
+    blitted: Vec<(u64, u32, u32, Vec<u8>)>,
+    drawn_textures: Vec<(u64, Vec<u8>)>,
+    drawn_meshes: Vec<Vec<u32>>,
+}
+
+impl SharedSurfaceTestBackend {
+    fn new(accept_shared: bool, skip_cpu_rgba8: bool) -> Self {
+        Self {
+            accept_shared,
+            skip_cpu_rgba8,
+            shared_blits: Vec::new(),
+            blitted: Vec::new(),
+            drawn_textures: Vec::new(),
+            drawn_meshes: Vec::new(),
+        }
+    }
+}
+
+impl WindowBackend for SharedSurfaceTestBackend {
+    fn create(&mut self, _config: &WindowConfig) -> Result<u64, String> {
+        Ok(1)
+    }
+
+    fn close(&mut self, _win_id: u64) {}
+
+    fn next_event(&mut self, _win_id: u64) -> Result<WindowEvent, String> {
+        Ok(WindowEvent::Close)
+    }
+
+    fn request_redraw(&mut self, _win_id: u64) {}
+
+    fn window_size(&self, win_id: u64) -> Option<(u32, u32)> {
+        (win_id == 1).then_some((64, 64))
+    }
+
+    fn blit_buffer_to_texture(
+        &mut self,
+        tex_id: u64,
+        width: u32,
+        height: u32,
+        rgb_f32: &[u8],
+    ) -> Result<(), String> {
+        self.blitted.push((tex_id, width, height, rgb_f32.to_vec()));
+        Ok(())
+    }
+
+    fn blit_shared_surface(
+        &mut self,
+        tex_id: u64,
+        width: u32,
+        height: u32,
+        surface_kind: u32,
+        surface_id: u32,
+    ) -> Result<bool, String> {
+        if !self.accept_shared {
+            return Ok(false);
+        }
+        self.shared_blits
+            .push((tex_id, width, height, surface_kind, surface_id));
+        Ok(true)
+    }
+
+    fn gpu_blit_skips_cpu_rgba8(&self) -> bool {
+        self.skip_cpu_rgba8
+    }
+
+    fn present_frame(
+        &mut self,
+        _win_id: u64,
+        _clear_color: [f32; 4],
+        _draws: &[HostDraw<'_>],
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn present_frame_ops(
+        &mut self,
+        _win_id: u64,
+        _clear_color: [f32; 4],
+        ops: &[HostFrameOp<'_>],
+    ) -> Result<(), String> {
+        let mut mesh_counts = Vec::new();
+        for op in ops {
+            match op {
+                HostFrameOp::Mesh(d) => mesh_counts.push(d.vertex_count),
+                HostFrameOp::Texture(td) => {
+                    self.drawn_textures.push((td.tex_id, td.rgba8.to_vec()));
+                }
+            }
+        }
+        self.drawn_meshes.push(mesh_counts);
+        Ok(())
+    }
+}
+
+fn blit_shared_surface_and_zero_cpu_rgba8_wire_protocol() {
+    let zeros_rgb = vec![0u8; 2 * 2 * 12];
+    let mut ones_rgb = Vec::with_capacity(2 * 2 * 12);
+    for _ in 0..12 {
+        ones_rgb.extend_from_slice(&1.0f32.to_le_bytes());
+    }
+
+    // 1. Shared-surface GPU-to-GPU blit (0 pixel bytes over IPC) + dimension/id validation.
+    let mut wire = Vec::new();
+    // OP_WIN_UPLOAD_TEXTURE (2x2 zeros) -> tex_id = 1
+    wire.extend_from_slice(&OP_WIN_UPLOAD_TEXTURE.to_le_bytes());
+    wire.extend_from_slice(&2u32.to_le_bytes());
+    wire.extend_from_slice(&2u32.to_le_bytes());
+    wire.extend_from_slice(&(zeros_rgb.len() as u32).to_le_bytes());
+    wire.extend_from_slice(&zeros_rgb);
+    // OP_WIN_BLIT_SHARED_SURFACE (valid: tex_id=1, 2x2, IOSurface, id=42) -> ok=1
+    wire.extend_from_slice(&OP_WIN_BLIT_SHARED_SURFACE.to_le_bytes());
+    wire.extend_from_slice(&1u64.to_le_bytes());
+    wire.extend_from_slice(&2u32.to_le_bytes());
+    wire.extend_from_slice(&2u32.to_le_bytes());
+    wire.extend_from_slice(&SHARED_SURFACE_IOSURFACE.to_le_bytes());
+    wire.extend_from_slice(&42u32.to_le_bytes());
+    // OP_WIN_BLIT_SHARED_SURFACE (mismatched dims: 3x2) -> ok=0
+    wire.extend_from_slice(&OP_WIN_BLIT_SHARED_SURFACE.to_le_bytes());
+    wire.extend_from_slice(&1u64.to_le_bytes());
+    wire.extend_from_slice(&3u32.to_le_bytes());
+    wire.extend_from_slice(&2u32.to_le_bytes());
+    wire.extend_from_slice(&SHARED_SURFACE_IOSURFACE.to_le_bytes());
+    wire.extend_from_slice(&42u32.to_le_bytes());
+    // OP_WIN_BLIT_SHARED_SURFACE (unknown tex_id=99) -> ok=0
+    wire.extend_from_slice(&OP_WIN_BLIT_SHARED_SURFACE.to_le_bytes());
+    wire.extend_from_slice(&99u64.to_le_bytes());
+    wire.extend_from_slice(&2u32.to_le_bytes());
+    wire.extend_from_slice(&2u32.to_le_bytes());
+    wire.extend_from_slice(&SHARED_SURFACE_IOSURFACE.to_le_bytes());
+    wire.extend_from_slice(&42u32.to_le_bytes());
+
+    let mut stream = ReadWriteBuf {
+        reader: Cursor::new(wire),
+        written: Vec::new(),
+    };
+    let backend = serve_stream_with_backend(&mut stream, SharedSurfaceTestBackend::new(true, true));
+    assert_eq!(backend.shared_blits, vec![(1, 2, 2, SHARED_SURFACE_IOSURFACE, 42)]);
+    assert!(backend.blitted.is_empty());
+    // Responses: upload(u32 + u64 = 12B), valid(4B=1), bad_dims(4B=0), bad_id(4B=0).
+    assert_eq!(stream.written.len(), 24);
+    assert_eq!(u32::from_le_bytes(stream.written[12..16].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(stream.written[16..20].try_into().unwrap()), 0);
+    assert_eq!(u32::from_le_bytes(stream.written[20..24].try_into().unwrap()), 0);
+
+    // 2. When `gpu_blit_skips_cpu_rgba8()` is true, `OP_WIN_BLIT_BUFFER_TO_TEXTURE`
+    //    must NOT overwrite `StoredTexture::rgba8` via CPU `rgb_f32_bytes_to_rgba8`.
+    let mut wire2 = Vec::new();
+    wire2.extend_from_slice(&OP_WIN_CREATE.to_le_bytes());
+    wire2.extend_from_slice(&64u32.to_le_bytes());
+    wire2.extend_from_slice(&64u32.to_le_bytes());
+    wire2.extend_from_slice(&1u32.to_le_bytes());
+    wire2.extend_from_slice(b"W");
+    wire2.extend_from_slice(&OP_WIN_UPLOAD_TEXTURE.to_le_bytes());
+    wire2.extend_from_slice(&2u32.to_le_bytes());
+    wire2.extend_from_slice(&2u32.to_le_bytes());
+    wire2.extend_from_slice(&(zeros_rgb.len() as u32).to_le_bytes());
+    wire2.extend_from_slice(&zeros_rgb);
+    wire2.extend_from_slice(&OP_WIN_BLIT_BUFFER_TO_TEXTURE.to_le_bytes());
+    wire2.extend_from_slice(&1u64.to_le_bytes());
+    wire2.extend_from_slice(&2u32.to_le_bytes());
+    wire2.extend_from_slice(&2u32.to_le_bytes());
+    wire2.extend_from_slice(&(ones_rgb.len() as u32).to_le_bytes());
+    wire2.extend_from_slice(&ones_rgb);
+    wire2.extend_from_slice(&OP_WIN_BEGIN_FRAME.to_le_bytes());
+    wire2.extend_from_slice(&1u64.to_le_bytes());
+    wire2.extend_from_slice(&OP_WIN_DRAW_TEXTURE.to_le_bytes());
+    wire2.extend_from_slice(&1u64.to_le_bytes());
+    for v in [-1.0f32, -1.0, 1.0, 1.0] {
+        wire2.extend_from_slice(&v.to_le_bytes());
+    }
+    wire2.extend_from_slice(&OP_WIN_END_FRAME.to_le_bytes());
+    wire2.extend_from_slice(&1u64.to_le_bytes());
+
+    let mut stream2 = ReadWriteBuf {
+        reader: Cursor::new(wire2),
+        written: Vec::new(),
+    };
+    let backend2 =
+        serve_stream_with_backend(&mut stream2, SharedSurfaceTestBackend::new(false, true));
+    assert_eq!(backend2.blitted.len(), 1);
+    assert_eq!(backend2.drawn_textures.len(), 1);
+    let expected_initial_rgba8 = rgb_f32_bytes_to_rgba8(&zeros_rgb);
+    assert_eq!(
+        backend2.drawn_textures[0].1, expected_initial_rgba8,
+        "GPU-blit backend must skip CPU rgb_f32_bytes_to_rgba8 conversion"
+    );
+}
+
+fn window_mesh_free_and_lru_eviction_wire_protocol() {
+    // 1. Compiler IR lowering: `std.gpu.Mesh` dropped at loop iteration end emits `<window_free_mesh>`.
+    let mesh_loop_src = r#"use std.gpu (Vec2, Vec4)
+use std.gpu
+
+struct V {
+  pos: Vec2
+  col: Vec4
+}
+
+fn main() <Gpu> {
+  loop _i in 0..3 {
+    v = V(pos: Vec2(x: 0.0, y: 0.0), col: Vec4(x: 1.0, y: 1.0, z: 1.0, w: 1.0))
+    verts: [3]V = [v, v, v]
+    _m = gpu.mesh(verts)
+  }
+}
+"#;
+    let prog = lower(mesh_loop_src.as_bytes()).expect("lower mesh loop");
+    assert!(
+        program_calls_function(&prog, "<window_free_mesh>"),
+        "dropping std.gpu.Mesh must emit <window_free_mesh>"
+    );
+
+    // 2. Wire protocol: immediate OP_WIN_FREE_MESH, deferred OP_WIN_FREE_MESH during active frame,
+    //    and bounded LRU eviction when total mesh bytes exceed MAX_CACHED_MESH_BYTES.
+    let pipe_src = r#"use std.gpu (Vec2, Vec4)
+use std.gpu
+
+struct V {
+  pos: Vec2
+}
+
+struct U {
+  dummy: f32
+}
+
+struct I {
+  dummy: f32
+}
+
+fn vs(v: V, u: U) -> (Vec4, I) {
+  (Vec4(x: v.pos.x, y: v.pos.y, z: 0.0, w: 1.0), I(dummy: u.dummy))
+}
+
+fn fs(i: I, _u: U) -> Vec4 {
+  Vec4(x: i.dummy, y: 0.0, z: 0.0, w: 1.0)
+}
+
+fn main() <Gpu> {
+  _p = gpu.pipeline(vertex: vs, fragment: fs)
+}
+"#;
+    let specs = smith::emit_gpu_graphics_pipelines(pipe_src.as_bytes())
+        .expect("emit graphics pipeline spec");
+    let pipe_blob =
+        encode_graphics_pipeline_blob(&specs[0].spec, false).expect("encode pipeline blob");
+
+    let mut wire = Vec::new();
+    // Create window (id = 1) and register pipeline (id = 1).
+    wire.extend_from_slice(&OP_WIN_CREATE.to_le_bytes());
+    wire.extend_from_slice(&64u32.to_le_bytes());
+    wire.extend_from_slice(&64u32.to_le_bytes());
+    wire.extend_from_slice(&1u32.to_le_bytes());
+    wire.extend_from_slice(b"M");
+    wire.extend_from_slice(&pipe_blob);
+
+    let push_upload = |w: &mut Vec<u8>, vcount: u32, bytes: &[u8]| {
+        w.extend_from_slice(&OP_WIN_UPLOAD_MESH.to_le_bytes());
+        w.extend_from_slice(&vcount.to_le_bytes());
+        w.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        w.extend_from_slice(bytes);
+    };
+    let push_draw = |w: &mut Vec<u8>, mesh_id: u64| {
+        w.extend_from_slice(&OP_WIN_DRAW.to_le_bytes());
+        w.extend_from_slice(&1u64.to_le_bytes());
+        w.extend_from_slice(&mesh_id.to_le_bytes());
+        w.extend_from_slice(&4u32.to_le_bytes());
+        w.extend_from_slice(&0.0f32.to_le_bytes());
+    };
+    let push_free = |w: &mut Vec<u8>, mesh_id: u64| {
+        w.extend_from_slice(&OP_WIN_FREE_MESH.to_le_bytes());
+        w.extend_from_slice(&mesh_id.to_le_bytes());
+    };
+    let push_begin = |w: &mut Vec<u8>| {
+        w.extend_from_slice(&OP_WIN_BEGIN_FRAME.to_le_bytes());
+        w.extend_from_slice(&1u64.to_le_bytes());
+    };
+    let push_end = |w: &mut Vec<u8>| {
+        w.extend_from_slice(&OP_WIN_END_FRAME.to_le_bytes());
+        w.extend_from_slice(&1u64.to_le_bytes());
+    };
+
+    // Mesh 1 (3 verts): upload and immediately free -> Frame 0 draws nothing.
+    push_upload(&mut wire, 3, &[0u8; 24]);
+    push_free(&mut wire, 1);
+    push_begin(&mut wire);
+    push_draw(&mut wire, 1);
+    push_end(&mut wire);
+
+    // Mesh 2 (6 verts): upload, draw in Frame 1, free BEFORE end_frame -> Frame 1 draws it, Frame 2 does not.
+    push_upload(&mut wire, 6, &[0u8; 48]);
+    push_begin(&mut wire);
+    push_draw(&mut wire, 2);
+    push_free(&mut wire, 2);
+    push_end(&mut wire);
+
+    push_begin(&mut wire);
+    push_draw(&mut wire, 2);
+    push_end(&mut wire);
+
+    // Safety-net LRU eviction: upload 4 meshes of 10 MiB each (> 32 MiB MAX_CACHED_MESH_BYTES)
+    // without calling OP_WIN_FREE_MESH -> oldest mesh (id 3) is evicted while newest (id 6) survives.
+    let chunk_len = (MAX_CACHED_MESH_BYTES / 3) + 1024;
+    let big = vec![0u8; chunk_len];
+    push_upload(&mut wire, 10, &big); // id = 3
+    push_begin(&mut wire);
+    push_end(&mut wire);
+    push_upload(&mut wire, 20, &big); // id = 4
+    push_begin(&mut wire);
+    push_end(&mut wire);
+    push_upload(&mut wire, 30, &big); // id = 5
+    push_begin(&mut wire);
+    push_end(&mut wire);
+    push_upload(&mut wire, 40, &big); // id = 6 (evicts id = 3)
+    push_begin(&mut wire);
+    push_draw(&mut wire, 3);
+    push_draw(&mut wire, 6);
+    push_end(&mut wire);
+
+    let mut stream = ReadWriteBuf {
+        reader: Cursor::new(wire),
+        written: Vec::new(),
+    };
+    let backend = serve_stream_with_backend(&mut stream, SharedSurfaceTestBackend::new(false, false));
+    assert_eq!(backend.drawn_meshes[0], Vec::<u32>::new(), "freed mesh 1 must not draw");
+    assert_eq!(backend.drawn_meshes[1], vec![6], "deferred-free mesh 2 must still draw in active frame");
+    assert_eq!(backend.drawn_meshes[2], Vec::<u32>::new(), "deferred-free mesh 2 must be gone next frame");
+    assert_eq!(
+        *backend.drawn_meshes.last().unwrap(),
+        vec![40],
+        "LRU cache must evict oldest mesh 3 while keeping newest mesh 6"
+    );
+}
+
 
 
