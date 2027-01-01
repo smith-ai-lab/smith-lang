@@ -365,110 +365,308 @@ where
     (out, code_vaddr)
 }
 
-/// Writes an ELF64 relocatable object file (`ET_REL`, `.o`) containing `code`
-/// in `.text`, global function symbols `symbols`, optional `.rela.text`
-/// relocations `relocs`, and a non-executable `.note.GNU-stack` section.
-pub fn relocatable_object(
-    machine: Machine,
-    code: &[u8],
-    symbols: &[super::archive::ObjectSymbol],
-    relocs: &[super::archive::ObjectReloc],
-) -> Vec<u8> {
+/// Writes an ELF64 relocatable object file (`ET_REL`, `.o`) from an
+/// [`ObjectModule`](super::archive::ObjectModule), placing strong exported
+/// C-ABI thunks in `.text` and each content-addressed shared function and
+/// read-only datum in its own `GRP_COMDAT` section group (`SHT_GROUP`,
+/// `STB_WEAK`, `STV_HIDDEN`) so linkers (`ld`, `lld`, `mold`) deduplicate
+/// identical functions and constants across separately built static archives.
+pub fn relocatable_object(machine: Machine, module: &super::archive::ObjectModule) -> Vec<u8> {
+    use std::collections::HashMap;
+
     use super::archive::ObjectReloc;
 
-    // Collect unique external undefined symbols referenced by relocations.
+    const SHT_PROGBITS: u32 = 1;
+    const SHT_SYMTAB: u32 = 2;
+    const SHT_STRTAB: u32 = 3;
+    const SHT_RELA: u32 = 4;
+    const SHT_GROUP: u32 = 17;
+    const SHT_SYMTAB_SHNDX: u32 = 18;
+
+    const SHF_ALLOC: u64 = 0x2;
+    const SHF_EXECINSTR: u64 = 0x4;
+    const SHF_INFO_LINK: u64 = 0x40;
+    const SHF_GROUP: u64 = 0x200;
+
+    const GRP_COMDAT: u32 = 1;
+    const SHN_LORESERVE: u32 = 0xff00;
+    const SHN_XINDEX: u16 = 0xffff;
+
+    let num_funcs = module.shared_funcs.len();
+    let num_data = module.shared_data.len();
+
+    // Assign section indices in ELF-compliant order:
+    //   [0]                          SHT_NULL
+    //   [1..1+F]                     SHT_GROUP for shared_funcs
+    //   [1+F..1+F+D]                 SHT_GROUP for shared_data
+    //   [text_shndx]                 .text (strong exported C-ABI thunks)
+    //   [func_shndx_base..+F]        .text.<symbol> (SHF_GROUP)
+    //   [data_shndx_base..+D]        .rodata.<symbol> (SHF_GROUP)
+    //   [note_shndx]                 .note.GNU-stack
+    //   [symtab_shndx]               .symtab
+    //   [strtab_shndx]               .strtab
+    //   [shstrtab_shndx]             .shstrtab
+    //   [rela_exports_shndx?]        .rela.text
+    //   [rela_func_shndx[k]?]        .rela.text.<symbol> (SHF_GROUP)
+    //   [symtab_shndx_sec?]          .symtab_shndx (only if total sections >= 0xff00)
+    let func_group_base: u32 = 1;
+    let data_group_base: u32 = func_group_base + num_funcs as u32;
+    let text_shndx: u32 = data_group_base + num_data as u32;
+    let func_shndx_base: u32 = text_shndx + 1;
+    let data_shndx_base: u32 = func_shndx_base + num_funcs as u32;
+    let note_shndx: u32 = data_shndx_base + num_data as u32;
+    let symtab_shndx: u32 = note_shndx + 1;
+    let strtab_shndx: u32 = symtab_shndx + 1;
+    let shstrtab_shndx: u32 = strtab_shndx + 1;
+
+    let mut next_shndx: u32 = shstrtab_shndx + 1;
+    let rela_exports_shndx = if module.exports_relocs.is_empty() {
+        None
+    } else {
+        let idx = next_shndx;
+        next_shndx += 1;
+        Some(idx)
+    };
+    let mut rela_func_shndxs: Vec<Option<u32>> = Vec::with_capacity(num_funcs);
+    for u in &module.shared_funcs {
+        if u.relocs.is_empty() {
+            rela_func_shndxs.push(None);
+        } else {
+            let idx = next_shndx;
+            next_shndx += 1;
+            rela_func_shndxs.push(Some(idx));
+        }
+    }
+    let needs_xindex = next_shndx >= SHN_LORESERVE;
+    let symtab_xindex_shndx = if needs_xindex {
+        let idx = next_shndx;
+        next_shndx += 1;
+        Some(idx)
+    } else {
+        None
+    };
+    let total_shnum = next_shndx;
+
+    // Collect defined symbol names so we can identify undefined external symbols.
+    let mut defined_names: HashMap<&str, ()> =
+        HashMap::with_capacity(module.exports_symbols.len() + num_funcs + num_data);
+    for s in &module.exports_symbols {
+        defined_names.insert(s.name.as_str(), ());
+    }
+    for u in &module.shared_funcs {
+        defined_names.insert(u.symbol.as_str(), ());
+    }
+    for d in &module.shared_data {
+        defined_names.insert(d.symbol.as_str(), ());
+    }
+
     let mut externs: Vec<String> = Vec::new();
-    for r in relocs {
-        if let ObjectReloc::ExternCall { symbol, .. } = r
+    let mut collect_extern = |r: &ObjectReloc| {
+        if let ObjectReloc::Call { symbol, .. } = r
+            && !defined_names.contains_key(symbol.as_str())
             && !externs.contains(symbol)
         {
             externs.push(symbol.clone());
         }
+    };
+    for r in &module.exports_relocs {
+        collect_extern(r);
     }
-
-    // Build .strtab (offset 0 = empty string).
-    let mut strtab = vec![0u8];
-    let mut sym_name_offs = Vec::with_capacity(symbols.len());
-    for s in symbols {
-        sym_name_offs.push(strtab.len() as u32);
-        strtab.extend_from_slice(s.name.as_bytes());
-        strtab.push(0);
-    }
-    let mut ext_name_offs = Vec::with_capacity(externs.len());
-    for name in &externs {
-        ext_name_offs.push(strtab.len() as u32);
-        strtab.extend_from_slice(name.as_bytes());
-        strtab.push(0);
-    }
-
-    // Build .symtab:
-    //   [0] NULL
-    //   [1] .text section symbol (STB_LOCAL | STT_SECTION = 0x03)
-    //   [2..2+symbols.len()] defined global functions (STB_GLOBAL | STT_FUNC = 0x12)
-    //   [2+symbols.len()..] undefined external symbols (STB_GLOBAL | STT_NOTYPE = 0x10)
-    const FIRST_GLOBAL: u32 = 2;
-    const TEXT_SYM_IDX: u64 = 1;
-    let ext_base_idx = (FIRST_GLOBAL as usize) + symbols.len();
-
-    let mut symtab = Vec::with_capacity((ext_base_idx + externs.len()) * 24);
-    // [0] NULL
-    symtab.extend_from_slice(&[0u8; 24]);
-    // [1] .text section symbol
-    symtab.extend_from_slice(&0u32.to_le_bytes()); // st_name
-    symtab.push(0x03); // STB_LOCAL | STT_SECTION
-    symtab.push(0); // st_other
-    symtab.extend_from_slice(&1u16.to_le_bytes()); // st_shndx = .text
-    symtab.extend_from_slice(&0u64.to_le_bytes()); // st_value
-    symtab.extend_from_slice(&0u64.to_le_bytes()); // st_size
-    // Defined global symbols
-    for (s, &name_off) in symbols.iter().zip(&sym_name_offs) {
-        symtab.extend_from_slice(&name_off.to_le_bytes());
-        symtab.push(0x12); // STB_GLOBAL | STT_FUNC
-        symtab.push(0); // STV_DEFAULT
-        symtab.extend_from_slice(&1u16.to_le_bytes()); // .text
-        symtab.extend_from_slice(&(s.offset as u64).to_le_bytes());
-        symtab.extend_from_slice(&(s.size as u64).to_le_bytes());
-    }
-    // Undefined external symbols
-    for &name_off in &ext_name_offs {
-        symtab.extend_from_slice(&name_off.to_le_bytes());
-        symtab.push(0x10); // STB_GLOBAL | STT_NOTYPE
-        symtab.push(0);
-        symtab.extend_from_slice(&0u16.to_le_bytes()); // SHN_UNDEF
-        symtab.extend_from_slice(&0u64.to_le_bytes());
-        symtab.extend_from_slice(&0u64.to_le_bytes());
-    }
-
-    // Build .rela.text (24 bytes per Elf64_Rela).
-    let mut rela = Vec::new();
-    for r in relocs {
-        match r {
-            ObjectReloc::ExternCall { at, symbol } => {
-                let ext_i = externs.iter().position(|e| e == symbol).unwrap();
-                let sym_idx = (ext_base_idx + ext_i) as u64;
-                let (rtype, addend): (u64, i64) = match machine {
-                    Machine::X86_64 => (4, -4),   // R_X86_64_PLT32
-                    Machine::Aarch64 => (283, 0), // R_AARCH64_CALL26
-                };
-                rela.extend_from_slice(&(*at as u64).to_le_bytes());
-                rela.extend_from_slice(&((sym_idx << 32) | rtype).to_le_bytes());
-                rela.extend_from_slice(&addend.to_le_bytes());
-            }
-            ObjectReloc::Aarch64PageAndOff { at, target_offset } => {
-                let addend = *target_offset as i64;
-                // R_AARCH64_ADR_PREL_PG_HI21 (275) at `at`
-                rela.extend_from_slice(&(*at as u64).to_le_bytes());
-                rela.extend_from_slice(&((TEXT_SYM_IDX << 32) | 275).to_le_bytes());
-                rela.extend_from_slice(&addend.to_le_bytes());
-                // R_AARCH64_ADD_ABS_LO12_NC (277) at `at + 4`
-                rela.extend_from_slice(&((*at + 4) as u64).to_le_bytes());
-                rela.extend_from_slice(&((TEXT_SYM_IDX << 32) | 277).to_le_bytes());
-                rela.extend_from_slice(&addend.to_le_bytes());
-            }
+    for u in &module.shared_funcs {
+        for r in &u.relocs {
+            collect_extern(r);
         }
     }
 
-    let has_rela = !rela.is_empty();
+    // Build .strtab and .symtab (+ optional .symtab_shndx table).
+    let mut strtab = vec![0u8];
+    let mut push_str = |s: &str| -> u32 {
+        let off = strtab.len() as u32;
+        strtab.extend_from_slice(s.as_bytes());
+        strtab.push(0);
+        off
+    };
+
+    let mut symtab = Vec::new();
+    let mut symtab_xindex: Vec<u32> = Vec::new();
+    let mut push_sym = |name_off: u32, info: u8, other: u8, shndx: u32, value: u64, size: u64| {
+        symtab.extend_from_slice(&name_off.to_le_bytes());
+        symtab.push(info);
+        symtab.push(other);
+        let shndx16 = if shndx >= SHN_LORESERVE {
+            SHN_XINDEX
+        } else {
+            shndx as u16
+        };
+        symtab.extend_from_slice(&shndx16.to_le_bytes());
+        symtab.extend_from_slice(&value.to_le_bytes());
+        symtab.extend_from_slice(&size.to_le_bytes());
+        if needs_xindex {
+            symtab_xindex.push(shndx);
+        }
+    };
+
+    // [0] NULL symbol
+    push_sym(0, 0, 0, 0, 0, 0);
+
+    // Local section symbols for shared_funcs that have Aarch64LocalPageAndOff relocs.
+    let mut local_sec_sym: Vec<Option<u32>> = vec![None; num_funcs];
+    let mut cur_sym_idx: u32 = 1;
+    for (k, u) in module.shared_funcs.iter().enumerate() {
+        if u.relocs
+            .iter()
+            .any(|r| matches!(r, ObjectReloc::Aarch64LocalPageAndOff { .. }))
+        {
+            push_sym(0, 0x03, 0, func_shndx_base + k as u32, 0, 0);
+            local_sec_sym[k] = Some(cur_sym_idx);
+            cur_sym_idx += 1;
+        }
+    }
+    let first_global = cur_sym_idx;
+
+    let mut sym_by_name: HashMap<&str, u32> =
+        HashMap::with_capacity(module.exports_symbols.len() + num_funcs + num_data + externs.len());
+
+    // Strong exported C-ABI thunks (STB_GLOBAL | STT_FUNC, STV_DEFAULT).
+    for s in &module.exports_symbols {
+        let off = push_str(&s.name);
+        push_sym(off, 0x12, 0, text_shndx, s.offset as u64, s.size as u64);
+        sym_by_name.insert(s.name.as_str(), cur_sym_idx);
+        cur_sym_idx += 1;
+    }
+
+    // Shared COMDAT functions (STB_WEAK | STT_FUNC = 0x22, STV_HIDDEN = 2).
+    let mut func_sym_idxs: Vec<u32> = Vec::with_capacity(num_funcs);
+    for (k, u) in module.shared_funcs.iter().enumerate() {
+        let off = push_str(&u.symbol);
+        push_sym(
+            off,
+            0x22,
+            2,
+            func_shndx_base + k as u32,
+            0,
+            u.code.len() as u64,
+        );
+        sym_by_name.insert(u.symbol.as_str(), cur_sym_idx);
+        func_sym_idxs.push(cur_sym_idx);
+        cur_sym_idx += 1;
+    }
+
+    // Shared COMDAT rodata (STB_WEAK | STT_OBJECT = 0x21, STV_HIDDEN = 2).
+    let mut data_sym_idxs: Vec<u32> = Vec::with_capacity(num_data);
+    for (k, d) in module.shared_data.iter().enumerate() {
+        let off = push_str(&d.symbol);
+        push_sym(
+            off,
+            0x21,
+            2,
+            data_shndx_base + k as u32,
+            0,
+            d.bytes.len() as u64,
+        );
+        sym_by_name.insert(d.symbol.as_str(), cur_sym_idx);
+        data_sym_idxs.push(cur_sym_idx);
+        cur_sym_idx += 1;
+    }
+
+    // Undefined external symbols (STB_GLOBAL | STT_NOTYPE = 0x10).
+    for name in &externs {
+        let off = push_str(name);
+        push_sym(off, 0x10, 0, 0, 0, 0);
+        sym_by_name.insert(name.as_str(), cur_sym_idx);
+        cur_sym_idx += 1;
+    }
+
+    // Helper to encode a list of ObjectReloc into Elf64_Rela bytes.
+    let encode_rela = |relocs: &[ObjectReloc], local_sym: Option<u32>| -> Vec<u8> {
+        let mut buf = Vec::with_capacity(relocs.len() * 24);
+        for r in relocs {
+            match r {
+                ObjectReloc::Call {
+                    at,
+                    symbol,
+                    is_jump,
+                    ..
+                } => {
+                    let sym_idx = u64::from(sym_by_name[symbol.as_str()]);
+                    let (rtype, addend): (u64, i64) = match machine {
+                        Machine::X86_64 => (4, -4), // R_X86_64_PLT32
+                        Machine::Aarch64 => (if *is_jump { 282 } else { 283 }, 0),
+                    };
+                    buf.extend_from_slice(&(*at as u64).to_le_bytes());
+                    buf.extend_from_slice(&((sym_idx << 32) | rtype).to_le_bytes());
+                    buf.extend_from_slice(&addend.to_le_bytes());
+                }
+                ObjectReloc::X64PcRel32 { at, symbol } => {
+                    let sym_idx = u64::from(sym_by_name[symbol.as_str()]);
+                    // R_X86_64_PC32 (2), addend -4
+                    buf.extend_from_slice(&(*at as u64).to_le_bytes());
+                    buf.extend_from_slice(&((sym_idx << 32) | 2).to_le_bytes());
+                    buf.extend_from_slice(&(-4i64).to_le_bytes());
+                }
+                ObjectReloc::Aarch64SymPageAndOff { at, symbol } => {
+                    let sym_idx = u64::from(sym_by_name[symbol.as_str()]);
+                    // R_AARCH64_ADR_PREL_PG_HI21 (275) + R_AARCH64_ADD_ABS_LO12_NC (277)
+                    buf.extend_from_slice(&(*at as u64).to_le_bytes());
+                    buf.extend_from_slice(&((sym_idx << 32) | 275).to_le_bytes());
+                    buf.extend_from_slice(&0i64.to_le_bytes());
+                    buf.extend_from_slice(&((*at + 4) as u64).to_le_bytes());
+                    buf.extend_from_slice(&((sym_idx << 32) | 277).to_le_bytes());
+                    buf.extend_from_slice(&0i64.to_le_bytes());
+                }
+                ObjectReloc::Aarch64LocalPageAndOff { at, target_offset } => {
+                    let sym_idx = u64::from(local_sym.expect("local section symbol"));
+                    let addend = *target_offset as i64;
+                    buf.extend_from_slice(&(*at as u64).to_le_bytes());
+                    buf.extend_from_slice(&((sym_idx << 32) | 275).to_le_bytes());
+                    buf.extend_from_slice(&addend.to_le_bytes());
+                    buf.extend_from_slice(&((*at + 4) as u64).to_le_bytes());
+                    buf.extend_from_slice(&((sym_idx << 32) | 277).to_le_bytes());
+                    buf.extend_from_slice(&addend.to_le_bytes());
+                }
+            }
+        }
+        buf
+    };
+
+    let rela_exports = if rela_exports_shndx.is_some() {
+        encode_rela(&module.exports_relocs, None)
+    } else {
+        Vec::new()
+    };
+    let rela_funcs: Vec<Vec<u8>> = module
+        .shared_funcs
+        .iter()
+        .enumerate()
+        .map(|(k, u)| {
+            if rela_func_shndxs[k].is_some() {
+                encode_rela(&u.relocs, local_sec_sym[k])
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+
+    // Build SHT_GROUP payloads.
+    let mut func_groups: Vec<Vec<u8>> = Vec::with_capacity(num_funcs);
+    for (k, rela_sh) in rela_func_shndxs.iter().enumerate() {
+        let mut g = Vec::with_capacity(12);
+        g.extend_from_slice(&GRP_COMDAT.to_le_bytes());
+        g.extend_from_slice(&(func_shndx_base + k as u32).to_le_bytes());
+        if let Some(rsh) = *rela_sh {
+            g.extend_from_slice(&rsh.to_le_bytes());
+        }
+        func_groups.push(g);
+    }
+    let mut data_groups: Vec<Vec<u8>> = Vec::with_capacity(num_data);
+    for k in 0..num_data {
+        let mut g = Vec::with_capacity(8);
+        g.extend_from_slice(&GRP_COMDAT.to_le_bytes());
+        g.extend_from_slice(&(data_shndx_base + k as u32).to_le_bytes());
+        data_groups.push(g);
+    }
+
+    // Build .shstrtab.
     let mut shstrtab = vec![0u8];
     let mut push_shstr = |s: &[u8]| -> u32 {
         let off = shstrtab.len() as u32;
@@ -476,63 +674,135 @@ pub fn relocatable_object(
         shstrtab.push(0);
         off
     };
+    let sh_group_name = push_shstr(b".group");
     let sh_text_name = push_shstr(b".text");
     let sh_note_name = push_shstr(b".note.GNU-stack");
     let sh_symtab_name = push_shstr(b".symtab");
     let sh_strtab_name = push_shstr(b".strtab");
     let sh_shstrtab_name = push_shstr(b".shstrtab");
-    let sh_rela_name = if has_rela {
+    let sh_rela_text_name = if rela_exports_shndx.is_some() {
         push_shstr(b".rela.text")
     } else {
         0
     };
-
-    // Layout: [ELF header (64)][.text][.symtab][.strtab][.shstrtab][.rela.text?][Section Headers]
-    let text_off = ELF_HEADER_SIZE.next_multiple_of(16);
-    let symtab_off = (text_off + code.len()).next_multiple_of(8);
-    let strtab_off = symtab_off + symtab.len();
-    let shstrtab_off = strtab_off + strtab.len();
-    let rela_off = (shstrtab_off + shstrtab.len()).next_multiple_of(8);
-    let shdr_off = if has_rela {
-        (rela_off + rela.len()).next_multiple_of(8)
+    let sh_xindex_name = if needs_xindex {
+        push_shstr(b".symtab_shndx")
     } else {
-        (shstrtab_off + shstrtab.len()).next_multiple_of(8)
+        0
     };
-    let shnum: u16 = if has_rela { 7 } else { 6 };
-
-    let mut out = Vec::with_capacity(shdr_off + usize::from(shnum) * 64);
-
-    // ELF64 Header (ET_REL = 1)
-    out.extend_from_slice(&[0x7f, b'E', b'L', b'F']);
-    out.extend_from_slice(&[2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    out.extend_from_slice(&1u16.to_le_bytes()); // ET_REL
-    out.extend_from_slice(&machine.number().to_le_bytes());
-    out.extend_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
-    out.extend_from_slice(&0u64.to_le_bytes()); // e_entry
-    out.extend_from_slice(&0u64.to_le_bytes()); // e_phoff
-    out.extend_from_slice(&(shdr_off as u64).to_le_bytes()); // e_shoff
-    out.extend_from_slice(&0u32.to_le_bytes()); // e_flags
-    out.extend_from_slice(&(ELF_HEADER_SIZE as u16).to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // e_phentsize
-    out.extend_from_slice(&0u16.to_le_bytes()); // e_phnum
-    out.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize
-    out.extend_from_slice(&shnum.to_le_bytes()); // e_shnum
-    out.extend_from_slice(&5u16.to_le_bytes()); // e_shstrndx = .shstrtab
-
-    // Section payloads
-    out.resize(text_off, 0);
-    out.extend_from_slice(code);
-    out.resize(symtab_off, 0);
-    out.extend_from_slice(&symtab);
-    assert_eq!(out.len(), strtab_off);
-    out.extend_from_slice(&strtab);
-    assert_eq!(out.len(), shstrtab_off);
-    out.extend_from_slice(&shstrtab);
-    if has_rela {
-        out.resize(rela_off, 0);
-        out.extend_from_slice(&rela);
+    let mut sh_func_names: Vec<u32> = Vec::with_capacity(num_funcs);
+    let mut sh_rela_func_names: Vec<u32> = Vec::with_capacity(num_funcs);
+    for (k, u) in module.shared_funcs.iter().enumerate() {
+        let sec_name = format!(".text.{}", u.symbol);
+        sh_func_names.push(push_shstr(sec_name.as_bytes()));
+        if rela_func_shndxs[k].is_some() {
+            let rela_name = format!(".rela.text.{}", u.symbol);
+            sh_rela_func_names.push(push_shstr(rela_name.as_bytes()));
+        } else {
+            sh_rela_func_names.push(0);
+        }
     }
+    let mut sh_data_names: Vec<u32> = Vec::with_capacity(num_data);
+    for d in &module.shared_data {
+        let sec_name = format!(".rodata.{}", d.symbol);
+        sh_data_names.push(push_shstr(sec_name.as_bytes()));
+    }
+
+    // Write file payloads sequentially, tracking offsets for section headers.
+    let mut out = vec![0u8; ELF_HEADER_SIZE];
+
+    let append_aligned = |buf: &mut Vec<u8>, bytes: &[u8], align: usize| -> u64 {
+        let off = buf.len().next_multiple_of(align);
+        buf.resize(off, 0);
+        buf.extend_from_slice(bytes);
+        off as u64
+    };
+
+    let func_group_offs: Vec<u64> = func_groups
+        .iter()
+        .map(|g| append_aligned(&mut out, g, 4))
+        .collect();
+    let data_group_offs: Vec<u64> = data_groups
+        .iter()
+        .map(|g| append_aligned(&mut out, g, 4))
+        .collect();
+    let text_off = append_aligned(&mut out, &module.exports_code, 16);
+    let func_offs: Vec<u64> = module
+        .shared_funcs
+        .iter()
+        .map(|u| append_aligned(&mut out, &u.code, 16))
+        .collect();
+    let data_offs: Vec<u64> = module
+        .shared_data
+        .iter()
+        .map(|d| append_aligned(&mut out, &d.bytes, 16))
+        .collect();
+    let note_off = out.len() as u64;
+    let symtab_off = append_aligned(&mut out, &symtab, 8);
+    let strtab_off = append_aligned(&mut out, &strtab, 1);
+    let shstrtab_off = append_aligned(&mut out, &shstrtab, 1);
+    let rela_exports_off = if rela_exports_shndx.is_some() {
+        append_aligned(&mut out, &rela_exports, 8)
+    } else {
+        0
+    };
+    let rela_func_offs: Vec<u64> = rela_funcs
+        .iter()
+        .enumerate()
+        .map(|(k, r)| {
+            if rela_func_shndxs[k].is_some() {
+                append_aligned(&mut out, r, 8)
+            } else {
+                0
+            }
+        })
+        .collect();
+    let xindex_bytes: Vec<u8> = if needs_xindex {
+        let mut b = Vec::with_capacity(symtab_xindex.len() * 4);
+        for &idx in &symtab_xindex {
+            b.extend_from_slice(&idx.to_le_bytes());
+        }
+        b
+    } else {
+        Vec::new()
+    };
+    let xindex_off = if needs_xindex {
+        append_aligned(&mut out, &xindex_bytes, 4)
+    } else {
+        0
+    };
+
+    let shdr_off = out.len().next_multiple_of(8);
     out.resize(shdr_off, 0);
+
+    // Patch ELF64 Header (ET_REL = 1).
+    let e_shnum: u16 = if total_shnum >= SHN_LORESERVE {
+        0
+    } else {
+        total_shnum as u16
+    };
+    let e_shstrndx: u16 = if shstrtab_shndx >= SHN_LORESERVE {
+        SHN_XINDEX
+    } else {
+        shstrtab_shndx as u16
+    };
+    let mut hdr = Vec::with_capacity(ELF_HEADER_SIZE);
+    hdr.extend_from_slice(&[0x7f, b'E', b'L', b'F']);
+    hdr.extend_from_slice(&[2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    hdr.extend_from_slice(&1u16.to_le_bytes()); // ET_REL
+    hdr.extend_from_slice(&machine.number().to_le_bytes());
+    hdr.extend_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    hdr.extend_from_slice(&0u64.to_le_bytes()); // e_entry
+    hdr.extend_from_slice(&0u64.to_le_bytes()); // e_phoff
+    hdr.extend_from_slice(&(shdr_off as u64).to_le_bytes()); // e_shoff
+    hdr.extend_from_slice(&0u32.to_le_bytes()); // e_flags
+    hdr.extend_from_slice(&(ELF_HEADER_SIZE as u16).to_le_bytes());
+    hdr.extend_from_slice(&0u16.to_le_bytes()); // e_phentsize
+    hdr.extend_from_slice(&0u16.to_le_bytes()); // e_phnum
+    hdr.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    hdr.extend_from_slice(&e_shnum.to_le_bytes());
+    hdr.extend_from_slice(&e_shstrndx.to_le_bytes());
+    out[..ELF_HEADER_SIZE].copy_from_slice(&hdr);
 
     #[allow(clippy::too_many_arguments)]
     let push_shdr = |buf: &mut Vec<u8>,
@@ -557,75 +827,185 @@ pub fn relocatable_object(
         buf.extend_from_slice(&entsize.to_le_bytes());
     };
 
-    // [0] SHT_NULL
-    push_shdr(&mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-    // [1] .text
+    // [0] SHT_NULL (carries extended shnum/shstrndx when >= 0xff00)
+    let sh0_size = if e_shnum == 0 { total_shnum as u64 } else { 0 };
+    let sh0_link = if e_shstrndx == SHN_XINDEX {
+        shstrtab_shndx
+    } else {
+        0
+    };
+    push_shdr(&mut out, 0, 0, 0, 0, sh0_size, sh0_link, 0, 0, 0);
+
+    // [1..1+F] SHT_GROUP for shared_funcs
+    for k in 0..num_funcs {
+        push_shdr(
+            &mut out,
+            sh_group_name,
+            SHT_GROUP,
+            0,
+            func_group_offs[k],
+            func_groups[k].len() as u64,
+            symtab_shndx,
+            func_sym_idxs[k],
+            4,
+            4,
+        );
+    }
+    // [1+F..1+F+D] SHT_GROUP for shared_data
+    for k in 0..num_data {
+        push_shdr(
+            &mut out,
+            sh_group_name,
+            SHT_GROUP,
+            0,
+            data_group_offs[k],
+            data_groups[k].len() as u64,
+            symtab_shndx,
+            data_sym_idxs[k],
+            4,
+            4,
+        );
+    }
+    // [text_shndx] .text
     push_shdr(
         &mut out,
         sh_text_name,
-        1, // SHT_PROGBITS
-        6, // SHF_ALLOC | SHF_EXECINSTR
-        text_off as u64,
-        code.len() as u64,
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_EXECINSTR,
+        text_off,
+        module.exports_code.len() as u64,
         0,
         0,
         16,
         0,
     );
-    // [2] .note.GNU-stack (non-executable stack marker)
-    push_shdr(&mut out, sh_note_name, 1, 0, text_off as u64, 0, 0, 0, 1, 0);
-    // [3] .symtab
+    // [func_shndx_base..+F] .text.<symbol>
+    for (k, u) in module.shared_funcs.iter().enumerate() {
+        push_shdr(
+            &mut out,
+            sh_func_names[k],
+            SHT_PROGBITS,
+            SHF_ALLOC | SHF_EXECINSTR | SHF_GROUP,
+            func_offs[k],
+            u.code.len() as u64,
+            0,
+            0,
+            16,
+            0,
+        );
+    }
+    // [data_shndx_base..+D] .rodata.<symbol>
+    for (k, d) in module.shared_data.iter().enumerate() {
+        push_shdr(
+            &mut out,
+            sh_data_names[k],
+            SHT_PROGBITS,
+            SHF_ALLOC | SHF_GROUP,
+            data_offs[k],
+            d.bytes.len() as u64,
+            0,
+            0,
+            16,
+            0,
+        );
+    }
+    // [note_shndx] .note.GNU-stack
+    push_shdr(
+        &mut out,
+        sh_note_name,
+        SHT_PROGBITS,
+        0,
+        note_off,
+        0,
+        0,
+        0,
+        1,
+        0,
+    );
+    // [symtab_shndx] .symtab
     push_shdr(
         &mut out,
         sh_symtab_name,
-        2, // SHT_SYMTAB
+        SHT_SYMTAB,
         0,
-        symtab_off as u64,
+        symtab_off,
         symtab.len() as u64,
-        4, // sh_link = .strtab
-        FIRST_GLOBAL,
+        strtab_shndx,
+        first_global,
         8,
         24,
     );
-    // [4] .strtab
+    // [strtab_shndx] .strtab
     push_shdr(
         &mut out,
         sh_strtab_name,
-        3, // SHT_STRTAB
+        SHT_STRTAB,
         0,
-        strtab_off as u64,
+        strtab_off,
         strtab.len() as u64,
         0,
         0,
         1,
         0,
     );
-    // [5] .shstrtab
+    // [shstrtab_shndx] .shstrtab
     push_shdr(
         &mut out,
         sh_shstrtab_name,
-        3, // SHT_STRTAB
+        SHT_STRTAB,
         0,
-        shstrtab_off as u64,
+        shstrtab_off,
         shstrtab.len() as u64,
         0,
         0,
         1,
         0,
     );
-    if has_rela {
-        // [6] .rela.text
+    // [.rela.text]
+    if rela_exports_shndx.is_some() {
         push_shdr(
             &mut out,
-            sh_rela_name,
-            4,    // SHT_RELA
-            0x40, // SHF_INFO_LINK
-            rela_off as u64,
-            rela.len() as u64,
-            3, // sh_link = .symtab
-            1, // sh_info = .text
+            sh_rela_text_name,
+            SHT_RELA,
+            SHF_INFO_LINK,
+            rela_exports_off,
+            rela_exports.len() as u64,
+            symtab_shndx,
+            text_shndx,
             8,
             24,
+        );
+    }
+    // [.rela.text.<symbol>]
+    for k in 0..num_funcs {
+        if rela_func_shndxs[k].is_some() {
+            push_shdr(
+                &mut out,
+                sh_rela_func_names[k],
+                SHT_RELA,
+                SHF_INFO_LINK | SHF_GROUP,
+                rela_func_offs[k],
+                rela_funcs[k].len() as u64,
+                symtab_shndx,
+                func_shndx_base + k as u32,
+                8,
+                24,
+            );
+        }
+    }
+    // [.symtab_shndx]
+    if symtab_xindex_shndx.is_some() {
+        push_shdr(
+            &mut out,
+            sh_xindex_name,
+            SHT_SYMTAB_SHNDX,
+            0,
+            xindex_off,
+            xindex_bytes.len() as u64,
+            symtab_shndx,
+            0,
+            4,
+            4,
         );
     }
 

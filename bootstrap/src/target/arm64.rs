@@ -770,7 +770,9 @@ impl Asm {
     fn reaches(&self, mark: Mark) -> bool {
         self.fixups[mark.2..].iter().all(|f| match f {
             Fixup::Conditional { at, label } => {
-                (-(1 << 18)..1 << 18).contains(&(self.offset(*at, *label) / 4))
+                let target = self.labels[*label].unwrap_or(self.code.len());
+                let words = (target as i64 - *at as i64) / 4;
+                (-(1 << 18)..1 << 18).contains(&words)
             }
             _ => true,
         })
@@ -846,17 +848,30 @@ impl Asm {
         self.word(0x9400_0000);
     }
 
-    /// Finalizes machine code and data for a relocatable object file (`.o`),
-    /// resolving internal branches/tables and emitting relocations for
-    /// `adrp`/`add` data references and external symbol calls.
-    pub fn finish_object(
+    /// Finalizes a single independently assembled function or thunk unit for
+    /// a relocatable object file: binds `fail` locally if referenced, appends
+    /// local jump tables, resolves all local branches/tables, and returns the
+    /// unit's machine code and cross-unit [`RawReloc`]s.
+    pub fn finish_unit<S: System>(
         mut self,
-        data: &[(usize, Vec<u8>)],
-    ) -> (Vec<u8>, Vec<super::archive::ObjectReloc>) {
-        for (label, bytes) in data {
-            self.bind(*label);
-            self.code.extend_from_slice(bytes);
+        fail: Option<usize>,
+        func_labels: &[usize],
+        data_labels: &[usize],
+    ) -> super::archive::RawFuncUnit {
+        use super::archive::{RawFuncUnit, RawReloc, RawRelocKind};
+
+        if let Some(fail_label) = fail
+            && self.fixups.iter().any(|f| match *f {
+                Fixup::Branch { label, .. }
+                | Fixup::Conditional { label, .. }
+                | Fixup::Address { label, .. } => label == fail_label,
+                _ => false,
+            })
+        {
+            self.bind(fail_label);
+            S::exit(&mut self, 1);
         }
+
         for (table, labels) in std::mem::take(&mut self.tables) {
             self.bind(table);
             for label in labels {
@@ -865,13 +880,39 @@ impl Asm {
                 self.word(0);
             }
         }
+
+        let first_func = func_labels.first().copied();
+        let first_data = data_labels.first().copied();
+
         let mut relocs = Vec::new();
         let fixups = std::mem::take(&mut self.fixups);
         for fixup in fixups {
             match fixup {
                 Fixup::Branch { at, label } => {
-                    let words = self.offset(at, label) / 4;
-                    self.patch(at, words as u32 & 0x3ff_ffff);
+                    if self.labels[label].is_some() {
+                        let words = self.offset(at, label) / 4;
+                        self.patch(at, words as u32 & 0x3ff_ffff);
+                    } else {
+                        let word = u32::from_le_bytes(self.code[at..at + 4].try_into().unwrap());
+                        let kind = if (word >> 26) == 0x25 {
+                            RawRelocKind::Call
+                        } else {
+                            RawRelocKind::Jump
+                        };
+                        if let Some(base) = first_func
+                            && label >= base
+                            && label < base + func_labels.len()
+                            && func_labels[label - base] == label
+                        {
+                            relocs.push(RawReloc::Func {
+                                at,
+                                kind,
+                                callee: label - base,
+                            });
+                        } else {
+                            unreachable!("unbound branch label {label} in arm64 object unit");
+                        }
+                    }
                 }
                 Fixup::Conditional { at, label } => {
                     let words = self.offset(at, label) / 4;
@@ -882,15 +923,34 @@ impl Asm {
                     self.patch(at, (words as u32 & 0x7_ffff) << 5);
                 }
                 Fixup::Address { at, label } => {
-                    let target_offset = self.place(label);
-                    relocs
-                        .push(super::archive::ObjectReloc::Aarch64PageAndOff { at, target_offset });
+                    if let Some(target_offset) = self.labels[label] {
+                        relocs.push(RawReloc::Aarch64LocalPageAndOff { at, target_offset });
+                    } else if let Some(base) = first_func
+                        && label >= base
+                        && label < base + func_labels.len()
+                        && func_labels[label - base] == label
+                    {
+                        relocs.push(RawReloc::Func {
+                            at,
+                            kind: RawRelocKind::Aarch64PageAndOff,
+                            callee: label - base,
+                        });
+                    } else if let Some(base) = first_data
+                        && label >= base
+                        && label < base + data_labels.len()
+                        && data_labels[label - base] == label
+                    {
+                        relocs.push(RawReloc::Data {
+                            at,
+                            kind: RawRelocKind::Aarch64PageAndOff,
+                            data_idx: label - base,
+                        });
+                    } else {
+                        unreachable!("unbound address label {label} in arm64 object unit");
+                    }
                 }
                 Fixup::ExternCall { at, symbol } => {
-                    relocs.push(super::archive::ObjectReloc::ExternCall {
-                        at,
-                        symbol: symbol.to_string(),
-                    });
+                    relocs.push(RawReloc::Extern { at, symbol });
                 }
                 Fixup::From { at, label, table } => {
                     let distance = self.place(label) as i64 - self.place(table) as i64;
@@ -902,7 +962,10 @@ impl Asm {
                 }
             }
         }
-        (self.code, relocs)
+        RawFuncUnit {
+            code: self.code,
+            relocs,
+        }
     }
 
     fn place(&self, label: usize) -> usize {
@@ -1371,53 +1434,47 @@ pub fn code<S: System>(program: &Program) -> super::Laid<Asm> {
     (asm, data, parts)
 }
 
-/// Emits position-independent AArch64 machine code and AAPCS64 C-ABI wrapper
-/// thunks for `exports`, ready to be packaged into an ELF64 `ET_REL` or
-/// Mach-O `MH_OBJECT` relocatable object file.
+/// Emits position-independent AArch64 machine code as content-addressed
+/// COMDAT / weak-def units plus AAPCS64 C-ABI wrapper thunks for `exports`,
+/// ready to be packaged into an ELF64 `ET_REL` or Mach-O `MH_OBJECT`
+/// relocatable object file.
 pub fn code_object<S: System>(
     program: &Program,
     exports: &[(String, usize)],
     darwin_stack: bool,
-) -> (
-    Vec<u8>,
-    Vec<super::archive::ObjectSymbol>,
-    Vec<super::archive::ObjectReloc>,
-) {
-    let mut asm = Asm::default();
-    let texts: Vec<usize> = program.data.iter().map(|_| asm.label()).collect();
-    let functions: Vec<usize> = program.functions.iter().map(|_| asm.label()).collect();
-    let fail = asm.label();
-    asm.bind(fail);
-    S::exit(&mut asm, 1);
+) -> super::archive::ObjectModule {
+    use super::archive::{RawFuncUnit, RawThunk, build_object_module};
 
-    for (f, &label) in program.functions.iter().zip(&functions) {
-        asm.bind(label);
+    let mut raw_funcs: Vec<RawFuncUnit> = Vec::with_capacity(program.functions.len());
+    for (self_idx, f) in program.functions.iter().enumerate() {
+        let mut asm = Asm::default();
+        let texts: Vec<usize> = program.data.iter().map(|_| asm.label()).collect();
+        let functions: Vec<usize> = program.functions.iter().map(|_| asm.label()).collect();
+        let fail = asm.label();
+        asm.bind(functions[self_idx]);
         let _ = function::<S>(&mut asm, program, f, &texts, &functions, fail, None);
+        raw_funcs.push(asm.finish_unit::<S>(Some(fail), &functions, &texts));
     }
 
-    let mut symbols = Vec::with_capacity(exports.len());
+    let mut raw_thunks: Vec<RawThunk> = Vec::with_capacity(exports.len());
     for (name, fn_idx) in exports {
-        let offset = asm.code_len();
+        let mut asm = Asm::default();
+        let functions: Vec<usize> = program.functions.iter().map(|_| asm.label()).collect();
         emit_c_abi_thunk::<S>(
             &mut asm,
             &program.functions[*fn_idx],
             functions[*fn_idx],
             darwin_stack,
         );
-        let size = asm.code_len() - offset;
-        symbols.push(super::archive::ObjectSymbol {
+        let unit = asm.finish_unit::<S>(None, &functions, &[]);
+        raw_thunks.push(RawThunk {
             name: name.clone(),
-            offset,
-            size,
+            code: unit.code,
+            relocs: unit.relocs,
         });
     }
 
-    let data: Vec<(usize, Vec<u8>)> = texts
-        .into_iter()
-        .zip(program.data.iter().map(|d| d.bytes.clone()))
-        .collect();
-    let (bytes, relocs) = asm.finish_object(&data);
-    (bytes, symbols, relocs)
+    build_object_module(b"aarch64", &program.data, raw_funcs, raw_thunks)
 }
 
 /// Emits an AAPCS64 C-ABI adapter thunk calling internal Smith function `f` at
