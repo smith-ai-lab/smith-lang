@@ -1316,7 +1316,7 @@ impl<'a> Checker<'a> {
                 .enumerate()
                 .any(|(i, f)| f.ty.statement.is_none() && defs.is_proof_ty(&defs.fields[s][i]))
         {
-            self.check_struct_proof_fields(body, call, s);
+            self.check_struct_proof_fields(body, call, s, &sol);
         }
         if self.errors.len() == before && self.function_for_parameter(&sol, call.pos) {
             return Ty::Unknown;

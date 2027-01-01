@@ -79,6 +79,10 @@ pub const ONCE: &[Test] = &[
         "unclosed_effect_list_on_generic_function_reports_error_without_panicking",
         unclosed_effect_list_on_generic_function_reports_error_without_panicking,
     ),
+    (
+        "generic_struct_proof_field_call_uses_struct_scope_and_type_args",
+        generic_struct_proof_field_call_uses_struct_scope_and_type_args,
+    ),
 ];
 
 fn messages(source: &str) -> Vec<String> {
@@ -717,3 +721,44 @@ fn main() <Console> {
         assert!(!e.message.is_empty(), "empty message: {e:?}");
     }
 }
+
+fn generic_struct_proof_field_call_uses_struct_scope_and_type_args() {
+    let good = "\
+struct S[T] {
+  p: fn(x: T, i: Nat) -> i == i
+}
+
+struct Wrap {
+  s: S[i32]
+}
+
+fn use_nested(w: Wrap, x: i32, i: Nat) -> i == i {
+  w.s.p(x, i)
+}
+
+fn main() {
+  s: S[i32] = S(p: fn(x: i32, i: Nat) -> i == i { arith })
+  s.p(42, 1)
+  w = Wrap(s: s)
+  w.s.p(7, 2)
+}
+";
+    let errors = check(good.as_bytes());
+    assert!(errors.is_ok(), "unexpected errors: {errors:?}");
+
+    let bad = "\
+struct S[T] {
+  p: fn(x: T, i: Nat) -> i == i
+}
+
+fn main() {
+  s: S[i32] = S(p: fn(x: i32, i: Nat) -> i == i { arith })
+  s.p(\"wrong\", 1)
+}
+";
+    assert!(
+        check(bad.as_bytes()).is_err(),
+        "passing str to S[i32].p(x: T, i: Nat) must fail type checking"
+    );
+}
+
