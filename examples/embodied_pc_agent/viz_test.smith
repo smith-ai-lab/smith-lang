@@ -1552,8 +1552,9 @@ fn test_decoupled_multi_agent_step_round_robin_and_double_buffered_motors() -> R
   expect { mw.step_count == 2 and is_finite(mw.agents[0].x) and is_finite(mw.agents[1].x) }
 }
 
-fn test_f16_half_buffer_flow_dream_into_buf_finite_and_bounded() -> Result[(), Failed] <Gpu> {
-  obs = gpu.cpu { observe_agent[48, 64](init_multi_world(1, 42), 0) }
+fn test_f16_half_buffer_flow_dream_into_buf_finite_and_bounded() -> Result[(), Failed] {
+  with gpu.cpu()
+  obs = observe_agent[48, 64](init_multi_world(1, 42), 0)
   pred = uniform_obs[48, 64](0.45)
   motor: [2]f32 = [0.35, 0.15]
   head = init_flow_head(345)
