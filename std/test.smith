@@ -1,4 +1,9 @@
+use std.bits (bit_and, bit_or, shift_left)
 use std.float (abs, is_nan)
+use std.int (wrapping_add)
+use std.list (copy, freeze, push)
+use std.random (Words, threefry)
+use std.text (from_utf8)
 
 // What a check of a test that failed says: the file and the place of the
 // `expect`, the check as it is written, and, when the check is a comparison,
@@ -620,4 +625,856 @@ pub fn expect_close[T](actual: T, expected: T, tol: T) -> Result[(), Failed]
     })
   }
 }
+
+// ============================================================================
+// Seeded property-based testing and automatic choice-tape shrinking
+// ============================================================================
+
+struct ChoiceSpan {
+  start: Nat
+  end: Nat
+}
+
+// A deterministic stream of bounded `u64` choices used by `Gen` generators.
+// During generation it draws from Threefry (`std.random`) and records choices
+// and variable-length item spans; during shrinking it replays smaller tapes.
+pub struct ChoiceTape {
+  seed_a: u64
+  seed_b: u64
+  step: u64
+  replaying: bool
+  cursor: Nat
+  choices: List[u64]
+  spans: List[ChoiceSpan]
+  exhausted: bool
+}
+
+fn new_tape(seed_a: u64, seed_b: u64) -> ChoiceTape {
+  ChoiceTape(
+    seed_a: seed_a,
+    seed_b: seed_b,
+    step: 0,
+    replaying: false,
+    cursor: 0,
+    choices: [],
+    spans: [],
+    exhausted: false,
+  )
+}
+
+fn replay_tape(choices: take List[u64]) -> ChoiceTape {
+  ChoiceTape(
+    seed_a: 0,
+    seed_b: 0,
+    step: 0,
+    replaying: true,
+    cursor: 0,
+    choices: choices,
+    spans: [],
+    exhausted: false,
+  )
+}
+
+fn next_raw(tape: mut ChoiceTape) -> u64 {
+  word = threefry(Words(first: tape.step, second: 0), Words(first: tape.seed_a, second: tape.seed_b)).first
+  tape.step = wrapping_add(tape.step, 1)
+  word
+}
+
+fn draw_raw_below(tape: mut ChoiceTape, max_val: u64) -> u64 {
+  if max_val == 0 { return 0 }
+  raw = next_raw(mut tape)
+  span: u64 = wrapping_add(max_val, 1)
+  if span == 0 { raw } else { raw % span }
+}
+
+// Draws a choice in `0..=max_val`, recording it on the tape (or reading and
+// clamping the next choice during replay). `0` is the simplest value.
+pub fn draw_u64(tape: mut ChoiceTape, max_val: u64) -> u64 <Alloc> {
+  if tape.replaying {
+    if tape.cursor < tape.choices.size {
+      raw = tape.choices[tape.cursor]
+      tape.cursor = tape.cursor + 1
+      return if raw <= max_val { raw } else { max_val }
+    }
+    tape.exhausted = true
+    return 0
+  }
+  v = draw_raw_below(mut tape, max_val)
+  push(mut tape.choices, v)
+  v
+}
+
+// Draws a choice in `0..=max_val` biased toward edges (`0`, `1`, `max_val`)
+// and small bit widths during initial generation, while recording the final
+// bounded choice so shrinking minimizes it directly via binary search.
+pub fn draw_biased(tape: mut ChoiceTape, max_val: u64) -> u64 <Alloc> {
+  if tape.replaying {
+    v = draw_u64(mut tape, max_val)
+    return v
+  }
+  if max_val == 0 {
+    push(mut tape.choices, 0)
+    return 0
+  }
+  raw0 = next_raw(mut tape)
+  raw1 = next_raw(mut tape)
+  mut v: u64 = 0
+  if raw0 % 8 == 7 {
+    which = (raw0 / 8) % 3
+    if which == 0 {
+      v = 0
+    } else if which == 1 {
+      v = max_val
+    } else {
+      v = 1
+    }
+  } else if max_val <= 64 {
+    v = raw1 % (max_val + 1)
+  } else {
+    width: u64 = (raw0 / 8) % 65
+    one: u64 = 1
+    masked: u64 = if width == 64 {
+      raw1
+    } else {
+      bit_and(raw1, wrapping_add(shift_left(one, width % 64), 0xFFFFFFFFFFFFFFFF))
+    }
+    span: u64 = wrapping_add(max_val, 1)
+    v = if span == 0 { masked } else { masked % span }
+  }
+  push(mut tape.choices, v)
+  v
+}
+
+fn draw_weighted_one_in(tape: mut ChoiceTape, denom: u64) -> bool <Alloc> {
+  if tape.replaying {
+    b = draw_u64(mut tape, 1)
+    return b == 1
+  }
+  raw = next_raw(mut tape)
+  picked = if denom <= 1 { true } else { raw % denom == denom - 1 }
+  push(mut tape.choices, if picked { 1 } else { 0 })
+  picked
+}
+
+fn draw_more(tape: mut ChoiceTape, want_more: bool) -> bool <Alloc> {
+  if tape.replaying {
+    b = draw_u64(mut tape, 1)
+    return b == 1
+  }
+  push(mut tape.choices, if want_more { 1 } else { 0 })
+  want_more
+}
+
+// Marks the start of a removable item span (such as a list element or text
+// character) on the choice tape.
+pub fn begin_span(tape: ChoiceTape) -> Nat {
+  if tape.replaying { tape.cursor } else { tape.choices.size }
+}
+
+// Records a removable item span `[start, current)` on the choice tape so the
+// shrinker can delete whole elements in one step.
+pub fn end_span(tape: mut ChoiceTape, start: Nat) <Alloc> {
+  end = if tape.replaying { tape.cursor } else { tape.choices.size }
+  if end > start {
+    push(mut tape.spans, ChoiceSpan(start: start, end: end))
+  }
+}
+
+fn truncate_u64(xs: List[u64], len: Nat) -> List[u64] <Alloc> {
+  limit = if len < xs.size { len } else { xs.size }
+  mut made: List[u64] = []
+  loop i in 0..limit {
+    push(mut made, xs[i])
+  }
+  made
+}
+
+fn truncate_spans(xs: List[ChoiceSpan], len: Nat) -> List[ChoiceSpan] <Alloc> {
+  limit = if len < xs.size { len } else { xs.size }
+  mut made: List[ChoiceSpan] = []
+  loop i in 0..limit {
+    push(mut made, xs[i])
+  }
+  made
+}
+
+// A generator that draws values of type `T` from a `ChoiceTape`.
+pub trait Gen[G, out T] {
+  fn generate(g: G, tape: mut ChoiceTape) -> Option[T] <Alloc>
+}
+
+// ============================================================================
+// Primitive generators
+// ============================================================================
+
+pub struct IntRange {
+  lo: Int
+  hi: Int
+}
+
+fn decode_int_range(lo: Int, hi: Int, c: u64) -> Int
+  requires lo <= hi
+{
+  if lo >= 0 {
+    span: u64 = hi - lo
+    off: u64 = if c <= span { c } else { span }
+    return lo + off
+  }
+  if hi <= 0 {
+    span: u64 = hi - lo
+    off: u64 = if c <= span { c } else { span }
+    return hi - off
+  }
+  down: u64 = -lo
+  up: u64 = hi
+  small: u64 = if down < up { down } else { up }
+  both_end: u64 = small * 2
+  if c == 0 {
+    return 0
+  }
+  if c <= both_end {
+    if c % 2 == 1 {
+      mag: u64 = (c - 1) / 2 + 1
+      return mag
+    }
+    mag: u64 = c / 2
+    return -mag
+  }
+  extra: u64 = c - both_end
+  if up > down {
+    limit: u64 = up - small
+    step: u64 = if extra <= limit { extra } else { limit }
+    return small + step
+  }
+  limit: u64 = down - small
+  step: u64 = if extra <= limit { extra } else { limit }
+  -(small + step)
+}
+
+impl Gen[IntRange, Int] {
+  fn generate(g: IntRange, tape: mut ChoiceTape) -> Option[Int] <Alloc> {
+    if g.lo > g.hi { return .none }
+    span: u64 = g.hi - g.lo
+    c = draw_biased(mut tape, span)
+    .some(decode_int_range(g.lo, g.hi, c))
+  }
+}
+
+// Generates an `Int` in the inclusive range `lo..=hi`, shrinking toward `0`
+// (or the endpoint nearest `0`).
+pub fn int_range(lo: Int, hi: Int) -> IntRange {
+  IntRange(lo: lo, hi: hi)
+}
+
+pub struct NatRange {
+  lo: Nat
+  hi: Nat
+}
+
+impl Gen[NatRange, Nat] {
+  fn generate(g: NatRange, tape: mut ChoiceTape) -> Option[Nat] <Alloc> {
+    if g.lo > g.hi { return .none }
+    span: u64 = g.hi - g.lo
+    c = draw_biased(mut tape, span)
+    off: u64 = if c <= span { c } else { span }
+    .some(g.lo + off)
+  }
+}
+
+// Generates a `Nat` in the inclusive range `lo..=hi`, shrinking toward `lo`.
+pub fn nat_range(lo: Nat, hi: Nat) -> NatRange {
+  NatRange(lo: lo, hi: hi)
+}
+
+pub struct BoolGen {}
+
+impl Gen[BoolGen, bool] {
+  fn generate(g: BoolGen, tape: mut ChoiceTape) -> Option[bool] <Alloc> {
+    b = draw_u64(mut tape, 1)
+    .some(b == 1)
+  }
+}
+
+// Generates a `bool`, shrinking `true` toward `false`.
+pub fn bool_gen() -> BoolGen {
+  BoolGen()
+}
+
+pub struct AsciiTextGen {
+  max_len: Nat
+}
+
+impl Gen[AsciiTextGen, str] {
+  fn generate(g: AsciiTextGen, tape: mut ChoiceTape) -> Option[str] <Alloc> {
+    mut target: u64 = 0
+    if not tape.replaying {
+      target = draw_raw_below(mut tape, g.max_len)
+    }
+    mut bytes: List[Byte] = []
+    loop i in 0..g.max_len {
+      span_start = begin_span(tape)
+      keep = draw_more(mut tape, i < target)
+      if not keep { break }
+      ch = draw_u64(mut tape, 94)
+      push(mut bytes, 32 + ch % 95)
+      end_span(mut tape, span_start)
+    }
+    match from_utf8(freeze(take bytes)) {
+      .ok(s) { .some(s) }
+      .err(_) { .none }
+    }
+  }
+}
+
+// Generates printable ASCII text (`' '` through `'~'`) of length `0..=max_len`.
+pub fn ascii_text(max_len: Nat) -> AsciiTextGen {
+  AsciiTextGen(max_len: max_len)
+}
+
+fn push_utf8_scalar(bytes: mut List[Byte], c: u64) <Alloc> {
+  if c < 128 {
+    push(mut bytes, c % 128)
+    return
+  }
+  if c < 2048 {
+    push(mut bytes, 192 + c / 64 % 32)
+    push(mut bytes, 128 + c % 64)
+    return
+  }
+  if c < 65536 {
+    push(mut bytes, 224 + c / 4096 % 16)
+    push(mut bytes, 128 + c / 64 % 64)
+    push(mut bytes, 128 + c % 64)
+    return
+  }
+  push(mut bytes, 240 + c / 262144 % 8)
+  push(mut bytes, 128 + c / 4096 % 64)
+  push(mut bytes, 128 + c / 64 % 64)
+  push(mut bytes, 128 + c % 64)
+}
+
+pub struct TextGen {
+  max_len: Nat
+}
+
+impl Gen[TextGen, str] {
+  fn generate(g: TextGen, tape: mut ChoiceTape) -> Option[str] <Alloc> {
+    mut target: u64 = 0
+    if not tape.replaying {
+      target = draw_raw_below(mut tape, g.max_len)
+    }
+    mut bytes: List[Byte] = []
+    loop i in 0..g.max_len {
+      span_start = begin_span(tape)
+      keep = draw_more(mut tape, i < target)
+      if not keep { break }
+      is_unicode = draw_weighted_one_in(mut tape, 8)
+      if not is_unicode {
+        ch = draw_u64(mut tape, 94)
+        push(mut bytes, 32 + ch % 95)
+      } else {
+        raw_scalar = draw_u64(mut tape, 1112063)
+        scalar = raw_scalar % 1112064
+        c: u64 = if scalar >= 55296 { scalar + 2048 } else { scalar }
+        push_utf8_scalar(mut bytes, c)
+      }
+      end_span(mut tape, span_start)
+    }
+    match from_utf8(freeze(take bytes)) {
+      .ok(s) { .some(s) }
+      .err(_) { .none }
+    }
+  }
+}
+
+// Generates valid UTF-8 text of up to `max_len` Unicode scalar values (7/8
+// printable ASCII, 1/8 arbitrary non-surrogate Unicode), shrinking length and
+// characters toward empty / space.
+pub fn text_gen(max_len: Nat) -> TextGen {
+  TextGen(max_len: max_len)
+}
+
+pub struct ListGen[G] {
+  elem: G
+  max_len: Nat
+}
+
+impl[G: Gen[G, T], T: Discard] Gen[ListGen[G], List[T]] {
+  fn generate(g: ListGen[G], tape: mut ChoiceTape) -> Option[List[T]] <Alloc> {
+    mut target: u64 = 0
+    if not tape.replaying {
+      target = draw_raw_below(mut tape, g.max_len)
+    }
+    mut made: List[T] = []
+    loop i in 0..g.max_len {
+      span_start = begin_span(tape)
+      keep = draw_more(mut tape, i < target)
+      if not keep { break }
+      elem_res = Gen.generate(g.elem, mut tape)
+      match elem_res {
+        .some(v) {
+          push(mut made, take v)
+          end_span(mut tape, span_start)
+        }
+        .none { return .none }
+      }
+    }
+    .some(made)
+  }
+}
+
+// Generates a `List[T]` of length `0..=max_len` using `elem`.
+pub fn list_of[G: Gen[G, T], T](elem: take G, max_len: Nat) -> ListGen[G] {
+  ListGen(elem: elem, max_len: max_len)
+}
+
+pub struct OptionGen[G] {
+  elem: G
+}
+
+impl[G: Gen[G, T], T] Gen[OptionGen[G], Option[T]] {
+  fn generate(g: OptionGen[G], tape: mut ChoiceTape) -> Option[Option[T]] <Alloc> {
+    flag = draw_u64(mut tape, 1)
+    if flag == 0 { return .some(.none) }
+    elem_res = Gen.generate(g.elem, mut tape)
+    match elem_res {
+      .some(v) { .some(.some(v)) }
+      .none { .none }
+    }
+  }
+}
+
+// Generates an `Option[T]`, shrinking `.some(v)` toward `.none`.
+pub fn option_of[G: Gen[G, T], T](elem: take G) -> OptionGen[G] {
+  OptionGen(elem: elem)
+}
+
+pub struct OneOfGen[T] {
+  items: List[T]
+}
+
+impl[T: Copy] Gen[OneOfGen[T], T] {
+  fn generate(g: OneOfGen[T], tape: mut ChoiceTape) -> Option[T] <Alloc> {
+    if g.items.size == 0 { return .none }
+    raw_idx = draw_u64(mut tape, g.items.size - 1)
+    idx = raw_idx % g.items.size
+    .some(g.items[idx])
+  }
+}
+
+// Picks uniformly from `items`, shrinking toward earlier items.
+pub fn one_of[T: Copy](items: take List[T]) -> OneOfGen[T] {
+  OneOfGen(items: items)
+}
+
+pub struct ConstantGen[T] {
+  value: T
+}
+
+impl[T: Copy] Gen[ConstantGen[T], T] {
+  fn generate(g: ConstantGen[T], tape: mut ChoiceTape) -> Option[T] <Alloc> {
+    .some(g.value)
+  }
+}
+
+// Always yields `value` without consuming choices.
+pub fn constant[T: Copy](value: take T) -> ConstantGen[T] {
+  ConstantGen(value: value)
+}
+
+// ============================================================================
+// Generator combinators
+// ============================================================================
+
+pub struct MapGen[G, T, U] {
+  inner: G
+  f: fn(T) -> U
+}
+
+impl[G: Gen[G, T], T: Discard, U] Gen[MapGen[G, T, U], U] {
+  fn generate(g: MapGen[G, T, U], tape: mut ChoiceTape) -> Option[U] <Alloc> {
+    res = Gen.generate(g.inner, mut tape)
+    match res {
+      .some(v) { .some(g.f(v)) }
+      .none { .none }
+    }
+  }
+}
+
+// Transforms generated values with `f`.
+pub fn map[G: Gen[G, T], T, U](inner: take G, f: fn(T) -> U) -> MapGen[G, T, U] {
+  MapGen(inner: inner, f: f)
+}
+
+pub struct FlatMapGen[G, T, H] {
+  inner: G
+  f: fn(T) -> H
+}
+
+impl[G: Gen[G, T], T: Discard, H: Gen[H, U], U] Gen[FlatMapGen[G, T, H], U]
+  requires Discard[H]
+{
+  fn generate(g: FlatMapGen[G, T, H], tape: mut ChoiceTape) -> Option[U] <Alloc> {
+    first_res = Gen.generate(g.inner, mut tape)
+    match first_res {
+      .some(v) {
+        next = g.f(v)
+        second_res = Gen.generate(next, mut tape)
+        second_res
+      }
+      .none { .none }
+    }
+  }
+}
+
+// Generates a value from `inner`, then uses `f` to build a dependent generator.
+pub fn flat_map[G: Gen[G, T], T, H: Gen[H, U], U](inner: take G, f: fn(T) -> H) -> FlatMapGen[G, T, H] {
+  FlatMapGen(inner: inner, f: f)
+}
+
+pub struct FilterGen[G, T] {
+  inner: G
+  pred: fn(T) -> bool
+  max_tries: Nat
+}
+
+impl[G: Gen[G, T], T: Discard] Gen[FilterGen[G, T], T] {
+  fn generate(g: FilterGen[G, T], tape: mut ChoiceTape) -> Option[T] <Alloc> {
+    if tape.replaying {
+      res = Gen.generate(g.inner, mut tape)
+      return match res {
+        .some(v) {
+          if g.pred(v) { .some(v) } else { .none }
+        }
+        .none { .none }
+      }
+    }
+    loop _ in 0..g.max_tries {
+      saved_choices = tape.choices.size
+      saved_spans = tape.spans.size
+      res = Gen.generate(g.inner, mut tape)
+      match res {
+        .some(v) {
+          if g.pred(v) {
+            return .some(v)
+          }
+          tape.choices = truncate_u64(tape.choices, saved_choices)
+          tape.spans = truncate_spans(tape.spans, saved_spans)
+        }
+        .none {
+          tape.choices = truncate_u64(tape.choices, saved_choices)
+          tape.spans = truncate_spans(tape.spans, saved_spans)
+        }
+      }
+    }
+    .none
+  }
+}
+
+// Keeps only values satisfying `pred`, retrying up to `max_tries` times so
+// filtering never diverges.
+pub fn filter[G: Gen[G, T], T](inner: take G, pred: fn(T) -> bool; max_tries: Nat = 64) -> FilterGen[G, T] {
+  FilterGen(inner: inner, pred: pred, max_tries: max_tries)
+}
+
+// ============================================================================
+// Shrinking and property runners
+// ============================================================================
+
+struct CandidateHit {
+  choices: List[u64]
+  spans: List[ChoiceSpan]
+  failed: Failed
+}
+
+fn delete_spans(choices: List[u64], spans: List[ChoiceSpan], from: Nat, to: Nat) -> List[u64] <Alloc> {
+  end = if to < spans.size { to } else { spans.size }
+  mut made: List[u64] = []
+  loop k in 0..choices.size {
+    mut drop = false
+    loop s_idx in from..end {
+      sp = spans[s_idx]
+      if k >= sp.start and k < sp.end {
+        drop = true
+        break
+      }
+    }
+    if not drop {
+      push(mut made, choices[k])
+    }
+  }
+  made
+}
+
+fn with_choice_at(choices: List[u64], idx: Nat, val: u64) -> List[u64] <Alloc> {
+  mut made: List[u64] = []
+  loop k in 0..choices.size {
+    push(mut made, if k == idx { val } else { choices[k] })
+  }
+  made
+}
+
+fn try_replay[G: Gen[G, T], T](
+  gen: G,
+  prop: fn(T) -> Result[(), Failed],
+  candidate: take List[u64],
+) -> Option[CandidateHit] <Alloc>
+  requires Discard[T]
+{
+  mut tape = replay_tape(take candidate)
+  res = Gen.generate(gen, mut tape)
+  match res {
+    .none { .none }
+    .some(v) {
+      if tape.exhausted { return .none }
+      match prop(v) {
+        .ok(_) { .none }
+        .err(f) {
+          trimmed = truncate_u64(tape.choices, tape.cursor)
+          .some(CandidateHit(choices: trimmed, spans: tape.spans, failed: f))
+        }
+      }
+    }
+  }
+}
+
+fn format_property_failure(
+  inner: Failed,
+  seed: u64,
+  trial: Nat,
+  shrinks: Nat,
+  counterexample: str,
+) -> Failed <Alloc> {
+  if inner.check == "" {
+    Failed(
+      path: inner.path,
+      line: inner.line,
+      column: inner.column,
+      check: "property failed after {trial} trial(s) (seed: {seed}, shrinks: {shrinks}); counterexample: {counterexample}",
+      sides: inner.sides,
+    )
+  } else {
+    Failed(
+      path: inner.path,
+      line: inner.line,
+      column: inner.column,
+      check: "{inner.check} (seed: {seed}, trial: {trial}, shrinks: {shrinks}, counterexample: {counterexample})",
+      sides: inner.sides,
+    )
+  }
+}
+
+fn forall_check_inner[G: Gen[G, T], T](
+  gen: G,
+  prop: fn(T) -> Result[(), Failed],
+  trials: Nat,
+  seed: u64,
+) -> Result[(), Failed] <Alloc>
+  requires Repr[T]
+  requires Discard[T]
+{
+  base = threefry(Words(first: 3, second: 0), Words(first: seed, second: 0))
+  mut found = false
+  mut failed_trial: Nat = 0
+  mut best_choices: List[u64] = []
+  mut best_spans: List[ChoiceSpan] = []
+  mut best_failed = Failed(path: "", line: 0, column: 0, check: "", sides: .none)
+
+  loop t in 0..trials {
+    tw = threefry(Words(first: 4, second: t), base)
+    mut tape = new_tape(tw.first, tw.second)
+    gen_res = Gen.generate(gen, mut tape)
+    match gen_res {
+      .none {
+        return .err(Failed(
+          path: "",
+          line: 0,
+          column: 0,
+          check: "generator produced no value (seed: {seed}, trial: {t + 1})",
+          sides: .none,
+        ))
+      }
+      .some(v) {
+        match prop(v) {
+          .ok(_) {}
+          .err(f) {
+            found = true
+            failed_trial = t + 1
+            best_choices = tape.choices
+            best_spans = tape.spans
+            best_failed = f
+            break
+          }
+        }
+      }
+    }
+  }
+
+  if not found {
+    return .ok(())
+  }
+
+  mut shrinks: Nat = 0
+  mut evals: Nat = 0
+  max_evals: Nat = 256
+
+  loop _round in 0..12 {
+    if evals >= max_evals { break }
+    mut progressed = false
+
+    // Pass 1: delete spans (all at once, then binary chunks down to single spans).
+    if best_spans.size > 0 and evals < max_evals {
+      all_del = delete_spans(best_choices, best_spans, 0, best_spans.size)
+      if all_del.size < best_choices.size {
+        evals = wrapping_add(evals, 1)
+        match try_replay(gen, prop, take all_del) {
+          .some(hit) {
+            best_choices = hit.choices
+            best_spans = hit.spans
+            best_failed = hit.failed
+            shrinks = wrapping_add(shrinks, 1)
+            progressed = true
+          }
+          .none {}
+        }
+      }
+    }
+
+    if best_spans.size > 0 and evals < max_evals {
+      mut chunk: Nat = best_spans.size / 2
+      if chunk == 0 { chunk = 1 }
+      loop _step in 0..16 {
+        if best_spans.size == 0 or evals >= max_evals { break }
+        mut idx: Nat = 0
+        loop _walk in 0..256 {
+          if idx >= best_spans.size or evals >= max_evals { break }
+          cand = delete_spans(best_choices, best_spans, idx, wrapping_add(idx, chunk))
+          if cand.size < best_choices.size {
+            evals = wrapping_add(evals, 1)
+            match try_replay(gen, prop, take cand) {
+              .some(hit) {
+                best_choices = hit.choices
+                best_spans = hit.spans
+                best_failed = hit.failed
+                shrinks = wrapping_add(shrinks, 1)
+                progressed = true
+              }
+              .none {
+                idx = wrapping_add(idx, chunk)
+              }
+            }
+          } else {
+            idx = wrapping_add(idx, chunk)
+          }
+        }
+        if chunk <= 1 { break }
+        chunk = chunk / 2
+      }
+    }
+
+    // Pass 2: minimize each remaining choice toward 0 via zeroing + binary search.
+    mut ci: Nat = 0
+    loop _ci_step in 0..512 {
+      if ci >= best_choices.size or evals >= max_evals { break }
+      cur = best_choices[ci]
+      if cur > 0 {
+        evals = wrapping_add(evals, 1)
+        z_cand = with_choice_at(best_choices, ci, 0)
+        match try_replay(gen, prop, take z_cand) {
+          .some(hit) {
+            shorter = hit.choices.size < best_choices.size
+            best_choices = hit.choices
+            best_spans = hit.spans
+            best_failed = hit.failed
+            shrinks = wrapping_add(shrinks, 1)
+            progressed = true
+            if shorter { break }
+          }
+          .none {
+            mut lo: u64 = 0
+            mut hi: u64 = cur
+            mut restarted = false
+            loop _bs in 0..64 {
+              if evals >= max_evals { break }
+              if hi - lo <= 1 { break }
+              mid: u64 = lo + (hi - lo) / 2
+              evals = wrapping_add(evals, 1)
+              m_cand = with_choice_at(best_choices, ci, mid)
+              match try_replay(gen, prop, take m_cand) {
+                .some(hit) {
+                  shorter = hit.choices.size < best_choices.size
+                  hi = mid
+                  best_choices = hit.choices
+                  best_spans = hit.spans
+                  best_failed = hit.failed
+                  shrinks = wrapping_add(shrinks, 1)
+                  progressed = true
+                  if shorter {
+                    restarted = true
+                    break
+                  }
+                }
+                .none {
+                  lo = mid
+                }
+              }
+            }
+            if restarted { break }
+          }
+        }
+      }
+      ci = wrapping_add(ci, 1)
+    }
+
+    if not progressed { break }
+  }
+
+  // Materialize the minimal counterexample for display.
+  mut final_tape = replay_tape(copy(best_choices))
+  final_res = Gen.generate(gen, mut final_tape)
+  counterexample = match final_res {
+    .some(v) { Repr.repr(v) }
+    .none { "<unavailable>" }
+  }
+  .err(format_property_failure(best_failed, seed, failed_trial, shrinks, counterexample))
+}
+
+// Runs `prop` on up to `trials` values drawn from `gen` using `seed`.
+// On the first failure, automatically shrinks the choice tape to a minimal
+// failing counterexample and reports the seed, trial, shrink count, and value.
+pub fn forall_check[G: Gen[G, T], T](
+  gen: G,
+  prop: fn(T) -> Result[(), Failed];
+  trials: Nat = 100,
+  seed: u64 = 1,
+) -> Result[(), Failed]
+  requires Repr[T]
+  requires Discard[T]
+{
+  Alloc {
+    forall_check_inner(gen, prop, trials, seed)
+  }
+}
+
+// Runs a boolean property `prop` on up to `trials` values drawn from `gen`
+// using `seed`, shrinking any failing input to a minimal counterexample.
+pub fn forall[G: Gen[G, T], T](
+  gen: G,
+  prop: fn(T) -> bool;
+  trials: Nat = 100,
+  seed: u64 = 1,
+) -> Result[(), Failed]
+  requires Repr[T]
+  requires Discard[T]
+{
+  forall_check(gen, trials: trials, seed: seed) { v ->
+    if prop(v) {
+      .ok(())
+    } else {
+      .err(Failed(path: "", line: 0, column: 0, check: "", sides: .none))
+    }
+  }
+}
+
 

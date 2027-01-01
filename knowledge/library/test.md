@@ -1,13 +1,13 @@
 ---
 type: specification
 title: Test
-description: std.test, with expect, expect_ok, expect_err, and expect_close, and Failed and Sides, which say where a check failed and what each side of a comparison was.
+description: std.test, with expect, expect_ok, expect_err, expect_close, seeded property-based testing (Gen, ChoiceTape, forall, forall_check, and automatic shrinking), and Failed and Sides.
 status: built
 ---
 
 # Test
 
-`std.test` holds `expect`, `expect_ok`, `expect_err`, and `expect_close`, the checks of a [test](../language/tests.md), and what a check that fails gives.
+`std.test` holds `expect`, `expect_ok`, `expect_err`, `expect_close`, seeded property-based testing (`Gen`, `forall`, `forall_check`, and automatic shrinking), and `Failed` and `Sides`, which say where a check failed and what each side of a comparison was.
 
 ```
 use std.test (Failed, expect)
@@ -39,6 +39,51 @@ fn test_helpers() -> Result[(), Failed] {
 | `expect_err` | `fn expect_err[T, E](result: take Result[T, E]) -> Result[E, Failed]` (`Discard[T]`) | Returns `.ok(e)` on `.err(e)`, and `.err(Failed)` on `.ok(_)`. |
 | `expect_close` | `fn expect_close[T](actual: T, expected: T, tol: T) -> Result[(), Failed]` (`f32` or `f64`) | Returns `.ok(())` when `actual` and `expected` are equal (including matching infinities) or within `tol`, and fails on `nan`, negative `tol`, or differing values with `actual` and `expected` in `Failed.sides`. |
 
+## Seeded properties and shrinking
+
+`forall` and `forall_check` run a property deterministically from a `u64` seed using [`std.random`](random.md) (Threefry), record every generator choice on a `ChoiceTape`, and automatically shrink any failing input to a minimal counterexample.
+
+```
+use std.test (Failed, expect, forall, forall_check, int_range, list_of)
+
+fn test_add_zero() -> Result[(), Failed] {
+  forall(int_range(-100, 100), trials: 50, seed: 42) { n -> n + 0 == n }
+}
+
+fn test_list_bound() -> Result[(), Failed] {
+  forall_check(list_of(int_range(0, 10), 8), seed: 7) { xs ->
+    expect { xs.size <= 8 }
+  }
+}
+```
+
+A generator implements the `Gen[G, out T]` trait:
+
+```
+pub trait Gen[G, out T] {
+  fn generate(g: G, tape: mut ChoiceTape) -> Option[T] <Alloc>
+}
+```
+
+Custom generators draw bounded `u64` choices from `ChoiceTape` with `draw_u64` or `draw_biased` (where `0` is the simplest choice) and mark removable variable-length items with `begin_span` and `end_span`. Shrinking deletes recorded spans and minimizes remaining choices toward `0` by binary search, preserving generator invariants (including `filter`, `map`, and `flat_map`).
+
+| Function | Signature | Behaviour |
+| --- | --- | --- |
+| `int_range` | `fn int_range(lo: Int, hi: Int) -> IntRange` | Inclusive `Int` in `lo..=hi`, shrinking toward `0` (or the endpoint nearest `0`). |
+| `nat_range` | `fn nat_range(lo: Nat, hi: Nat) -> NatRange` | Inclusive `Nat` in `lo..=hi`, shrinking toward `lo`. |
+| `bool_gen` | `fn bool_gen() -> BoolGen` | `bool`, shrinking `true` toward `false`. |
+| `ascii_text` | `fn ascii_text(max_len: Nat) -> AsciiTextGen` | Printable ASCII (`' '` through `'~'`) of length `0..=max_len`. |
+| `text_gen` | `fn text_gen(max_len: Nat) -> TextGen` | Valid UTF-8 text of up to `max_len` Unicode scalars (7/8 printable ASCII, 1/8 non-surrogate Unicode). |
+| `list_of` | `fn list_of[G: Gen[G, T], T](elem: take G, max_len: Nat) -> ListGen[G]` | `List[T]` of length `0..=max_len`, shrinking length and elements. |
+| `option_of` | `fn option_of[G: Gen[G, T], T](elem: take G) -> OptionGen[G]` | `Option[T]`, shrinking `.some(v)` toward `.none`. |
+| `one_of` | `fn one_of[T: Copy](items: take List[T]) -> OneOfGen[T]` | Uniform element of `items`, shrinking toward earlier items. |
+| `constant` | `fn constant[T: Copy](value: take T) -> ConstantGen[T]` | Always yields `value`. |
+| `map` | `fn map[G: Gen[G, T], T, U](inner: take G, f: fn(T) -> U) -> MapGen[G, T, U]` | Transforms generated values with `f`. |
+| `flat_map` | `fn flat_map[G: Gen[G, T], T, H: Gen[H, U], U](inner: take G, f: fn(T) -> H) -> FlatMapGen[G, T, H]` | Builds a dependent generator from each generated value. |
+| `filter` | `fn filter[G: Gen[G, T], T](inner: take G, pred: fn(T) -> bool; max_tries: Nat = 64) -> FilterGen[G, T]` | Keeps values satisfying `pred` with bounded retries (`max_tries`). |
+| `forall` | `fn forall[G: Gen[G, T], T](gen: G, prop: fn(T) -> bool; trials: Nat = 100, seed: u64 = 1) -> Result[(), Failed]` (`Repr[T]`, `Discard[T]`) | Runs `prop` for `trials` seeded inputs; on failure shrinks and returns `Failed` with the seed, trial, shrink count, and minimal counterexample. |
+| `forall_check` | `fn forall_check[G: Gen[G, T], T](gen: G, prop: fn(T) -> Result[(), Failed]; trials: Nat = 100, seed: u64 = 1) -> Result[(), Failed]` (`Repr[T]`, `Discard[T]`) | Like `forall`, accepting a check that returns `Result[(), Failed]` (such as `expect`) and preserving its location and `sides`. |
+
 ## `Failed` and `Sides`
 
 ```
@@ -57,3 +102,4 @@ pub struct Sides {
 ```
 
 A `Failed` holds the file of the `expect`, its line and column, and the check as it is written. When the check is a comparison, with `==`, `!=`, `<`, `<=`, `>`, or `>=`, or a failed `expect_close`, `sides` holds what each side was, as `repr` writes it, and each side is worked out once. Any other check, `not (a == b)` among them, has no sides. A test that lists no `Alloc` can fail: the failure asks for its memory under a handler of its own.
+
