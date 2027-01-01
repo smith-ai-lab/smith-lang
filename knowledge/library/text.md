@@ -217,16 +217,16 @@ pub struct Utf8Error {
 
 fn from_utf8(bytes: Slice[Byte]) -> Result[str, Utf8Error]
 fn from_utf8_bytes(bytes: take List[Byte]) -> Result[str, Utf8Error]
-fn decode(bytes: List[Byte], at: Nat) -> Option[(u32, Nat)]
+fn decode(bytes: List[Byte], at: Nat) -> Option[(u32, 1..5)]
 fn encode(code: u32) -> Option[str] <Alloc>
 ```
 
-`decode` gives the number of the character that begins at `at`, and how many bytes it takes. A `str` is passed as the bytes, and so is any `List[u8]`, which need not be valid text.
+`decode` gives the number of the character that begins at `at`, and how many bytes it takes (`1..5`). A `str` is passed as the bytes, and so is any `List[u8]`, which need not be valid text. When `decode(bytes, at)` gives `.some((_, width))`, it ensures `at + width <= bytes.size`, so advancing an index by `width` in `loop decreases bytes.size - at` proves overflow safety and termination directly without extra guards.
 
 ```
 use std.text (decode, encode)
 
-fn demo() -> (Option[(u32, Nat)], Option[(u32, Nat)], Option[str]) <Alloc> {
+fn demo() -> (Option[(u32, 1..5)], Option[(u32, 1..5)], Option[str]) <Alloc> {
   (decode("abc", 1), decode("é", 0), encode(233))
 }
 ```

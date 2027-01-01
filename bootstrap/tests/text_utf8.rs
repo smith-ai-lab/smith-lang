@@ -29,6 +29,10 @@ pub const ONCE: &[Test] = &[
         decode_matches_rust_on_generated_bytes_and_positions,
     ),
     (
+        "decode_width_range_proves_bounds_and_loop_progress",
+        decode_width_range_proves_bounds_and_loop_progress,
+    ),
+    (
         "program_functions_named_like_text_and_utf8_are_called_as_written",
         program_functions_named_like_text_and_utf8_are_called_as_written,
     ),
@@ -94,7 +98,7 @@ fn pair(name: str, value: str) -> str <Alloc> {
   finish(take t)
 }
 
-fn demo_decode() -> (Option[(u32, Nat)], Option[(u32, Nat)], Option[(u32, Nat)]) {
+fn demo_decode() -> (Option[(u32, 1..5)], Option[(u32, 1..5)], Option[(u32, 1..5)]) {
   (decode("abc", 1), decode("é", 0), decode("a€", 1))
 }
 
@@ -444,6 +448,55 @@ fn decode_matches_rust_on_generated_bytes_and_positions() {
     generate::check(3092, 4, decode_batch, |cases| {
         run_decode_batch(cases);
     });
+}
+
+fn decode_width_range_proves_bounds_and_loop_progress() {
+    let source = r#"use std.console (Console, print)
+use std.int (saturating_add)
+use std.text (decode)
+
+fn accept_width(w: Nat) -> Nat
+  requires w >= 1 and w <= 4
+{
+  w
+}
+
+fn walk_bytes(bs: List[Byte]) -> (Nat, Nat, Nat) {
+  mut pos: Nat = 0
+  mut valid: Nat = 0
+  mut invalid: Nat = 0
+  mut width_sum: Nat = 0
+  loop decreases bs.size - pos {
+    if pos >= bs.size { break }
+    match decode(bs, pos) {
+      .some((cp, width)) {
+        narrowed: 1..5 = width
+        as_nat: Nat = accept_width(narrowed)
+        piece = bs[pos..pos + width]
+        if piece.size == as_nat and cp > 0 {
+          valid = saturating_add(valid, 1)
+          width_sum = saturating_add(width_sum, as_nat)
+        }
+        pos = pos + width
+      }
+      .none {
+        invalid = saturating_add(invalid, 1)
+        pos = pos + 1
+      }
+    }
+  }
+  (valid, invalid, width_sum)
+}
+
+fn main() <Console, Alloc> {
+  // 1-byte 'a', 2-byte 'é', 3-byte '中', 4-byte '😀'
+  print("{walk_bytes("aé中😀")}")
+  // Mix of valid UTF-8 and invalid bytes (0x80, 0xFF)
+  mixed: List[Byte] = [97, 128, 195, 169, 255, 228, 184, 173]
+  print("{walk_bytes(mixed)}")
+}
+"#;
+    assert_eq!(prints(source), "(4, 0, 10)\n(3, 2, 6)\n");
 }
 
 fn program_functions_named_like_text_and_utf8_are_called_as_written() {
