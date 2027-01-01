@@ -278,9 +278,10 @@ pub fn install_tasks_diagnosed(
             owned_alloc_fn: &owned_alloc_fn,
             summaries: &summaries,
         };
+        let mut seen_pos = std::collections::HashSet::new();
         for (k, uls) in unbounded_loops.iter().enumerate() {
             if k < program.functions.len() && !uls.is_empty() && uses[k].any() {
-                loop_diagnostics.extend(escape::diagnose_unbounded_loops(
+                for w in escape::diagnose_unbounded_loops(
                     &ctx,
                     k,
                     uls,
@@ -289,7 +290,11 @@ pub fn install_tasks_diagnosed(
                     &carry[k],
                     &carry_skips[k],
                     &rounds[k],
-                ));
+                ) {
+                    if seen_pos.insert(w.pos) {
+                        loop_diagnostics.push(w);
+                    }
+                }
             }
         }
     }

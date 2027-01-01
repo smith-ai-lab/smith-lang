@@ -94,7 +94,11 @@ pub const MACHINE: &[Test] = &[
 fn run_checked(source: &str) -> (Vec<u8>, usize) {
     let mut program = lower(source.as_bytes())
         .unwrap_or_else(|e| panic!("failed to compile:\n{e:?}\n--- source ---\n{source}"));
-    assert_eq!(scalar::check(&program), Ok(()), "malformed IR for:\n{source}");
+    assert_eq!(
+        scalar::check(&program),
+        Ok(()),
+        "malformed IR for:\n{source}"
+    );
     let (plain, peak) = scalar::run_peak_memory(&program, usize::MAX);
     assert_eq!(plain.status, 0, "plain run failed for:\n{source}");
     let passed = scalar::passes(&program);
@@ -490,10 +494,7 @@ fn main() <Console, Alloc> {
 }
 "#;
     let bytes = compile(source.as_bytes(), target).expect("compiles");
-    let dir = std::env::temp_dir().join(format!(
-        "smith-loop-reclaim-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("smith-loop-reclaim-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let bin = dir.join("program");
     std::fs::write(&bin, &bytes).expect("write binary");
@@ -801,8 +802,8 @@ fn main() <Console, Alloc, Diverge> {
   }
 }
 "#;
-    let warnings = smith::check(chain_leak.as_bytes())
-        .unwrap_or_else(|e| panic!("unexpected errors: {e:?}"));
+    let warnings =
+        smith::check(chain_leak.as_bytes()).unwrap_or_else(|e| panic!("unexpected errors: {e:?}"));
     let expected_pos = open_loop_pos(chain_leak);
     assert_eq!(
         warnings.len(),
@@ -844,8 +845,8 @@ fn main() <Console, Alloc, Diverge> {
   print("{a}|{b}|{c}")
 }
 "#;
-    let warnings = smith::check(shift3_leak.as_bytes())
-        .unwrap_or_else(|e| panic!("unexpected errors: {e:?}"));
+    let warnings =
+        smith::check(shift3_leak.as_bytes()).unwrap_or_else(|e| panic!("unexpected errors: {e:?}"));
     assert_eq!(
         warnings.len(),
         1,
@@ -1050,6 +1051,3 @@ fn main() <Console, Alloc, Diverge> {
         "intentionally accumulating `List` loop must not warn, got: {warnings:?}"
     );
 }
-
-
-
