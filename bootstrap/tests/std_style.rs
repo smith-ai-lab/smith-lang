@@ -50,6 +50,10 @@ pub const ONCE: &[Test] = &[
         "style_sanitizes_css_injection_in_values_and_identifiers",
         style_sanitizes_css_injection_in_values_and_identifiers,
     ),
+    (
+        "style_supports_separate_token_layer_and_rule_layer",
+        style_supports_separate_token_layer_and_rule_layer,
+    ),
 ];
 
 fn eval_stdout(source: &str) -> String {
@@ -867,3 +871,185 @@ fn main() <Console, Alloc> {
         "valid @supports selector should be preserved:\n{out}"
     );
 }
+
+fn style_supports_separate_token_layer_and_rule_layer() {
+    let source = r##"use std.console (Console, print)
+use std.style (
+  Style, VariantStyle, class_of, css, css_color, hex, keyframe, keyframes, mode_color, new_sheet,
+  supports_class_of, transparent
+)
+
+fn main() <Console, Alloc> {
+  surface = css_color("--surface", hex("#ffffff"), dark: .some(hex("#09090b")))
+  card = Style(display: .some(.flex), bg: .some(surface))
+
+  // 1. Default layer without token_layer: tokens and rules stay in one @layer utilities block.
+  mut s_default = new_sheet(layer: "utilities")
+  _ = class_of(mut s_default, card)
+  print("DEFAULT_BEGIN")
+  print("{css(s_default)}")
+  print("DEFAULT_END")
+
+  // 2. Separate token_layer ("theme") and rule layer ("utilities").
+  mut s_split = new_sheet(layer: "utilities", token_layer: "theme", theme_attr: "data-theme")
+  mode_color(mut s_split, "[data-xr=\"1\"]", surface, transparent())
+  keyframes(mut s_split, "fade", [keyframe("from", VariantStyle(opacity: .some(0.0)))])
+  _ = class_of(mut s_split, card)
+  _ = supports_class_of(mut s_split, "(display: grid)", VariantStyle(opacity: .some(0.5)))
+  print("SPLIT_BEGIN")
+  print("{css(s_split)}")
+  print("SPLIT_END")
+
+  // 3. Same layer and token_layer: single @layer utilities block.
+  mut s_same = new_sheet(layer: "utilities", token_layer: "utilities")
+  _ = class_of(mut s_same, card)
+  print("SAME_BEGIN")
+  print("{css(s_same)}")
+  print("SAME_END")
+
+  // 4. token_layer set with empty rule layer: tokens in @layer theme, rules unlayered.
+  mut s_unlayered_rules = new_sheet(token_layer: "theme")
+  _ = class_of(mut s_unlayered_rules, card)
+  print("UNLAYERED_RULES_BEGIN")
+  print("{css(s_unlayered_rules)}")
+  print("UNLAYERED_RULES_END")
+
+  // 5. Separate token_layer with no tokens: omits empty @layer theme block.
+  mut s_no_tokens = new_sheet(layer: "utilities", token_layer: "theme")
+  _ = class_of(mut s_no_tokens, Style(display: .some(.flex)))
+  print("NO_TOKENS_BEGIN")
+  print("{css(s_no_tokens)}")
+  print("NO_TOKENS_END")
+
+  // 6. Sanitization blocks CSS injection in token_layer and layer.
+  mut s_inject = new_sheet(
+    layer: "utilities\}</style><script>",
+    token_layer: "theme\";\}</style><script>alert(1)</script>",
+  )
+  _ = class_of(mut s_inject, card)
+  print("INJECT_BEGIN")
+  print("{css(s_inject)}")
+  print("INJECT_END")
+}
+"##;
+
+    let out = eval_stdout(source);
+    let section = |name: &str| -> &str {
+        let start_marker = format!("{name}_BEGIN\n");
+        let end_marker = format!("\n{name}_END");
+        let start = out
+            .find(&start_marker)
+            .unwrap_or_else(|| panic!("missing {start_marker} in:\n{out}"))
+            + start_marker.len();
+        let end = out[start..]
+            .find(&end_marker)
+            .unwrap_or_else(|| panic!("missing {end_marker} in:\n{out}"))
+            + start;
+        &out[start..end]
+    };
+
+    // 1. Default behavior unchanged.
+    let def = section("DEFAULT");
+    assert_eq!(def.matches("@layer utilities {").count(), 1, "def:\n{def}");
+    assert!(def.contains(":root {"), "def:\n{def}");
+    assert!(def.contains(".flex { display: flex; }"), "def:\n{def}");
+
+    // 2. Separate @layer theme (tokens + dark + custom modes) and @layer utilities (rules + keyframes + supports).
+    let split = section("SPLIT");
+    let theme_idx = split.find("@layer theme {\n").expect("@layer theme");
+    let utils_idx = split
+        .find("@layer utilities {\n")
+        .expect("@layer utilities");
+    assert!(
+        theme_idx < utils_idx,
+        "@layer theme must precede @layer utilities:\n{split}"
+    );
+    let theme_block = &split[theme_idx..utils_idx];
+    let utils_block = &split[utils_idx..];
+
+    assert!(theme_block.contains(":root {"), "theme_block:\n{theme_block}");
+    assert!(
+        theme_block.contains(":root:not([data-theme=\"light\"]) {"),
+        "theme_block:\n{theme_block}"
+    );
+    assert!(
+        theme_block.contains(":root[data-theme=\"dark\"] {"),
+        "theme_block:\n{theme_block}"
+    );
+    assert!(
+        theme_block.contains("[data-xr=\"1\"] { --surface: transparent; }"),
+        "theme_block:\n{theme_block}"
+    );
+    assert!(
+        !theme_block.contains(".flex"),
+        "atomic rule leaked into @layer theme:\n{theme_block}"
+    );
+
+    assert!(
+        utils_block.contains(".flex { display: flex; }"),
+        "utils_block:\n{utils_block}"
+    );
+    assert!(
+        utils_block.contains(".bg-surface { background-color: var(--surface); }"),
+        "utils_block:\n{utils_block}"
+    );
+    assert!(
+        utils_block.contains("@keyframes fade {"),
+        "utils_block:\n{utils_block}"
+    );
+    assert!(
+        utils_block.contains("@supports (display: grid) {"),
+        "utils_block:\n{utils_block}"
+    );
+    assert!(
+        !utils_block.contains(":root"),
+        "token declaration leaked into @layer utilities:\n{utils_block}"
+    );
+
+    // 3. Same layer and token_layer collapses into one @layer utilities block.
+    let same = section("SAME");
+    assert_eq!(same, def, "token_layer == layer should match single-layer output");
+
+    // 4. token_layer set with empty rule layer: tokens in @layer theme, rules unlayered.
+    let unlayered = section("UNLAYERED_RULES");
+    assert_eq!(
+        unlayered.matches("@layer ").count(),
+        1,
+        "only @layer theme expected:\n{unlayered}"
+    );
+    let close_theme = unlayered
+        .find(":root.dark {\n  --surface: #09090b;\n}\n}\n")
+        .expect("closing brace of @layer theme");
+    let after_theme = &unlayered[close_theme..];
+    assert!(
+        after_theme.contains(".flex { display: flex; }"),
+        "rules must follow @layer theme unlayered:\n{unlayered}"
+    );
+
+    // 5. No tokens: no empty @layer theme block emitted.
+    let no_tokens = section("NO_TOKENS");
+    assert!(
+        !no_tokens.contains("@layer theme"),
+        "empty @layer theme should not be emitted:\n{no_tokens}"
+    );
+    assert!(
+        no_tokens.contains("@layer utilities {\n.flex { display: flex; }\n}"),
+        "no_tokens:\n{no_tokens}"
+    );
+
+    // 6. Sanitization blocks CSS injection.
+    let inject = section("INJECT");
+    assert!(
+        !inject.contains("</style>"),
+        "CSS injection leaked </style>:\n{inject}"
+    );
+    assert!(
+        !inject.contains("<script>"),
+        "CSS injection leaked <script>:\n{inject}"
+    );
+    assert!(
+        !inject.contains("\";}"),
+        "CSS injection leaked quote/brace:\n{inject}"
+    );
+}
+

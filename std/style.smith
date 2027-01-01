@@ -666,6 +666,7 @@ struct AtomicRule {
 
 pub struct Sheet {
   layer: str
+  token_layer: str
   prefix: str
   theme_attr: str
   tokens: List[TokenDecl]
@@ -682,9 +683,16 @@ pub struct Sheet {
   captured_decls: List[(str, str)]
 }
 
-pub fn new_sheet(; layer: str = "", prefix: str = "", theme_attr: str = "") -> Sheet {
+pub fn new_sheet(
+  ;
+  layer: str = "",
+  prefix: str = "",
+  theme_attr: str = "",
+  token_layer: str = "",
+) -> Sheet {
   Sheet(
     layer: layer,
+    token_layer: token_layer,
     prefix: prefix,
     theme_attr: theme_attr,
     tokens: [],
@@ -1719,8 +1727,7 @@ fn emit_media_rules(t: mut Text, rules: List[AtomicRule], kind: VariantKind, que
   emit_media_rules_with_prefix(mut t, rules, kind, query, "")
 }
 
-fn emit_sheet_body(t: mut Text, s: Sheet) <Alloc> {
-  theme_attr = sanitize_css_ident(s.theme_attr)
+fn emit_token_blocks(t: mut Text, s: Sheet, theme_attr: str) <Alloc> {
   media_dark_root = if theme_attr.size > 0 {
     ":root:not([{theme_attr}=\"light\"])"
   } else {
@@ -1731,12 +1738,6 @@ fn emit_sheet_body(t: mut Text, s: Sheet) <Alloc> {
   } else {
     ":root.dark"
   }
-  media_dark_prefix = if theme_attr.size > 0 {
-    ":root:not([{theme_attr}=\"light\"]) "
-  } else {
-    ""
-  }
-  explicit_dark_prefix = "{explicit_dark_root} "
 
   if s.tokens.size > 0 {
     append(mut t, ":root \{\n")
@@ -1802,6 +1803,20 @@ fn emit_sheet_body(t: mut Text, s: Sheet) <Alloc> {
     append(mut t, m.value)
     append(mut t, "; \}\n")
   }
+}
+
+fn emit_rule_blocks(t: mut Text, s: Sheet, theme_attr: str) <Alloc> {
+  explicit_dark_root = if theme_attr.size > 0 {
+    ":root[{theme_attr}=\"dark\"]"
+  } else {
+    ":root.dark"
+  }
+  media_dark_prefix = if theme_attr.size > 0 {
+    ":root:not([{theme_attr}=\"light\"]) "
+  } else {
+    ""
+  }
+  explicit_dark_prefix = "{explicit_dark_root} "
 
   emit_rules_for(mut t, s.rules, .base, "", "")
   emit_rules_for(mut t, s.rules, .hover, ":hover", "")
@@ -1850,14 +1865,42 @@ fn emit_sheet_body(t: mut Text, s: Sheet) <Alloc> {
 
 pub fn css(s: Sheet) -> str <Alloc> {
   mut t = new_text()
-  if s.layer.size > 0 {
-    append(mut t, "@layer ")
-    append(mut t, s.layer)
-    append(mut t, " \{\n")
-    emit_sheet_body(mut t, s)
-    append(mut t, "\}\n")
+  theme_attr = sanitize_css_ident(s.theme_attr)
+  safe_layer = sanitize_css_ident(s.layer)
+  safe_token_layer = sanitize_css_ident(s.token_layer)
+  if safe_token_layer.size == 0 or safe_token_layer == safe_layer {
+    if safe_layer.size > 0 {
+      append(mut t, "@layer ")
+      append(mut t, safe_layer)
+      append(mut t, " \{\n")
+      emit_token_blocks(mut t, s, theme_attr)
+      emit_rule_blocks(mut t, s, theme_attr)
+      append(mut t, "\}\n")
+    } else {
+      emit_token_blocks(mut t, s, theme_attr)
+      emit_rule_blocks(mut t, s, theme_attr)
+    }
   } else {
-    emit_sheet_body(mut t, s)
+    has_tokens = s.tokens.size > 0 or s.modes.size > 0
+    if has_tokens {
+      append(mut t, "@layer ")
+      append(mut t, safe_token_layer)
+      append(mut t, " \{\n")
+      emit_token_blocks(mut t, s, theme_attr)
+      append(mut t, "\}\n")
+    }
+    has_rules = s.rules.size > 0 or s.keyframes_list.size > 0 or s.supports_rules.size > 0
+    if has_rules {
+      if safe_layer.size > 0 {
+        append(mut t, "@layer ")
+        append(mut t, safe_layer)
+        append(mut t, " \{\n")
+        emit_rule_blocks(mut t, s, theme_attr)
+        append(mut t, "\}\n")
+      } else {
+        emit_rule_blocks(mut t, s, theme_attr)
+      }
+    }
   }
   finish(take t)
 }
