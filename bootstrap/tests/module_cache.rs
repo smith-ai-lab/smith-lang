@@ -47,6 +47,10 @@ pub const ONCE: &[Test] = &[
         "non_template_transitive_std_import_hits_entry_cache_and_invalidates",
         non_template_transitive_std_import_hits_entry_cache_and_invalidates,
     ),
+    (
+        "non_template_fn_invoking_local_template_in_interp_expands",
+        non_template_fn_invoking_local_template_in_interp_expands,
+    ),
 ];
 
 const FIFTY_LINE_PROGRAM: &str = "\
@@ -850,4 +854,29 @@ fn main() {
         assert!(tpl.is_empty(), "unexpected warnings: {tpl:?}");
     });
 }
+
+fn non_template_fn_invoking_local_template_in_interp_expands() {
+    let helper = "\
+fn make[n: Nat]() -> Nat {
+  n
+}
+
+pub fn label() -> str <Alloc> {
+  \"n={make[4]()}\"
+}
+";
+    let main_src = br#"use helper (label)
+use std.console (Console, print)
+
+fn main() <Console, Alloc> {
+  print(label())
+}
+"#;
+    let program = smith::lower_project(main_src, &[("helper", helper)])
+        .expect("non-template fn invoking local template inside interp must compile");
+    let out = smith::scalar::run(&program);
+    assert_eq!(out.status, 0);
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "n=4\n");
+}
+
 
