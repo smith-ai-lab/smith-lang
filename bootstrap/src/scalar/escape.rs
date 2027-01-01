@@ -46,9 +46,14 @@ pub struct CallSummaries {
     /// Flat `[a]` per function: whether the function (or a callee) stores an
     /// address or 64-bit word into memory reachable from parameter `a`.
     arg_stored: Vec<bool>,
-    /// Per function: parameter pairs `(a1, a2)` that share an equivalence group
-    /// inside the function and at least one of which is mutated (`arg_stored`).
-    mutated_arg_pairs: Vec<Vec<(usize, usize)>>,
+    /// Flat `[a]` per function: whether memory reachable from parameter `a`
+    /// had an address or 64-bit word loaded out of it that was subsequently
+    /// mutated.
+    arg_loaded_mutated: Vec<bool>,
+    /// Per function: canonical sorted parameter-index groups (len >= 2) whose
+    /// parameters share an equivalence class inside the function and at least
+    /// one of which is mutated (`arg_stored`).
+    mutated_arg_groups: Vec<Vec<Vec<usize>>>,
     /// Flat `[r]` per function: whether result `r` (when `Type::Address`)
     /// cannot alias any input parameter of the function.
     result_fresh: Vec<bool>,
@@ -85,7 +90,8 @@ impl CallSummaries {
             arg_to_result: vec![false; total_a2r],
             result_to_result: vec![false; total_r2r],
             arg_stored: vec![false; total_stored],
-            mutated_arg_pairs: vec![Vec::new(); nf],
+            arg_loaded_mutated: vec![false; total_stored],
+            mutated_arg_groups: vec![Vec::new(); nf],
             result_fresh: vec![false; total_fresh],
         };
         for (k, &is_forced) in forced.iter().enumerate() {
@@ -94,6 +100,7 @@ impl CallSummaries {
                 summaries.arg_to_result[m.a2r_off..m.a2r_off + m.np * m.nr].fill(true);
                 summaries.result_to_result[m.r2r_off..m.r2r_off + m.nr * m.nr].fill(true);
                 summaries.arg_stored[m.stored_off..m.stored_off + m.np].fill(true);
+                summaries.arg_loaded_mutated[m.stored_off..m.stored_off + m.np].fill(true);
             }
         }
         // Build CSR reverse call graph (`callee -> callers`) with O(1) heap
@@ -151,7 +158,8 @@ impl CallSummaries {
                 }
                 let mut fn_changed = false;
                 let (mut groups, constant, _) = grouped_with(f, Some(&summaries));
-                let mutated = mutated_values(f, &mut groups, &constant, &summaries);
+                let (mutated, loaded_mutated_group) =
+                    mutated_values(f, &mut groups, &constant, &summaries);
                 let m_np = summaries.meta[k].np;
                 let m_nr = summaries.meta[k].nr;
                 let a2r_off = summaries.meta[k].a2r_off;
@@ -166,6 +174,10 @@ impl CallSummaries {
                     let ga = groups.find(p.0);
                     if mutated[p.0] && !summaries.arg_stored[stored_off + a] {
                         summaries.arg_stored[stored_off + a] = true;
+                        fn_changed = true;
+                    }
+                    if loaded_mutated_group[ga] && !summaries.arg_loaded_mutated[stored_off + a] {
+                        summaries.arg_loaded_mutated[stored_off + a] = true;
                         fn_changed = true;
                     }
                     param_groups.push((ga, a, mutated[p.0]));
@@ -188,7 +200,7 @@ impl CallSummaries {
                 }
                 if param_groups.len() > 1 {
                     param_groups.sort_unstable();
-                    let mut new_pairs: Vec<(usize, usize)> = Vec::new();
+                    let mut new_groups: Vec<Vec<usize>> = Vec::new();
                     let mut start = 0;
                     while start < param_groups.len() {
                         let g = param_groups[start].0;
@@ -197,16 +209,17 @@ impl CallSummaries {
                             end += 1;
                         }
                         if end - start > 1 && param_groups[start..end].iter().any(|&(_, _, m)| m) {
-                            let first = param_groups[start].1;
-                            for &(_, other, _) in &param_groups[(start + 1)..end] {
-                                new_pairs.push((first, other));
-                            }
+                            let grp: Vec<usize> = param_groups[start..end]
+                                .iter()
+                                .map(|&(_, a, _)| a)
+                                .collect();
+                            new_groups.push(grp);
                         }
                         start = end;
                     }
-                    new_pairs.sort_unstable();
-                    if new_pairs != summaries.mutated_arg_pairs[k] {
-                        summaries.mutated_arg_pairs[k] = new_pairs;
+                    new_groups.sort_unstable();
+                    if new_groups != summaries.mutated_arg_groups[k] {
+                        summaries.mutated_arg_groups[k] = new_groups;
                         fn_changed = true;
                     }
                 }
@@ -285,10 +298,20 @@ impl CallSummaries {
         self.forced.get(function).copied().unwrap_or(true)
     }
 
-    pub fn mutated_arg_pairs(&self, function: usize) -> &[(usize, usize)] {
-        self.mutated_arg_pairs
+    pub fn mutated_arg_groups(&self, function: usize) -> &[Vec<usize>] {
+        self.mutated_arg_groups
             .get(function)
             .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn arg_loaded_mutated(&self, function: usize, arg_idx: usize) -> bool {
+        let Some(m) = self.meta.get(function) else {
+            return true;
+        };
+        if arg_idx >= m.np {
+            return false;
+        }
+        self.arg_loaded_mutated[m.stored_off + arg_idx]
     }
 
     pub fn result_is_fresh(&self, function: usize, result_idx: usize) -> bool {
@@ -1058,9 +1081,9 @@ fn grouped_with(f: &Function, summaries: Option<&CallSummaries>) -> (Groups, Vec
                                 Some(s) => {
                                     s.is_forced(*function)
                                         || s.arg_stored(*function, a)
-                                        || s.mutated_arg_pairs(*function)
+                                        || s.mutated_arg_groups(*function)
                                             .iter()
-                                            .any(|&(a1, a2)| a1 == a || a2 == a)
+                                            .any(|grp| grp.contains(&a))
                                         || (0..i.results.len())
                                             .any(|r| s.arg_to_result(*function, a, r))
                                 }
@@ -1166,13 +1189,16 @@ fn grouped_with(f: &Function, summaries: Option<&CallSummaries>) -> (Groups, Vec
                                 }
                             }
                         } else {
-                            for &(a1, a2) in s.mutated_arg_pairs(*function) {
-                                if a1 < args.len()
-                                    && a2 < args.len()
-                                    && holds(&args[a1])
-                                    && holds(&args[a2])
-                                {
-                                    join(args[a1], args[a2]);
+                            for grp in s.mutated_arg_groups(*function) {
+                                let mut first: Option<Value> = None;
+                                for &a in grp {
+                                    if a < args.len() && holds(&args[a]) && !constant[args[a].0] {
+                                        if let Some(f0) = first {
+                                            join(f0, args[a]);
+                                        } else {
+                                            first = Some(args[a]);
+                                        }
+                                    }
                                 }
                             }
                             for (a, arg) in args.iter().enumerate() {
@@ -1268,7 +1294,7 @@ fn mutated_values(
     groups: &mut Groups,
     constant: &[bool],
     summaries: &CallSummaries,
-) -> Vec<bool> {
+) -> (Vec<bool>, Vec<bool>) {
     let n = f.types.len();
     let holds = |v: &Value| f.types[v.0] == Type::Address || f.types[v.0] == Type::Int(Bits::B64);
     let mut mutated = vec![false; n];
@@ -1282,8 +1308,15 @@ fn mutated_values(
                 }
                 Op::Call { function, args } => {
                     for (a, arg) in args.iter().enumerate() {
-                        if holds(arg) && !constant[arg.0] && summaries.arg_stored(*function, a) {
-                            mutated[arg.0] = true;
+                        if holds(arg) && !constant[arg.0] {
+                            if summaries.arg_stored(*function, a) {
+                                mutated[arg.0] = true;
+                            }
+                            if summaries.is_forced(*function)
+                                || summaries.arg_loaded_mutated(*function, a)
+                            {
+                                loaded_mutated_group[groups.find(arg.0)] = true;
+                            }
                         }
                     }
                 }
@@ -1294,6 +1327,7 @@ fn mutated_values(
                     for arg in args {
                         if holds(arg) && !constant[arg.0] {
                             mutated[arg.0] = true;
+                            loaded_mutated_group[groups.find(arg.0)] = true;
                         }
                     }
                 }
@@ -1361,23 +1395,29 @@ fn mutated_values(
                                 for (a, arg) in args.iter().enumerate() {
                                     if holds(arg) && summaries.arg_to_result(*function, a, r) {
                                         mark_val(&mut mutated, constant, &mut changed, *arg);
+                                        if !constant[arg.0] {
+                                            let g = groups.find(arg.0);
+                                            if !loaded_mutated_group[g] {
+                                                loaded_mutated_group[g] = true;
+                                                changed = true;
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
-                        for &(a1, a2) in summaries.mutated_arg_pairs(*function) {
-                            if a1 < args.len()
-                                && a2 < args.len()
-                                && holds(&args[a1])
-                                && holds(&args[a2])
-                            {
-                                let g1 = !constant[args[a1].0]
-                                    && loaded_mutated_group[groups.find(args[a1].0)];
-                                let g2 = !constant[args[a2].0]
-                                    && loaded_mutated_group[groups.find(args[a2].0)];
-                                if g1 || g2 {
-                                    mark_val(&mut mutated, constant, &mut changed, args[a1]);
-                                    mark_val(&mut mutated, constant, &mut changed, args[a2]);
+                        for grp in summaries.mutated_arg_groups(*function) {
+                            let any_loaded = grp.iter().any(|&a| {
+                                a < args.len()
+                                    && holds(&args[a])
+                                    && !constant[args[a].0]
+                                    && loaded_mutated_group[groups.find(args[a].0)]
+                            });
+                            if any_loaded {
+                                for &a in grp {
+                                    if a < args.len() && holds(&args[a]) {
+                                        mark_val(&mut mutated, constant, &mut changed, args[a]);
+                                    }
                                 }
                             }
                         }
@@ -1391,7 +1431,7 @@ fn mutated_values(
         }
     }
 
-    mutated
+    (mutated, loaded_mutated_group)
 }
 
 /// The rounds of the function's loops that end by releasing what they took.
