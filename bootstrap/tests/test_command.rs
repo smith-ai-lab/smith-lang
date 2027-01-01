@@ -32,6 +32,14 @@ pub const ONCE: &[Test] = &[
         "a_folder_with_no_test_files_or_a_non_test_file_is_refused_with_a_clear_message",
         a_folder_with_no_test_files_or_a_non_test_file_is_refused_with_a_clear_message,
     ),
+    (
+        "a_test_file_with_a_lex_or_parse_error_is_refused_at_its_own_location",
+        a_test_file_with_a_lex_or_parse_error_is_refused_at_its_own_location,
+    ),
+    (
+        "a_sibling_module_with_a_lex_or_parse_error_is_refused_at_its_own_location",
+        a_sibling_module_with_a_lex_or_parse_error_is_refused_at_its_own_location,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -807,4 +815,115 @@ fn multiple_folders_run_each_with_its_own_module_root() {
         stderr(&ran)
     );
     ends_as_a_run(&ran, &expected_results);
+}
+
+/// A lex or parse error in a `*_test.smith` file is reported directly at that
+/// file's path, line, and column in both single-file (`smith test <file>`) and
+/// directory (`smith test`) modes, rather than emitting an empty harness.
+fn a_test_file_with_a_lex_or_parse_error_is_refused_at_its_own_location() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "files/main_test.smith",
+            "use std.test (Failed, expect)\n\nfn test_lex() -> Result[(), Failed] {\n  s = \"unterminated\n  expect { true }\n}\n",
+            "\"",
+        ),
+        (
+            "foo_test.smith",
+            "use std.test (Failed, expect)\n\nfn test_parse( {\n  expect { true }\n}\n",
+            "{",
+        ),
+    ];
+    for &(path, source, marker) in cases {
+        let line = source
+            .lines()
+            .position(|l| l.contains(marker))
+            .unwrap()
+            + 1;
+        let col = source
+            .lines()
+            .nth(line - 1)
+            .unwrap()
+            .find(marker)
+            .unwrap()
+            + 1;
+        let at = format!("{path}:{line}:{col}: ");
+        let dir = project("broken-test-file", &[(path.to_string(), source.to_string())]);
+        for args in [&["test", path][..], &["test"][..]] {
+            let ran = smith(&dir, args);
+            assert_eq!(
+                ran.status.code(),
+                Some(1),
+                "args={args:?} stdout={} stderr={}",
+                stdout(&ran),
+                stderr(&ran)
+            );
+            let err = stderr(&ran);
+            assert!(
+                err.lines().any(|l| l.starts_with(&at)),
+                "expected error at `{at}` for args={args:?}, got:\n{err}"
+            );
+            assert!(
+                !err.contains("tests:"),
+                "unexpected synthetic harness error for args={args:?}:\n{err}"
+            );
+        }
+    }
+}
+
+/// A lex or parse error in a sibling module imported by a `*_test.smith` file
+/// is reported at the sibling module's path, line, and column in both
+/// single-file (`smith test <file>`) and directory (`smith test`) modes.
+fn a_sibling_module_with_a_lex_or_parse_error_is_refused_at_its_own_location() {
+    let test_src = "use helper (val)\nuse std.test (Failed, expect)\n\nfn test_val() -> Result[(), Failed] {\n  expect { val() == 1 }\n}\n";
+    let cases: &[(&str, &str)] = &[
+        (
+            "pub fn val() -> str {\n  \"unterminated\n}\n",
+            "\"",
+        ),
+        (
+            "pub fn val( {\n  1\n}\n",
+            "{",
+        ),
+    ];
+    for &(helper_src, marker) in cases {
+        let line = helper_src
+            .lines()
+            .position(|l| l.contains(marker))
+            .unwrap()
+            + 1;
+        let col = helper_src
+            .lines()
+            .nth(line - 1)
+            .unwrap()
+            .find(marker)
+            .unwrap()
+            + 1;
+        let at = format!("helper.smith:{line}:{col}: ");
+        let dir = project(
+            "broken-sibling-module",
+            &[
+                ("helper.smith".to_string(), helper_src.to_string()),
+                ("foo_test.smith".to_string(), test_src.to_string()),
+            ],
+        );
+        for args in [&["test", "foo_test.smith"][..], &["test"][..]] {
+            let ran = smith(&dir, args);
+            assert_eq!(
+                ran.status.code(),
+                Some(1),
+                "args={args:?} stdout={} stderr={}",
+                stdout(&ran),
+                stderr(&ran)
+            );
+            let err = stderr(&ran);
+            assert!(
+                err.lines().any(|l| l.starts_with(&at)),
+                "expected error at `{at}` for args={args:?}, got:\n{err}"
+            );
+            assert!(
+                !err.contains("tests:"),
+                "unexpected synthetic harness error for args={args:?}:\n{err}"
+            );
+        }
+    }
 }

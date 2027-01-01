@@ -1048,7 +1048,7 @@ fn test_in(
                     (number - 1, t.name.clone())
                 })
                 .collect();
-            if chosen.is_empty() && tests.parses {
+            if chosen.is_empty() {
                 continue;
             }
             let module = path.trim_end_matches(".smith").replace('/', ".");

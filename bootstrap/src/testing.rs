@@ -57,25 +57,15 @@ pub const RUNS: usize = 100;
 /// The tests of a file, and the `use` lines of the effects they list.
 pub struct Tests {
     pub tests: Vec<Test>,
-    /// Whether the file parses. One that does not has no tests here, and is
-    /// built all the same, so that its errors are said.
-    pub parses: bool,
     /// The names each `use` of the file lists that are effects a test lists,
     /// by the module, each as it is written: `name` or `name as alias`.
     imports: Vec<(String, Vec<(String, String)>)>,
 }
 
-/// The tests of a file of tests, or the errors that refuse a function named
-/// `test_` that is not a test. A file that does not parse has no tests here:
-/// its errors are said where it is built.
+/// The tests of a file of tests, or the lex, parse, or signature errors that
+/// refuse it.
 pub fn read(source: &str) -> Result<Tests, Vec<Error>> {
-    let Ok(file) = lexer::lex(source.as_bytes()).and_then(|t| parser::parse_library(&t)) else {
-        return Ok(Tests {
-            tests: Vec::new(),
-            parses: false,
-            imports: Vec::new(),
-        });
-    };
+    let file = lexer::lex(source.as_bytes()).and_then(|t| parser::parse_library(&t))?;
     let failed = failed_name(&file);
     let key = listed(&file, "std.random", "Key").or_else(|| {
         let local = file.structs.iter().any(|s| s.name == "Key")
@@ -150,11 +140,7 @@ pub fn read(source: &str) -> Result<Tests, Vec<Error>> {
         }
     }
     if errors.is_empty() {
-        Ok(Tests {
-            tests,
-            parses: true,
-            imports,
-        })
+        Ok(Tests { tests, imports })
     } else {
         Err(errors)
     }
@@ -358,15 +344,8 @@ pub fn program(files: &[File], width: usize, seed: u64) -> String {
         }
     }
     for file in files {
-        let ks: Vec<String> = (file.chosen.iter())
-            .map(|(k, _)| format!("smith_test_{k}"))
-            .collect();
-        if ks.is_empty() {
-            // A file that does not parse is imported for its errors alone.
-            add(file.module, String::new());
-        }
-        for k in ks {
-            add(file.module, k);
+        for (k, _) in file.chosen {
+            add(file.module, format!("smith_test_{k}"));
         }
         for (module, names) in &file.tests.imports {
             for (name, alias) in names {
@@ -396,11 +375,6 @@ pub fn program(files: &[File], width: usize, seed: u64) -> String {
     let mut t = String::new();
     uses.sort();
     for (module, names) in &uses {
-        let names: Vec<&str> = names
-            .iter()
-            .map(String::as_str)
-            .filter(|n| !n.is_empty())
-            .collect();
         t.push_str(&format!("use {module} ({})\n", names.join(", ")));
     }
     let effects = effects.join(", ");
