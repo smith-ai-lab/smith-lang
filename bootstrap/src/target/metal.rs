@@ -1086,6 +1086,7 @@ mod imp {
         sel_end_enc: Sel,
         sel_commit: Sel,
         sel_wait: Sel,
+        sel_wait_sched: Sel,
         sel_status: Sel,
         sel_error: Sel,
         sel_retain: Sel,
@@ -1170,6 +1171,7 @@ mod imp {
             let sel_end_enc = libs.sel(c"endEncoding");
             let sel_commit = libs.sel(c"commit");
             let sel_wait = libs.sel(c"waitUntilCompleted");
+            let sel_wait_sched = libs.sel(c"waitUntilScheduled");
             let sel_status = libs.sel(c"status");
             let sel_error = libs.sel(c"error");
             let sel_retain = libs.sel(c"retain");
@@ -1194,6 +1196,7 @@ mod imp {
                 sel_end_enc,
                 sel_commit,
                 sel_wait,
+                sel_wait_sched,
                 sel_status,
                 sel_error,
                 sel_retain,
@@ -3026,6 +3029,9 @@ mod imp {
                     self.libs
                         .msg_void_id(cmd_buf, self.libs.sel(c"presentDrawable:"), drawable);
                     self.libs.msg_void(cmd_buf, self.sel_commit);
+                    if prepared.iter().any(|d| !d.fragment_tex.is_null()) {
+                        self.libs.msg_void(cmd_buf, self.sel_wait_sched);
+                    }
                     let _ = self.libs.msg_id(cmd_buf, self.sel_retain);
                 }
                 committed_cmd = cmd_buf;
