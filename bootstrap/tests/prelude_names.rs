@@ -97,8 +97,9 @@ fn names() -> &'static [String] {
         for source in sources() {
             parameters(&source, &mut found, &mut defined);
         }
-        // `Nat` is a type the prelude lists, though no source of it defines one.
+        // `Nat` and `Int` are types the prelude lists, though no source of it defines them.
         defined.push("Nat".to_string());
+        defined.push("Int".to_string());
         found.retain(|n| !defined.contains(n));
         found.sort();
         found
