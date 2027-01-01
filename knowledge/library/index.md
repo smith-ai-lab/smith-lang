@@ -46,6 +46,7 @@ The modules of the standard library, one file each, named for the module. A modu
 - [secret.md](secret.md): `Secret[T]`, a value the time a program takes must not depend on, which cannot steer a branch or be an index.
 - [base64.md](base64.md): `std.base64`, which writes bytes as text in the base64 alphabet and reads them back, in the standard form and in the form for an address.
 - [sha2.md](sha2.md): `std.sha2`, with `sha256` and `hmac_sha256`, which signs bytes with a key that is a secret.
+- [aead.md](aead.md): `std.aead`, with HKDF-SHA256, ChaCha20-Poly1305, XChaCha20-Poly1305, AES-256-GCM, and constant-time comparison.
 - [p256.md](p256.md): `std.p256`, with `public_key` and `verify`, which verify ECDSA P-256 signatures over SHA-256.
 - [ed25519.md](ed25519.md): `std.ed25519`, with `public_key` and `verify`, which verify Ed25519 signatures.
 - [passkey.md](passkey.md): `std.passkey`, with `challenge`, `verify_registration`, and `verify_authentication`, which register passkeys and check sign-ins under WebAuthn Level 3.
