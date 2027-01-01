@@ -36,6 +36,10 @@ pub const ONCE: &[Test] = &[
         "struct_update_preserves_proof_discard_and_borrow_soundness",
         struct_update_preserves_proof_discard_and_borrow_soundness,
     ),
+    (
+        "large_boxed_struct_deserialize_indexed_array_and_closure_capture",
+        large_boxed_struct_deserialize_indexed_array_and_closure_capture,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -546,3 +550,57 @@ fn main() <Console, Alloc> {
         targets::runs_as(source.as_bytes(), target, &expected);
     }
 }
+
+fn large_boxed_struct_deserialize_indexed_array_and_closure_capture() {
+    let mut src = String::from(
+        r#"use std.console (Console, print)
+use std.deserialize (ReadError)
+use std.int (wrapping_add)
+use std.json (from_json)
+
+struct BigJson {
+"#,
+    );
+    for i in 0..132 {
+        src.push_str(&format!("  f{i}: i32 = {i}\n"));
+    }
+    src.push_str("}\n\nstruct BigArr {\n  arr: [4]i32 = [1, 2, 3, 4]\n");
+    for i in 0..128 {
+        src.push_str(&format!("  p{i}: i32 = 0\n"));
+    }
+    src.push_str(
+        r#"}
+
+fn parse_big(text: str) -> Result[BigJson, ReadError] <Alloc> {
+  from_json(text)
+}
+
+fn apply(f: fn(i32) -> i32, x: i32) -> i32 {
+  f(x)
+}
+
+fn main() <Console, Alloc> {
+  match parse_big("\{\"f0\":42,\"f131\":99\}") {
+    .ok(v) { print("{v.f0} {v.f65} {v.f131}") }
+    .err(_) { print("err") }
+  }
+
+  mut b = BigArr()
+  b.arr[0] = 10
+  mut idx: 0..4 = 2
+  b.arr[idx] = 30
+  print("{b.arr[0]} {b.arr[1]} {b.arr[2]} {b.arr[3]}")
+
+  captured: [128]i32 = for i { i }
+  extra: i32 = 10
+  add_captured = fn(x: i32) -> i32 {
+    wrapping_add(wrapping_add(wrapping_add(x, captured[1]), captured[127]), extra)
+  }
+  print("{apply(add_captured, 5)}")
+}
+"#,
+    );
+    let expected = run(&src);
+    assert_eq!(expected, says(&["42 65 99", "10 2 30 4", "143"]));
+}
+

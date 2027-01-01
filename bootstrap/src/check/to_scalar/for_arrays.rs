@@ -3492,10 +3492,11 @@ impl<'a> Lowering<'a> {
             return Ok((bound.ty, bound.values, bound.home));
         }
         let mut cur_ty = bound.ty.clone();
-        let mut cur_vals = self.open(out, &cur_ty, &bound.values);
+        let mut cur_vals = bound.values;
         for fname in fields {
             match &cur_ty {
                 Ty::Struct(s, args) => {
+                    let opened = self.open(out, &cur_ty, &cur_vals);
                     let mut start = 0usize;
                     let mut found = None;
                     for (fdef, fty_raw) in self.typed.defs.file.structs[*s]
@@ -3514,7 +3515,7 @@ impl<'a> Lowering<'a> {
                     let (fty, start, sz) = found.ok_or_else(|| {
                         format!("field `{fname}` not found while binding GPU input `{name}`")
                     })?;
-                    cur_vals = cur_vals[start..start + sz].to_vec();
+                    cur_vals = opened[start..start + sz].to_vec();
                     cur_ty = fty;
                 }
                 Ty::Tuple(items) => {
@@ -5108,6 +5109,18 @@ impl<'a> Lowering<'a> {
                 self.lower_ew_array_op(out, expr, ty, unary, float_bin, lhs_op.as_ref(), &rhs_op)
             }
             Ty::Struct(s, args) => {
+                let lhs_opened = lhs.map(|(lt, lv)| {
+                    if matches!(lt, Ty::Float(_)) {
+                        (lt, lv.to_vec())
+                    } else {
+                        (lt, self.open(out, lt, lv))
+                    }
+                });
+                let rhs_opened = if matches!(rhs.0, Ty::Float(_)) {
+                    rhs.1.to_vec()
+                } else {
+                    self.open(out, rhs.0, rhs.1)
+                };
                 let fields: Vec<Ty> = self.typed.defs.fields[*s]
                     .iter()
                     .map(|f| f.subst(args))
@@ -5117,9 +5130,9 @@ impl<'a> Lowering<'a> {
                 let mut r_off = 0usize;
                 for ft in &fields {
                     let n = self.scalars(ft).len();
-                    let l_slice = lhs.map(|(lt, lv)| {
+                    let l_slice = lhs_opened.as_ref().map(|(lt, lv)| {
                         if matches!(lt, Ty::Float(_)) {
-                            (lt, lv)
+                            (*lt, lv.as_slice())
                         } else {
                             let s = &lv[l_off..l_off + n];
                             l_off += n;
@@ -5127,9 +5140,9 @@ impl<'a> Lowering<'a> {
                         }
                     });
                     let r_slice = if matches!(rhs.0, Ty::Float(_)) {
-                        rhs
+                        (rhs.0, rhs_opened.as_slice())
                     } else {
-                        let s = &rhs.1[r_off..r_off + n];
+                        let s = &rhs_opened[r_off..r_off + n];
                         r_off += n;
                         (ft, s)
                     };
@@ -5139,7 +5152,7 @@ impl<'a> Lowering<'a> {
                         ),
                     );
                 }
-                result
+                self.close(out, ty, result)
             }
             _ => unreachable!("checked Vector field"),
         }

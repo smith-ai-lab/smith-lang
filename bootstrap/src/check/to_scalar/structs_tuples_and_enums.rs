@@ -46,6 +46,7 @@ impl<'a> Lowering<'a> {
         let defs = self.typed.defs;
         if defs.boxed[*s]
             || defs.secret == Some(*s)
+            || defs.env_lambda(*s).is_some()
             || defs.file.structs[*s].fields.is_empty()
             || self.component_boundary_structs.contains(s)
         {
@@ -64,7 +65,7 @@ impl<'a> Lowering<'a> {
                 break;
             }
         }
-        if large && self.contains_secret(ty) {
+        if large && (self.contains_secret(ty) || self.contains_boxed_array_only(ty)) {
             large = false;
         }
         self.boxed_struct_cache

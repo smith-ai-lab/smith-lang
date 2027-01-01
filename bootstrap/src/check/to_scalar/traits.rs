@@ -2171,6 +2171,7 @@ impl<'a> Lowering<'a> {
             values.extend(out.join(&self.scalars(&types[i]), ends));
         }
         self.test_proofs(out, c, s, &(&types, &values), &reader);
+        let values = self.close(out, &Ty::Struct(s, args.to_vec()), values);
         (reader, values)
     }
 
