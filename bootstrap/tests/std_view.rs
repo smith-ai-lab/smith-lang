@@ -61,6 +61,10 @@ pub const ONCE: &[Test] = &[
         "view_with_ui_handles_std_ui_effect_natively_and_renders_pixels",
         view_with_ui_handles_std_ui_effect_natively_and_renders_pixels,
     ),
+    (
+        "view_morph_and_ui_control_state_ops",
+        view_morph_and_ui_control_state_ops,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -961,6 +965,69 @@ fn main() <Console, Alloc> {
 }
 "##;
     assert_eq!(eval_stdout(source), "ui:updated:true:true\n");
+}
+
+fn view_morph_and_ui_control_state_ops() {
+    let source = r##"use std.console (Console, print)
+use std.ui (Ui)
+use std.ui
+use std.view
+
+fn run_ops() -> str <Ui, Alloc> {
+  ui.render("<div id=\"root\"><input id=\"q\" value=\"init\" checked=\"true\"/><details id=\"det\" open=\"\">Old</details></div>")
+  ui.swap("#det", .outer_morph, "<details id=\"det\">New</details>")
+  v1 = ui.get_value("#q")
+  c1 = ui.get_checked("#q")
+  ui.set_value("#q", "done")
+  ui.set_checked("#q", false)
+  v2 = ui.get_value("#q")
+  c2 = ui.get_checked("#q")
+  "{v1}:{c1}:{v2}:{c2}"
+}
+
+fn has_open_on_det(node: view.Node) -> bool {
+  match node {
+    .element(el) {
+      loop c in el.children {
+        match c {
+          .element(cel) {
+            match view.attr(c, "id") {
+              .some(id) {
+                if id == "det" {
+                  return match view.attr(c, "open") {
+                    .some(_) { true }
+                    .none { false }
+                  }
+                }
+              }
+              .none { }
+            }
+          }
+          .text(_) { }
+        }
+      }
+      false
+    }
+    .text(_) { false }
+  }
+}
+
+fn main() <Console, Alloc> {
+  seed = match view.parse("<div></div>") {
+    .ok(n) { n }
+    .err(_) { .text("") }
+  }
+  (doc, res) = view.with_ui(seed) { run_ops() }
+  kept_open = has_open_on_det(doc)
+  m_mode = view.parse_swap_mode("morph")
+  om_mode = view.parse_swap_mode("outerMorph")
+  print("{res}:open={kept_open}:{m_mode}:{om_mode}")
+}
+"##;
+    assert_eq!(
+        eval_stdout(source),
+        "init:true:done:false:open=true:.morph:.outer_morph\n"
+    );
 }
 
 

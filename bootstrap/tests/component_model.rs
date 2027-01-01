@@ -63,6 +63,10 @@ pub const ONCE: &[Test] = &[
         component_std_ui_measure_and_on_event_dispatch_runs_in_node,
     ),
     (
+        "component_std_ui_controls_and_morph_run_in_node",
+        component_std_ui_controls_and_morph_run_in_node,
+    ),
+    (
         "component_trait_method_with_handled_and_imported_effects",
         component_trait_method_with_handled_and_imported_effects,
     ),
@@ -1404,4 +1408,156 @@ pub fn get_value(k: str) -> str <Store, Alloc> {
         imported.wit
     );
 }
+
+fn component_std_ui_controls_and_morph_run_in_node() {
+    let source = br##"use std.ui (KeyEvent, SubmitEvent, Ui, dispatch_event, form_field, get_checked, get_value, set_checked, set_value, swap)
+
+pub fn on_event(id: str, payload: str) <Ui, Alloc> {
+  match id {
+    "save" {
+      _ = dispatch_event(payload) { ev: SubmitEvent ->
+        cur = get_value("#title")
+        done = get_checked("#done")
+        label = match form_field(ev, "title") {
+          .some(v) { v }
+          .none { cur }
+        }
+        set_value("#title", "")
+        set_checked("#done", not done)
+        swap("#list", .morph, "<li id=\"n\">{label}:{done}</li>")
+      }
+    }
+    "shortcut" {
+      _ = dispatch_event(payload) { ev: KeyEvent ->
+        if (ev.meta or ev.ctrl) and ev.key == "k" {
+          swap("#palette", .outer_morph, "<dialog id=\"palette\" open>Search</dialog>")
+        }
+      }
+    }
+    _ { }
+  }
+}
+"##;
+    let compiled = compile_component(source).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(compiled.bytes.starts_with(&COMPONENT_HEADER));
+    assert!(
+        compiled.wit.contains("morph") && compiled.wit.contains("outer-morph"),
+        "WIT missing morph/outer-morph:\n{}",
+        compiled.wit
+    );
+    assert!(
+        compiled
+            .wit
+            .contains("get-value: func(target: string) -> string;"),
+        "WIT missing get-value:\n{}",
+        compiled.wit
+    );
+    assert!(
+        compiled
+            .wit
+            .contains("set-value: func(target: string, value: string);"),
+        "WIT missing set-value:\n{}",
+        compiled.wit
+    );
+    assert!(
+        compiled
+            .wit
+            .contains("get-checked: func(target: string) -> bool;"),
+        "WIT missing get-checked:\n{}",
+        compiled.wit
+    );
+    assert!(
+        compiled
+            .wit
+            .contains("set-checked: func(target: string, checked: bool);"),
+        "WIT missing set-checked:\n{}",
+        compiled.wit
+    );
+
+    let validated = validate_component(&compiled.bytes).expect("valid component binary");
+    assert_eq!(validated.imports, vec!["ui"]);
+    assert_eq!(validated.exports, vec!["on-event"]);
+
+    if node() {
+        let dir = folder("component_std_ui_controls_morph");
+        for (i, core) in validated.core_modules.iter().enumerate() {
+            std::fs::write(dir.join(format!("core_{i}.bin")), core).unwrap();
+        }
+        let out = run_node_script(
+            &dir,
+            r##"
+const fs = require("fs");
+const mainMod = new WebAssembly.Module(fs.readFileSync("core_0.bin"));
+let inst;
+const calls = [];
+const values = { "#title": "Draft" };
+const checked = { "#done": true };
+const dec = new TextDecoder("utf-8");
+const enc = new TextEncoder();
+function readStr(p, l) {
+  return dec.decode(new Uint8Array(inst.exports.memory.buffer, p, l));
+}
+function writeStr(s) {
+  const bytes = enc.encode(s);
+  const ptr = inst.exports.cabi_realloc(0, 0, 1, bytes.length);
+  if (bytes.length > 0) new Uint8Array(inst.exports.memory.buffer, ptr, bytes.length).set(bytes);
+  return [ptr, bytes.length];
+}
+inst = new WebAssembly.Instance(mainMod, {
+  ui: {
+    "get-value"(tPtr, tLen, retPtr) {
+      const target = readStr(tPtr, tLen);
+      const val = values[target] || "";
+      calls.push(["get-value", target, val]);
+      const [p, l] = writeStr(val);
+      const dv = new DataView(inst.exports.memory.buffer);
+      dv.setUint32(retPtr + 0, p, true);
+      dv.setUint32(retPtr + 4, l, true);
+    },
+    "set-value"(tPtr, tLen, vPtr, vLen) {
+      const target = readStr(tPtr, tLen);
+      const val = readStr(vPtr, vLen);
+      values[target] = val;
+      calls.push(["set-value", target, val]);
+    },
+    "get-checked"(tPtr, tLen) {
+      const target = readStr(tPtr, tLen);
+      const flag = Boolean(checked[target]);
+      calls.push(["get-checked", target, flag]);
+      return flag ? 1 : 0;
+    },
+    "set-checked"(tPtr, tLen, flag) {
+      const target = readStr(tPtr, tLen);
+      checked[target] = Boolean(flag);
+      calls.push(["set-checked", target, Boolean(flag)]);
+    },
+    swap(tPtr, tLen, mode, hPtr, hLen) {
+      calls.push(["swap", readStr(tPtr, tLen), mode, readStr(hPtr, hLen)]);
+    },
+  },
+});
+function callEvent(id, payload) {
+  const [iP, iL] = writeStr(id);
+  const [pP, pL] = writeStr(payload);
+  inst.exports["on-event"](iP, iL, pP, pL);
+}
+callEvent("save", JSON.stringify({ fields: [{ name: "title", value: "Eggs" }], query: "title=Eggs" }));
+callEvent("shortcut", JSON.stringify({ key: "k", meta: true, ctrl: false, shift: false, alt: false, repeat: false }));
+console.log(JSON.stringify(calls));
+"##,
+        );
+        assert_eq!(
+            out.trim(),
+            concat!(
+                r##"[["get-value","#title","Draft"],"##,
+                r##"["get-checked","#done",true],"##,
+                r##"["set-value","#title",""],"##,
+                r##"["set-checked","#done",false],"##,
+                r##"["swap","#list",5,"<li id=\"n\">Eggs:true</li>"],"##,
+                r##"["swap","#palette",6,"<dialog id=\"palette\" open>Search</dialog>"]]"##,
+            )
+        );
+    }
+}
+
 

@@ -3395,6 +3395,8 @@ pub enum SwapMode {
   before_end
   after_begin
   delete
+  morph
+  outer_morph
 }
 
 pub enum HyperAction {
@@ -3420,6 +3422,10 @@ pub fn parse_swap_mode(s: str) -> SwapMode {
     .after_begin
   } else if eq_ci(trimmed, "delete") {
     .delete
+  } else if eq_ci(trimmed, "morph") {
+    .morph
+  } else if eq_ci(trimmed, "outermorph") or eq_ci(trimmed, "outer_morph") {
+    .outer_morph
   } else {
     .inner_html
   }
@@ -3512,6 +3518,110 @@ fn parse_fragment(html: str) -> Result[List[Node], ParseError] <Alloc> {
   .ok(nodes)
 }
 
+fn is_openable_tag(tag: str) -> bool {
+  eq_ci_str(tag, "details") or eq_ci_str(tag, "dialog")
+}
+
+fn morph_attrs(old_el: Element, new_el: Element) -> List[Attr] <Alloc> {
+  mut next = clone_attrs(new_el.attrs)
+  if is_openable_tag(old_el.tag) {
+    had_open = match element_attr(old_el, "open") {
+      .some(_) { true }
+      .none { false }
+    }
+    new_has_open = match element_attr(new_el, "open") {
+      .some(_) { true }
+      .none { false }
+    }
+    if had_open and not new_has_open {
+      push(mut next, Attr(name: "open", value: ""))
+    }
+  }
+  next
+}
+
+fn morph_element_node(old_el: Element, new_el: Element, depth: Nat) -> Node <Alloc>
+  decreases depth
+{
+  if depth == 0 {
+    return .element(Element(tag: new_el.tag, attrs: morph_attrs(old_el, new_el), children: clone_nodes(new_el.children)))
+  }
+  .element(Element(
+    tag: new_el.tag,
+    attrs: morph_attrs(old_el, new_el),
+    children: morph_node_children(old_el.children, new_el.children, depth - 1),
+  ))
+}
+
+fn find_matching_child_idx_by_id(old_kids: List[Node], target_id: str) -> Option[Nat] {
+  if target_id.size == 0 {
+    return .none
+  }
+  loop i in 0..old_kids.size {
+    match old_kids[i] {
+      .element(oel) {
+        if element_matches_id(oel, target_id) {
+          return .some(i)
+        }
+      }
+      .text(_) { }
+    }
+  }
+  .none
+}
+
+fn morph_node_children(old_kids: List[Node], new_kids: List[Node], depth: Nat) -> List[Node] <Alloc>
+  decreases depth
+{
+  if depth == 0 {
+    return clone_nodes(new_kids)
+  }
+  mut result: List[Node] = with_capacity(new_kids.size)
+  loop i in 0..new_kids.size {
+    nc = new_kids[i]
+    match nc {
+      .text(t) { push(mut result, .text(t)) }
+      .element(nel) {
+        nid = match element_attr(nel, "id") {
+          .some(v) { v }
+          .none { "" }
+        }
+        matched_idx: Option[Nat] = if nid.size > 0 {
+          find_matching_child_idx_by_id(old_kids, nid)
+        } else if i < old_kids.size {
+          .some(i)
+        } else {
+          .none
+        }
+        match matched_idx {
+          .some(idx) {
+            if idx < old_kids.size {
+              match old_kids[idx] {
+                .element(oel) {
+                  if eq_ci_str(oel.tag, nel.tag) {
+                    push(mut result, morph_element_node(oel, nel, depth - 1))
+                  } else {
+                    push(mut result, clone_node(nc))
+                  }
+                }
+                .text(_) {
+                  push(mut result, clone_node(nc))
+                }
+              }
+            } else {
+              push(mut result, clone_node(nc))
+            }
+          }
+          .none {
+            push(mut result, clone_node(nc))
+          }
+        }
+      }
+    }
+  }
+  result
+}
+
 fn apply_swap_to_element_children(
   el: Element,
   mode: SwapMode,
@@ -3520,6 +3630,9 @@ fn apply_swap_to_element_children(
   match mode {
     .inner_html {
       .element(Element(tag: el.tag, attrs: clone_attrs(el.attrs), children: clone_nodes(frag)))
+    }
+    .morph {
+      .element(Element(tag: el.tag, attrs: clone_attrs(el.attrs), children: morph_node_children(el.children, frag, 128)))
     }
     .before_end {
       mut kids = clone_nodes(el.children)
@@ -3540,6 +3653,24 @@ fn apply_swap_to_element_children(
         .text("")
       } else if frag.size == 1 {
         clone_node(frag[0])
+      } else {
+        .element(Element(tag: "div", attrs: [], children: clone_nodes(frag)))
+      }
+    }
+    .outer_morph {
+      if frag.size == 0 {
+        .text("")
+      } else if frag.size == 1 {
+        match frag[0] {
+          .element(nel) {
+            if eq_ci_str(el.tag, nel.tag) {
+              morph_element_node(el, nel, 128)
+            } else {
+              clone_node(frag[0])
+            }
+          }
+          .text(t) { .text(t) }
+        }
       } else {
         .element(Element(tag: "div", attrs: [], children: clone_nodes(frag)))
       }
@@ -3578,6 +3709,15 @@ fn patch_node_children(
                 .outer_html {
                   loop j in 0..frag.size {
                     push(mut kids, clone_node(frag[j]))
+                  }
+                }
+                .outer_morph {
+                  if frag.size == 1 {
+                    push(mut kids, apply_swap_to_element_children(cel, .outer_morph, frag))
+                  } else {
+                    loop j in 0..frag.size {
+                      push(mut kids, clone_node(frag[j]))
+                    }
                   }
                 }
                 .delete {
@@ -4117,6 +4257,8 @@ fn from_ui_swap_mode(mode: UiSwapMode) -> SwapMode {
     .before_end { .before_end }
     .after_begin { .after_begin }
     .delete { .delete }
+    .morph { .morph }
+    .outer_morph { .outer_morph }
   }
 }
 
@@ -4138,7 +4280,65 @@ fn find_layout_rect_by_id(box: LayoutBox, target_id: str, depth: Nat) -> Option[
   .none
 }
 
-// Handles `std.ui.Ui` (`render`, `swap`, `set_attr`, `measure`) directly against a live `std.view.Node`
+fn find_node_attr_rec(node: Node, target_id: str, name: str, depth: Nat) -> Option[str] <Alloc>
+  decreases depth
+{
+  if depth == 0 {
+    return .none
+  }
+  match node {
+    .text(_) { .none }
+    .element(el) {
+      if element_matches_id(el, target_id) {
+        return element_attr(el, name)
+      }
+      loop i in 0..el.children.size {
+        match find_node_attr_rec(el.children[i], target_id, name, depth - 1) {
+          .some(v) { return .some(v) }
+          .none { }
+        }
+      }
+      .none
+    }
+  }
+}
+
+fn remove_attr_from_list(attrs: List[Attr], name: str) -> List[Attr] <Alloc> {
+  mut result: List[Attr] = with_capacity(attrs.size)
+  loop i in 0..attrs.size {
+    a = attrs[i]
+    if not eq_ci_str(a.name, name) {
+      push(mut result, Attr(name: a.name, value: a.value))
+    }
+  }
+  result
+}
+
+fn remove_node_attr_rec(node: Node, target_id: str, name: str, depth: Nat) -> Node <Alloc>
+  decreases depth
+{
+  if depth == 0 {
+    return clone_node(node)
+  }
+  match node {
+    .text(t) { .text(t) }
+    .element(el) {
+      next_attrs = if element_matches_id(el, target_id) {
+        remove_attr_from_list(el.attrs, name)
+      } else {
+        clone_attrs(el.attrs)
+      }
+      mut kids: List[Node] = with_capacity(el.children.size)
+      loop i in 0..el.children.size {
+        push(mut kids, remove_node_attr_rec(el.children[i], target_id, name, depth - 1))
+      }
+      .element(Element(tag: el.tag, attrs: next_attrs, children: kids))
+    }
+  }
+}
+
+// Handles `std.ui.Ui` (`render`, `swap`, `set_attr`, `measure`, `get_value`,
+// `set_value`, `get_checked`, `set_checked`) directly against a live `std.view.Node`
 // tree, returning `(updated_root, result)` with zero web browser and zero JavaScript.
 pub fn with_ui[R](root: Node, body: fn() -> R <Ui, Alloc>) -> (Node, R) <Alloc> {
   mut cur = clone_node(root)
@@ -4167,6 +4367,39 @@ pub fn with_ui[R](root: Node, body: fn() -> R <Ui, Alloc>) -> (Node, R) <Alloc> 
       match find_layout_rect_by_id(laid, target_id, 256) {
         .some(r) { UiRect(x: r.x, y: r.y, width: r.width, height: r.height) }
         .none { UiRect(x: 0.0, y: 0.0, width: 0.0, height: 0.0) }
+      }
+    },
+    get_value: fn(target) {
+      target_id = normalize_selector_id(target)
+      if target_id.size == 0 {
+        return ""
+      }
+      match find_node_attr_rec(cur, target_id, "value", 256) {
+        .some(v) { v }
+        .none { "" }
+      }
+    },
+    set_value: fn(target, value) {
+      cur = set_node_attr(cur, target, "value", value)
+    },
+    get_checked: fn(target) {
+      target_id = normalize_selector_id(target)
+      if target_id.size == 0 {
+        return false
+      }
+      match find_node_attr_rec(cur, target_id, "checked", 256) {
+        .some(v) { not eq_ci(trim_slice(v, 0, v.size), "false") }
+        .none { false }
+      }
+    },
+    set_checked: fn(target, flag) {
+      target_id = normalize_selector_id(target)
+      if target_id.size > 0 {
+        if flag {
+          cur = set_node_attr(cur, target, "checked", "")
+        } else {
+          cur = remove_node_attr_rec(cur, target_id, "checked", 256)
+        }
       }
     },
     body: body,
