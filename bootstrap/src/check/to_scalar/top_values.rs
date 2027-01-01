@@ -91,7 +91,7 @@ impl<'a> Lowering<'a> {
         into: &mut Fixed,
     ) -> Result<(), &'static str> {
         const SELF: &str = "a value at the top level of a type that holds itself";
-        if self.boxed(ty) {
+        if self.is_cyclic_boxed(ty) {
             return Err(SELF);
         }
         let defs = self.typed.defs;
@@ -130,9 +130,18 @@ impl<'a> Lowering<'a> {
                 }
             }
             Ty::Struct(s, args) => {
-                let next_secret = in_secret || defs.secret == Some(*s);
-                for f in &defs.fields[*s] {
-                    self.fixed_mode(&f.subst(args), next_secret, scalars, worked, into)?;
+                if !in_secret && self.is_large_boxed_struct(ty) {
+                    let at = match scalars.next() {
+                        Some(Scalar::Address(at)) => at,
+                        _ => 0,
+                    };
+                    let data = self.stored_struct(*s, args, ty, at, worked)?;
+                    into.push((form::Constant::Data(data), form::Type::Address));
+                } else {
+                    let next_secret = in_secret || defs.secret == Some(*s);
+                    for f in &defs.fields[*s] {
+                        self.fixed_mode(&f.subst(args), next_secret, scalars, worked, into)?;
+                    }
                 }
             }
             Ty::Tuple(items) => {
@@ -254,6 +263,58 @@ impl Lowering<'_> {
                             place.fill(0);
                             datum.addresses.push((from, d));
                         }
+                    }
+                }
+            }
+        }
+        Ok(self.datum(datum))
+    }
+
+    /// Stores a large boxed struct node evaluated at `at` into `Program::data`,
+    /// recursively relocating any nested `Address` scalars (such as `str` or
+    /// nested boxed structs) into `datum.addresses`.
+    fn stored_struct(
+        &mut self,
+        s: usize,
+        args: &[Ty],
+        ty: &Ty,
+        at: usize,
+        worked: &Worked,
+    ) -> Result<usize, &'static str> {
+        let layout = self.boxed_struct_layout(ty);
+        let stride = layout.stride as usize;
+        let bytes = match stride {
+            0 => Vec::new(),
+            count => (worked.bytes(at, count))
+                .expect("the bytes of a boxed struct worked out")
+                .to_vec(),
+        };
+        let mut datum = form::Datum::from(bytes);
+        if layout.inner.contains(&form::Type::Address) {
+            let mut held = (layout.inner.iter().zip(&layout.places)).map(|(&t, &p)| {
+                let from = p as usize;
+                read(&datum.bytes[from..from + t.bytes() as usize], t)
+            });
+            let defs = self.typed.defs;
+            let mut fixed = Vec::with_capacity(layout.inner.len());
+            for f in &defs.fields[s] {
+                self.fixed_mode(&f.subst(args), false, &mut held, worked, &mut fixed)?;
+            }
+            for ((c, t), &p) in fixed.into_iter().zip(&layout.places) {
+                let from = p as usize;
+                let place = &mut datum.bytes[from..from + t.bytes() as usize];
+                match c {
+                    form::Constant::Int(n) | form::Constant::Float(n) => {
+                        place.copy_from_slice(&n.to_le_bytes()[..place.len()]);
+                    }
+                    form::Constant::Vector(low, high) => {
+                        let both = u128::from(low) | (u128::from(high) << 64);
+                        place.copy_from_slice(&both.to_le_bytes());
+                    }
+                    form::Constant::Null => place.fill(0),
+                    form::Constant::Data(d) => {
+                        place.fill(0);
+                        datum.addresses.push((from, d));
                     }
                 }
             }

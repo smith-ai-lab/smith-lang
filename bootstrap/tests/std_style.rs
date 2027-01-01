@@ -54,6 +54,10 @@ pub const ONCE: &[Test] = &[
         "style_supports_separate_token_layer_and_rule_layer",
         style_supports_separate_token_layer_and_rule_layer,
     ),
+    (
+        "style_literals_and_updates_stay_compact_in_scalar_ir",
+        style_literals_and_updates_stay_compact_in_scalar_ir,
+    ),
 ];
 
 fn eval_stdout(source: &str) -> String {
@@ -1051,5 +1055,92 @@ fn main() <Console, Alloc> {
         !inject.contains("\";}"),
         "CSS injection leaked quote/brace:\n{inject}"
     );
+}
+
+fn style_literals_and_updates_stay_compact_in_scalar_ir() {
+    let mut src = String::from(
+        r##"use std.console (Console, print)
+use std.style (
+  Style, VariantStyle, all, class_of, css, hex, new_sheet, px, xy
+)
+
+base_card = Style(
+  display: .some(.flex),
+  flex_dir: .some(.column),
+  gap: .some(px(16.0)),
+  padding: .some(all(px(24.0))),
+  radius: .some(px(12.0)),
+  bg: .some(hex("#111827")),
+  hover: .some(VariantStyle(bg: .some(hex("#1f2937")))),
+)
+
+"##,
+    );
+    for i in 0..16 {
+        src.push_str(&format!(
+            "fn lit_{i}() -> Style {{\n  Style(display: .some(.flex), gap: .some(px({}.0)), padding: .some(xy(px({}.0), px(8.0))), hover: .some(VariantStyle(opacity: .some(0.9))))\n}}\n\n",
+            i + 4,
+            i + 8
+        ));
+    }
+    for i in 0..16 {
+        src.push_str(&format!(
+            "fn upd_{i}() -> Style {{\n  Style(..base_card, width: .some(px({}.0)), margin: .some(all(px({}.0))))\n}}\n\n",
+            100 + i * 10,
+            i + 2
+        ));
+    }
+    src.push_str("fn main() <Console, Alloc> {\n  mut sheet = new_sheet()\n");
+    src.push_str("  _ = class_of(mut sheet, base_card)\n");
+    for i in 0..16 {
+        src.push_str(&format!("  _ = class_of(mut sheet, lit_{i}())\n"));
+        src.push_str(&format!("  _ = class_of(mut sheet, upd_{i}())\n"));
+    }
+    src.push_str("  print(\"{css(sheet)}\")\n}\n");
+
+    let program = lower(src.as_bytes()).unwrap_or_else(|e| {
+        panic!(
+            "lower failed:\n{}",
+            smith::diag::render("style_compact.smith", src.as_bytes(), &e)
+        )
+    });
+    let total_ops: usize = program
+        .functions
+        .iter()
+        .map(|f| f.blocks.iter().map(|b| b.instructions.len()).sum::<usize>())
+        .sum();
+    assert!(
+        total_ops < 25_000,
+        "expected compact scalar IR for 32 Style literals/updates, got {total_ops} ops"
+    );
+    for f in &program.functions {
+        if f.name.ends_with(".lit_0") || f.name.ends_with(".upd_0") {
+            assert!(
+                f.results.len() <= 8,
+                "expected boxed Style return for {}, got {} scalar results",
+                f.name,
+                f.results.len()
+            );
+        }
+    }
+
+    let outcome = scalar::run(&scalar::passes(&program));
+    assert_eq!(
+        outcome.status,
+        0,
+        "status={} stdout={}",
+        outcome.status,
+        String::from_utf8_lossy(&outcome.stdout)
+    );
+    let out = String::from_utf8(outcome.stdout).expect("utf-8 stdout");
+    assert!(out.contains("display: flex;"), "missing display:\n{out}");
+    assert!(out.contains("gap: 16px;"), "missing base gap:\n{out}");
+    assert!(out.contains("padding: 24px;"), "missing base padding:\n{out}");
+    assert!(
+        out.contains("background-color: #1f2937;"),
+        "missing hover bg:\n{out}"
+    );
+    assert!(out.contains("width: 250px;"), "missing updated width:\n{out}");
+    assert!(out.contains("margin: 17px;"), "missing updated margin:\n{out}");
 }
 
