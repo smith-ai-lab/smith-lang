@@ -139,7 +139,7 @@ pub fn install_tasks(program: Program, roots: &[(usize, u64)]) -> Program {
 /// unbounded `loop` in `unbounded_loops` whose per-iteration arena memory
 /// cannot be reclaimed.
 pub fn install_tasks_diagnosed(
-    program: Program,
+    mut program: Program,
     roots: &[(usize, u64)],
     unbounded_loops: &[Vec<UnboundedLoop>],
 ) -> (Program, Vec<crate::diag::Error>) {
@@ -181,8 +181,18 @@ pub fn install_tasks_diagnosed(
             }
         )
     });
-    let summaries = escape::CallSummaries::compute(&program, &forced);
+    let mut summaries = escape::CallSummaries::compute(&program, &forced);
     let allocates_fn = allocating_functions(&program);
+    let ws_stats = super::workspace::plan_cpu_workspaces(
+        &mut program,
+        &forced,
+        tasks_program,
+        &summaries,
+        &allocates_fn,
+    );
+    if ws_stats.allocs_eliminated > 0 {
+        summaries = escape::CallSummaries::compute(&program, &forced);
+    }
     // What is kept in the region of a handler's state is built there, in a program
     // that starts tasks, and in no other has a region.
     let regioned: Vec<escape::Regioned> = program

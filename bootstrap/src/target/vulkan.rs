@@ -2740,6 +2740,22 @@ impl VulkanContext {
         buffers: &[&VulkanBuffer],
         groups: (u32, u32, u32),
     ) -> Result<(), String> {
+        let slices: Vec<(&VulkanBuffer, u64)> = buffers.iter().map(|&b| (b, 0)).collect();
+        self.dispatch_with_offsets(pipeline, &slices, groups)
+    }
+
+    /// Dispatches `pipeline` binding each `(buffer, byte_offset)` pair at its
+    /// descriptor binding index `0..buffers.len()`.
+    ///
+    /// Multiple bindings (including both inputs and output) may reference
+    /// disjoint aligned byte ranges of a single pre-allocated workspace
+    /// `VkBuffer` planned by `scalar::workspace::plan_workspace`.
+    pub fn dispatch_with_offsets(
+        &mut self,
+        pipeline: &VulkanPipeline,
+        buffers: &[(&VulkanBuffer, u64)],
+        groups: (u32, u32, u32),
+    ) -> Result<(), String> {
         if buffers.len() as u32 != pipeline.binding_count {
             return Err(format!(
                 "pipeline expects {} buffer bindings, got {}",
@@ -2784,9 +2800,9 @@ impl VulkanContext {
 
         let buf_infos: Vec<VkDescriptorBufferInfo> = buffers
             .iter()
-            .map(|b| VkDescriptorBufferInfo {
+            .map(|&(b, offset)| VkDescriptorBufferInfo {
                 buffer: b.buffer,
-                offset: 0,
+                offset,
                 range: VK_WHOLE_SIZE,
             })
             .collect();

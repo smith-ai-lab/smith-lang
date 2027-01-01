@@ -18,7 +18,9 @@
 //!   and exits with status `1`.
 
 use super::{Binary, Bits, Builder, Compare, Function, Op, Raw, Stream, System, Type, Value};
-use crate::target::gpu_runtime::{BINDING_RESIDENT, OUT_RESIDENT};
+use crate::target::gpu_runtime::{
+    BINDING_RESIDENT, BINDING_RESIDENT_OFFSET, OUT_RESIDENT, OUT_WORKSPACE,
+};
 
 const ADDR: Type = Type::Address;
 const U64: Type = Type::Int(Bits::B64);
@@ -3087,17 +3089,26 @@ pub(super) fn dispatch(
     let max_set_bytes = b.int(Bits::B64, MTL_SET_BYTES_MAX + 1);
     let c24_2 = b.int(Bits::B64, 24);
     let c8 = b.int(Bits::B64, 8);
-    // Up to 32 input handles + 32 is_temp flags on stack.
+    // Up to 32 input handles + 32 is_temp flags + 32 byte offsets on stack.
     let in_handles = frame(&mut b, 256); // 32 * 8
     let in_is_temp = frame(&mut b, 256); // 32 * 8
+    let in_offsets = frame(&mut b, 256); // 32 * 8
     let (prep_loop, pp) = b.block(&[U64]);
     let [bi] = pp[..] else { unreachable!() };
     let (prep_body, _) = b.block(&[]);
     let (prep_res, _) = b.block(&[]);
+    let (prep_check_off, _) = b.block(&[]);
+    let (prep_res_off, _) = b.block(&[]);
     let (prep_inl, _) = b.block(&[]);
     let (prep_inl_bytes, _) = b.block(&[]);
     let (prep_inl_upload, _) = b.block(&[]);
     let (prep_done, _) = b.block(&[]);
+    let (prep_out_ws, _) = b.block(&[]);
+    let (prep_out_alloc, _) = b.block(&[]);
+    let (prep_out_ready, por_p) = b.block(&[U64, U64]);
+    let [out_handle, out_offset] = por_p[..] else {
+        unreachable!()
+    };
     b.jump(prep_loop, vec![zero64]);
 
     b.at(prep_loop);
@@ -3109,14 +3120,35 @@ pub(super) fn dispatch(
     let b_kind = b.load(U32, b_ent);
     let res_k = b.int(Bits::B32, u64::from(BINDING_RESIDENT));
     let is_res = b.compare(Compare::Equal, b_kind, res_k);
-    branch(&mut b, is_res, prep_res, vec![], prep_inl, vec![]);
+    branch(&mut b, is_res, prep_res, vec![], prep_check_off, vec![]);
+
+    b.at(prep_check_off);
+    let res_off_k = b.int(Bits::B32, u64::from(BINDING_RESIDENT_OFFSET));
+    let is_res_off = b.compare(Compare::Equal, b_kind, res_off_k);
+    branch(&mut b, is_res_off, prep_res_off, vec![], prep_inl, vec![]);
 
     b.at(prep_res);
     let rid = load_off(&mut b, U64, b_ent, 8);
     let h_slot = idx_addr(&mut b, in_handles, bi, c8);
     let t_slot = idx_addr(&mut b, in_is_temp, bi, c8);
+    let o_slot = idx_addr(&mut b, in_offsets, bi, c8);
     b.store(h_slot, rid);
     b.store(t_slot, zero64);
+    b.store(o_slot, zero64);
+    {
+        let _n = b.binary(Binary::Add, bi, one64);
+        b.jump(prep_loop, vec![_n]);
+    }
+
+    b.at(prep_res_off);
+    let rid_o = load_off(&mut b, U64, b_ent, 8);
+    let roff = load_off(&mut b, U64, b_ent, 16);
+    let h_slot_o = idx_addr(&mut b, in_handles, bi, c8);
+    let t_slot_o = idx_addr(&mut b, in_is_temp, bi, c8);
+    let o_slot_o = idx_addr(&mut b, in_offsets, bi, c8);
+    b.store(h_slot_o, rid_o);
+    b.store(t_slot_o, zero64);
+    b.store(o_slot_o, roff);
     {
         let _n = b.binary(Binary::Add, bi, one64);
         b.jump(prep_loop, vec![_n]);
@@ -3145,8 +3177,10 @@ pub(super) fn dispatch(
     b.at(prep_inl_bytes);
     let h_slot_b = idx_addr(&mut b, in_handles, bi, c8);
     let t_slot_b = idx_addr(&mut b, in_is_temp, bi, c8);
+    let o_slot_b = idx_addr(&mut b, in_offsets, bi, c8);
     b.store(h_slot_b, zero64);
     b.store(t_slot_b, zero64);
+    b.store(o_slot_b, zero64);
     {
         let _n = b.binary(Binary::Add, bi, one64);
         b.jump(prep_loop, vec![_n]);
@@ -3157,18 +3191,40 @@ pub(super) fn dispatch(
     let th = b.call(upload_fn, vec![d_addr, d_len], &[U64])[0];
     let h_slot2 = idx_addr(&mut b, in_handles, bi, c8);
     let t_slot2 = idx_addr(&mut b, in_is_temp, bi, c8);
+    let o_slot2 = idx_addr(&mut b, in_offsets, bi, c8);
     b.store(h_slot2, th);
     b.store(t_slot2, one64);
+    b.store(o_slot2, zero64);
     {
         let _n = b.binary(Binary::Add, bi, one64);
         b.jump(prep_loop, vec![_n]);
     }
 
-    // Allocate output buffer.
+    // Prepare output buffer: reuse pre-allocated static workspace slice when
+    // `out_mode == OUT_WORKSPACE`, otherwise allocate/pop from the buffer pool.
     b.at(prep_done);
-    let null_a = null_addr(&mut b);
-    let out_handle = b.call(upload_fn, vec![null_a, out_bytes], &[U64])[0];
+    let out_ws_k = b.int(Bits::B32, u64::from(OUT_WORKSPACE));
+    let is_out_ws = b.compare(Compare::Equal, out_mode, out_ws_k);
+    branch(
+        &mut b,
+        is_out_ws,
+        prep_out_ws,
+        vec![],
+        prep_out_alloc,
+        vec![],
+    );
 
+    b.at(prep_out_ws);
+    let ws_h = load_off(&mut b, U64, out_ptr, 0);
+    let ws_off = load_off(&mut b, U64, out_ptr, 8);
+    b.jump(prep_out_ready, vec![ws_h, ws_off]);
+
+    b.at(prep_out_alloc);
+    let null_a = null_addr(&mut b);
+    let alloc_out_h = b.call(upload_fn, vec![null_a, out_bytes], &[U64])[0];
+    b.jump(prep_out_ready, vec![alloc_out_h, zero64]);
+
+    b.at(prep_out_ready);
     let (disp_mtl, _) = b.block(&[]);
     let (disp_vk, _) = b.block(&[]);
     let (cleanup_blk, cl_ok_p) = b.block(&[U8]);
@@ -3310,7 +3366,10 @@ pub(super) fn dispatch(
     let b_ent_m = idx_addr(&mut b, bindings_ptr, mbi, c24_2);
     let b_kind_m = b.load(U32, b_ent_m);
     let res_k_m = b.int(Bits::B32, u64::from(BINDING_RESIDENT));
-    let is_res_m = b.compare(Compare::Equal, b_kind_m, res_k_m);
+    let res_off_k_m = b.int(Bits::B32, u64::from(BINDING_RESIDENT_OFFSET));
+    let is_res_m0 = b.compare(Compare::Equal, b_kind_m, res_k_m);
+    let is_res_m1 = b.compare(Compare::Equal, b_kind_m, res_off_k_m);
+    let is_res_m = b.binary(Binary::Or, is_res_m0, is_res_m1);
     branch(&mut b, is_res_m, mb_bh_err, vec![], mb_check_bytes, vec![]);
 
     b.at(mb_check_bytes);
@@ -3343,11 +3402,15 @@ pub(super) fn dispatch(
     b.jump(cleanup_blk, vec![zero8_m3]);
 
     b.at(mb_bh_ok);
+    let bh_off = {
+        let _a = idx_addr(&mut b, in_offsets, mbi, c8);
+        b.load(U64, _a)
+    };
     let _ = call_c(
         &mut b,
         arg_buf_m,
         msg_send_m,
-        &[enc, sel_sbuf, bh, zero64, mbi],
+        &[enc, sel_sbuf, bh, bh_off, mbi],
     );
     {
         let _n = b.binary(Binary::Add, mbi, one64);
@@ -3355,12 +3418,12 @@ pub(super) fn dispatch(
     }
 
     b.at(mb_done);
-    // Bind output buffer at index `binding_count`.
+    // Bind output buffer at index `binding_count` (with static workspace offset when OUT_WORKSPACE).
     let _ = call_c(
         &mut b,
         arg_buf_m,
         msg_send_m,
-        &[enc, sel_sbuf, out_handle, zero64, binding_count],
+        &[enc, sel_sbuf, out_handle, out_offset, binding_count],
     );
 
     let sizes = frame(&mut b, 48);
@@ -3488,10 +3551,14 @@ pub(super) fn dispatch(
     let [wi] = wp[..] else { unreachable!() };
     let (w_body, _) = b.block(&[]);
     let (w_in_h, _) = b.block(&[]);
-    let (w_have_h, whp) = b.block(&[U64]);
-    let [h_cur] = whp[..] else { unreachable!() };
+    let (w_have_h, whp) = b.block(&[U64, U64]);
+    let [h_cur, off_cur] = whp[..] else {
+        unreachable!()
+    };
     let (w_valid_h, _) = b.block(&[]);
     let (w_bad_h, _) = b.block(&[]);
+    let (w_bad_free, _) = b.block(&[]);
+    let (w_bad_done, _) = b.block(&[]);
     let (w_done, _) = b.block(&[]);
     b.jump(w_loop, vec![zero64]);
 
@@ -3501,14 +3568,25 @@ pub(super) fn dispatch(
 
     b.at(w_body);
     let is_out_b = b.compare(Compare::Equal, wi, binding_count);
-    branch(&mut b, is_out_b, w_have_h, vec![out_handle], w_in_h, vec![]);
+    branch(
+        &mut b,
+        is_out_b,
+        w_have_h,
+        vec![out_handle, out_offset],
+        w_in_h,
+        vec![],
+    );
 
     b.at(w_in_h);
     let in_h = {
         let _a = idx_addr(&mut b, in_handles, wi, c8);
         b.load(U64, _a)
     };
-    b.jump(w_have_h, vec![in_h]);
+    let in_off = {
+        let _a = idx_addr(&mut b, in_offsets, wi, c8);
+        b.load(U64, _a)
+    };
+    b.jump(w_have_h, vec![in_h, in_off]);
 
     b.at(w_have_h);
     let h_valid = b.compare(Compare::LessU, zero64, h_cur);
@@ -3522,7 +3600,13 @@ pub(super) fn dispatch(
         vk_destroy_dp_err,
         &[vk_dev_d, desc_pool, zero64],
     );
+    branch(&mut b, is_out_ws, w_bad_done, vec![], w_bad_free, vec![]);
+
+    b.at(w_bad_free);
     let _ = b.call(free_fn, vec![out_handle], &[]);
+    b.jump(w_bad_done, vec![]);
+
+    b.at(w_bad_done);
     let zero8_v = b.int(Bits::B8, 0);
     b.jump(cleanup_blk, vec![zero8_v]);
 
@@ -3533,7 +3617,7 @@ pub(super) fn dispatch(
 
     let bi_a = idx_addr(&mut b, buf_infos, wi, c24_2);
     b.store(bi_a, vk_b_handle);
-    store_off(&mut b, bi_a, 8, zero64);
+    store_off(&mut b, bi_a, 8, off_cur);
     store_off(&mut b, bi_a, 16, whole_sz);
 
     let wr_a = idx_addr(&mut b, writes, wi, c64);
@@ -3707,7 +3791,8 @@ pub(super) fn dispatch(
 
     b.at(cl_ret_ok);
     let out_res_c = b.int(Bits::B32, u64::from(OUT_RESIDENT));
-    let is_out_res = b.compare(Compare::Equal, out_mode, out_res_c);
+    let is_out_res0 = b.compare(Compare::Equal, out_mode, out_res_c);
+    let is_out_res = b.binary(Binary::Or, is_out_res0, is_out_ws);
     let (ret_res, _) = b.block(&[]);
     let (ret_inl, _) = b.block(&[]);
     branch(&mut b, is_out_res, ret_res, vec![], ret_inl, vec![]);

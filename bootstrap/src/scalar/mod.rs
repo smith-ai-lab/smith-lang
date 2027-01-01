@@ -52,6 +52,7 @@ mod wellformed;
 mod wide;
 mod window;
 mod words;
+pub mod workspace;
 
 pub use build::Builder;
 pub use common::common;
