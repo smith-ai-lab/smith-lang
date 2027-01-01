@@ -2614,6 +2614,93 @@ const ui = SmithUi.createUiImports(root, () => fakeExports, {
   assert.strictEqual(pkErr2.ok, false);
   assert.ok(pkErr2.error.length > 0);
 
+  // 8. Edge-case fixes: IDB composite key NUL isolation, tx.onabort settled-once,
+  //    timer delay clamping to 2147483647, cancelled-callback guard, and non-negative u64 rAF timestamp
+  dispatched.length = 0;
+  ui["idb-set"](...allocStr("a"), ...allocStr("b\u0000c"), ...allocStr("val1"), ...allocStr("nul_idb"));
+  ui["idb-set"](...allocStr("a\u0000b"), ...allocStr("c"), ...allocStr("val2"), ...allocStr("nul_idb"));
+  await new Promise(r => setImmediate(r));
+  ui["idb-get"](...allocStr("a"), ...allocStr("b\u0000c"), ...allocStr("nul_idb"));
+  ui["idb-get"](...allocStr("a\u0000b"), ...allocStr("c"), ...allocStr("nul_idb"));
+  await new Promise(r => setImmediate(r));
+  const nulEvs = dispatched.filter(d => d[0] === "nul_idb").map(d => JSON.parse(d[1]));
+  assert.strictEqual(nulEvs[2].value, "val1", "NUL bytes in key must not collide across stores");
+  assert.strictEqual(nulEvs[3].value, "val2", "NUL bytes in store must not collide across stores");
+
+  // IDB transaction abort + error must deliver on_result exactly once
+  const abortEvents = [];
+  const abortIdb = {
+    open() {
+      return makeReq((req) => {
+        req.result = {
+          objectStoreNames: { contains: () => true },
+          transaction() {
+            const tx = {
+              error: new Error("QuotaExceededError"),
+              onabort: null,
+              onerror: null,
+              objectStore() {
+                return {
+                  put() {
+                    const r = { onsuccess: null, onerror: null, error: new Error("req err") };
+                    queueMicrotask(() => {
+                      if (tx.onabort) tx.onabort();
+                      if (tx.onerror) tx.onerror();
+                      if (r.onerror) r.onerror();
+                    });
+                    return r;
+                  },
+                };
+              },
+            };
+            return tx;
+          },
+        };
+        if (req.onsuccess) req.onsuccess();
+      });
+    },
+  };
+  const abortUi = SmithUi.createUiImports(root, () => fakeExports, {
+    indexedDB: abortIdb,
+    dispatch: (a, p) => abortEvents.push([a, p]),
+  });
+  abortUi["idb-set"](...allocStr("q"), ...allocStr("k"), ...allocStr("v"), ...allocStr("idb_abort"));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(abortEvents.length, 1, "tx.onabort + tx.onerror + req.onerror must settle once");
+  const abortPayload = JSON.parse(abortEvents[0][1]);
+  assert.strictEqual(abortPayload.ok, false);
+  assert.ok(abortPayload.error.includes("QuotaExceededError"));
+
+  // Timer delay clamping (> 2147483647), cancelled-callback guard, and negative/NaN rAF timestamp clamping
+  const edgeEvents = [];
+  let capturedDelay = null;
+  let staleTimerCb = null;
+  let staleRafCb = null;
+  const edgeUi = SmithUi.createUiImports(root, () => fakeExports, {
+    dispatch: (a, p) => edgeEvents.push([a, p]),
+    setTimeout: (fn, ms) => { capturedDelay = ms; staleTimerCb = fn; return 1; },
+    clearTimeout: () => {},
+    requestAnimationFrame: (fn) => { staleRafCb = fn; return 2; },
+    cancelAnimationFrame: () => {},
+  });
+  const bigId = edgeUi["set-timeout"](3000000000, ...allocStr("big_timer"), ...allocStr(""));
+  assert.strictEqual(capturedDelay, 2147483647, "timeout delay must clamp to signed 32-bit max");
+  edgeUi["clear-timeout"](bigId);
+  staleTimerCb(); // Even if host invokes callback after clearTimeout, guard prevents dispatch
+  assert.strictEqual(edgeEvents.length, 0, "cancelled timer callback must not dispatch");
+
+  const cancelRafId = edgeUi["request-animation-frame"](...allocStr("cancelled_raf"), ...allocStr(""));
+  edgeUi["cancel-animation-frame"](cancelRafId);
+  staleRafCb(100);
+  assert.strictEqual(edgeEvents.length, 0, "cancelled rAF callback must not dispatch");
+
+  edgeUi["request-animation-frame"](...allocStr("neg_raf"), ...allocStr(""));
+  staleRafCb(-50.7);
+  edgeUi["request-animation-frame"](...allocStr("nan_raf"), ...allocStr(""));
+  staleRafCb(NaN);
+  assert.strictEqual(JSON.parse(edgeEvents[0][1]).timestamp, 0, "negative rAF timestamp clamps to 0");
+  assert.strictEqual(JSON.parse(edgeEvents[1][1]).timestamp, 0, "NaN rAF timestamp clamps to 0");
+
   console.log("ALL_BROWSER_APIS_RUNTIME_OK");
 })();
 "##;
