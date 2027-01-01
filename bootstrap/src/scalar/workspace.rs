@@ -104,6 +104,13 @@ pub struct CpuWorkspaceStats {
 /// that conflict whenever `s1 <= e2 && s2 <= e1` (so a stage that reads an
 /// input buffer at point `t` while writing an output buffer at point `t` never
 /// aliases the two buffers).
+fn normalize_align(align: u64) -> u64 {
+    align
+        .max(1)
+        .checked_next_power_of_two()
+        .unwrap_or(1u64 << 63)
+}
+
 pub fn plan_workspace(allocs: &[WorkspaceAlloc]) -> WorkspacePlan {
     if allocs.is_empty() {
         return WorkspacePlan {
@@ -115,10 +122,7 @@ pub fn plan_workspace(allocs: &[WorkspaceAlloc]) -> WorkspacePlan {
         };
     }
 
-    let aligns: Vec<u64> = allocs
-        .iter()
-        .map(|a| a.align.max(1).next_power_of_two())
-        .collect();
+    let aligns: Vec<u64> = allocs.iter().map(|a| normalize_align(a.align)).collect();
     let max_align = aligns.iter().copied().max().unwrap_or(1);
     let total_bytes: u64 = allocs
         .iter()
@@ -241,7 +245,7 @@ pub fn verify_workspace_plan(
         ));
     }
     for (i, a) in allocs.iter().enumerate() {
-        let align = a.align.max(1).next_power_of_two();
+        let align = normalize_align(a.align);
         let off = plan.offsets[i];
         if !off.is_multiple_of(align) {
             return Err(format!(
@@ -266,7 +270,7 @@ pub fn verify_workspace_plan(
             (a.end, a.start)
         };
         let o1 = plan.offsets[i];
-        let end1 = o1 + a.size;
+        let end1 = o1.saturating_add(a.size);
         for (j, b) in allocs.iter().enumerate().skip(i + 1) {
             let (s2, e2) = if b.start <= b.end {
                 (b.start, b.end)
@@ -275,7 +279,7 @@ pub fn verify_workspace_plan(
             };
             if s1 <= e2 && s2 <= e1 {
                 let o2 = plan.offsets[j];
-                let end2 = o2 + b.size;
+                let end2 = o2.saturating_add(b.size);
                 if o1 < end2 && o2 < end1 {
                     return Err(format!(
                         "concurrent allocs {} ([{}..{}]) and {} ([{}..{}]) overlap in memory ([{}..{}) vs [{}..{}))",
@@ -348,8 +352,8 @@ fn plan_cpu_function(
     allocates_fn: &[bool],
     stats: &mut CpuWorkspaceStats,
 ) {
-    let regioned = escape::regioned_if(f, tasks);
-    let given = escape::given_back_with(f, tasks, Some(summaries), &|idx| allocates_fn[idx]);
+    let mut regioned = escape::regioned_if(f, tasks);
+    let mut given = escape::given_back_with(f, tasks, Some(summaries), &|idx| allocates_fn[idx]);
     let (mut loops, _dom) = escape::natural_loops(f);
 
     // Process natural loops from innermost to outermost so a workspace hoisted
@@ -365,6 +369,18 @@ fn plan_cpu_function(
         if header != 0 && !loop_blocks.is_empty() {
             let outside_preds = outside_predecessors(f, header, &loop_blocks);
             if !outside_preds.is_empty() {
+                // Never hoist allocations that live inside a strict inner loop:
+                // inner-loop-local allocations were already hoisted into their
+                // inner loop's preheader (outside `il`, inside `L`), while any
+                // allocation remaining inside `il` is loop-carried across
+                // `il.header` and must not be aliased into `L`'s preheader.
+                let inner_loop_blocks: HashSet<usize> = loops[..loop_idx]
+                    .iter()
+                    .filter(|il| {
+                        il.header != header && il.blocks.iter().all(|b| loop_blocks.contains(b))
+                    })
+                    .flat_map(|il| il.blocks.iter().copied())
+                    .collect();
                 let const_ints = collect_const_ints(f);
                 let cold_blocks = collect_cold_blocks(f);
                 let candidates = collect_scope_candidates(
@@ -374,7 +390,7 @@ fn plan_cpu_function(
                     &given,
                     &regioned,
                     summaries,
-                    Some((header, &loop_blocks)),
+                    Some((header, &loop_blocks, &inner_loop_blocks)),
                     None,
                 );
                 if !candidates.is_empty() {
@@ -415,6 +431,14 @@ fn plan_cpu_function(
                                 outer.blocks.push(preheader_blk);
                             }
                         }
+
+                        // Refresh `regioned` and `given` for the newly added
+                        // preheader/offset `Value` IDs before processing
+                        // subsequent or enclosing loops.
+                        regioned = escape::regioned_if(f, tasks);
+                        given = escape::given_back_with(f, tasks, Some(summaries), &|idx| {
+                            allocates_fn[idx]
+                        });
 
                         stats.loops_hoisted += 1;
                         stats.allocs_eliminated += candidates.len();
@@ -591,7 +615,7 @@ fn collect_scope_candidates(
     given: &[bool],
     regioned: &escape::Regioned,
     summaries: &CallSummaries,
-    loop_scope: Option<(usize, &HashSet<usize>)>,
+    loop_scope: Option<(usize, &HashSet<usize>, &HashSet<usize>)>,
     fn_filter: Option<(&HashSet<usize>, &[usize])>,
 ) -> Vec<CpuCandidate> {
     let mut candidates = Vec::new();
@@ -604,13 +628,14 @@ fn collect_scope_candidates(
             _ => None,
         })
         .collect();
+    let trace_loop_scope = loop_scope.map(|(h, lb, _)| (h, lb));
 
     for (b_idx, block) in f.blocks.iter().enumerate() {
         if cold_blocks.contains(&b_idx) {
             continue;
         }
-        if let Some((_, lblocks)) = loop_scope {
-            if !lblocks.contains(&b_idx) {
+        if let Some((_, lblocks, inner_blocks)) = loop_scope {
+            if !lblocks.contains(&b_idx) || inner_blocks.contains(&b_idx) {
                 continue;
             }
         } else if let Some((in_any_loop, arena_depth)) = fn_filter
@@ -668,7 +693,9 @@ fn collect_scope_candidates(
                 continue;
             }
 
-            if let Some(derived) = trace_non_escaping(f, res, &null_vals, summaries, loop_scope) {
+            if let Some(derived) =
+                trace_non_escaping(f, res, &null_vals, summaries, trace_loop_scope)
+            {
                 candidates.push(CpuCandidate {
                     block: b_idx,
                     inst: i_idx,

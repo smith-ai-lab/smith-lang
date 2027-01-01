@@ -2582,10 +2582,11 @@ pub(super) fn shared_msl() -> Function {
 /// - `kernel_id: u32`
 /// - `blob_ptr: Address` — points to `[spirv_len: u32][msl_len: u32][spirv_blob][msl_blob]`
 /// - `bindings_ptr: Address` — array of `binding_count` 24-byte entries:
-///   `[kind: u32, pad: u32, ptr_or_id: Address/u64, byte_len: u64]`
+///   `[kind: u32, pad: u32, ptr_or_id: Address/u64, byte_len_or_offset: u64]`
+///   (`BINDING_INLINE = 0`, `BINDING_RESIDENT = 1`, `BINDING_RESIDENT_OFFSET = 2`)
 /// - `binding_count: u64`
-/// - `out_mode: u32` (`OUT_INLINE = 0` or `OUT_RESIDENT = 1`)
-/// - `out_ptr: Address` (destination buffer when `out_mode == OUT_INLINE`)
+/// - `out_mode: u32` (`OUT_INLINE = 0`, `OUT_RESIDENT = 1`, or `OUT_WORKSPACE = 2`)
+/// - `out_ptr: Address` (host destination when `OUT_INLINE`, or `[ws_handle: u64, byte_offset: u64]` when `OUT_WORKSPACE`)
 /// - `out_bytes: u64`
 ///
 /// Returns `(ok: u8, out_handle: u64)`.
