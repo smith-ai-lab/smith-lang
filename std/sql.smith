@@ -2,7 +2,7 @@ use std.bits (bit_and, bit_or, bit_xor, shift_right)
 use std.deserialize (Deserialize, Problem, ReadError, Reader, read)
 use std.fetch (Fetch, FetchError, Reply, Request, Upload, Url, send as fetch_send)
 use std.fs (Error as FsError, Fs, WriteFile, close_write, create_file, read_all, write as fs_write, write_all)
-use std.int (checked_add, narrow, wrapping_mul, wrapping_shift_left)
+use std.int (checked_add, checked_div, checked_mul, checked_sub, narrow, wrapping_mul, wrapping_shift_left)
 use std.json (describe as describe_json, encode as encode_json, from_json)
 use std.list (freeze, push)
 use std.message (HeaderName, HeaderValue, bytes as payload_bytes, check_name, check_value, header_name, header_value)
@@ -131,6 +131,25 @@ pub struct TableColumn {
   pub column: str
 }
 
+pub enum ArithOp {
+  add
+  sub
+  mul
+  div
+}
+
+pub struct ArithExpr {
+  pub op: ArithOp
+  pub left: Expr
+  pub right: Expr
+}
+
+pub struct CaseExpr {
+  pub cond: Expr
+  pub then_value: Expr
+  pub else_value: Expr
+}
+
 // Structured SQL predicate or assignment expression built at compile time.
 pub enum Expr {
   column: str
@@ -146,6 +165,8 @@ pub enum Expr {
   in_list: InListExpr
   like: PairExpr
   coalesce: PairExpr
+  arith: ArithExpr
+  case_when: CaseExpr
   agg: AggFunc
 }
 
@@ -965,6 +986,25 @@ pub fn one[Row](q: Query[Row]) -> Result[Row, Error] <SqlRo, Alloc>
   }
 }
 
+// Execute a `SELECT` with `LIMIT 1` (preserving an explicit `LIMIT 0`) and
+// return `.ok(.none)` when no rows match or `.ok(.some(row))` for the first row.
+pub fn first[Row](q: Query[Row]) -> Result[Option[Row], Error] <SqlRo, Alloc>
+  requires Deserialize[Row]
+  requires Discard[Row]
+{
+  stmt = match q.limit {
+    .some(0) { to_statement(q) }
+    _ { to_statement(limit(q, 1)) }
+  }
+  rows = try query(stmt)
+  if rows.size == 0 {
+    .ok(.none)
+  } else {
+    row: Row = try decode_row(rows[0])
+    .ok(.some(row))
+  }
+}
+
 // Count matching rows (respecting `where`, `distinct`, `joins`, and `group_by`/`having`).
 // Returns `.ok(0)` on an empty or untouched table.
 pub fn count[Row](q: Query[Row]) -> Result[Nat, Error] <SqlRo, Alloc> {
@@ -1711,12 +1751,106 @@ fn is_direct_field_of(expr: Code[()], param: str, field: str) -> bool {
   args.size == 1 and __code_kind(args[0]) == "name" and __code_label(args[0]) == param
 }
 
+struct LocalCodeBinding {
+  name: str
+  value: Code[()]
+}
+
+fn find_local_code(locals: List[LocalCodeBinding], name: str) -> Option[Code[()]] {
+  mut i = locals.size
+  loop _step in 0..locals.size {
+    if i == 0 {
+      break
+    }
+    i = i - 1
+    if locals[i].name == name {
+      return .some(locals[i].value)
+    }
+  }
+  .none
+}
+
+fn extend_local_code(locals: List[LocalCodeBinding], name: str, value: Code[()]) -> List[LocalCodeBinding] {
+  mut acc: List[LocalCodeBinding] = []
+  loop i in 0..locals.size {
+    push(mut acc, locals[i])
+  }
+  push(mut acc, LocalCodeBinding(name: name, value: value))
+  acc
+}
+
+fn drop_local_code(locals: List[LocalCodeBinding], name: str, _witness: Code[()]) -> List[LocalCodeBinding] {
+  mut acc: List[LocalCodeBinding] = []
+  loop i in 0..locals.size {
+    if locals[i].name != name {
+      push(mut acc, locals[i])
+    }
+  }
+  acc
+}
+
+fn references_any_local(expr: Code[()], locals: List[LocalCodeBinding], fuel: Nat) -> bool
+  decreases fuel
+{
+  if fuel == 0 or locals.size == 0 {
+    return false
+  }
+  loop i in 0..locals.size {
+    if references_param(expr, locals[i].name, fuel - 1) {
+      return true
+    }
+  }
+  false
+}
+
+fn unwrap_some_code(expr: Code[()]) -> Code[()] {
+  if __code_kind(expr) == "make" and __code_label(expr) == ".some" {
+    args = __code_args(expr)
+    if args.size == 1 {
+      return args[0]
+    }
+  }
+  expr
+}
+
+fn lower_int_pattern_expr(fn_name: str, text: str) -> Code[Expr] {
+  bytes = text.bytes
+  if bytes.size == 0 {
+    return __code_error("invalid integer pattern `{text}` inside `{fn_name}`")
+  }
+  is_neg = bytes[0] == '-'
+  start: Nat = if is_neg { 1 } else { 0 }
+  if start >= bytes.size {
+    return __code_error("invalid integer pattern `{text}` inside `{fn_name}`")
+  }
+  mut acc: u64 = 0
+  loop i in start..bytes.size {
+    b = bytes[i]
+    if b < '0' or b > '9' {
+      return __code_error("invalid integer pattern `{text}` inside `{fn_name}`")
+    }
+    digit: u64 = b - '0'
+    if acc > 922337203685477580 {
+      return __code_error("integer pattern `{text}` out of range inside `{fn_name}`")
+    }
+    acc = acc * 10 + digit
+  }
+  if is_neg {
+    n_code: Code[Int] = __code_lit_int(acc)
+    code { lit_int(0 - run(n_code)) }
+  } else {
+    n_code: Code[Int] = __code_lit_int(acc)
+    code { lit_int(run(n_code)) }
+  }
+}
+
 fn lower_assign_expr(
   fn_name: str,
   expr: Code[()],
   existing_param: str,
   incoming_param: str,
   has_incoming: bool,
+  locals: List[LocalCodeBinding],
   fuel: Nat,
 ) -> Code[Expr]
   decreases fuel
@@ -1726,14 +1860,173 @@ fn lower_assign_expr(
   }
   b_expr: Code[bool] = __code_cast(expr)
   match b_expr {
+    code { run(a) == run(b) } {
+      lhs = lower_assign_expr(fn_name, __code_cast(a), existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      rhs = lower_assign_expr(fn_name, __code_cast(b), existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      return code { cmp_expr(.eq, run(lhs), run(rhs)) }
+    }
+    code { run(a) != run(b) } {
+      lhs = lower_assign_expr(fn_name, __code_cast(a), existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      rhs = lower_assign_expr(fn_name, __code_cast(b), existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      return code { cmp_expr(.ne, run(lhs), run(rhs)) }
+    }
+    code { run(a) < run(b) } {
+      lhs = lower_assign_expr(fn_name, __code_cast(a), existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      rhs = lower_assign_expr(fn_name, __code_cast(b), existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      return code { cmp_expr(.lt, run(lhs), run(rhs)) }
+    }
+    code { run(a) <= run(b) } {
+      lhs = lower_assign_expr(fn_name, __code_cast(a), existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      rhs = lower_assign_expr(fn_name, __code_cast(b), existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      return code { cmp_expr(.lte, run(lhs), run(rhs)) }
+    }
+    code { run(a) > run(b) } {
+      lhs = lower_assign_expr(fn_name, __code_cast(a), existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      rhs = lower_assign_expr(fn_name, __code_cast(b), existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      return code { cmp_expr(.gt, run(lhs), run(rhs)) }
+    }
+    code { run(a) >= run(b) } {
+      lhs = lower_assign_expr(fn_name, __code_cast(a), existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      rhs = lower_assign_expr(fn_name, __code_cast(b), existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      return code { cmp_expr(.gte, run(lhs), run(rhs)) }
+    }
+    code { run(a) and run(b) } {
+      lhs = lower_assign_expr(fn_name, __code_cast(a), existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      rhs = lower_assign_expr(fn_name, __code_cast(b), existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      return code { and_expr(run(lhs), run(rhs)) }
+    }
+    code { run(a) or run(b) } {
+      lhs = lower_assign_expr(fn_name, __code_cast(a), existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      rhs = lower_assign_expr(fn_name, __code_cast(b), existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      return code { or_expr(run(lhs), run(rhs)) }
+    }
     code { not run(inner) } {
-      sub = lower_assign_expr(fn_name, __code_cast(inner), existing_param, incoming_param, has_incoming, fuel - 1)
+      sub = lower_assign_expr(fn_name, __code_cast(inner), existing_param, incoming_param, has_incoming, locals, fuel - 1)
       return code { not_expr(run(sub)) }
     }
     _ {}
   }
   kind = __code_kind(expr)
   label = __code_label(expr)
+  if kind == "match" {
+    if label == "if" {
+      c_args = __code_args(expr)
+      c_bodies = __code_match_bodies(expr)
+      if c_args.size != 1 or c_bodies.size != 2 {
+        return __code_error("malformed `if` expression inside `{fn_name}`")
+      }
+      cond = lower_assign_expr(fn_name, c_args[0], existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      then_val = lower_assign_expr(fn_name, c_bodies[0], existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      else_val = lower_assign_expr(fn_name, c_bodies[1], existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      return code { case_when_expr(run(cond), run(then_val), run(else_val)) }
+    }
+    if label == "match" {
+      m_args = __code_args(expr)
+      m_bodies = __code_match_bodies(expr)
+      m_pats = __code_match_patterns(expr)
+      if m_args.size != 1 or m_bodies.size == 0 or m_pats.size != m_bodies.size {
+        return __code_error("this `match` expression cannot be lowered to SQL inside `{fn_name}`")
+      }
+      scrut = m_args[0]
+      // Special case: 2-arm Option match `.some(v) { ... } .none { ... }` (in either order).
+      if m_pats.size == 2 {
+        (k0, v0) = m_pats[0]
+        (k1, v1) = m_pats[1]
+        is_opt_01 = k0 == "case_some" and k1 == "case" and v1 == ".none"
+        is_opt_10 = k1 == "case_some" and k0 == "case" and v0 == ".none"
+        if is_opt_01 or is_opt_10 {
+          some_idx: Nat = if is_opt_01 { 0 } else { 1 }
+          none_idx: Nat = if is_opt_01 { 1 } else { 0 }
+          bind_name = if is_opt_01 { v0 } else { v1 }
+          scrut_expr = lower_assign_expr(fn_name, scrut, existing_param, incoming_param, has_incoming, locals, fuel - 1)
+          none_val = lower_assign_expr(fn_name, m_bodies[none_idx], existing_param, incoming_param, has_incoming, locals, fuel - 1)
+          inner_some = unwrap_some_code(m_bodies[some_idx])
+          if bind_name != "_" and __code_kind(inner_some) == "name" and __code_label(inner_some) == bind_name {
+            return code { coalesce_expr(run(scrut_expr), run(none_val)) }
+          }
+          some_locals = if bind_name != "_" {
+            extend_local_code(locals, bind_name, scrut)
+          } else {
+            locals
+          }
+          some_val = lower_assign_expr(fn_name, m_bodies[some_idx], existing_param, incoming_param, has_incoming, some_locals, fuel - 1)
+          cond = code { cmp_expr(.ne, run(scrut_expr), lit_null()) }
+          return code { case_when_expr(run(cond), run(some_val), run(none_val)) }
+        }
+      }
+      // General value match (`str`, `int`, `bool`, `_`, or trailing `bind`).
+      scrut_expr = lower_assign_expr(fn_name, scrut, existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      mut conds: List[Code[Expr]] = []
+      mut vals: List[Code[Expr]] = []
+      mut has_else = false
+      mut else_val: Code[Expr] = code { lit_null() }
+      loop i in 0..m_pats.size {
+        (pkind, pval) = m_pats[i]
+        is_last = i + 1 == m_pats.size
+        if pkind == "wildcard" {
+          if not is_last {
+            return __code_error("catch-all `_` arm must be last in `match` inside `{fn_name}`")
+          }
+          else_val = lower_assign_expr(fn_name, m_bodies[i], existing_param, incoming_param, has_incoming, locals, fuel - 1)
+          has_else = true
+        } else if pkind == "bind" {
+          if not is_last {
+            return __code_error("catch-all binding arm `{pval}` must be last in `match` inside `{fn_name}`")
+          }
+          arm_locals = extend_local_code(locals, pval, scrut)
+          else_val = lower_assign_expr(fn_name, m_bodies[i], existing_param, incoming_param, has_incoming, arm_locals, fuel - 1)
+          has_else = true
+        } else if pkind == "str" {
+          s_code: Code[str] = __code_lit_str(pval)
+          cond = code { cmp_expr(.eq, run(scrut_expr), lit_text(run(s_code))) }
+          val = lower_assign_expr(fn_name, m_bodies[i], existing_param, incoming_param, has_incoming, locals, fuel - 1)
+          push(mut conds, cond)
+          push(mut vals, val)
+        } else if pkind == "int" {
+          pat_lit = lower_int_pattern_expr(fn_name, pval)
+          cond = code { cmp_expr(.eq, run(scrut_expr), run(pat_lit)) }
+          val = lower_assign_expr(fn_name, m_bodies[i], existing_param, incoming_param, has_incoming, locals, fuel - 1)
+          push(mut conds, cond)
+          push(mut vals, val)
+        } else if pkind == "bool" {
+          if is_last and conds.size > 0 {
+            else_val = lower_assign_expr(fn_name, m_bodies[i], existing_param, incoming_param, has_incoming, locals, fuel - 1)
+            has_else = true
+          } else {
+            cond = if pval == "true" {
+              scrut_expr
+            } else {
+              code { not_expr(run(scrut_expr)) }
+            }
+            val = lower_assign_expr(fn_name, m_bodies[i], existing_param, incoming_param, has_incoming, locals, fuel - 1)
+            push(mut conds, cond)
+            push(mut vals, val)
+          }
+        } else {
+          return __code_error("unsupported `match` pattern `{pval}` inside `{fn_name}`")
+        }
+      }
+      if conds.size == 0 {
+        if has_else {
+          return else_val
+        }
+        return __code_error("this `match` expression cannot be lowered to SQL inside `{fn_name}`")
+      }
+      mut acc = else_val
+      mut idx = conds.size
+      loop _step in 0..conds.size {
+        if idx == 0 {
+          break
+        }
+        idx = idx - 1
+        c = conds[idx]
+        v = vals[idx]
+        acc = code { case_when_expr(run(c), run(v), run(acc)) }
+      }
+      return acc
+    }
+    return __code_error("this `match` expression cannot be lowered to SQL inside `{fn_name}`")
+  }
   if kind == "field" {
     args = __code_args(expr)
     if args.size == 1 and __code_kind(args[0]) == "name" {
@@ -1747,13 +2040,20 @@ fn lower_assign_expr(
         return code { excl_expr(run(col)) }
       }
     }
-    if args.size == 1 and references_any_param(args[0], existing_param, incoming_param, has_incoming, fuel - 1) {
+    if args.size == 1 and (references_any_param(args[0], existing_param, incoming_param, has_incoming, fuel - 1) or references_any_local(args[0], locals, fuel - 1)) {
       return __code_error("nested field access on a row parameter cannot be lowered to SQL inside `{fn_name}`")
     }
     v: Code[Int] = __code_cast(expr)
     return code { param_expr(run(v)) }
   }
   if kind == "name" {
+    match find_local_code(locals, label) {
+      .some(bound) {
+        rest_locals = drop_local_code(locals, label, bound)
+        return lower_assign_expr(fn_name, bound, existing_param, incoming_param, has_incoming, rest_locals, fuel - 1)
+      }
+      .none {}
+    }
     if label == existing_param or (has_incoming and label == incoming_param) {
       return __code_error("row parameter `{label}` must access a column, such as `{label}.id`, inside `{fn_name}`")
     }
@@ -1771,11 +2071,11 @@ fn lower_assign_expr(
     if label == ".some" {
       args = __code_args(expr)
       if args.size == 1 {
-        if not references_any_param(args[0], existing_param, incoming_param, has_incoming, fuel - 1) {
+        if not references_any_param(args[0], existing_param, incoming_param, has_incoming, fuel - 1) and not references_any_local(args[0], locals, fuel - 1) {
           inner: Code[Int] = __code_cast(args[0])
           return code { param_expr(run(inner)) }
         }
-        return lower_assign_expr(fn_name, args[0], existing_param, incoming_param, has_incoming, fuel - 1)
+        return lower_assign_expr(fn_name, args[0], existing_param, incoming_param, has_incoming, locals, fuel - 1)
       }
     }
     return __code_error("this enum value cannot be lowered to SQL inside `{fn_name}`")
@@ -1797,10 +2097,89 @@ fn lower_assign_expr(
     return __code_error("this expression cannot be lowered to SQL inside `{fn_name}`")
   }
   if kind == "call" {
+    if label == "??" {
+      args = __code_args(expr)
+      bodies = __code_match_bodies(expr)
+      if args.size == 1 and bodies.size == 2 {
+        lhs_raw = args[0]
+        lhs_code = if __code_kind(lhs_raw) == "call" and __code_label(lhs_raw) == "Try.split" {
+          s_args = __code_args(lhs_raw)
+          if s_args.size == 1 { s_args[0] } else { lhs_raw }
+        } else {
+          lhs_raw
+        }
+        primary = lower_assign_expr(fn_name, lhs_code, existing_param, incoming_param, has_incoming, locals, fuel - 1)
+        fallback = lower_assign_expr(fn_name, bodies[1], existing_param, incoming_param, has_incoming, locals, fuel - 1)
+        return code { coalesce_expr(run(primary), run(fallback)) }
+      }
+    }
+    if label == "coalesce@std.sql" or label == "sql.coalesce" or label == "coalesce" {
+      args = __code_args(expr)
+      if args.size != 2 {
+        return __code_error("`sql.coalesce` requires two arguments: `sql.coalesce(col, fallback)`")
+      }
+      primary = lower_assign_expr(fn_name, args[0], existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      fallback = lower_assign_expr(fn_name, args[1], existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      return code { coalesce_expr(run(primary), run(fallback)) }
+    }
+    if label == "in_list@std.sql" or label == "sql.in_list" or label == "in_list" {
+      args = __code_args(expr)
+      if args.size != 2 {
+        return __code_error("`sql.in_list` requires two arguments: `sql.in_list(col, values)`")
+      }
+      target = lower_assign_expr(fn_name, args[0], existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      if references_any_param(args[1], existing_param, incoming_param, has_incoming, fuel - 1) or references_any_local(args[1], locals, fuel - 1) {
+        return __code_error("second argument to `sql.in_list` cannot reference the row parameter")
+      }
+      if __code_kind(args[1]) == "make" and __code_label(args[1]) == "list" {
+        items = __code_args(args[1])
+        mut acc: Code[List[Value]] = code { empty_values() }
+        loop i in 0..items.size {
+          item = items[i]
+          if __code_kind(item) == "call" {
+            return __code_error("function call `{__code_label(item)}` cannot be lowered inside `sql.in_list`")
+          }
+          iv: Code[Int] = __code_cast(item)
+          acc = code { append_value(run(acc), to_value(run(iv))) }
+        }
+        return code { in_list_expr(run(target), run(acc)) }
+      }
+      if __code_kind(args[1]) == "call" {
+        return __code_error("function call `{__code_label(args[1])}` cannot be lowered as the list argument to `sql.in_list` inside `{fn_name}`")
+      }
+      vs: Code[List[Int]] = __code_cast(args[1])
+      return code { in_list_expr(run(target), param_list_expr(run(vs))) }
+    }
+    if label == "like@std.sql" or label == "sql.like" or label == "like" {
+      args = __code_args(expr)
+      if args.size != 2 {
+        return __code_error("`sql.like` requires two arguments: `sql.like(col, pattern)`")
+      }
+      target = lower_assign_expr(fn_name, args[0], existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      pattern = lower_assign_expr(fn_name, args[1], existing_param, incoming_param, has_incoming, locals, fuel - 1)
+      return code { like_expr(run(target), run(pattern)) }
+    }
+    if label == "+" or label == "-" or label == "*" or label == "/" {
+      args = __code_args(expr)
+      if args.size == 2 {
+        lhs = lower_assign_expr(fn_name, args[0], existing_param, incoming_param, has_incoming, locals, fuel - 1)
+        rhs = lower_assign_expr(fn_name, args[1], existing_param, incoming_param, has_incoming, locals, fuel - 1)
+        if label == "+" {
+          return code { arith_expr(.add, run(lhs), run(rhs)) }
+        }
+        if label == "-" {
+          return code { arith_expr(.sub, run(lhs), run(rhs)) }
+        }
+        if label == "*" {
+          return code { arith_expr(.mul, run(lhs), run(rhs)) }
+        }
+        return code { arith_expr(.div, run(lhs), run(rhs)) }
+      }
+    }
     if label == "not" {
       args = __code_args(expr)
       if args.size == 1 {
-        sub = lower_assign_expr(fn_name, args[0], existing_param, incoming_param, has_incoming, fuel - 1)
+        sub = lower_assign_expr(fn_name, args[0], existing_param, incoming_param, has_incoming, locals, fuel - 1)
         return code { not_expr(run(sub)) }
       }
     }
@@ -1852,12 +2231,13 @@ fn lower_update_assignments(fn_name: str, transform: Code[()], two_params: bool)
   }
   mut acc: Code[List[Assignment]] = code { empty_assignments() }
   mut updated_count: Nat = 0
+  empty_locals: List[LocalCodeBinding] = []
   loop i in 0..fields.size {
     (fname, fval) = fields[i]
     if is_direct_field_of(fval, existing_param, fname) {
       // Field copied unchanged from base row: omit from SET so immutable columns are never clobbered.
     } else {
-      expr = lower_assign_expr(fn_name, fval, existing_param, incoming_param, two_params, 256)
+      expr = lower_assign_expr(fn_name, fval, existing_param, incoming_param, two_params, empty_locals, 256)
       col: Code[str] = __code_cast(fname)
       acc = code { append_assignment(run(acc), run(col), run(expr)) }
       if updated_count < 1000000 {
@@ -1947,6 +2327,20 @@ fn resolve_expr_slots(e: Expr, left_count: Nat, has_joins: bool) -> Expr <Alloc>
         right: resolve_expr_slots(p.right, left_count, has_joins),
       ))
     }
+    .arith(a) {
+      .arith(ArithExpr(
+        op: a.op,
+        left: resolve_expr_slots(a.left, left_count, has_joins),
+        right: resolve_expr_slots(a.right, left_count, has_joins),
+      ))
+    }
+    .case_when(cw) {
+      .case_when(CaseExpr(
+        cond: resolve_expr_slots(cw.cond, left_count, has_joins),
+        then_value: resolve_expr_slots(cw.then_value, left_count, has_joins),
+        else_value: resolve_expr_slots(cw.else_value, left_count, has_joins),
+      ))
+    }
     .agg(a) { .agg(a) }
   }
 }
@@ -1972,6 +2366,14 @@ fn qualify_expr_table0(e: Expr) -> Expr <Alloc> {
     .in_list(il) { .in_list(InListExpr(target: qualify_expr_table0(il.target), values: clone_values(il.values))) }
     .like(p) { .like(PairExpr(left: qualify_expr_table0(p.left), right: qualify_expr_table0(p.right))) }
     .coalesce(p) { .coalesce(PairExpr(left: qualify_expr_table0(p.left), right: qualify_expr_table0(p.right))) }
+    .arith(a) { .arith(ArithExpr(op: a.op, left: qualify_expr_table0(a.left), right: qualify_expr_table0(a.right))) }
+    .case_when(cw) {
+      .case_when(CaseExpr(
+        cond: qualify_expr_table0(cw.cond),
+        then_value: qualify_expr_table0(cw.then_value),
+        else_value: qualify_expr_table0(cw.else_value),
+      ))
+    }
     .agg(a) { .agg(a) }
   }
 }
@@ -2478,6 +2880,14 @@ fn coalesce_expr(left: take Expr, right: take Expr) -> Expr {
   .coalesce(PairExpr(left: left, right: right))
 }
 
+fn arith_expr(op: ArithOp, left: take Expr, right: take Expr) -> Expr {
+  .arith(ArithExpr(op: op, left: left, right: right))
+}
+
+fn case_when_expr(cond: take Expr, then_value: take Expr, else_value: take Expr) -> Expr {
+  .case_when(CaseExpr(cond: cond, then_value: then_value, else_value: else_value))
+}
+
 fn agg_count_expr() -> Expr {
   .agg(.count_all)
 }
@@ -2970,6 +3380,23 @@ fn find_table_col_in_expr(e: Expr, target_idx: Nat, fuel: Nat) -> Option[str] <A
         .none { find_table_col_in_expr(p.right, target_idx, fuel - 1) }
       }
     }
+    .arith(a) {
+      match find_table_col_in_expr(a.left, target_idx, fuel - 1) {
+        .some(col) { .some(col) }
+        .none { find_table_col_in_expr(a.right, target_idx, fuel - 1) }
+      }
+    }
+    .case_when(cw) {
+      match find_table_col_in_expr(cw.cond, target_idx, fuel - 1) {
+        .some(col) { .some(col) }
+        .none {
+          match find_table_col_in_expr(cw.then_value, target_idx, fuel - 1) {
+            .some(col) { .some(col) }
+            .none { find_table_col_in_expr(cw.else_value, target_idx, fuel - 1) }
+          }
+        }
+      }
+    }
     _ { .none }
   }
 }
@@ -2992,6 +3419,15 @@ fn render_table_null_check(r: mut Renderer, idx: Nat, joins: List[JoinClause], i
 }
 
 fn render_expr_with_joins(r: mut Renderer, e: Expr, joins: List[JoinClause]) <Alloc> {
+  render_expr_depth(mut r, e, joins, 256)
+}
+
+fn render_expr_depth(r: mut Renderer, e: Expr, joins: List[JoinClause], fuel: Nat) <Alloc>
+  decreases fuel
+{
+  if fuel == 0 {
+    return
+  }
   match e {
     .column(name) { append_ident(mut r, name) }
     .qualified_column(tc) { append_qualified_ident(mut r, tc.table_idx, tc.column) }
@@ -3006,59 +3442,59 @@ fn render_expr_with_joins(r: mut Renderer, e: Expr, joins: List[JoinClause]) <Al
       if is_null_expr(c.right) {
         match c.op {
           .eq {
-            render_expr_with_joins(mut r, c.left, joins)
+            render_expr_depth(mut r, c.left, joins, fuel - 1)
             append(mut r.buf, " IS NULL")
           }
           .ne {
-            render_expr_with_joins(mut r, c.left, joins)
+            render_expr_depth(mut r, c.left, joins, fuel - 1)
             append(mut r.buf, " IS NOT NULL")
           }
           _ {
-            render_expr_with_joins(mut r, c.left, joins)
+            render_expr_depth(mut r, c.left, joins, fuel - 1)
             append(mut r.buf, " ")
             append(mut r.buf, render_op(c.op))
             append(mut r.buf, " ")
-            render_expr_with_joins(mut r, c.right, joins)
+            render_expr_depth(mut r, c.right, joins, fuel - 1)
           }
         }
       } else if is_null_expr(c.left) {
         match c.op {
           .eq {
-            render_expr_with_joins(mut r, c.right, joins)
+            render_expr_depth(mut r, c.right, joins, fuel - 1)
             append(mut r.buf, " IS NULL")
           }
           .ne {
-            render_expr_with_joins(mut r, c.right, joins)
+            render_expr_depth(mut r, c.right, joins, fuel - 1)
             append(mut r.buf, " IS NOT NULL")
           }
           _ {
-            render_expr_with_joins(mut r, c.left, joins)
+            render_expr_depth(mut r, c.left, joins, fuel - 1)
             append(mut r.buf, " ")
             append(mut r.buf, render_op(c.op))
             append(mut r.buf, " ")
-            render_expr_with_joins(mut r, c.right, joins)
+            render_expr_depth(mut r, c.right, joins, fuel - 1)
           }
         }
       } else {
-        render_expr_with_joins(mut r, c.left, joins)
+        render_expr_depth(mut r, c.left, joins, fuel - 1)
         append(mut r.buf, " ")
         append(mut r.buf, render_op(c.op))
         append(mut r.buf, " ")
-        render_expr_with_joins(mut r, c.right, joins)
+        render_expr_depth(mut r, c.right, joins, fuel - 1)
       }
     }
     .both(p) {
       append(mut r.buf, "(")
-      render_expr_with_joins(mut r, p.left, joins)
+      render_expr_depth(mut r, p.left, joins, fuel - 1)
       append(mut r.buf, " AND ")
-      render_expr_with_joins(mut r, p.right, joins)
+      render_expr_depth(mut r, p.right, joins, fuel - 1)
       append(mut r.buf, ")")
     }
     .either(p) {
       append(mut r.buf, "(")
-      render_expr_with_joins(mut r, p.left, joins)
+      render_expr_depth(mut r, p.left, joins, fuel - 1)
       append(mut r.buf, " OR ")
-      render_expr_with_joins(mut r, p.right, joins)
+      render_expr_depth(mut r, p.right, joins, fuel - 1)
       append(mut r.buf, ")")
     }
     .negate(inner) {
@@ -3068,7 +3504,7 @@ fn render_expr_with_joins(r: mut Renderer, e: Expr, joins: List[JoinClause]) <Al
         }
         _ {
           append(mut r.buf, "NOT (")
-          render_expr_with_joins(mut r, inner, joins)
+          render_expr_depth(mut r, inner, joins, fuel - 1)
           append(mut r.buf, ")")
         }
       }
@@ -3077,7 +3513,7 @@ fn render_expr_with_joins(r: mut Renderer, e: Expr, joins: List[JoinClause]) <Al
       if il.values.size == 0 {
         append(mut r.buf, "1 = 0")
       } else {
-        render_expr_with_joins(mut r, il.target, joins)
+        render_expr_depth(mut r, il.target, joins, fuel - 1)
         append(mut r.buf, " IN (")
         loop i in 0..il.values.size {
           if i > 0 {
@@ -3089,16 +3525,52 @@ fn render_expr_with_joins(r: mut Renderer, e: Expr, joins: List[JoinClause]) <Al
       }
     }
     .like(p) {
-      render_expr_with_joins(mut r, p.left, joins)
+      render_expr_depth(mut r, p.left, joins, fuel - 1)
       append(mut r.buf, " LIKE ")
-      render_expr_with_joins(mut r, p.right, joins)
+      render_expr_depth(mut r, p.right, joins, fuel - 1)
     }
     .coalesce(p) {
       append(mut r.buf, "COALESCE(")
-      render_expr_with_joins(mut r, p.left, joins)
+      render_expr_depth(mut r, p.left, joins, fuel - 1)
       append(mut r.buf, ", ")
-      render_expr_with_joins(mut r, p.right, joins)
+      render_expr_depth(mut r, p.right, joins, fuel - 1)
       append(mut r.buf, ")")
+    }
+    .arith(a) {
+      append(mut r.buf, "(")
+      render_expr_depth(mut r, a.left, joins, fuel - 1)
+      match a.op {
+        .add { append(mut r.buf, " + ") }
+        .sub { append(mut r.buf, " - ") }
+        .mul { append(mut r.buf, " * ") }
+        .div { append(mut r.buf, " / ") }
+      }
+      render_expr_depth(mut r, a.right, joins, fuel - 1)
+      append(mut r.buf, ")")
+    }
+    .case_when(cw) {
+      append(mut r.buf, "CASE WHEN ")
+      render_expr_depth(mut r, cw.cond, joins, fuel - 1)
+      append(mut r.buf, " THEN ")
+      render_expr_depth(mut r, cw.then_value, joins, fuel - 1)
+      mut tail = clone_expr(cw.else_value)
+      loop _step in 0..256 {
+        match tail {
+          .case_when(next) {
+            append(mut r.buf, " WHEN ")
+            render_expr_depth(mut r, next.cond, joins, fuel - 1)
+            append(mut r.buf, " THEN ")
+            render_expr_depth(mut r, next.then_value, joins, fuel - 1)
+            tail = clone_expr(next.else_value)
+          }
+          other {
+            append(mut r.buf, " ELSE ")
+            render_expr_depth(mut r, other, joins, fuel - 1)
+            break
+          }
+        }
+      }
+      append(mut r.buf, " END")
     }
     .agg(a) {
       render_agg_func(mut r, a)
@@ -4487,6 +4959,72 @@ fn sql_like_match(text: str, pattern: str) -> bool {
   pi >= pn
 }
 
+fn eval_arith_int(op: ArithOp, a: Int, b: Int) -> Value {
+  res = match op {
+    .add { checked_add(a, b) }
+    .sub { checked_sub(a, b) }
+    .mul { checked_mul(a, b) }
+    .div {
+      if b == 0 {
+        .none
+      } else {
+        checked_div(a, b)
+      }
+    }
+  }
+  match res {
+    .some(v) { .integer(v) }
+    .none { .null }
+  }
+}
+
+fn eval_arith_uint(op: ArithOp, a: u64, b: u64) -> Value {
+  res = match op {
+    .add { checked_add(a, b) }
+    .sub { checked_sub(a, b) }
+    .mul { checked_mul(a, b) }
+    .div {
+      if b == 0 {
+        .none
+      } else {
+        checked_div(a, b)
+      }
+    }
+  }
+  match res {
+    .some(v) { .unsigned(v) }
+    .none { .null }
+  }
+}
+
+fn eval_arith_values(op: ArithOp, lv: Value, rv: Value) -> Value {
+  match (lv, rv) {
+    (.integer(a), .integer(b)) { eval_arith_int(op, a, b) }
+    (.unsigned(a), .unsigned(b)) { eval_arith_uint(op, a, b) }
+    (.integer(a), .unsigned(b)) {
+      bi_opt: Option[Int] = narrow(b)
+      match bi_opt {
+        .some(bi) { eval_arith_int(op, a, bi) }
+        .none { .null }
+      }
+    }
+    (.unsigned(a), .integer(b)) {
+      bu_opt: Option[u64] = narrow(b)
+      match bu_opt {
+        .some(bu) { eval_arith_uint(op, a, bu) }
+        .none {
+          ai_opt: Option[Int] = narrow(a)
+          match ai_opt {
+            .some(ai) { eval_arith_int(op, ai, b) }
+            .none { .null }
+          }
+        }
+      }
+    }
+    _ { .null }
+  }
+}
+
 fn eval_value(e: Expr, row: RowData, fuel: Nat) -> Value <Alloc>
   decreases fuel
 {
@@ -4504,11 +5042,32 @@ fn eval_value(e: Expr, row: RowData, fuel: Nat) -> Value <Alloc>
         _ { lv }
       }
     }
+    .arith(a) {
+      lv = eval_value(a.left, row, fuel - 1)
+      rv = eval_value(a.right, row, fuel - 1)
+      eval_arith_values(a.op, lv, rv)
+    }
+    .case_when(cw) {
+      if eval_bool_depth(cw.cond, row, fuel - 1) {
+        eval_value(cw.then_value, row, fuel - 1)
+      } else {
+        eval_value(cw.else_value, row, fuel - 1)
+      }
+    }
     _ { .null }
   }
 }
 
 fn eval_bool(e: Expr, row: RowData) -> bool <Alloc> {
+  eval_bool_depth(e, row, 256)
+}
+
+fn eval_bool_depth(e: Expr, row: RowData, fuel: Nat) -> bool <Alloc>
+  decreases fuel
+{
+  if fuel == 0 {
+    return false
+  }
   match e {
     .column(name) {
       match lookup_column(row, name) {
@@ -4519,14 +5078,20 @@ fn eval_bool(e: Expr, row: RowData) -> bool <Alloc> {
     .literal(.boolean(b)) { b }
     .param(.boolean(b)) { b }
     .coalesce(_) {
-      match eval_value(e, row, 256) {
+      match eval_value(e, row, fuel - 1) {
+        .boolean(b) { b }
+        _ { false }
+      }
+    }
+    .case_when(_) {
+      match eval_value(e, row, fuel - 1) {
         .boolean(b) { b }
         _ { false }
       }
     }
     .compare(c) {
-      lv = eval_value(c.left, row, 256)
-      rv = eval_value(c.right, row, 256)
+      lv = eval_value(c.left, row, fuel - 1)
+      rv = eval_value(c.right, row, fuel - 1)
       ord = compare_values(lv, rv)
       match c.op {
         .eq { ord == .equal }
@@ -4541,7 +5106,7 @@ fn eval_bool(e: Expr, row: RowData) -> bool <Alloc> {
       if il.values.size == 0 {
         false
       } else {
-        tv = eval_value(il.target, row, 256)
+        tv = eval_value(il.target, row, fuel - 1)
         match tv {
           .null { false }
           _ {
@@ -4563,16 +5128,16 @@ fn eval_bool(e: Expr, row: RowData) -> bool <Alloc> {
       }
     }
     .like(p) {
-      lv = eval_value(p.left, row, 256)
-      rv = eval_value(p.right, row, 256)
+      lv = eval_value(p.left, row, fuel - 1)
+      rv = eval_value(p.right, row, fuel - 1)
       match (lv, rv) {
         (.text(s), .text(pat)) { sql_like_match(s, pat) }
         _ { false }
       }
     }
-    .both(p) { eval_bool(p.left, row) and eval_bool(p.right, row) }
-    .either(p) { eval_bool(p.left, row) or eval_bool(p.right, row) }
-    .negate(inner) { not eval_bool(inner, row) }
+    .both(p) { eval_bool_depth(p.left, row, fuel - 1) and eval_bool_depth(p.right, row, fuel - 1) }
+    .either(p) { eval_bool_depth(p.left, row, fuel - 1) or eval_bool_depth(p.right, row, fuel - 1) }
+    .negate(inner) { not eval_bool_depth(inner, row, fuel - 1) }
     _ { false }
   }
 }
@@ -5608,6 +6173,23 @@ fn push_expr(buf: mut List[Byte], e: Expr) <Alloc> {
       push(mut buf, 13)
       push_len(mut buf, idx)
     }
+    .arith(a) {
+      push(mut buf, 14)
+      match a.op {
+        .add { push(mut buf, 0) }
+        .sub { push(mut buf, 1) }
+        .mul { push(mut buf, 2) }
+        .div { push(mut buf, 3) }
+      }
+      push_expr(mut buf, a.left)
+      push_expr(mut buf, a.right)
+    }
+    .case_when(cw) {
+      push(mut buf, 15)
+      push_expr(mut buf, cw.cond)
+      push_expr(mut buf, cw.then_value)
+      push_expr(mut buf, cw.else_value)
+    }
   }
 }
 
@@ -6176,6 +6758,51 @@ fn read_expr(d: mut ByteDecoder, fuel: Nat) -> Result[Expr, Error] <Alloc>
       .err(e) { return .err(e) }
     }
     .ok(.table_is_null(tidx))
+  } else if tag == 14 {
+    op_res = read_byte(mut d)
+    op_b = match op_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    op: ArithOp = if op_b == 0 {
+      .add
+    } else if op_b == 1 {
+      .sub
+    } else if op_b == 2 {
+      .mul
+    } else if op_b == 3 {
+      .div
+    } else {
+      return .err(.storage("unknown arith op tag in WAL"))
+    }
+    left_res = read_expr(mut d, fuel - 1)
+    left = match left_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    right_res = read_expr(mut d, fuel - 1)
+    right = match right_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    .ok(.arith(ArithExpr(op: op, left: left, right: right)))
+  } else if tag == 15 {
+    c_res = read_expr(mut d, fuel - 1)
+    cond = match c_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    t_res = read_expr(mut d, fuel - 1)
+    then_val = match t_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    e_res = read_expr(mut d, fuel - 1)
+    else_val = match e_res {
+      .ok(v) { v }
+      .err(e) { return .err(e) }
+    }
+    .ok(.case_when(CaseExpr(cond: cond, then_value: then_val, else_value: else_val)))
   } else {
     .err(.storage("unknown expression tag in WAL"))
   }
@@ -6532,6 +7159,8 @@ fn eval_scalar_with_incoming(e: Expr, row: RowData, incoming: Option[RowData], f
   }
   match e {
     .column(name) { lookup_column(row, name) }
+    .qualified_column(tc) { lookup_column(row, tc.column) }
+    .table_is_null(_) { .boolean(false) }
     .excluded(name) {
       match incoming {
         .some(inc) { lookup_column(inc, name) }
@@ -6547,7 +7176,25 @@ fn eval_scalar_with_incoming(e: Expr, row: RowData, incoming: Option[RowData], f
         _ { lv }
       }
     }
-    _ { .null }
+    .arith(a) {
+      lv = eval_scalar_with_incoming(a.left, row, incoming, fuel - 1)
+      rv = eval_scalar_with_incoming(a.right, row, incoming, fuel - 1)
+      eval_arith_values(a.op, lv, rv)
+    }
+    .case_when(cw) {
+      if eval_bool_with_incoming(cw.cond, row, incoming, fuel - 1) {
+        eval_scalar_with_incoming(cw.then_value, row, incoming, fuel - 1)
+      } else {
+        eval_scalar_with_incoming(cw.else_value, row, incoming, fuel - 1)
+      }
+    }
+    .compare(_) { .boolean(eval_bool_with_incoming(e, row, incoming, fuel - 1)) }
+    .in_list(_) { .boolean(eval_bool_with_incoming(e, row, incoming, fuel - 1)) }
+    .like(_) { .boolean(eval_bool_with_incoming(e, row, incoming, fuel - 1)) }
+    .both(_) { .boolean(eval_bool_with_incoming(e, row, incoming, fuel - 1)) }
+    .either(_) { .boolean(eval_bool_with_incoming(e, row, incoming, fuel - 1)) }
+    .negate(_) { .boolean(eval_bool_with_incoming(e, row, incoming, fuel - 1)) }
+    .agg(_) { .null }
   }
 }
 
@@ -6583,17 +7230,37 @@ fn eval_bool_with_incoming(e: Expr, row: RowData, incoming: Option[RowData], fue
         _ { false }
       }
     }
+    .case_when(_) {
+      match eval_scalar_with_incoming(e, row, incoming, fuel - 1) {
+        .boolean(b) { b }
+        _ { false }
+      }
+    }
     .compare(c) {
       lv = eval_scalar_with_incoming(c.left, row, incoming, fuel - 1)
       rv = eval_scalar_with_incoming(c.right, row, incoming, fuel - 1)
-      ord = compare_values(lv, rv)
-      match c.op {
-        .eq { ord == .equal }
-        .ne { ord != .equal }
-        .lt { ord == .less }
-        .lte { ord == .less or ord == .equal }
-        .gt { ord == .greater }
-        .gte { ord == .greater or ord == .equal }
+      if is_null_expr(c.right) or is_null_expr(c.left) {
+        ord = compare_values(lv, rv)
+        match c.op {
+          .eq { ord == .equal }
+          .ne { ord != .equal }
+          .lt { ord == .less }
+          .lte { ord == .less or ord == .equal }
+          .gt { ord == .greater }
+          .gte { ord == .greater or ord == .equal }
+        }
+      } else if is_null_value(lv) or is_null_value(rv) {
+        false
+      } else {
+        ord = compare_values(lv, rv)
+        match c.op {
+          .eq { ord == .equal }
+          .ne { ord != .equal }
+          .lt { ord == .less }
+          .lte { ord == .less or ord == .equal }
+          .gt { ord == .greater }
+          .gte { ord == .greater or ord == .equal }
+        }
       }
     }
     .in_list(il) {
@@ -6641,27 +7308,7 @@ fn eval_bool_with_incoming(e: Expr, row: RowData, incoming: Option[RowData], fue
 }
 
 fn eval_assign_value(e: Expr, row: RowData, incoming: Option[RowData]) -> Value <Alloc> {
-  match e {
-    .column(name) { lookup_column(row, name) }
-    .excluded(name) {
-      match incoming {
-        .some(inc) { lookup_column(inc, name) }
-        .none { .null }
-      }
-    }
-    .literal(v) { v }
-    .param(v) { v }
-    .coalesce(_) { eval_scalar_with_incoming(e, row, incoming, 256) }
-    .compare(_) { .boolean(eval_bool_with_incoming(e, row, incoming, 256)) }
-    .in_list(_) { .boolean(eval_bool_with_incoming(e, row, incoming, 256)) }
-    .like(_) { .boolean(eval_bool_with_incoming(e, row, incoming, 256)) }
-    .both(_) { .boolean(eval_bool_with_incoming(e, row, incoming, 256)) }
-    .either(_) { .boolean(eval_bool_with_incoming(e, row, incoming, 256)) }
-    .negate(_) { .boolean(eval_bool_with_incoming(e, row, incoming, 256)) }
-    .agg(_) { .null }
-    .qualified_column(tc) { lookup_column(row, tc.column) }
-    .table_is_null(_) { .boolean(false) }
-  }
+  eval_scalar_with_incoming(e, row, incoming, 256)
 }
 
 fn apply_assignments(row: RowData, assignments: List[Assignment], incoming: Option[RowData]) -> RowData <Alloc> {
@@ -7810,6 +8457,18 @@ fn eval_group_value(e: Expr, group_rows: List[RowData], fuel: Nat) -> Result[Val
         _ { .ok(lv) }
       }
     }
+    .arith(a) {
+      lv = try eval_group_value(a.left, group_rows, fuel - 1)
+      rv = try eval_group_value(a.right, group_rows, fuel - 1)
+      .ok(eval_arith_values(a.op, lv, rv))
+    }
+    .case_when(cw) {
+      if try eval_group_bool(cw.cond, group_rows, fuel - 1) {
+        eval_group_value(cw.then_value, group_rows, fuel - 1)
+      } else {
+        eval_group_value(cw.else_value, group_rows, fuel - 1)
+      }
+    }
     _ { .ok(.null) }
   }
 }
@@ -7834,6 +8493,13 @@ fn eval_group_bool(e: Expr, group_rows: List[RowData], fuel: Nat) -> Result[bool
     .literal(.boolean(b)) { .ok(b) }
     .param(.boolean(b)) { .ok(b) }
     .coalesce(_) {
+      v = try eval_group_value(e, group_rows, fuel - 1)
+      match v {
+        .boolean(b) { .ok(b) }
+        _ { .ok(false) }
+      }
+    }
+    .case_when(_) {
       v = try eval_group_value(e, group_rows, fuel - 1)
       match v {
         .boolean(b) { .ok(b) }
@@ -8108,11 +8774,32 @@ fn eval_joined_value(e: Expr, jr: JoinedRow, fuel: Nat) -> Value <Alloc>
         _ { lv }
       }
     }
+    .arith(a) {
+      lv = eval_joined_value(a.left, jr, fuel - 1)
+      rv = eval_joined_value(a.right, jr, fuel - 1)
+      eval_arith_values(a.op, lv, rv)
+    }
+    .case_when(cw) {
+      if eval_joined_bool_depth(cw.cond, jr, fuel - 1) {
+        eval_joined_value(cw.then_value, jr, fuel - 1)
+      } else {
+        eval_joined_value(cw.else_value, jr, fuel - 1)
+      }
+    }
     _ { .null }
   }
 }
 
 fn eval_joined_bool(e: Expr, jr: JoinedRow) -> bool <Alloc> {
+  eval_joined_bool_depth(e, jr, 256)
+}
+
+fn eval_joined_bool_depth(e: Expr, jr: JoinedRow, fuel: Nat) -> bool <Alloc>
+  decreases fuel
+{
+  if fuel == 0 {
+    return false
+  }
   match e {
     .column(name) {
       match lookup_joined_column(jr, 0, name) {
@@ -8139,14 +8826,20 @@ fn eval_joined_bool(e: Expr, jr: JoinedRow) -> bool <Alloc> {
     .literal(.boolean(b)) { b }
     .param(.boolean(b)) { b }
     .coalesce(_) {
-      match eval_joined_value(e, jr, 256) {
+      match eval_joined_value(e, jr, fuel - 1) {
+        .boolean(b) { b }
+        _ { false }
+      }
+    }
+    .case_when(_) {
+      match eval_joined_value(e, jr, fuel - 1) {
         .boolean(b) { b }
         _ { false }
       }
     }
     .compare(c) {
-      lv = eval_joined_value(c.left, jr, 256)
-      rv = eval_joined_value(c.right, jr, 256)
+      lv = eval_joined_value(c.left, jr, fuel - 1)
+      rv = eval_joined_value(c.right, jr, fuel - 1)
       if is_null_expr(c.right) or is_null_expr(c.left) {
         ord = compare_values(lv, rv)
         match c.op {
@@ -8175,7 +8868,7 @@ fn eval_joined_bool(e: Expr, jr: JoinedRow) -> bool <Alloc> {
       if il.values.size == 0 {
         false
       } else {
-        tv = eval_joined_value(il.target, jr, 256)
+        tv = eval_joined_value(il.target, jr, fuel - 1)
         match tv {
           .null { false }
           _ {
@@ -8197,16 +8890,16 @@ fn eval_joined_bool(e: Expr, jr: JoinedRow) -> bool <Alloc> {
       }
     }
     .like(p) {
-      lv = eval_joined_value(p.left, jr, 256)
-      rv = eval_joined_value(p.right, jr, 256)
+      lv = eval_joined_value(p.left, jr, fuel - 1)
+      rv = eval_joined_value(p.right, jr, fuel - 1)
       match (lv, rv) {
         (.text(s), .text(pat)) { sql_like_match(s, pat) }
         _ { false }
       }
     }
-    .both(p) { eval_joined_bool(p.left, jr) and eval_joined_bool(p.right, jr) }
-    .either(p) { eval_joined_bool(p.left, jr) or eval_joined_bool(p.right, jr) }
-    .negate(inner) { not eval_joined_bool(inner, jr) }
+    .both(p) { eval_joined_bool_depth(p.left, jr, fuel - 1) and eval_joined_bool_depth(p.right, jr, fuel - 1) }
+    .either(p) { eval_joined_bool_depth(p.left, jr, fuel - 1) or eval_joined_bool_depth(p.right, jr, fuel - 1) }
+    .negate(inner) { not eval_joined_bool_depth(inner, jr, fuel - 1) }
     _ { false }
   }
 }
@@ -9639,6 +10332,8 @@ fn clone_expr(e: Expr) -> Expr <Alloc> {
     .in_list(il) { .in_list(InListExpr(target: clone_expr(il.target), values: clone_values(il.values))) }
     .like(p) { .like(PairExpr(left: clone_expr(p.left), right: clone_expr(p.right))) }
     .coalesce(p) { .coalesce(PairExpr(left: clone_expr(p.left), right: clone_expr(p.right))) }
+    .arith(a) { .arith(ArithExpr(op: a.op, left: clone_expr(a.left), right: clone_expr(a.right))) }
+    .case_when(cw) { .case_when(CaseExpr(cond: clone_expr(cw.cond), then_value: clone_expr(cw.then_value), else_value: clone_expr(cw.else_value))) }
     .agg(a) { .agg(a) }
   }
 }
