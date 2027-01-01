@@ -18,7 +18,7 @@ mod new;
 mod watch;
 
 const USAGE: &str =
-    "usage: smith [--timings] build [--target <target>] [--emit staticlib] [-o <out>] [--map] [--emit-wit] [--check-wit <file>.wit] [<file>.smith | <file>.wasm | <task>]
+    "usage: smith [--timings] build [--target <target>] [--emit staticlib] [--symbol-prefix <name>] [-o <out>] [--map] [--emit-wit] [--check-wit <file>.wit] [<file>.smith | <file>.wasm | <task>]
        smith [--timings] <task> [--<flag> <value>...]
        smith [--timings] run [--target <target>] [<file>.smith | <file>.wasm [<word>...]]
        smith [--timings] check [<file>.smith | <dir>]
@@ -63,6 +63,8 @@ struct Request {
     map: bool,
     /// Whether `--emit staticlib` was passed on `smith build`.
     emit_staticlib: bool,
+    /// Optional C symbol prefix override (`--symbol-prefix <name>`) for `--emit staticlib`.
+    symbol_prefix: Option<String>,
     /// Whether `--emit-wit` was explicitly passed on `smith build`.
     emit_wit: bool,
     /// Optional external host `.wit` contract path to verify against (`--check-wit`).
@@ -230,6 +232,7 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
     let mut task = None;
     let mut map = false;
     let mut emit_staticlib = false;
+    let mut symbol_prefix = None;
     let mut emit_wit = false;
     let mut check_wit = None;
     let mut report = None;
@@ -254,6 +257,15 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
                     "unknown `--emit` kind `{kind}`; supported: staticlib"
                 ));
             }
+        } else if arg == "--symbol-prefix" && !with_words {
+            let Some(prefix) = args.next() else {
+                return Err("--symbol-prefix needs a symbol prefix name".to_string());
+            };
+            let prefix = text(prefix)?;
+            if prefix.is_empty() {
+                return Err("--symbol-prefix cannot be empty".to_string());
+            }
+            symbol_prefix = Some(prefix.to_string());
         } else if arg == "-o" && !with_words {
             let Some(path) = args.next() else {
                 return Err("-o needs an output file path".to_string());
@@ -322,12 +334,12 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
             None => (PathBuf::from("main.smith"), None),
         },
     };
+    let is_wasm = entry.extension().is_some_and(|e| e == "wasm");
     let target = match target_arg.as_deref() {
         Some("host") if report.is_some() => host_target()?,
         Some(name) => parse_target(name)?,
         None => {
-            let is_wasm = entry.extension().is_some_and(|e| e == "wasm");
-            let from_project = if task.is_none() && !is_wasm {
+            let from_project = if task.is_none() && !is_wasm && !emit_staticlib {
                 package_target(root.as_deref())?
             } else {
                 None
@@ -338,14 +350,24 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
             }
         }
     };
-    if emit_wit && !target.is_component() {
+    if symbol_prefix.is_some() && !emit_staticlib {
+        return Err("`--symbol-prefix` is only supported with `--emit staticlib`".to_string());
+    }
+    if emit_staticlib && task.is_some() {
+        return Err("`--emit staticlib` requires a `.smith` or `.wasm` input file".to_string());
+    }
+    if emit_staticlib && matches!(target, Target::Wasm | Target::WasmComponent) {
+        return Err(format!(
+            "`--target {}` cannot be used with `--emit staticlib`: `--target` selects the native AOT target (defaults to host; supported: linux_x64, linux_arm64, macos_arm64, macos_x64)",
+            target.name()
+        ));
+    }
+    let can_emit_wit = target.is_component() || (emit_staticlib && !is_wasm);
+    if emit_wit && !can_emit_wit {
         return Err("`--emit-wit` is only supported with `--target wasm_component`".to_string());
     }
-    if check_wit.is_some() && !target.is_component() {
+    if check_wit.is_some() && !can_emit_wit {
         return Err("`--check-wit` is only supported with `--target wasm_component`".to_string());
-    }
-    if emit_staticlib && !entry.extension().is_some_and(|e| e == "wasm") {
-        return Err("`--emit staticlib` currently requires a `.wasm` input file".to_string());
     }
     Ok(Request {
         target,
@@ -356,6 +378,7 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
         timings,
         map,
         emit_staticlib,
+        symbol_prefix,
         emit_wit,
         check_wit,
         watched: false,
@@ -1593,6 +1616,7 @@ fn try_build_workspace(args: &[OsString], timings: bool) -> Result<Option<ExitCo
                 timings,
                 map,
                 emit_staticlib: false,
+                symbol_prefix: None,
                 emit_wit,
                 check_wit: check_wit.clone(),
                 watched: false,
@@ -1851,6 +1875,9 @@ fn build_timed(
         return build_task(task, request, timings, read)
             .map(|(path, uses_gpu, uses_window)| (path, Vec::new(), uses_gpu, uses_window));
     }
+    if request.emit_staticlib {
+        return build_staticlib(request, timings, read);
+    }
     if request.entry.extension().is_some_and(|e| e == "wasm") {
         return build_wasm_aot(request, timings, read);
     }
@@ -1931,9 +1958,6 @@ fn build_wasm_aot(
     timings: &mut Timings,
     read: &mut Vec<PathBuf>,
 ) -> Result<(PathBuf, Vec<PathBuf>, bool, bool), String> {
-    if request.emit_staticlib {
-        return build_wasm_staticlib(request, timings, read);
-    }
     let entry = &request.entry;
     if !request.target.is_machine_code() || request.target.is_freestanding() {
         return Err(format!(
@@ -1989,9 +2013,10 @@ fn build_wasm_aot(
     Ok((output, Vec::new(), false, false))
 }
 
-/// AOT-compiles a core WebAssembly module into an embeddable C-ABI static
-/// library (`lib<name>.a`) and companion C header (`<name>.h`).
-fn build_wasm_staticlib(
+/// AOT-compiles a `.smith` program/component or a `.wasm` core module / Component
+/// Model binary into an embeddable C-ABI static library (`lib<name>.a`) and
+/// companion C header (`<name>.h`).
+fn build_staticlib(
     request: &Request,
     timings: &mut Timings,
     read: &mut Vec<PathBuf>,
@@ -2053,10 +2078,72 @@ fn build_wasm_staticlib(
         }
     };
 
-    let bytes = timings.stage("read", || {
-        read.push(absolute(entry));
-        std::fs::read(entry).map_err(|e| format!("{}: {e}", entry.display()))
-    })?;
+    let symbol_prefix = request.symbol_prefix.clone().unwrap_or(lib_name);
+    let mut wit_output: Option<Vec<u8>> = None;
+    let bytes = if entry.extension().is_some_and(|e| e == "wasm") {
+        timings.stage("read", || {
+            read.push(absolute(entry));
+            std::fs::read(entry).map_err(|e| format!("{}: {e}", entry.display()))
+        })?
+    } else {
+        let (_stem, source, files) = timings.stage("read", || {
+            read.push(absolute(entry));
+            let (stem, source) = read_entry(entry)?;
+            let files = match &request.root {
+                Some(root) => Files::in_folder(root.clone(), entry)?,
+                None => Files::in_current_folder(entry)?,
+            };
+            Ok::<_, String>((stem, source, files))
+        })?;
+        let project_target = package_target(request.root.as_deref())?;
+        let wasm_target = if request.emit_wit
+            || request.check_wit.is_some()
+            || project_target == Some(Target::WasmComponent)
+        {
+            Target::WasmComponent
+        } else if project_target == Some(Target::Wasm) {
+            Target::Wasm
+        } else if smith::prefers_component(&source) {
+            Target::WasmComponent
+        } else {
+            Target::Wasm
+        };
+        let compiled = smith::compile_project_files_timed(
+            &source,
+            &files.project(),
+            wasm_target,
+            false,
+            request.watched,
+            timings,
+        );
+        read.extend(files.paths());
+        let built = compiled.map_err(|errors| {
+            let file = entry.to_string_lossy();
+            let text = files.render(&file, &source, &errors);
+            text.strip_suffix('\n').unwrap_or(&text).to_string()
+        })?;
+        if let Some(wit_path) = &request.check_wit {
+            read.push(absolute(wit_path));
+            let contract = std::fs::read_to_string(wit_path)
+                .map_err(|e| format!("{}: {e}", wit_path.display()))?;
+            let generated = built
+                .beside
+                .iter()
+                .find(|(ext, _)| *ext == "wit")
+                .and_then(|(_, bytes)| std::str::from_utf8(bytes).ok())
+                .ok_or_else(|| "component build produced no WIT interface to check".to_string())?;
+            if let Err(mismatches) = smith::target::check_wit(generated, &contract) {
+                return Err(format!("{}: {}", wit_path.display(), mismatches.join("\n")));
+            }
+        }
+        if request.emit_wit
+            && let Some((_, wit_bytes)) = built.beside.iter().find(|(ext, _)| *ext == "wit")
+        {
+            wit_output = Some(wit_bytes.clone());
+        }
+        built.executable
+    };
+
     let embed = if smith::wasm_component_aot::is_component_binary(&bytes) {
         let comp = timings.stage("decode", || {
             smith::wasm_component_aot::decode_component(&bytes)
@@ -2066,7 +2153,7 @@ fn build_wasm_staticlib(
             smith::wasm_component_aot::lower_component_embeddable(
                 &comp,
                 &smith::wasm_lower::EmbedOptions {
-                    prefix: lib_name.clone(),
+                    prefix: symbol_prefix.clone(),
                 },
             )
             .map_err(|e| format!("{}: {e}", entry.display()))
@@ -2083,7 +2170,7 @@ fn build_wasm_staticlib(
             smith::wasm_lower::lower_embeddable(
                 &module,
                 &smith::wasm_lower::EmbedOptions {
-                    prefix: lib_name.clone(),
+                    prefix: symbol_prefix.clone(),
                 },
             )
             .map_err(|e| format!("{}: {e}", entry.display()))
@@ -2097,6 +2184,7 @@ fn build_wasm_staticlib(
             .emit_staticlib(&format!("{}.o", embed.prefix), &optimized, &exports)
     })?;
     let header = embed.c_header();
+    let mut beside_paths = vec![header_path.clone()];
     timings
         .stage("write", || -> std::io::Result<()> {
             if let Some(parent) = archive_path.parent()
@@ -2106,10 +2194,15 @@ fn build_wasm_staticlib(
             }
             write_executable(&archive_path, &archive, false)?;
             write_executable(&header_path, header.as_bytes(), false)?;
+            if let Some(wit_bytes) = &wit_output {
+                let wit_path = header_path.with_extension("wit");
+                write_executable(&wit_path, wit_bytes, false)?;
+                beside_paths.push(wit_path);
+            }
             Ok(())
         })
         .map_err(|e| format!("{}: {e}", archive_path.display()))?;
-    Ok((archive_path, vec![header_path], false, false))
+    Ok((archive_path, beside_paths, false, false))
 }
 
 /// Writes the executable, replacing any file already there, and lets the
@@ -2416,6 +2509,7 @@ fn run_task(task: &str, flags: &[OsString], timings: bool) -> Result<ExitCode, S
         timings,
         map: false,
         emit_staticlib: false,
+        symbol_prefix: None,
         emit_wit: false,
         check_wit: None,
         watched: false,
@@ -2563,6 +2657,7 @@ fn watch_command(name: &str, rest: &[OsString], timings: bool) -> Result<ExitCod
                 timings,
                 map: false,
                 emit_staticlib: false,
+                symbol_prefix: None,
                 emit_wit: false,
                 check_wit: None,
                 watched: true,

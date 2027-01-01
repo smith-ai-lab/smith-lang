@@ -429,6 +429,35 @@ pub fn compile_component(
     Ok(target::wasm_component::emit_with_spec(&program, &spec))
 }
 
+/// Returns `true` when a `.smith` source file should be compiled as a
+/// WebAssembly Component rather than a core WebAssembly module (when it exports
+/// `pub` functions, has no `main`, or its `main` declares a user-defined
+/// effect).
+pub fn prefers_component(source: &[u8]) -> bool {
+    let Ok(tokens) = lexer::lex(source) else {
+        return false;
+    };
+    let Ok(file) = parser::parse(&tokens) else {
+        return false;
+    };
+    let Some(main_fn) = file.functions.iter().find(|f| f.name == "main") else {
+        return true;
+    };
+    let has_pub_fn = file
+        .functions
+        .iter()
+        .any(|f| f.name != "main" && file.exports.iter().any(|e| e == &f.name));
+    if has_pub_fn {
+        return true;
+    }
+    let declared_effects: std::collections::HashSet<&str> =
+        file.effects.iter().map(|e| e.name.as_str()).collect();
+    main_fn
+        .effects
+        .iter()
+        .any(|(name, _)| declared_effects.contains(name.as_str()))
+}
+
 /// `compile_project_timed` for the program of the tests that `smith test`
 /// runs, which is built with `std.random` as `smith test` builds it, so that a
 /// property's choices are recorded, as `knowledge/compiler/platform-layer.md` says.
