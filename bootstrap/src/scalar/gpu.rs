@@ -25,9 +25,9 @@ const U64: Type = Type::Int(Bits::B64);
 const U32: Type = Type::Int(Bits::B32);
 const U8: Type = Type::Int(Bits::B8);
 
-// GpuCtx layout (65536 bytes allocated once via System::Allocate).
+// GpuCtx layout (69632 bytes allocated once via System::Allocate).
 // Offset 0 holds status: 0 = uninit, 1 = Metal, 2 = Vulkan, 3 = unavailable.
-const CTX_SIZE: u64 = 65536;
+const CTX_SIZE: u64 = 69632;
 
 // Metal fields in GpuCtx.
 const OFF_MTL_SIMDGROUP: u64 = 8;
@@ -145,6 +145,8 @@ const OFF_MTL_TEX_CACHE_NEXT: u64 = 888;
 const OFF_MTL_POOL_BYTES: u64 = 896;
 const OFF_VK_POOL_COUNT: u64 = 904;
 const OFF_VK_POOL_BYTES: u64 = 912;
+const OFF_SEL_WAIT_SCHED: u64 = 920;
+const OFF_MTL_INFLIGHT_CMD: u64 = 928;
 const MTL_BATCH_MAX: u64 = 256;
 const MTL_SET_BYTES_MAX: u64 = 4096;
 const GPU_POOL_MIN_CLASS: u64 = 256;
@@ -164,7 +166,7 @@ const BUF_CAP: u64 = 1024;
 const BUF_STRIDE: u64 = 32;
 // Entry layout: +0 in_use, +8 vk_buf, +16 vk_mem, +24 alloc_len.
 
-// Metal buffer recycling pools (55296..63488, within CTX_SIZE = 65536).
+// Metal buffer recycling pools (55296..63488, within CTX_SIZE = 69632).
 // Each entry is 16 bytes: +0 mtl_buffer_ptr (u64), +8 alloc_len (u64).
 // `OFF_MTL_POOL` is kept in LRU-to-MRU order (index 0 is oldest).
 const OFF_MTL_POOL: u64 = 55296;
@@ -180,12 +182,19 @@ const OFF_VK_POOL: u64 = 55296;
 const VK_POOL_CAP: u64 = 128; // 128 * 24 = 3072 bytes (55296..58368)
 const VK_POOL_STRIDE: u64 = 24;
 
-// Metal IOSurface-backed texture cache: 32 entries * 40 bytes = 1280 bytes (63488..64768).
-// Entry layout: +0 tex_id (u64), +8 width (u32), +12 height (u32),
-// +16 iosurface_ref (u64), +24 mtl_texture (u64), +32 iosurface_id (u32).
+// Metal double-buffered IOSurface-backed texture cache:
+// 32 entries * 72 bytes = 2304 bytes (63488..65792, within CTX_SIZE = 69632).
+// Entry layout:
+//   +0  tex_id (u64)
+//   +8  width (u32), +12 height (u32)
+//   +16 next_slot (u64: 0 or 1, ping-pong toggle)
+//   +24 slot 0: +0 iosurface_ref (u64), +8 mtl_texture (u64), +16 iosurface_id (u32)
+//   +48 slot 1: +0 iosurface_ref (u64), +8 mtl_texture (u64), +16 iosurface_id (u32)
 const OFF_MTL_TEX_CACHE: u64 = 63488;
 const MTL_TEX_CACHE_CAP: u64 = 32;
-const MTL_TEX_CACHE_STRIDE: u64 = 40;
+const MTL_TEX_CACHE_STRIDE: u64 = 72;
+const MTL_TEX_SUBSLOT_BASE: u64 = 24;
+const MTL_TEX_SUBSLOT_STRIDE: u64 = 24;
 
 fn frame(b: &mut Builder, bytes: u64) -> Value {
     b.emit(Op::Frame { bytes }, &[ADDR])[0]
@@ -1027,6 +1036,7 @@ pub(super) fn init_metal() -> Function {
         (OFF_SEL_END_ENC, b"endEncoding\0"),
         (OFF_SEL_COMMIT, b"commit\0"),
         (OFF_SEL_WAIT, b"waitUntilCompleted\0"),
+        (OFF_SEL_WAIT_SCHED, b"waitUntilScheduled\0"),
         (OFF_SEL_LOC_DESC, b"localizedDescription\0"),
         (OFF_SEL_UTF8_STR, b"UTF8String\0"),
         (OFF_SEL_STATUS, b"status\0"),
@@ -1047,6 +1057,7 @@ pub(super) fn init_metal() -> Function {
     store_off(&mut b, ctx, OFF_MTL_BATCH_CMD, zero64);
     store_off(&mut b, ctx, OFF_MTL_BATCH_ENC, zero64);
     store_off(&mut b, ctx, OFF_MTL_BATCH_COUNT, zero64);
+    store_off(&mut b, ctx, OFF_MTL_INFLIGHT_CMD, zero64);
     store_off(&mut b, ctx, OFF_MTL_POOL_COUNT, zero64);
     store_off(&mut b, ctx, OFF_MTL_POOL_BYTES, zero64);
     store_off(&mut b, ctx, OFF_MTL_PEND_COUNT, zero64);
@@ -1083,28 +1094,25 @@ pub(super) fn init_metal() -> Function {
     b.finish(&[U8])
 }
 
-/// Flushes any pending batched Metal compute command buffer in `ctx`:
-/// ends encoding, commits, waits for completion, checks `status`, releases
-/// the retained encoder and command buffer, and drains pending-free buffers
-/// into the ready recycling pool.
+/// Flushes any in-flight async Metal command buffer and any pending batched
+/// Metal compute command buffer in `ctx`: waits for completion, checks `status`,
+/// releases retained encoders and command buffers, and drains pending-free
+/// buffers into the ready recycling pool.
 pub(super) fn flush_metal(fail_metal_fn: usize) -> Function {
     let mut b = Builder::new();
     let [ctx] = b.params(&[ADDR])[..] else {
         unreachable!()
     };
     let zero64 = b.int(Bits::B64, 0);
+    let inflight = load_off(&mut b, U64, ctx, OFF_MTL_INFLIGHT_CMD);
     let cmd = load_off(&mut b, U64, ctx, OFF_MTL_BATCH_CMD);
-    let is_empty = b.compare(Compare::Equal, cmd, zero64);
+    let any_cmd = b.binary(Binary::Or, inflight, cmd);
+    let is_empty = b.compare(Compare::Equal, any_cmd, zero64);
     let (done_blk, _) = b.block(&[]);
     let (flush_blk, _) = b.block(&[]);
     branch(&mut b, is_empty, done_blk, vec![], flush_blk, vec![]);
 
     b.at(flush_blk);
-    let enc = load_off(&mut b, U64, ctx, OFF_MTL_BATCH_ENC);
-    store_off(&mut b, ctx, OFF_MTL_BATCH_CMD, zero64);
-    store_off(&mut b, ctx, OFF_MTL_BATCH_ENC, zero64);
-    store_off(&mut b, ctx, OFF_MTL_BATCH_COUNT, zero64);
-
     let arg_buf = frame(&mut b, 64);
     let ar_push = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_PUSH);
     let ar_pop = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_POP);
@@ -1116,6 +1124,59 @@ pub(super) fn flush_metal(fail_metal_fn: usize) -> Function {
     let sel_wait = load_off(&mut b, U64, ctx, OFF_SEL_WAIT);
     let sel_status = load_off(&mut b, U64, ctx, OFF_SEL_STATUS);
     let sel_error = load_off(&mut b, U64, ctx, OFF_SEL_ERROR);
+    let err_status = b.int(Bits::B64, MTL_CMD_BUF_STATUS_ERROR);
+
+    // 1. Wait for any previously async-committed command buffer to complete.
+    let has_inflight = b.compare(Compare::LessU, zero64, inflight);
+    let (wait_inflight_blk, _) = b.block(&[]);
+    let (check_batch_blk, _) = b.block(&[]);
+    branch(
+        &mut b,
+        has_inflight,
+        wait_inflight_blk,
+        vec![],
+        check_batch_blk,
+        vec![],
+    );
+
+    b.at(wait_inflight_blk);
+    store_off(&mut b, ctx, OFF_MTL_INFLIGHT_CMD, zero64);
+    let _ = call_c(&mut b, arg_buf, msg_send, &[inflight, sel_wait]);
+    let inf_status = call_c(&mut b, arg_buf, msg_send, &[inflight, sel_status]);
+    let is_inf_err = b.compare(Compare::Equal, inf_status, err_status);
+    let (inf_err_blk, _) = b.block(&[]);
+    let (rel_inf_blk, _) = b.block(&[]);
+    branch(&mut b, is_inf_err, inf_err_blk, vec![], rel_inf_blk, vec![]);
+
+    b.at(inf_err_blk);
+    let inf_err_obj = call_c(&mut b, arg_buf, msg_send, &[inflight, sel_error]);
+    let err_exec_inf = b.int(Bits::B64, MTL_ERR_CMD_EXEC);
+    let _ = b.call(fail_metal_fn, vec![ctx, err_exec_inf, inf_err_obj], &[]);
+    b.jump(rel_inf_blk, vec![]);
+
+    b.at(rel_inf_blk);
+    let _ = call_c(&mut b, arg_buf, msg_send, &[inflight, sel_rel]);
+    b.jump(check_batch_blk, vec![]);
+
+    // 2. End, commit, and wait on any open batched compute command buffer.
+    b.at(check_batch_blk);
+    let has_batch = b.compare(Compare::LessU, zero64, cmd);
+    let (flush_batch_blk, _) = b.block(&[]);
+    let (drain_start_blk, _) = b.block(&[]);
+    branch(
+        &mut b,
+        has_batch,
+        flush_batch_blk,
+        vec![],
+        drain_start_blk,
+        vec![],
+    );
+
+    b.at(flush_batch_blk);
+    let enc = load_off(&mut b, U64, ctx, OFF_MTL_BATCH_ENC);
+    store_off(&mut b, ctx, OFF_MTL_BATCH_CMD, zero64);
+    store_off(&mut b, ctx, OFF_MTL_BATCH_ENC, zero64);
+    store_off(&mut b, ctx, OFF_MTL_BATCH_COUNT, zero64);
 
     let _ = call_c(&mut b, arg_buf, msg_send, &[enc, sel_end]);
     let _ = call_c(&mut b, arg_buf, msg_send, &[enc, sel_rel]);
@@ -1123,7 +1184,6 @@ pub(super) fn flush_metal(fail_metal_fn: usize) -> Function {
     let _ = call_c(&mut b, arg_buf, msg_send, &[cmd, sel_wait]);
 
     let cmd_status = call_c(&mut b, arg_buf, msg_send, &[cmd, sel_status]);
-    let err_status = b.int(Bits::B64, MTL_CMD_BUF_STATUS_ERROR);
     let is_cmd_err = b.compare(Compare::Equal, cmd_status, err_status);
     let (err_blk, _) = b.block(&[]);
     let (rel_cmd_blk, _) = b.block(&[]);
@@ -1137,8 +1197,10 @@ pub(super) fn flush_metal(fail_metal_fn: usize) -> Function {
 
     b.at(rel_cmd_blk);
     let _ = call_c(&mut b, arg_buf, msg_send, &[cmd, sel_rel]);
+    b.jump(drain_start_blk, vec![]);
 
-    // Move buffers freed while `cmd` was open into the ready pool (evicting LRU entries if over budget).
+    // 3. Move buffers freed while command buffers were open/in-flight into the ready pool.
+    b.at(drain_start_blk);
     let pend_cnt = load_off(&mut b, U64, ctx, OFF_MTL_PEND_COUNT);
     store_off(&mut b, ctx, OFF_MTL_PEND_COUNT, zero64);
     let pend_base = at_off(&mut b, ctx, OFF_MTL_PEND);
@@ -2427,7 +2489,9 @@ pub(super) fn free(init_fn: usize, flush_metal_fn: usize) -> Function {
     let sel_length = load_off(&mut b, U64, ctx, OFF_SEL_LENGTH);
     let buf_len = call_c(&mut b, arg_buf, msg_send, &[handle, sel_length]);
     let batch_cmd = load_off(&mut b, U64, ctx, OFF_MTL_BATCH_CMD);
-    let in_batch = b.compare(Compare::LessU, zero64, batch_cmd);
+    let inflight_cmd = load_off(&mut b, U64, ctx, OFF_MTL_INFLIGHT_CMD);
+    let any_active = b.binary(Binary::Or, batch_cmd, inflight_cmd);
+    let in_batch = b.compare(Compare::LessU, zero64, any_active);
     let (mtl_in_batch, _) = b.block(&[]);
     let (mtl_pend_push, _) = b.block(&[]);
     let (mtl_flush_pend, _) = b.block(&[]);
@@ -3675,7 +3739,11 @@ pub(super) fn dispatch(
 /// Signature: `(tex_id: u64, buf_handle: u64, width: u32, height: u32, byte_len: u64) -> u64`.
 /// Returns `((SHARED_SURFACE_IOSURFACE as u64) << 32) | (iosurface_id as u64)`
 /// on success, or `0` when running on a non-Metal backend or when fallback is needed.
-pub(super) fn blit_shared_surface(init_fn: usize, flush_metal_fn: usize) -> Function {
+pub(super) fn blit_shared_surface(
+    init_fn: usize,
+    flush_metal_fn: usize,
+    fail_metal_fn: usize,
+) -> Function {
     let mut b = Builder::new();
     let [tex_id, buf_handle, width, height, byte_len] = b.params(&[U64, U64, U32, U32, U64])[..]
     else {
@@ -3943,7 +4011,7 @@ pub(super) fn blit_shared_surface(init_fn: usize, flush_metal_fn: usize) -> Func
     store_off(&mut b, ctx, OFF_MTL_BLIT_INIT, two64);
     b.jump(fail_ret, vec![]);
 
-    // 3. Look up (tex_id, width, height) in the 32-entry IOSurface texture cache.
+    // 3. Look up (tex_id, width, height) in the 32-entry double-buffered IOSurface cache.
     b.at(cache_search);
     let cache_base = at_off(&mut b, ctx, OFF_MTL_TEX_CACHE);
     let cap = b.int(Bits::B64, MTL_TEX_CACHE_CAP);
@@ -3957,8 +4025,12 @@ pub(super) fn blit_shared_surface(init_fn: usize, flush_metal_fn: usize) -> Func
     let (cs_match_id, _) = b.block(&[]);
     let (cs_check_empty, _) = b.block(&[]);
     let (cs_not_found, _) = b.block(&[]);
-    let (cs_alloc_slot, alloc_p) = b.block(&[U64]);
-    let [target_slot] = alloc_p[..] else {
+    let (cs_reset_entry, reset_p) = b.block(&[U64]);
+    let [target_slot] = reset_p[..] else {
+        unreachable!()
+    };
+    let (alloc_sub_slot, alloc_sub_p) = b.block(&[ADDR, ADDR, U64]);
+    let [entry_addr, sub_slot, is_slot0] = alloc_sub_p[..] else {
         unreachable!()
     };
     let (do_dispatch, disp_p) = b.block(&[U64, U32]);
@@ -3985,12 +4057,28 @@ pub(super) fn blit_shared_surface(init_fn: usize, flush_metal_fn: usize) -> Func
     let h_eq = b.compare(Compare::Equal, ent_h, height);
     let dims_eq = b.binary(Binary::And, w_eq, h_eq);
     let (cs_hit, _) = b.block(&[]);
-    branch(&mut b, dims_eq, cs_hit, vec![], cs_alloc_slot, vec![ci]);
+    branch(&mut b, dims_eq, cs_hit, vec![], cs_reset_entry, vec![ci]);
 
     b.at(cs_hit);
-    let hit_tex = load_off(&mut b, U64, ent, 24);
-    let hit_sid = load_off(&mut b, U32, ent, 32);
-    b.jump(do_dispatch, vec![hit_tex, hit_sid]);
+    // Ping-pong between slot 0 and slot 1 so the GPU compute process writes
+    // surface B while the window process samples surface A.
+    let cur_sub = load_off(&mut b, U64, ent, 16);
+    let next_sub = b.binary(Binary::Xor, cur_sub, one64);
+    store_off(&mut b, ent, 16, next_sub);
+    let sub_base = at_off(&mut b, ent, MTL_TEX_SUBSLOT_BASE);
+    let sub_stride = b.int(Bits::B64, MTL_TEX_SUBSLOT_STRIDE);
+    let hit_sub = idx_addr(&mut b, sub_base, cur_sub, sub_stride);
+    let hit_tex = load_off(&mut b, U64, hit_sub, 8);
+    let hit_sid = load_off(&mut b, U32, hit_sub, 16);
+    let has_sub_tex = b.compare(Compare::LessU, zero64, hit_tex);
+    branch(
+        &mut b,
+        has_sub_tex,
+        do_dispatch,
+        vec![hit_tex, hit_sid],
+        alloc_sub_slot,
+        vec![ent, hit_sub, zero64],
+    );
 
     b.at(cs_check_empty);
     let is_empty = b.compare(Compare::Equal, ent_id, zero64);
@@ -4006,7 +4094,7 @@ pub(super) fn blit_shared_surface(init_fn: usize, flush_metal_fn: usize) -> Func
     branch(
         &mut b,
         has_empty,
-        cs_alloc_slot,
+        cs_reset_entry,
         vec![empty_slot],
         cs_evict_rr,
         vec![],
@@ -4018,55 +4106,105 @@ pub(super) fn blit_shared_surface(init_fn: usize, flush_metal_fn: usize) -> Func
     let rr_wrap = b.compare(Compare::LessU, rr_next, cap);
     let rr_saved = b.choose(rr_wrap, rr_next, zero64);
     store_off(&mut b, ctx, OFF_MTL_TEX_CACHE_NEXT, rr_saved);
-    b.jump(cs_alloc_slot, vec![rr]);
+    b.jump(cs_reset_entry, vec![rr]);
 
-    // 4. Allocate a new IOSurface + MTLTexture in `target_slot` (releasing any previous entry).
-    b.at(cs_alloc_slot);
+    // 4a. Reset `target_slot` (flushing any in-flight unretained command buffer
+    // before releasing both ping-pong sub-slots), then allocate sub-slot 0.
+    b.at(cs_reset_entry);
+    let arg_buf_r = frame(&mut b, 64);
+    let msg_send_r = load_off(&mut b, U64, ctx, OFF_OBJC_MSG_SEND);
+    let sel_rel_r = load_off(&mut b, U64, ctx, OFF_SEL_RELEASE);
+    let cf_rel_r = load_off(&mut b, U64, ctx, OFF_CF_RELEASE);
+    let slot_addr = idx_addr(&mut b, cache_base, target_slot, stride);
+    let old_surf0 = load_off(&mut b, U64, slot_addr, MTL_TEX_SUBSLOT_BASE);
+    let old_tex0 = load_off(&mut b, U64, slot_addr, MTL_TEX_SUBSLOT_BASE + 8);
+    let old_surf1 = load_off(
+        &mut b,
+        U64,
+        slot_addr,
+        MTL_TEX_SUBSLOT_BASE + MTL_TEX_SUBSLOT_STRIDE,
+    );
+    let old_tex1 = load_off(
+        &mut b,
+        U64,
+        slot_addr,
+        MTL_TEX_SUBSLOT_BASE + MTL_TEX_SUBSLOT_STRIDE + 8,
+    );
+    let any_old_0 = b.binary(Binary::Or, old_surf0, old_tex0);
+    let any_old_1 = b.binary(Binary::Or, old_surf1, old_tex1);
+    let any_old = b.binary(Binary::Or, any_old_0, any_old_1);
+    let has_any_old = b.compare(Compare::LessU, zero64, any_old);
+    let (flush_before_rel, _) = b.block(&[]);
+    let (init_fresh_entry, _) = b.block(&[]);
+    branch(
+        &mut b,
+        has_any_old,
+        flush_before_rel,
+        vec![],
+        init_fresh_entry,
+        vec![],
+    );
+
+    b.at(flush_before_rel);
+    // Ensure no unretained Metal command buffer still references evicted textures.
+    let _ = b.call(flush_metal_fn, vec![ctx], &[]);
+    for (obj, is_cf) in [
+        (old_tex0, false),
+        (old_surf0, true),
+        (old_tex1, false),
+        (old_surf1, true),
+    ] {
+        let non_null = b.compare(Compare::LessU, zero64, obj);
+        let (rel_b, _) = b.block(&[]);
+        let (nxt_b, _) = b.block(&[]);
+        branch(&mut b, non_null, rel_b, vec![], nxt_b, vec![]);
+        b.at(rel_b);
+        if is_cf {
+            let _ = call_c(&mut b, arg_buf_r, cf_rel_r, &[obj]);
+        } else {
+            let _ = call_c(&mut b, arg_buf_r, msg_send_r, &[obj, sel_rel_r]);
+        }
+        b.jump(nxt_b, vec![]);
+        b.at(nxt_b);
+    }
+    b.jump(init_fresh_entry, vec![]);
+
+    b.at(init_fresh_entry);
+    store_off(&mut b, slot_addr, 0, tex_id);
+    store_off(&mut b, slot_addr, 8, width);
+    store_off(&mut b, slot_addr, 12, height);
+    store_off(&mut b, slot_addr, 16, one64); // Next call will use slot 1
+    store_off(&mut b, slot_addr, MTL_TEX_SUBSLOT_BASE, zero64);
+    store_off(&mut b, slot_addr, MTL_TEX_SUBSLOT_BASE + 8, zero64);
+    store_off(&mut b, slot_addr, MTL_TEX_SUBSLOT_BASE + 16, zero32);
+    store_off(
+        &mut b,
+        slot_addr,
+        MTL_TEX_SUBSLOT_BASE + MTL_TEX_SUBSLOT_STRIDE,
+        zero64,
+    );
+    store_off(
+        &mut b,
+        slot_addr,
+        MTL_TEX_SUBSLOT_BASE + MTL_TEX_SUBSLOT_STRIDE + 8,
+        zero64,
+    );
+    store_off(
+        &mut b,
+        slot_addr,
+        MTL_TEX_SUBSLOT_BASE + MTL_TEX_SUBSLOT_STRIDE + 16,
+        zero32,
+    );
+    let sub0 = at_off(&mut b, slot_addr, MTL_TEX_SUBSLOT_BASE);
+    b.jump(alloc_sub_slot, vec![slot_addr, sub0, one64]);
+
+    // 4b. Allocate a new IOSurface + MTLTexture in `sub_slot`.
+    b.at(alloc_sub_slot);
     let arg_buf_a = frame(&mut b, 64);
     let msg_send_a = load_off(&mut b, U64, ctx, OFF_OBJC_MSG_SEND);
-    let sel_rel_a = load_off(&mut b, U64, ctx, OFF_SEL_RELEASE);
     let cf_rel_a = load_off(&mut b, U64, ctx, OFF_CF_RELEASE);
-    let slot_addr = idx_addr(&mut b, cache_base, target_slot, stride);
-    let old_tex = load_off(&mut b, U64, slot_addr, 24);
-    let old_surf = load_off(&mut b, U64, slot_addr, 16);
 
-    let has_old_tex = b.compare(Compare::LessU, zero64, old_tex);
-    let (rel_old_tex, _) = b.block(&[]);
-    let (chk_old_surf, _) = b.block(&[]);
-    branch(
-        &mut b,
-        has_old_tex,
-        rel_old_tex,
-        vec![],
-        chk_old_surf,
-        vec![],
-    );
-
-    b.at(rel_old_tex);
-    let _ = call_c(&mut b, arg_buf_a, msg_send_a, &[old_tex, sel_rel_a]);
-    b.jump(chk_old_surf, vec![]);
-
-    b.at(chk_old_surf);
-    let has_old_surf = b.compare(Compare::LessU, zero64, old_surf);
-    let (rel_old_surf, _) = b.block(&[]);
-    let (alloc_new_surf, _) = b.block(&[]);
-    branch(
-        &mut b,
-        has_old_surf,
-        rel_old_surf,
-        vec![],
-        alloc_new_surf,
-        vec![],
-    );
-
-    b.at(rel_old_surf);
-    let _ = call_c(&mut b, arg_buf_a, cf_rel_a, &[old_surf]);
-    b.jump(alloc_new_surf, vec![]);
-
-    b.at(alloc_new_surf);
-    store_off(&mut b, slot_addr, 0, zero64);
-    store_off(&mut b, slot_addr, 16, zero64);
-    store_off(&mut b, slot_addr, 24, zero64);
+    let (alloc_sub_fail, _) = b.block(&[]);
 
     let w64 = b.widen(false, width, Bits::B64);
     let h64 = b.widen(false, height, Bits::B64);
@@ -4176,7 +4314,14 @@ pub(super) fn blit_shared_surface(init_fn: usize, flush_metal_fn: usize) -> Func
 
     let no_surf = b.compare(Compare::Equal, new_surf, zero64);
     let (create_mtl_tex, _) = b.block(&[]);
-    branch(&mut b, no_surf, fail_ret, vec![], create_mtl_tex, vec![]);
+    branch(
+        &mut b,
+        no_surf,
+        alloc_sub_fail,
+        vec![],
+        create_mtl_tex,
+        vec![],
+    );
 
     b.at(create_mtl_tex);
     let new_sid64 = call_c(&mut b, arg_buf_a, fn_ios_get_id_a, &[new_surf]);
@@ -4195,7 +4340,7 @@ pub(super) fn blit_shared_surface(init_fn: usize, flush_metal_fn: usize) -> Func
 
     b.at(zero_sid_fail);
     let _ = call_c(&mut b, arg_buf_a, cf_rel_a, &[new_surf]);
-    b.jump(fail_ret, vec![]);
+    b.jump(alloc_sub_fail, vec![]);
 
     b.at(have_sid_blk);
     let ar_push_a = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_PUSH);
@@ -4262,16 +4407,29 @@ pub(super) fn blit_shared_surface(init_fn: usize, flush_metal_fn: usize) -> Func
     b.at(alloc_tex_fail);
     let _ = call_c(&mut b, arg_buf_a, ar_pop_a, &[pool_a]);
     let _ = call_c(&mut b, arg_buf_a, cf_rel_a, &[new_surf]);
+    b.jump(alloc_sub_fail, vec![]);
+
+    b.at(alloc_sub_fail);
+    let clear_entry = b.compare(Compare::LessU, zero64, is_slot0);
+    let (clear_entry_blk, _) = b.block(&[]);
+    branch(
+        &mut b,
+        clear_entry,
+        clear_entry_blk,
+        vec![],
+        fail_ret,
+        vec![],
+    );
+
+    b.at(clear_entry_blk);
+    store_off(&mut b, entry_addr, 0, zero64);
     b.jump(fail_ret, vec![]);
 
     b.at(save_cache_blk);
     let _ = call_c(&mut b, arg_buf_a, ar_pop_a, &[pool_a]);
-    store_off(&mut b, slot_addr, 0, tex_id);
-    store_off(&mut b, slot_addr, 8, width);
-    store_off(&mut b, slot_addr, 12, height);
-    store_off(&mut b, slot_addr, 16, new_surf);
-    store_off(&mut b, slot_addr, 24, new_tex);
-    store_off(&mut b, slot_addr, 32, new_sid32);
+    store_off(&mut b, sub_slot, 0, new_surf);
+    store_off(&mut b, sub_slot, 8, new_tex);
+    store_off(&mut b, sub_slot, 16, new_sid32);
     b.jump(do_dispatch, vec![new_tex, new_sid32]);
 
     // 5. Encode the GPU compute blit into the active Metal compute batch and flush.
@@ -4388,9 +4546,75 @@ pub(super) fn blit_shared_surface(init_fn: usize, flush_metal_fn: usize) -> Func
         vec![msg_send_d, enc, sel_disp, sizes],
     );
 
-    // Flush the Metal compute batch so all preceding compute kernels and this
-    // IOSurface write complete on the GPU before the window server samples it.
-    let _ = b.call(flush_metal_fn, vec![ctx], &[]);
+    // Commit the current Metal compute+blit batch asynchronously so CPU
+    // encoding of frame N+1 overlaps with GPU execution of frame N:
+    // 1. End encoding and commit `cmd_cur` immediately so the GPU starts work.
+    // 2. Wait for the previous frame's `OFF_MTL_INFLIGHT_CMD` (already running
+    //    on the GPU while we encoded this frame), check its status, and release it.
+    // 3. Call `waitUntilScheduled` on `cmd_cur` so macOS IOAccelerator establishes
+    //    the kernel IOSurface write dependency before IPC sends `surf_id` to the
+    //    window server, without blocking the CPU on `waitUntilCompleted`.
+    // 4. Store retained `cmd_cur` in `OFF_MTL_INFLIGHT_CMD`.
+    let cmd_cur = load_off(&mut b, U64, ctx, OFF_MTL_BATCH_CMD);
+    store_off(&mut b, ctx, OFF_MTL_BATCH_CMD, zero64);
+    store_off(&mut b, ctx, OFF_MTL_BATCH_ENC, zero64);
+    store_off(&mut b, ctx, OFF_MTL_BATCH_COUNT, zero64);
+
+    let sel_end_d = load_off(&mut b, U64, ctx, OFF_SEL_END_ENC);
+    let sel_rel_d = load_off(&mut b, U64, ctx, OFF_SEL_RELEASE);
+    let sel_com_d = load_off(&mut b, U64, ctx, OFF_SEL_COMMIT);
+    let sel_wait_d = load_off(&mut b, U64, ctx, OFF_SEL_WAIT);
+    let sel_wait_sched_d = load_off(&mut b, U64, ctx, OFF_SEL_WAIT_SCHED);
+    let sel_status_d = load_off(&mut b, U64, ctx, OFF_SEL_STATUS);
+    let sel_error_d = load_off(&mut b, U64, ctx, OFF_SEL_ERROR);
+
+    let _ = call_c(&mut b, arg_buf_d, msg_send_d, &[enc, sel_end_d]);
+    let _ = call_c(&mut b, arg_buf_d, msg_send_d, &[enc, sel_rel_d]);
+    let _ = call_c(&mut b, arg_buf_d, msg_send_d, &[cmd_cur, sel_com_d]);
+
+    let prev_cmd = load_off(&mut b, U64, ctx, OFF_MTL_INFLIGHT_CMD);
+    let has_prev = b.compare(Compare::LessU, zero64, prev_cmd);
+    let (wait_prev_blk, _) = b.block(&[]);
+    let (sched_cur_blk, _) = b.block(&[]);
+    branch(
+        &mut b,
+        has_prev,
+        wait_prev_blk,
+        vec![],
+        sched_cur_blk,
+        vec![],
+    );
+
+    b.at(wait_prev_blk);
+    store_off(&mut b, ctx, OFF_MTL_INFLIGHT_CMD, zero64);
+    let _ = call_c(&mut b, arg_buf_d, msg_send_d, &[prev_cmd, sel_wait_d]);
+    let prev_status = call_c(&mut b, arg_buf_d, msg_send_d, &[prev_cmd, sel_status_d]);
+    let err_status_d = b.int(Bits::B64, MTL_CMD_BUF_STATUS_ERROR);
+    let is_prev_err = b.compare(Compare::Equal, prev_status, err_status_d);
+    let (prev_err_blk, _) = b.block(&[]);
+    let (rel_prev_blk, _) = b.block(&[]);
+    branch(
+        &mut b,
+        is_prev_err,
+        prev_err_blk,
+        vec![],
+        rel_prev_blk,
+        vec![],
+    );
+
+    b.at(prev_err_blk);
+    let prev_err_obj = call_c(&mut b, arg_buf_d, msg_send_d, &[prev_cmd, sel_error_d]);
+    let err_exec_d = b.int(Bits::B64, MTL_ERR_CMD_EXEC);
+    let _ = b.call(fail_metal_fn, vec![ctx, err_exec_d, prev_err_obj], &[]);
+    b.jump(rel_prev_blk, vec![]);
+
+    b.at(rel_prev_blk);
+    let _ = call_c(&mut b, arg_buf_d, msg_send_d, &[prev_cmd, sel_rel_d]);
+    b.jump(sched_cur_blk, vec![]);
+
+    b.at(sched_cur_blk);
+    let _ = call_c(&mut b, arg_buf_d, msg_send_d, &[cmd_cur, sel_wait_sched_d]);
+    store_off(&mut b, ctx, OFF_MTL_INFLIGHT_CMD, cmd_cur);
     let _ = call_c(&mut b, arg_buf_d, ar_pop_d, &[blit_pool]);
 
     let sid64 = b.widen(false, surf_id, Bits::B64);

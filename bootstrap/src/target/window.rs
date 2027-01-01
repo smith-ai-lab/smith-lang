@@ -281,6 +281,167 @@ impl<'a> WindowFrame<'a> {
     }
 }
 
+struct SharedSurfaceSlot<T> {
+    surface_id: u32,
+    width: u32,
+    height: u32,
+    texture: T,
+}
+
+struct SharedSurfacePair<T> {
+    slots: [Option<SharedSurfaceSlot<T>>; 2],
+    active: usize,
+    next_evict: usize,
+}
+
+impl<T> SharedSurfacePair<T> {
+    fn new() -> Self {
+        Self {
+            slots: [None, None],
+            active: 0,
+            next_evict: 0,
+        }
+    }
+
+    /// Binds `(width, height, surface_id)` in O(1) if already cached in either
+    /// ping-pong slot; otherwise invokes `create` and stores the imported
+    /// texture in the inactive slot (clearing both slots on dimension change).
+    /// Returns `Ok(true)` on cache hit, `Ok(false)` on cache miss/import.
+    fn bind<E, F>(&mut self, width: u32, height: u32, surface_id: u32, create: F) -> Result<bool, E>
+    where
+        F: FnOnce() -> Result<T, E>,
+    {
+        for idx in 0..2 {
+            if let Some(slot) = &self.slots[idx]
+                && slot.surface_id == surface_id
+                && slot.width == width
+                && slot.height == height
+            {
+                self.active = idx;
+                self.next_evict = 1 - idx;
+                return Ok(true);
+            }
+        }
+        // Clear stale dimensions before importing into a fresh double-buffered pair.
+        let dims_changed = self
+            .slots
+            .iter()
+            .flatten()
+            .any(|s| s.width != width || s.height != height);
+        if dims_changed {
+            self.slots = [None, None];
+            self.active = 0;
+            self.next_evict = 0;
+        }
+        let target = if self.slots[0].is_none() {
+            0
+        } else if self.slots[1].is_none() {
+            1
+        } else {
+            self.next_evict
+        };
+        let texture = create()?;
+        self.slots[target] = Some(SharedSurfaceSlot {
+            surface_id,
+            width,
+            height,
+            texture,
+        });
+        self.active = target;
+        self.next_evict = 1 - target;
+        Ok(false)
+    }
+
+    fn active_texture(&self) -> Option<&T> {
+        self.slots[self.active].as_ref().map(|s| &s.texture)
+    }
+
+    fn active_surface_id(&self) -> Option<u32> {
+        self.slots[self.active].as_ref().map(|s| s.surface_id)
+    }
+
+    fn cached_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_some()).count()
+    }
+}
+
+/// Per-`tex_id` double-buffered cache for imported cross-process shared
+/// surfaces (such as macOS `IOSurface`-backed `MTLTexture`s).
+///
+/// Caches up to 2 imported textures per `tex_id` keyed by `(tex_id, surface_id)`
+/// so alternating between surface A and surface B on consecutive frames is O(1)
+/// with zero `IOSurfaceLookup` / texture-import churn.
+pub struct SharedSurfaceCache<T> {
+    entries: std::collections::HashMap<u64, SharedSurfacePair<T>>,
+}
+
+impl<T> Default for SharedSurfaceCache<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> SharedSurfaceCache<T> {
+    pub fn new() -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Binds `(tex_id, surface_id)` as the active texture for `tex_id`.
+    /// Returns `Ok(true)` on cache hit (no import performed) and `Ok(false)`
+    /// when `create` was invoked to import a new surface.
+    pub fn bind<E, F>(
+        &mut self,
+        tex_id: u64,
+        width: u32,
+        height: u32,
+        surface_id: u32,
+        create: F,
+    ) -> Result<bool, E>
+    where
+        F: FnOnce() -> Result<T, E>,
+    {
+        let pair = self
+            .entries
+            .entry(tex_id)
+            .or_insert_with(SharedSurfacePair::new);
+        pair.bind(width, height, surface_id, create)
+    }
+
+    /// Returns the currently active imported texture for `tex_id`, if any.
+    pub fn active_texture(&self, tex_id: u64) -> Option<&T> {
+        self.entries.get(&tex_id).and_then(|p| p.active_texture())
+    }
+
+    /// Returns the currently active `surface_id` for `tex_id`, if any.
+    pub fn active_surface_id(&self, tex_id: u64) -> Option<u32> {
+        self.entries
+            .get(&tex_id)
+            .and_then(|p| p.active_surface_id())
+    }
+
+    /// Returns how many surfaces (`0..=2`) are currently cached for `tex_id`.
+    pub fn cached_slots(&self, tex_id: u64) -> usize {
+        self.entries.get(&tex_id).map_or(0, |p| p.cached_count())
+    }
+
+    /// Returns `true` if `tex_id` currently has an active shared surface.
+    pub fn contains_key(&self, tex_id: u64) -> bool {
+        self.active_texture(tex_id).is_some()
+    }
+
+    /// Removes all cached shared surfaces for `tex_id`.
+    pub fn remove(&mut self, tex_id: u64) {
+        self.entries.remove(&tex_id);
+    }
+
+    /// Releases all cached shared surfaces.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 /// Pure-Rust Wayland wire protocol encoder, decoder, and Unix socket client
 /// (zero `libwayland-client` C dependency).
 pub mod wayland {
@@ -2960,11 +3121,12 @@ mod platform {
     use std::ptr;
 
     use super::{
-        EventPump, PointerButton, WindowConfig, WindowEvent, WindowFrame, WindowKey,
-        pump_next_event,
+        EventPump, PointerButton, SharedSurfaceCache, WindowConfig, WindowEvent, WindowFrame,
+        WindowKey, pump_next_event,
     };
     use crate::target::metal::{
-        MetalContext, MetalTexture, MslFrameOp, MslOffscreenDraw, MslTextureDraw,
+        MAX_IN_FLIGHT_PRESENTS, MetalContext, MetalTexture, MslFrameOp, MslOffscreenDraw,
+        MslTextureDraw,
     };
 
     type Id = *mut c_void;
@@ -3298,6 +3460,7 @@ mod platform {
         metal_layer: Id,
         metal: Option<MetalContext>,
         textures: HashMap<u64, MetalTexture>,
+        shared_surfaces: SharedSurfaceCache<MetalTexture>,
         width: u32,
         height: u32,
         events: VecDeque<WindowEvent>,
@@ -3376,6 +3539,13 @@ mod platform {
                                 MTL_PIXEL_FORMAT_BGRA8_UNORM,
                             );
                             libs.msg_void_bool(layer, libs.sel(c"setFramebufferOnly:"), 1);
+                            libs.msg_void_usize(
+                                layer,
+                                libs.sel(c"setMaximumDrawableCount:"),
+                                MAX_IN_FLIGHT_PRESENTS,
+                            );
+                            libs.msg_void_bool(layer, libs.sel(c"setPresentsWithTransaction:"), 0);
+                            libs.msg_void_bool(layer, libs.sel(c"setDisplaySyncEnabled:"), 1);
                             libs.msg_void_bool(
                                 layer,
                                 libs.sel(c"setAllowsNextDrawableTimeout:"),
@@ -3415,6 +3585,7 @@ mod platform {
                 metal_layer,
                 metal,
                 textures: HashMap::new(),
+                shared_surfaces: SharedSurfaceCache::new(),
                 width: config.width,
                 height: config.height,
                 events: VecDeque::new(),
@@ -3636,6 +3807,7 @@ mod platform {
             let Some(ref mut mtl) = self.metal else {
                 return Ok(());
             };
+            self.shared_surfaces.remove(tex_id);
             if let Some(existing) = self.textures.get_mut(&tex_id)
                 && existing.width() == width
                 && existing.height() == height
@@ -3660,6 +3832,7 @@ mod platform {
             let Some(ref mut mtl) = self.metal else {
                 return Ok(());
             };
+            self.shared_surfaces.remove(tex_id);
             let needs_create = match self.textures.get(&tex_id) {
                 Some(existing) => {
                     existing.width() != width
@@ -3704,15 +3877,12 @@ mod platform {
             let Some(ref mut mtl) = self.metal else {
                 return Ok(false);
             };
-            if let Some(existing) = self.textures.get(&tex_id)
-                && existing.width() == width
-                && existing.height() == height
-                && existing.iosurface_id() == Some(surface_id)
-            {
-                return Ok(true);
-            }
-            let tex = mtl.create_texture_from_iosurface(width, height, surface_id)?;
-            self.textures.insert(tex_id, tex);
+            self.textures.remove(&tex_id);
+            let _hit = self
+                .shared_surfaces
+                .bind(tex_id, width, height, surface_id, || {
+                    mtl.create_texture_from_iosurface(width, height, surface_id)
+                })?;
             Ok(true)
         }
 
@@ -3722,7 +3892,9 @@ mod platform {
                 && !self.metal_layer.is_null()
             {
                 for td in &frame.texture_draws {
-                    if !self.textures.contains_key(&td.tex_id) {
+                    if !self.shared_surfaces.contains_key(td.tex_id)
+                        && !self.textures.contains_key(&td.tex_id)
+                    {
                         let tex = mtl.create_texture_rgba8(td.width, td.height, td.rgba8)?;
                         self.textures.insert(td.tex_id, tex);
                     }
@@ -3739,7 +3911,11 @@ mod platform {
                         }));
                     }
                     for td in &frame.texture_draws {
-                        if let Some(tex) = self.textures.get(&td.tex_id) {
+                        if let Some(tex) = self
+                            .shared_surfaces
+                            .active_texture(td.tex_id)
+                            .or_else(|| self.textures.get(&td.tex_id))
+                        {
                             ops.push(MslFrameOp::Texture(MslTextureDraw {
                                 texture: tex,
                                 min: td.min,
@@ -3751,7 +3927,10 @@ mod platform {
                     for &(is_tex, idx) in &frame.draw_order {
                         if is_tex {
                             if let Some(td) = frame.texture_draws.get(idx)
-                                && let Some(tex) = self.textures.get(&td.tex_id)
+                                && let Some(tex) = self
+                                    .shared_surfaces
+                                    .active_texture(td.tex_id)
+                                    .or_else(|| self.textures.get(&td.tex_id))
                             {
                                 ops.push(MslFrameOp::Texture(MslTextureDraw {
                                     texture: tex,
@@ -3806,9 +3985,10 @@ mod platform {
     impl Drop for NativeWindow {
         fn drop(&mut self) {
             let _pool = AutoreleasePool::new(&self.libs);
-            // Flush and wait for any in-flight present command buffer before
+            // Flush and wait for any in-flight present command buffers before
             // releasing textures and the `CAMetalLayer`.
             self.metal = None;
+            self.shared_surfaces.clear();
             self.textures.clear();
             if !self.metal_layer.is_null() {
                 unsafe {

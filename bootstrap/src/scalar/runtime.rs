@@ -483,9 +483,11 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
             place(Runtime::Copy),
             place(Runtime::GpuSharedMsl),
         ),
-        Runtime::GpuBlitSharedSurface => {
-            super::gpu::blit_shared_surface(place(Runtime::GpuInit), place(Runtime::GpuFlushMetal))
-        }
+        Runtime::GpuBlitSharedSurface => super::gpu::blit_shared_surface(
+            place(Runtime::GpuInit),
+            place(Runtime::GpuFlushMetal),
+            place(Runtime::GpuFailMetal),
+        ),
         Runtime::WindowEnabled => super::window::is_enabled(),
         Runtime::WindowWriteAll => super::window::write_all(),
         Runtime::WindowReadAll => super::window::read_all(),
