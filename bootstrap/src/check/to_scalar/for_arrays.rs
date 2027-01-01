@@ -333,6 +333,7 @@ impl<'a> Lowering<'a> {
                 let saved_in_f16 = self.in_f16_device;
                 let saved_kernels = self.gpu_kernels.take();
                 let saved_gpu_handles = std::mem::take(&mut out.gpu_handles);
+                let saved_gpu_offsets = std::mem::take(&mut out.gpu_offsets);
                 let saved_gpu_f16 = std::mem::take(&mut out.gpu_f16_handles);
                 let saved_gpu_downloaded = std::mem::take(&mut out.gpu_downloaded);
                 let mut restored_bindings: Vec<(usize, Vec<form::Value>)> = Vec::new();
@@ -344,8 +345,17 @@ impl<'a> Lowering<'a> {
                             let b_ty = out.names()[at].ty.clone();
                             let old_vals = out.read(at);
                             let is_f16 = saved_gpu_f16.contains(&inp.name);
-                            let mat = self
-                                .download_gpu_values(out, handle, &b_ty, &old_vals, false, is_f16);
+                            let byte_offset =
+                                saved_gpu_offsets.get(&inp.name).copied().unwrap_or(0);
+                            let mat = self.download_gpu_values_at_offset(
+                                out,
+                                handle,
+                                byte_offset,
+                                &b_ty,
+                                &old_vals,
+                                false,
+                                is_f16,
+                            );
                             restored_bindings.push((at, old_vals));
                             out.assign(at, mat);
                         }
@@ -358,6 +368,7 @@ impl<'a> Lowering<'a> {
                     out.assign(at, old_vals);
                 }
                 out.gpu_handles = saved_gpu_handles;
+                out.gpu_offsets = saved_gpu_offsets;
                 out.gpu_f16_handles = saved_gpu_f16;
                 out.gpu_downloaded = saved_gpu_downloaded;
                 self.in_device = saved_in_device;
@@ -451,6 +462,7 @@ impl<'a> Lowering<'a> {
             let saved_in_f16 = self.in_f16_device;
             let saved_kernels = self.gpu_kernels.take();
             let saved_gpu_handles = std::mem::take(&mut out.gpu_handles);
+            let saved_gpu_offsets = std::mem::take(&mut out.gpu_offsets);
             let saved_gpu_f16 = std::mem::take(&mut out.gpu_f16_handles);
             let saved_gpu_downloaded = std::mem::take(&mut out.gpu_downloaded);
             let mut restored_bindings: Vec<(usize, Vec<form::Value>)> = Vec::new();
@@ -462,8 +474,16 @@ impl<'a> Lowering<'a> {
                         let b_ty = out.names()[at].ty.clone();
                         let old_vals = out.read(at);
                         let is_f16 = saved_gpu_f16.contains(&inp.name);
-                        let mat =
-                            self.download_gpu_values(out, handle, &b_ty, &old_vals, false, is_f16);
+                        let byte_offset = saved_gpu_offsets.get(&inp.name).copied().unwrap_or(0);
+                        let mat = self.download_gpu_values_at_offset(
+                            out,
+                            handle,
+                            byte_offset,
+                            &b_ty,
+                            &old_vals,
+                            false,
+                            is_f16,
+                        );
                         restored_bindings.push((at, old_vals));
                         out.assign(at, mat);
                     }
@@ -476,6 +496,7 @@ impl<'a> Lowering<'a> {
                 out.assign(at, old_vals);
             }
             out.gpu_handles = saved_gpu_handles;
+            out.gpu_offsets = saved_gpu_offsets;
             out.gpu_f16_handles = saved_gpu_f16;
             out.gpu_downloaded = saved_gpu_downloaded;
             self.in_device = saved_in_device;
@@ -4022,6 +4043,22 @@ impl<'a> Lowering<'a> {
         free_after: bool,
         is_f16: bool,
     ) -> Vec<form::Value> {
+        self.download_gpu_values_at_offset(out, handle, 0, ty, host_vals, free_after, is_f16)
+    }
+
+    /// Like [`Self::download_gpu_values`], reading from `byte_offset` inside a
+    /// workspace-backed GPU buffer when `byte_offset > 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn download_gpu_values_at_offset(
+        &mut self,
+        out: &mut Out<'a>,
+        handle: form::Value,
+        byte_offset: u64,
+        ty: &Ty,
+        host_vals: &[form::Value],
+        free_after: bool,
+        is_f16: bool,
+    ) -> Vec<form::Value> {
         if let Some((elem_ty, total)) = ty.elements()
             && total > 0
             && let Some(et) = element_type_of(elem_ty)
@@ -4033,6 +4070,7 @@ impl<'a> Lowering<'a> {
                 u64::from(et.byte_stride())
             };
             let byte_len = total * stride;
+            let dl_len = byte_offset.saturating_add(byte_len);
             if self.is_boxed_array(ty) && host_vals.len() == 1 {
                 let zero64 = out.int(form::Bits::B64, 0);
                 let is_zero = out.compare(form::Compare::Equal, handle, zero64);
@@ -4045,25 +4083,30 @@ impl<'a> Lowering<'a> {
                 out.switch_to(is_zero, vec![try_dl_blk, cpu_blk]);
 
                 out.current = try_dl_blk;
-                let bytes = out.int(form::Bits::B64, i128::from(byte_len.max(8)));
-                let dst_ptr = out.emit(
+                let bytes = out.int(form::Bits::B64, i128::from(dl_len.max(8)));
+                let raw_ptr = out.emit(
                     form::Op::System {
                         call: form::System::Allocate,
                         args: vec![bytes],
                     },
                     vec![form::Type::Address],
                 )[0];
-                let blen = out.int(form::Bits::B64, i128::from(byte_len));
+                let blen = out.int(form::Bits::B64, i128::from(dl_len));
                 let free_flag = out.int(form::Bits::B8, i128::from(u8::from(free_after)));
                 let ok = self.call_runtime(
                     out,
                     Runtime::GpuDownload,
-                    vec![handle, dst_ptr, blen, free_flag],
+                    vec![handle, raw_ptr, blen, free_flag],
                     vec![form::Type::Int(form::Bits::B8)],
                 )[0];
                 out.switch_to(ok, vec![cpu_blk, gpu_blk]);
 
                 out.current = gpu_blk;
+                let dst_ptr = if byte_offset > 0 {
+                    out.moved(raw_ptr, byte_offset)
+                } else {
+                    raw_ptr
+                };
                 let gpu_out_ptr = if f16_packed {
                     self.unpack_f16_ptr_to_f32_array(out, dst_ptr, ty, total)
                         .and_then(|v| v.into_iter().next())
@@ -4104,18 +4147,18 @@ impl<'a> Lowering<'a> {
                 return vec![done_param];
             }
             if host_vals.len() == total as usize {
-                let dst_frame = out.emit(
+                let raw_frame = out.emit(
                     form::Op::Frame {
-                        bytes: byte_len.max(8),
+                        bytes: dl_len.max(8),
                     },
                     vec![form::Type::Address],
                 )[0];
-                let blen = out.int(form::Bits::B64, i128::from(byte_len));
+                let blen = out.int(form::Bits::B64, i128::from(dl_len));
                 let free_flag = out.int(form::Bits::B8, i128::from(u8::from(free_after)));
                 let ok = self.call_runtime(
                     out,
                     Runtime::GpuDownload,
-                    vec![handle, dst_frame, blen, free_flag],
+                    vec![handle, raw_frame, blen, free_flag],
                     vec![form::Type::Int(form::Bits::B8)],
                 )[0];
 
@@ -4130,6 +4173,11 @@ impl<'a> Lowering<'a> {
                 out.switch_to(ok, vec![cpu_blk, gpu_blk]);
 
                 out.current = gpu_blk;
+                let dst_frame = if byte_offset > 0 {
+                    out.moved(raw_frame, byte_offset)
+                } else {
+                    raw_frame
+                };
                 let gpu_vals = if f16_packed {
                     self.unpack_f16_ptr_to_f32_array(out, dst_frame, ty, total)
                         .unwrap_or_else(|| host_vals.to_vec())
@@ -4315,6 +4363,33 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    fn stmt_contains_loop(stmt: &Stmt) -> bool {
+        match stmt {
+            Stmt::Define { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::Destructure { value, .. }
+            | Stmt::Expr(value) => Self::expr_contains_loop(value),
+        }
+    }
+
+    fn expr_contains_loop(expr: &Expr) -> bool {
+        match expr {
+            Expr::Loop(_) => true,
+            Expr::Match(m) => {
+                Self::expr_contains_loop(&m.of)
+                    || m.arms
+                        .iter()
+                        .any(|arm| arm.body.iter().any(Self::stmt_contains_loop))
+            }
+            Expr::Lambda(l) => l.body.iter().any(Self::stmt_contains_loop),
+            Expr::Call(c) => c.args.iter().any(|a| Self::expr_contains_loop(&a.value)),
+            Expr::Tuple { items, .. } | Expr::List { items, .. } => {
+                items.iter().any(Self::expr_contains_loop)
+            }
+            _ => false,
+        }
+    }
+
     /// Plans a single static GPU workspace buffer for pure intermediate `for`
     /// bindings inside `std.gpu.run` / `std.gpu.run_f16` using the unified
     /// interval liveness & offset-coloring planner (`scalar::workspace::plan_workspace`).
@@ -4357,6 +4432,29 @@ impl<'a> Lowering<'a> {
                 .iter()
                 .any(|s| matches!(s, Stmt::Define { name: d, .. } if d == name));
             if shadowed {
+                continue;
+            }
+            // Reject if any later statement aliases `name` (e.g. `alias = h2`)
+            // or if a later statement / `item0` contains a `loop` (so an
+            // aliased handle cannot escape through `items[0]`/`items[1]` or
+            // overlap with a reused workspace slice, and loop materialization
+            // never reads a workspace-backed binding).
+            let aliased_or_loop = init[(idx + 1)..].iter().any(|s| match s {
+                Stmt::Define {
+                    value: Expr::Name { name: src, .. },
+                    ..
+                }
+                | Stmt::Assign {
+                    value: Expr::Name { name: src, .. },
+                    ..
+                }
+                | Stmt::Destructure {
+                    value: Expr::Name { name: src, .. },
+                    ..
+                } if src == name => true,
+                _ => Self::stmt_contains_loop(s),
+            }) || Self::expr_contains_loop(item0);
+            if aliased_or_loop {
                 continue;
             }
             // Must not be referenced in `items[1]` (the host return value)
@@ -7002,6 +7100,7 @@ impl<'a> Lowering<'a> {
 
         let mut args: Vec<Option<Bound<'a>>> = vec![None; params.len()];
         let mut callee_gpu_handles: HashMap<String, form::Value> = HashMap::new();
+        let mut callee_gpu_offsets: HashMap<String, u64> = HashMap::new();
         let mut callee_gpu_f16: HashSet<String> = HashSet::new();
 
         for (arg, at) in call.args.iter().zip(
@@ -7016,6 +7115,11 @@ impl<'a> Lowering<'a> {
                 let held = self.held_as(out, &b_ty, &params[at].1, b_vals);
                 let param_name = params[at].0.clone();
                 callee_gpu_handles.insert(param_name.clone(), handle);
+                if let Some(&off) = out.gpu_offsets.get(name)
+                    && off > 0
+                {
+                    callee_gpu_offsets.insert(param_name.clone(), off);
+                }
                 if out.gpu_f16_handles.contains(name) {
                     callee_gpu_f16.insert(param_name.clone());
                 }
@@ -7050,6 +7154,7 @@ impl<'a> Lowering<'a> {
         out.frames.push(frame);
         let caller = std::mem::replace(&mut out.at, out.frames.len() - 1);
         let saved_gpu_handles = std::mem::replace(&mut out.gpu_handles, callee_gpu_handles);
+        let saved_gpu_offsets = std::mem::replace(&mut out.gpu_offsets, callee_gpu_offsets);
         let saved_gpu_f16 = std::mem::replace(&mut out.gpu_f16_handles, callee_gpu_f16);
         let saved_gpu_owners = std::mem::take(&mut out.gpu_handle_owners);
         let saved_gpu_downloaded = std::mem::take(&mut out.gpu_downloaded);
@@ -7064,6 +7169,7 @@ impl<'a> Lowering<'a> {
         self.inlining_gpu_helpers.remove(&helper_id);
         out.written = written;
         out.gpu_handles = saved_gpu_handles;
+        out.gpu_offsets = saved_gpu_offsets;
         out.gpu_f16_handles = saved_gpu_f16;
         out.gpu_handle_owners = saved_gpu_owners;
         out.gpu_downloaded = saved_gpu_downloaded;

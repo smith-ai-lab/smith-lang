@@ -281,11 +281,20 @@ impl<'a> Lowering<'a> {
                     let ty = out.names()[bound_at].ty.clone();
                     let vals = out.read(bound_at);
                     let is_f16 = out.gpu_f16_handles.contains(&name);
-                    let materialized =
-                        self.download_gpu_values(out, handle, &ty, &vals, false, is_f16);
+                    let byte_offset = out.gpu_offsets.get(&name).copied().unwrap_or(0);
+                    let materialized = self.download_gpu_values_at_offset(
+                        out,
+                        handle,
+                        byte_offset,
+                        &ty,
+                        &vals,
+                        false,
+                        is_f16,
+                    );
                     out.assign(bound_at, materialized);
                 }
                 out.gpu_handles.remove(name.as_str());
+                out.gpu_offsets.remove(name.as_str());
                 out.gpu_f16_handles.remove(name.as_str());
                 out.gpu_handle_owners.remove(name.as_str());
                 out.gpu_downloaded.remove(name.as_str());

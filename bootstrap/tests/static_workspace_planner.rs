@@ -47,6 +47,18 @@ pub const ONCE: &[Test] = &[
         "dynamic_data_remains_on_scoped_arenas_untouched",
         dynamic_data_remains_on_scoped_arenas_untouched,
     ),
+    (
+        "nested_loop_with_inner_loop_carried_buffer_does_not_alias",
+        nested_loop_with_inner_loop_carried_buffer_does_not_alias,
+    ),
+    (
+        "gpu_run_aliased_intermediate_does_not_uaf_or_overlap",
+        gpu_run_aliased_intermediate_does_not_uaf_or_overlap,
+    ),
+    (
+        "gpu_run_inlined_helper_preserves_nonzero_workspace_offset",
+        gpu_run_inlined_helper_preserves_nonzero_workspace_offset,
+    ),
 ];
 
 fn run_checked(source: &str) -> (Program, Vec<u8>, usize) {
@@ -450,4 +462,189 @@ fn main() <Console, Alloc> {
     let parts: Vec<&str> = out_str.split_whitespace().collect();
     assert_eq!(parts[0], "8");
     assert_eq!(parts[1], "70");
+}
+
+fn nested_loop_with_inner_loop_carried_buffer_does_not_alias() {
+    // Regression: an allocation inside a strict inner loop that is loop-carried
+    // across `il.header` (`prev = next`) must never be hoisted by the enclosing
+    // outer loop into a single static buffer, which would alias `prev` and `next`.
+    let source = r#"use std.console (Console, print)
+
+fn nested_carried() -> f32 <Alloc> {
+  mut grand: f32 = 0.0
+  loop outer in 0..3 {
+    mut prev: [64]f32 = for i { float(i + outer) }
+    loop _inner in 0..4 {
+      next: [64]f32 = for i { prev[i] + prev[(i + 1) % 64] }
+      prev = next
+    }
+    grand = grand + sum(prev)
+  }
+  grand
+}
+
+fn main() <Console, Alloc> {
+  r = nested_carried()
+  print("{r}")
+}
+"#;
+    let (_, stdout, _) = run_checked(source);
+    let out_str = String::from_utf8(stdout).unwrap();
+    let got: f32 = out_str.trim().parse().expect("float stdout");
+    // Each inner iteration doubles sum(prev). After 4 inner iterations: 16 * sum(init).
+    // outer=0: sum(init)=2016; outer=1: 2080; outer=2: 2144. Total init sum = 6240.
+    // 16 * 6240 = 99840.
+    assert!(
+        (got - 99840.0).abs() < 1e-1,
+        "inner loop-carried buffer aliased: expected 99840.0, got {got}"
+    );
+}
+
+fn gpu_run_aliased_intermediate_does_not_uaf_or_overlap() {
+    // Regression: `alias = h2` returned as `items[0]` must not place `h2` into
+    // the scratch GPU workspace (which is freed on `gpu.run` exit) or allow a
+    // later stage to overwrite `h2`'s workspace slice while `alias` is still live.
+    let source = r#"use std.console (Console, print)
+use std.gpu
+
+fn aliased_pipeline(init: [64]f32) -> ([64]f32, f32) <Gpu, Alloc> {
+  mut state: gpu.Buffer[[64]f32] = gpu.upload(init)
+  mut last_sum: f32 = 0.0
+  loop _step in 0..2 {
+    last_sum = gpu.run(mut state) { x ->
+      h1 = for i { x[i] + 1.0 }
+      h2 = for i { h1[i] * 2.0 }
+      alias = h2
+      h3 = for i { alias[i] + 3.0 }
+      (alias, sum(for i { h3[i] }))
+    }
+  }
+  (gpu.download(take state), last_sum)
+}
+
+fn main() <Console, Alloc> {
+  with gpu.cpu()
+  init: [64]f32 = for i { float(i) }
+  (final_state, total) = aliased_pipeline(init)
+  print("{final_state[0]} {total}")
+}
+"#;
+    let (program, stdout, _) = run_checked(source);
+    let out_str = String::from_utf8(stdout).unwrap();
+    let parts: Vec<&str> = out_str.split_whitespace().collect();
+    assert_eq!(parts.len(), 2, "unexpected stdout: {out_str:?}");
+    let first: f32 = parts[0].parse().unwrap();
+    let total: f32 = parts[1].parse().unwrap();
+    // Step 0: alias[i] = (i + 1) * 2 = 2i + 2.
+    // Step 1: alias[i] = (2i + 3) * 2 = 4i + 6 -> alias[0] = 6.0.
+    // h3[i] = 4i + 9 -> sum_{0..63} = 4*2016 + 64*9 = 8064 + 576 = 8640.
+    assert!((first - 6.0).abs() < 1e-2, "expected 6.0, got {first}");
+    assert!((total - 8640.0).abs() < 1e-1, "expected 8640.0, got {total}");
+
+    // `h2` is aliased and returned via `alias`, so only `h1` (1 pure
+    // intermediate, since `h3` is read in `items[1]`) qualifies — below the
+    // 2-intermediate threshold, so zero `OUT_WORKSPACE` dispatches should occur.
+    let f = find_fn(&program, "aliased_pipeline");
+    let dispatch_fn = program
+        .functions
+        .iter()
+        .position(|func| func.name == "<gpu_dispatch>")
+        .expect("<gpu_dispatch> present");
+    let mut const_ints = vec![None; f.types.len()];
+    for b in &f.blocks {
+        for i in &b.instructions {
+            if let Op::Constant(Constant::Int(n)) = i.op
+                && let Some(&v) = i.results.first()
+            {
+                const_ints[v.0] = Some(n);
+            }
+        }
+    }
+    let out_ws_count: usize = f
+        .blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+        .filter(|i| match &i.op {
+            Op::Call { function, args } if *function == dispatch_fn && args.len() >= 3 => {
+                const_ints[args[args.len() - 3].0] == Some(u64::from(OUT_WORKSPACE))
+            }
+            _ => false,
+        })
+        .count();
+    assert_eq!(
+        out_ws_count, 0,
+        "aliased intermediate h2 must not be placed in scratch workspace, got {out_ws_count}"
+    );
+}
+
+fn gpu_run_inlined_helper_preserves_nonzero_workspace_offset() {
+    // Regression: passing a non-zero-offset workspace intermediate (`h2`) into
+    // an inlined GPU helper must forward `out.gpu_offsets` into the helper so
+    // `BINDING_RESIDENT_OFFSET` is preserved rather than binding offset 0.
+    let source = r#"use std.console (Console, print)
+use std.gpu
+
+fn scale_add(v: [64]f32) -> [64]f32 {
+  for i { v[i] * 0.5 + 2.0 }
+}
+
+fn helper_pipeline(init: [64]f32) -> ([64]f32, f32) <Gpu, Alloc> {
+  mut state: gpu.Buffer[[64]f32] = gpu.upload(init)
+  mut last_sum: f32 = 0.0
+  loop _step in 0..2 {
+    last_sum = gpu.run(mut state) { x ->
+      h1 = for i { x[i] + 1.0 }
+      h2 = for i { h1[i] * 2.0 }
+      h3 = scale_add(h2)
+      next = for i { h3[i] + 1.0 }
+      (next, sum(for i { next[i] }))
+    }
+  }
+  (gpu.download(take state), last_sum)
+}
+
+fn main() <Console, Alloc> {
+  with gpu.cpu()
+  init: [64]f32 = for i { float(i) }
+  (final_state, total) = helper_pipeline(init)
+  print("{final_state[0]} {total}")
+}
+"#;
+    let (program, stdout, _) = run_checked(source);
+    let out_str = String::from_utf8(stdout).unwrap();
+    let parts: Vec<&str> = out_str.split_whitespace().collect();
+    assert_eq!(parts.len(), 2, "unexpected stdout: {out_str:?}");
+    let first: f32 = parts[0].parse().unwrap();
+    let total: f32 = parts[1].parse().unwrap();
+    // Each step: h2 = (x + 1)*2, h3 = h2*0.5 + 2 = x + 3, next = x + 4.
+    // After 2 steps: final_state[i] = i + 8 -> first = 8.0, total = 2016 + 512 = 2528.
+    assert!((first - 8.0).abs() < 1e-2, "expected 8.0, got {first}");
+    assert!((total - 2528.0).abs() < 1e-1, "expected 2528.0, got {total}");
+
+    // Verify `h1` and `h2` share the workspace (`OUT_WORKSPACE`) AND the
+    // inlined helper `scale_add(h2)` binds `h2` via `BINDING_RESIDENT_OFFSET`.
+    let f = find_fn(&program, "helper_pipeline");
+    let mut const_ints = vec![None; f.types.len()];
+    for b in &f.blocks {
+        for i in &b.instructions {
+            if let Op::Constant(Constant::Int(n)) = i.op
+                && let Some(&v) = i.results.first()
+            {
+                const_ints[v.0] = Some(n);
+            }
+        }
+    }
+    let saw_res_offset = f.blocks.iter().any(|b| {
+        b.instructions.iter().any(|i| {
+            matches!(
+                i.op,
+                Op::Store { value, .. }
+                    if const_ints[value.0] == Some(u64::from(BINDING_RESIDENT_OFFSET))
+            )
+        })
+    });
+    assert!(
+        saw_res_offset,
+        "inlined GPU helper dropped BINDING_RESIDENT_OFFSET for workspace intermediate h2"
+    );
 }
