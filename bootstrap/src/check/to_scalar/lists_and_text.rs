@@ -145,6 +145,7 @@ impl<'a> Lowering<'a> {
                 widened
             }
             (Ty::Struct(s, a), Ty::Struct(t, b)) if s == t => {
+                let values = self.open(out, from, &values);
                 let defs = self.typed.defs;
                 let mut at = 0;
                 let mut widened = Vec::new();
@@ -154,7 +155,7 @@ impl<'a> Lowering<'a> {
                     widened.extend(self.widen_passed(out, &x, &y, values[at..at + n].to_vec()));
                     at += n;
                 }
-                widened
+                self.close(out, to, widened)
             }
             (Ty::Enum(e, a), Ty::Enum(t, b)) if e == t && !self.boxed(from) => {
                 let defs = self.typed.defs;

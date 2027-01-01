@@ -45,6 +45,7 @@ use super::ownership::{Site, held_name, rest_name};
 use functions_calls_and_lambdas::{can_stop, has_return};
 use lists_and_text::indexed;
 use numbers_and_operators::{bits_of, signed};
+use structs_tuples_and_enums::BoxedStructLayout;
 
 const BYTE: form::Type = form::Type::Int(form::Bits::B8);
 /// What a text is.
@@ -445,6 +446,41 @@ pub(super) fn lower_component(
         .any(|&f| defs.signatures[f].effects.iter().any(Effect::is_alloc));
     let mut lowering = Lowering::new(typed, false, allow_boxed_arrays);
     lowering.component_imports = Some(ComponentImportCollector::default());
+    fn collect_boundary_structs(defs: &Defs, ty: &Ty, out: &mut HashSet<usize>) {
+        match ty {
+            Ty::Struct(s, args) => {
+                if out.insert(*s) {
+                    for f in &defs.fields[*s] {
+                        collect_boundary_structs(defs, &f.subst(args), out);
+                    }
+                }
+            }
+            Ty::Enum(e, args) => {
+                for c in defs.cases[*e].iter().flatten() {
+                    collect_boundary_structs(defs, &c.subst(args), out);
+                }
+            }
+            Ty::Tuple(items)
+            | Ty::List(items)
+            | Ty::Slice(items)
+            | Ty::Array(items, _)
+            | Ty::Matrix(items, _)
+            | Ty::DynArray(items, _) => {
+                for t in items {
+                    collect_boundary_structs(defs, t, out);
+                }
+            }
+            Ty::Unit(inner, _) => collect_boundary_structs(defs, inner, out),
+            _ => {}
+        }
+    }
+    for &f in entrypoints {
+        let sig = &defs.signatures[f];
+        for (_, pty) in &sig.params {
+            collect_boundary_structs(defs, pty, &mut lowering.component_boundary_structs);
+        }
+        collect_boundary_structs(defs, &sig.gives, &mut lowering.component_boundary_structs);
+    }
 
     let mut exports = Vec::with_capacity(entrypoints.len());
     let mut errors = Vec::new();
@@ -1148,6 +1184,19 @@ struct Lowering<'a> {
     /// Unbounded `loop { ... }` metadata collected while lowering the current
     /// scalar function, drained after each function finishes.
     current_unbounded_loops: Vec<form::handler::UnboundedLoop>,
+    /// Struct definitions appearing directly in WebAssembly Component WIT
+    /// entrypoint signatures, which stay unboxed for canonical ABI lowering.
+    component_boundary_structs: HashSet<usize>,
+    /// Cached decision of whether a non-cyclic `Ty::Struct` exceeds
+    /// `BOXED_STRUCT_MAX_UNBOXED` and is heap-boxed as a single `Type::Address`.
+    boxed_struct_cache: RefCell<Map<Ty, bool>>,
+    /// Cached scalar counts for `size(ty)` (when not inside a GPU kernel).
+    size_cache: RefCell<Map<Ty, usize>>,
+    /// Cached node memory layout and per-field scalar ranges for boxed structs.
+    boxed_struct_layouts: RefCell<Map<Ty, Rc<BoxedStructLayout>>>,
+    /// Cached static default byte templates `(datum_id, baked_fields)` in
+    /// `Program::data` for boxed structs with constant default fields.
+    default_templates: Map<Ty, (usize, Vec<bool>)>,
 }
 
 /// Collects unhandled user-defined effect operations encountered while lowering
@@ -1218,6 +1267,11 @@ impl<'a> Lowering<'a> {
             allow_boxed_arrays,
             component_imports: None,
             current_unbounded_loops: Vec::new(),
+            component_boundary_structs: HashSet::new(),
+            boxed_struct_cache: RefCell::new(Map::default()),
+            size_cache: RefCell::new(Map::default()),
+            boxed_struct_layouts: RefCell::new(Map::default()),
+            default_templates: Map::default(),
         }
     }
 }
@@ -2194,7 +2248,7 @@ impl<'a> Lowering<'a> {
         }
         let recurse = |t: &Ty, put: &mut dyn FnMut(form::Type)| {
             if in_secret {
-                if self.boxed(t) {
+                if self.is_cyclic_boxed(t) {
                     put(form::Type::Address);
                 } else {
                     self.unboxed_into_mode(t, true, put);
@@ -2226,7 +2280,7 @@ impl<'a> Lowering<'a> {
                 for f in &defs.fields[*s] {
                     let ft = f.subst(args);
                     if secret_field {
-                        if self.boxed(&ft) {
+                        if self.is_cyclic_boxed(&ft) {
                             put(form::Type::Address);
                         } else {
                             self.unboxed_into_mode(&ft, true, put);
@@ -2279,6 +2333,12 @@ impl<'a> Lowering<'a> {
     /// `[128]Byte` stays on the stack with no allocator calls).
     pub(super) const BOXED_ARRAY_MAX_UNBOXED: u64 = 128;
 
+    /// Maximum scalar count kept unboxed as individual SSA values for a
+    /// non-cyclic struct when `allow_boxed_arrays` is enabled. Larger structs
+    /// (such as `std.style.Edges`, `VariantStyle`, and `Style`) are kept in a
+    /// region node addressed by a single `Type::Address`.
+    pub(super) const BOXED_STRUCT_MAX_UNBOXED: usize = 48;
+
     /// Whether `ty` is a large fixed-size array or matrix represented as a
     /// single `Type::Address` pointer in the scalar form.
     pub(super) fn is_boxed_array(&self, ty: &Ty) -> bool {
@@ -2297,7 +2357,7 @@ impl<'a> Lowering<'a> {
     }
 
     /// Whether `ty` is or contains `std.secret.Secret`.
-    fn contains_secret(&self, ty: &Ty) -> bool {
+    pub(super) fn contains_secret(&self, ty: &Ty) -> bool {
         self.contains_secret_inner(ty, &mut Vec::new())
     }
 
@@ -2327,17 +2387,18 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// Whether `ty` contains any boxed fixed-size array or matrix that must be
-    /// unboxed when wrapped in `Secret[...]` (and re-boxed on `reveal`).
+    /// Whether `ty` contains any boxed fixed-size array, matrix, or large
+    /// boxed struct that must be unboxed when wrapped in `Secret[...]` (and
+    /// re-boxed on `reveal`).
     fn contains_boxed_array(&self, ty: &Ty) -> bool {
         self.contains_boxed_array_inner(ty, &mut Vec::new())
     }
 
     fn contains_boxed_array_inner(&self, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
-        if self.is_boxed_array(ty) {
+        if self.is_boxed_array(ty) || self.is_large_boxed_struct(ty) {
             return true;
         }
-        if self.boxed(ty) {
+        if self.is_cyclic_boxed(ty) {
             return false;
         }
         let defs = self.typed.defs;
@@ -2379,7 +2440,7 @@ impl<'a> Lowering<'a> {
     /// The scalar types `ty` lowers to when kept unboxed inside `Secret[...]`.
     pub(super) fn unboxed_secret_scalars(&self, ty: &Ty) -> Vec<form::Type> {
         let mut all = Vec::new();
-        if self.boxed(ty) {
+        if self.is_cyclic_boxed(ty) {
             all.push(form::Type::Address);
         } else {
             self.unboxed_into_mode(ty, true, &mut |t| all.push(t));
@@ -2390,7 +2451,7 @@ impl<'a> Lowering<'a> {
     /// How many scalars `ty` lowers to when kept unboxed inside `Secret[...]`.
     pub(super) fn unboxed_secret_size(&self, ty: &Ty) -> usize {
         let mut n = 0;
-        if self.boxed(ty) {
+        if self.is_cyclic_boxed(ty) {
             1
         } else {
             self.unboxed_into_mode(ty, true, &mut |_| n += 1);
@@ -2398,8 +2459,9 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// Loads any boxed arrays inside `values` (of type `ty`) into unboxed
-    /// scalars so `Secret[ty]` never keeps secret data on the heap.
+    /// Loads any boxed arrays or large boxed structs inside `values` (of type
+    /// `ty`) into unboxed scalars so `Secret[ty]` never keeps secret data on
+    /// the heap.
     pub(super) fn unbox_for_secret(
         &mut self,
         out: &mut Out<'a>,
@@ -2442,7 +2504,8 @@ impl<'a> Lowering<'a> {
                 }
                 unboxed
             }
-            Ty::Struct(s, args) if defs.secret != Some(*s) => {
+            Ty::Struct(s, args) if defs.secret != Some(*s) && !defs.boxed[*s] => {
+                let values = self.open(out, ty, &values);
                 let mut at = 0;
                 let mut unboxed = Vec::new();
                 for f in &defs.fields[*s] {
@@ -2495,8 +2558,8 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// Boxes any arrays inside unboxed `values` (from `Secret[ty]`) back into
-    /// `ty`'s normal representation (e.g. for `reveal`).
+    /// Boxes any arrays or large structs inside unboxed `values` (from
+    /// `Secret[ty]`) back into `ty`'s normal representation (e.g. for `reveal`).
     pub(super) fn box_from_secret(
         &mut self,
         out: &mut Out<'a>,
@@ -2547,7 +2610,7 @@ impl<'a> Lowering<'a> {
                 }
                 boxed
             }
-            Ty::Struct(s, args) if defs.secret != Some(*s) => {
+            Ty::Struct(s, args) if defs.secret != Some(*s) && !defs.boxed[*s] => {
                 let mut at = 0;
                 let mut boxed = Vec::new();
                 for f in &defs.fields[*s] {
@@ -2556,7 +2619,7 @@ impl<'a> Lowering<'a> {
                     boxed.extend(self.box_from_secret(out, &ft, values[at..at + n].to_vec()));
                     at += n;
                 }
-                boxed
+                self.close(out, ty, boxed)
             }
             Ty::Enum(e, args) if !self.boxed(ty) => {
                 let normal_layout = self.layout(*e, args);
@@ -2777,8 +2840,16 @@ impl<'a> Lowering<'a> {
 
     /// How many scalars a value of the type is lowered to.
     fn size(&self, ty: &Ty) -> usize {
+        if !self.in_gpu_kernel
+            && let Some(&cached) = self.size_cache.borrow().get(ty)
+        {
+            return cached;
+        }
         let mut n = 0;
         self.scalars_into(ty, &mut |_| n += 1);
+        if !self.in_gpu_kernel {
+            self.size_cache.borrow_mut().insert(ty.clone(), n);
+        }
         n
     }
 
@@ -4723,8 +4794,12 @@ impl<'a> Lowering<'a> {
                     }
                     Callee::Construct(s, args) => {
                         let inner = args.clone();
-                        let mut values = self.construction(out, call, s, env, &inner);
                         let ty = Ty::Struct(s, args);
+                        if self.boxed(&ty) && self.in_device == 0 && defs.secret != Some(s) {
+                            let values = self.construct_boxed(out, call, s, &ty, env, &inner);
+                            return (ty, values);
+                        }
+                        let mut values = self.construction(out, call, s, env, &inner);
                         let from_secret_select = call.args.first().is_some_and(|arg| {
                             matches!(&arg.value, Expr::Call(c) if c.callee == "__secret_select")
                         });
