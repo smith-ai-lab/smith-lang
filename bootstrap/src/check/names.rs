@@ -18,6 +18,8 @@ pub(super) struct Naming {
     /// What this module lists from other modules:
     /// `(written_here, original_name, home_module_number)`.
     pub(super) imports: Vec<(String, String, usize)>,
+    /// O(1) index over `imports`: `written_here -> (home_module_number, original_name)`.
+    pub(super) imports_map: super::Map<String, (usize, String)>,
 }
 
 /// What each module calls what, so that the name a place means is told from
@@ -94,10 +96,9 @@ impl Resolution {
         }
         self.modules
             .get(&here)?
-            .imports
-            .iter()
-            .find(|(w, _, _)| w == name)
-            .map(|(_, orig, home)| (*home, orig.as_str()))
+            .imports_map
+            .get(name)
+            .map(|(home, orig)| (*home, orig.as_str()))
     }
 
     /// If `name` is a qualified name produced by the parser (`member@module`),

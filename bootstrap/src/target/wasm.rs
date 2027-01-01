@@ -1327,17 +1327,7 @@ fn reuse(f: &Function, same: &[usize], fixed: &[u32]) -> (Vec<u32>, [u32; 4]) {
     // The classes alive at the start and at the end of each block: those it
     // reads before it makes them, and those a block it goes to has alive at its
     // start that it does not make there.
-    let alive_in = liveness(f, same, &read, &made);
-    for (b, (inside, outside)) in alive_in.iter().enumerate() {
-        for &class in inside {
-            first[class] = first[class].min(start[b]);
-            last[class] = last[class].max(start[b]);
-        }
-        for &class in outside {
-            first[class] = first[class].min(end(b));
-            last[class] = last[class].max(end(b));
-        }
-    }
+    liveness(f, values, &read, &made, &start, &end, &mut first, &mut last);
     let mut slot = vec![u32::MAX; values];
     let mut counts = [0u32; 4];
     for here in [Kind::I32, Kind::I64, Kind::F32, Kind::F64] {
@@ -1372,31 +1362,73 @@ fn reuse(f: &Function, same: &[usize], fixed: &[u32]) -> (Vec<u32>, [u32; 4]) {
     (slot, counts)
 }
 
-/// For each block, the classes alive when it begins and those alive when it
-/// ends, by what each block reads before it makes it and what it makes. A class
-/// is alive at the end of a block when a block it goes to has it alive at its
-/// start, and at its start when the block reads it before it makes it or
-/// when it is alive at its end and the block does not make it.
+/// Extends `first` and `last` for each class alive when a block begins or ends,
+/// using dense `u64` bitsets over only the classes that appear in `read` (no
+/// other class can ever be live across a block boundary).
+#[allow(clippy::too_many_arguments)]
 fn liveness(
     f: &Function,
-    _same: &[usize],
+    values: usize,
     read: &[Vec<usize>],
     made: &[Vec<usize>],
-) -> Vec<(Vec<usize>, Vec<usize>)> {
+    start: &[usize],
+    end: &impl Fn(usize) -> usize,
+    first: &mut [usize],
+    last: &mut [usize],
+) {
     let blocks = f.blocks.len();
-    let mut inside: Vec<std::collections::BTreeSet<usize>> =
-        read.iter().map(|r| r.iter().copied().collect()).collect();
-    let made: Vec<std::collections::HashSet<usize>> =
-        made.iter().map(|m| m.iter().copied().collect()).collect();
-    let mut outside: Vec<std::collections::BTreeSet<usize>> = vec![Default::default(); blocks];
+    let mut class_to_compact = vec![usize::MAX; values];
+    let mut compact_to_class = Vec::new();
+    for r in read {
+        for &c in r {
+            if class_to_compact[c] == usize::MAX {
+                class_to_compact[c] = compact_to_class.len();
+                compact_to_class.push(c);
+            }
+        }
+    }
+    let num_live = compact_to_class.len();
+    if num_live == 0 {
+        return;
+    }
+    let words = num_live.div_ceil(64);
+    let mut inside = vec![0u64; blocks * words];
+    let mut outside = vec![0u64; blocks * words];
+    let mut not_made = vec![!0u64; blocks * words];
+    for b in 0..blocks {
+        let base = b * words;
+        for &c in &read[b] {
+            let id = class_to_compact[c];
+            inside[base + (id >> 6)] |= 1u64 << (id & 63);
+        }
+        for &c in &made[b] {
+            let id = class_to_compact[c];
+            if id != usize::MAX {
+                not_made[base + (id >> 6)] &= !(1u64 << (id & 63));
+            }
+        }
+    }
     loop {
         let mut changed = false;
         for b in (0..blocks).rev() {
+            let b_base = b * words;
             for jump in f.blocks[b].end.jumps() {
-                let wanted: Vec<usize> = inside[jump.block].iter().copied().collect();
-                for class in wanted {
-                    if outside[b].insert(class) && !made[b].contains(&class) {
-                        changed |= inside[b].insert(class);
+                let s_base = jump.block * words;
+                for w in 0..words {
+                    let s_word = inside[s_base + w];
+                    let prev_out = outside[b_base + w];
+                    let new_out = prev_out | s_word;
+                    if new_out != prev_out {
+                        outside[b_base + w] = new_out;
+                        let add_in = (new_out & !prev_out) & not_made[b_base + w];
+                        if add_in != 0 {
+                            let prev_in = inside[b_base + w];
+                            let new_in = prev_in | add_in;
+                            if new_in != prev_in {
+                                inside[b_base + w] = new_in;
+                                changed = true;
+                            }
+                        }
                     }
                 }
             }
@@ -1405,11 +1437,28 @@ fn liveness(
             break;
         }
     }
-    inside
-        .into_iter()
-        .zip(outside)
-        .map(|(i, o)| (i.into_iter().collect(), o.into_iter().collect()))
-        .collect()
+    for (b, &sb) in start.iter().enumerate().take(blocks) {
+        let b_base = b * words;
+        let eb = end(b);
+        for w in 0..words {
+            let mut bits = inside[b_base + w];
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                let class = compact_to_class[(w << 6) + tz];
+                first[class] = first[class].min(sb);
+                last[class] = last[class].max(sb);
+                bits &= bits - 1;
+            }
+            let mut bits = outside[b_base + w];
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                let class = compact_to_class[(w << 6) + tz];
+                first[class] = first[class].min(eb);
+                last[class] = last[class].max(eb);
+                bits &= bits - 1;
+            }
+        }
+    }
 }
 
 /// The signature and the body of a function of the form.

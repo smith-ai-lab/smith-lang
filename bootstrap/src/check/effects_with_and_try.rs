@@ -1783,21 +1783,24 @@ impl<'a> Checker<'a> {
         {
             return false;
         }
-        if let Some(f) = callee
-            && !fn_is_comptime_safe(self.defs, f)
-        {
-            return false;
-        }
         if let Some(through) = call.through.as_deref()
             && !body.comptime_known.contains(&addr(through))
         {
             return false;
         }
-        call.args.iter().all(|a| {
+        if !call.args.iter().all(|a| {
             !matches!(a.value, Expr::Lambda(_))
                 && !a.given_back
                 && body.comptime_known.contains(&addr(&a.value))
-        })
+        }) {
+            return false;
+        }
+        if let Some(f) = callee
+            && !fn_is_comptime_safe(self.defs, f)
+        {
+            return false;
+        }
+        true
     }
 
     /// Finishes checking a call whose signature has only `<Alloc>` (discharging

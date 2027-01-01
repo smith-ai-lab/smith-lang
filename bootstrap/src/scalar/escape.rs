@@ -166,6 +166,20 @@ impl CallSummaries {
                 let r2r_off = summaries.meta[k].r2r_off;
                 let stored_off = summaries.meta[k].stored_off;
                 let params = &f.blocks[0].params;
+                return_groups.clear();
+                if m_nr > 0 {
+                    for block in &f.blocks {
+                        if let End::Return(values) = &block.end {
+                            for (r, rv) in values.iter().enumerate() {
+                                if holds_ty(f.types[rv.0]) && !constant[rv.0] {
+                                    return_groups.push((groups.find(rv.0), r));
+                                }
+                            }
+                        }
+                    }
+                    return_groups.sort_unstable();
+                    return_groups.dedup();
+                }
                 let mut param_groups: Vec<(usize, usize, bool)> = Vec::new();
                 for (a, p) in params.iter().enumerate() {
                     if !holds_ty(f.types[p.0]) {
@@ -181,19 +195,16 @@ impl CallSummaries {
                         fn_changed = true;
                     }
                     param_groups.push((ga, a, mutated[p.0]));
-                    for block in &f.blocks {
-                        if let End::Return(values) = &block.end {
-                            for (r, rv) in values.iter().enumerate() {
-                                if holds_ty(f.types[rv.0])
-                                    && !constant[rv.0]
-                                    && groups.find(rv.0) == ga
-                                {
-                                    let idx = a2r_off + a * m_nr + r;
-                                    if !summaries.arg_to_result[idx] {
-                                        summaries.arg_to_result[idx] = true;
-                                        fn_changed = true;
-                                    }
-                                }
+                    if !return_groups.is_empty() {
+                        let start = return_groups.partition_point(|&(g, _)| g < ga);
+                        for &(g, r) in &return_groups[start..] {
+                            if g != ga {
+                                break;
+                            }
+                            let idx = a2r_off + a * m_nr + r;
+                            if !summaries.arg_to_result[idx] {
+                                summaries.arg_to_result[idx] = true;
+                                fn_changed = true;
                             }
                         }
                     }
@@ -224,18 +235,6 @@ impl CallSummaries {
                     }
                 }
                 if m_nr > 1 {
-                    return_groups.clear();
-                    for block in &f.blocks {
-                        if let End::Return(values) = &block.end {
-                            for (r, rv) in values.iter().enumerate() {
-                                if holds_ty(f.types[rv.0]) && !constant[rv.0] {
-                                    return_groups.push((groups.find(rv.0), r));
-                                }
-                            }
-                        }
-                    }
-                    return_groups.sort_unstable();
-                    return_groups.dedup();
                     let mut start = 0;
                     while start < return_groups.len() {
                         let g = return_groups[start].0;

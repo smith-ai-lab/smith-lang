@@ -7342,7 +7342,7 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
             made = Some((tokens, errors));
         }
         let stripped_std = standard && (!self.whole || self.checking_module) && made.is_some();
-        if standard && !self.whole && made.is_none() {
+        if standard && (!self.whole || self.checking_module) && made.is_none() {
             if let Some(std_idx) = builtin_std {
                 if let Some(cached) = cached_std_module(std_idx) {
                     return self.read_divided(
@@ -8373,6 +8373,12 @@ fn splice<'a>(
                     .entry_imports
                     .insert(alias.clone(), (number, orig.clone()));
             }
+            let mut imports_map = Map::default();
+            for (written, orig, home) in &imports {
+                imports_map
+                    .entry(written.clone())
+                    .or_insert_with(|| (*home, orig.clone()));
+            }
             let naming = std::rc::Rc::new(Naming {
                 name: modules[i].name.clone(),
                 number,
@@ -8380,6 +8386,7 @@ fn splice<'a>(
                 entry_imported: std::mem::take(&mut modules[i].entry_imported),
                 aliased: modules[i].entry_aliased.clone(),
                 imports,
+                imports_map,
             });
             resolution.modules.insert(number, naming.clone());
             naming
@@ -8932,7 +8939,7 @@ impl LazyModule<'_> {
         loaded_type: &dyn Fn(usize, &str) -> bool,
         lazy_type: &dyn Fn(usize, &str) -> bool,
     ) -> bool {
-        if let Some((_, orig, home)) = self.naming.imports.iter().find(|(w, _, _)| w == word) {
+        if let Some((home, orig)) = self.naming.imports_map.get(word) {
             return !(loaded_type(*home, orig) || lazy_type(*home, orig))
                 || reached.contains(&(*home, orig.as_str()));
         }

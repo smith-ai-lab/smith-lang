@@ -168,6 +168,14 @@ struct State {
     modules: HashMap<String, usize>,
     /// The modules that have no item of this kind and use none.
     plain: std::collections::HashSet<String>,
+    /// Modules currently being visited during import discovery (for cycle breaking).
+    visiting: std::collections::HashSet<String>,
+    /// Modules that define templates whose own non-template code does not use any
+    /// template, so they are skipped unless an importer actually imports a template
+    /// from them.
+    unneeded: std::collections::HashSet<String>,
+    /// Memoized names of value-parameterized templates defined directly by each module.
+    template_names: HashMap<String, std::collections::HashSet<String>>,
     /// The place of the file that the module with a number among those read
     /// is.
     placed: HashMap<usize, usize>,
@@ -1731,51 +1739,232 @@ fn use_lines(tokens: &[Token]) -> Vec<UseLine> {
     found
 }
 
-/// The modules a source says it takes from, read off the lines that begin with
-/// `use`, so that nothing is lexed to know them.
-fn used_modules(text: &str) -> Vec<String> {
-    text.lines()
-        .filter_map(|line| line.strip_prefix("use "))
-        .map(|rest| {
-            let end = rest
-                .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
-                .unwrap_or(rest.len());
-            rest[..end].to_string()
-        })
-        .collect()
+/// Extracts and lexes only the leading `use` declarations of a module's source
+/// text, without lexing any items that follow them.
+fn leading_use_lines(text: &str) -> Vec<UseLine> {
+    let mut prefix = String::new();
+    let mut paren_depth: i32 = 0;
+    let mut in_use = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if in_use {
+            prefix.push_str(line);
+            prefix.push('\n');
+            paren_depth += paren_delta(line);
+            if paren_depth <= 0 {
+                paren_depth = 0;
+                in_use = false;
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        if trimmed.starts_with("use ") || trimmed.starts_with("use\t") {
+            prefix.push_str(line);
+            prefix.push('\n');
+            paren_depth = paren_delta(line);
+            in_use = paren_depth > 0;
+        } else {
+            break;
+        }
+    }
+    if prefix.is_empty() {
+        return Vec::new();
+    }
+    match crate::lexer::lex(prefix.as_bytes()) {
+        Ok(tokens) => use_lines(&tokens),
+        Err(_) => Vec::new(),
+    }
 }
 
-/// Whether a source writes an item that has a whole number as a parameter: a
-/// line that starts a function or a struct, with the name followed by brackets
-/// that hold `: Nat` or `: Pos`.
-fn defines_templates(text: &str) -> bool {
-    text.lines().any(|line| {
+fn paren_delta(line: &str) -> i32 {
+    let mut delta = 0i32;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            break;
+        }
+        match bytes[i] {
+            b'(' => delta += 1,
+            b')' => delta -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    delta
+}
+
+/// The names of items in `text` that have a whole-number parameter (`: Nat` or
+/// `: Pos`): a line starting a `fn` or `struct` whose `[...]` parameter list
+/// contains `: Nat` or `: Pos`.
+fn defined_template_names(text: &str) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    for line in text.lines() {
         let line = line.strip_prefix("pub ").unwrap_or(line);
         let Some(rest) = line
             .strip_prefix("fn ")
             .or_else(|| line.strip_prefix("struct "))
         else {
-            return false;
+            continue;
         };
         let end = rest
             .find(|c: char| !(c.is_alphanumeric() || c == '_'))
             .unwrap_or(rest.len());
         let Some(inside) = rest[end..].strip_prefix('[') else {
-            return false;
+            continue;
         };
         let inside = inside.split(']').next().unwrap_or(inside);
-        inside.contains(": Nat") || inside.contains(": Pos")
-    })
+        if inside.contains(": Nat") || inside.contains(": Pos") {
+            names.insert(rest[..end].to_string());
+        }
+    }
+    names
+}
+
+/// Whether a source writes an item that has a whole number as a parameter.
+fn defines_templates(text: &str) -> bool {
+    !defined_template_names(text).is_empty()
+}
+
+/// Returns the memoized set of template names defined directly by `name`.
+fn module_template_names<'a>(
+    state: &'a mut State,
+    library: &Library,
+    name: &str,
+) -> &'a std::collections::HashSet<String> {
+    if !state.template_names.contains_key(name) {
+        let names = library
+            .source(name)
+            .map(|text| defined_template_names(&text))
+            .unwrap_or_default();
+        state.template_names.insert(name.to_string(), names);
+    }
+    state.template_names.get(name).expect("just inserted")
+}
+
+/// Visits every `use` line of a file, ensuring any imported module that needs
+/// template expansion is loaded into `state`, and returns `true` iff this file
+/// itself imports at least one value-parameterized template (either by listed
+/// name or by module qualifier on a module that defines templates).
+fn visit_use_lines(state: &mut State, library: &Library, lines: &[UseLine]) -> bool {
+    let mut uses_template = false;
+    for line in lines {
+        if line.list.is_some() && line.alias.is_none() && line.module == "std" {
+            for (name, ..) in &line.names {
+                let dep = format!("std.{name}");
+                let has_templates = !module_template_names(state, library, &dep).is_empty();
+                let loaded = module_file(state, library, &dep, has_templates);
+                if has_templates && loaded.is_some() {
+                    uses_template = true;
+                }
+            }
+        } else if line.list.is_some() && line.alias.is_none() {
+            if library.source(&line.module).is_some() {
+                let imports_template = {
+                    let dep_templates = module_template_names(state, library, &line.module);
+                    line.names
+                        .iter()
+                        .any(|(item_name, ..)| dep_templates.contains(item_name))
+                };
+                let loaded = module_file(state, library, &line.module, imports_template);
+                if imports_template && loaded.is_some() {
+                    uses_template = true;
+                }
+            } else {
+                for (name, ..) in &line.names {
+                    let dep = format!("{}.{name}", line.module);
+                    let has_templates = !module_template_names(state, library, &dep).is_empty();
+                    let loaded = module_file(state, library, &dep, has_templates);
+                    if has_templates && loaded.is_some() {
+                        uses_template = true;
+                    }
+                }
+            }
+        } else {
+            let has_templates = !module_template_names(state, library, &line.module).is_empty();
+            let loaded = module_file(state, library, &line.module, has_templates);
+            if has_templates && loaded.is_some() {
+                uses_template = true;
+            }
+        }
+    }
+    uses_template
+}
+
+/// Returns `true` if any non-`use` token in `base` could reference a template
+/// defined in `templates`, imported in `imports`, or qualified via `qualifiers`.
+fn base_uses_template(
+    base: &[Token],
+    templates: &HashMap<String, Rc<Template>>,
+    imports: &HashMap<String, (usize, String)>,
+    qualifiers: &HashMap<String, usize>,
+    files: &[FileState],
+) -> bool {
+    // Skip leading `use` lines so imported names in `use` headers don't count.
+    let mut i = 0;
+    while i < base.len() {
+        match &base[i].tok {
+            Tok::Newline => {
+                i += 1;
+            }
+            Tok::Keyword("use") => {
+                let mut depth = 0usize;
+                while i < base.len() {
+                    match &base[i].tok {
+                        Tok::Punct("(") => depth += 1,
+                        Tok::Punct(")") => depth = depth.saturating_sub(1),
+                        Tok::Newline if depth == 0 => {
+                            i += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    while i < base.len() {
+        if let Tok::Ident(id) = &base[i].tok {
+            if let Some(&from) = qualifiers.get(id)
+                && base.get(i + 1).is_some_and(|t| t.tok == Tok::Punct("."))
+                && let Some(Tok::Ident(member)) = base.get(i + 2).map(|t| &t.tok)
+                && files[from].templates.contains_key(member)
+            {
+                return true;
+            }
+            if templates.contains_key(id) || imports.contains_key(id) {
+                let after_dot = i > 0 && base[i - 1].tok == Tok::Punct(".");
+                let before_colon = base.get(i + 1).is_some_and(|t| t.tok == Tok::Punct(":"));
+                if !after_dot && !before_colon {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// The file of a module that has items with whole number parameters, or uses
 /// those of another module, made if it is new, and none for a module that has
 /// none and uses none.
-fn module_file(state: &mut State, library: &Library, name: &str) -> Option<usize> {
+fn module_file(
+    state: &mut State,
+    library: &Library,
+    name: &str,
+    needed_by_importer: bool,
+) -> Option<usize> {
     if let Some(&file) = state.modules.get(name) {
         return Some(file);
     }
-    if state.plain.contains(name) {
+    if state.plain.contains(name) || state.visiting.contains(name) {
+        return None;
+    }
+    if !needed_by_importer && state.unneeded.contains(name) {
         return None;
     }
     let Some(text) = library.source(name) else {
@@ -1784,32 +1973,49 @@ fn module_file(state: &mut State, library: &Library, name: &str) -> Option<usize
     };
     // Modules that import each other in a ring are refused by the checker, and
     // here the module is taken for one that has nothing until it is done.
-    state.plain.insert(name.to_string());
-    let mut uses_one = false;
-    for used in used_modules(&text) {
-        uses_one |= module_file(state, library, &used).is_some();
-    }
-    if !uses_one && !defines_templates(&text) {
+    state.visiting.insert(name.to_string());
+    let uses = leading_use_lines(&text);
+    let uses_template = visit_use_lines(state, library, &uses);
+    state.visiting.remove(name);
+
+    let has_own_templates = !module_template_names(state, library, name).is_empty();
+    if !uses_template && !has_own_templates {
+        state.plain.insert(name.to_string());
         return None;
     }
     let Ok(tokens) = crate::lexer::lex(text.as_bytes()) else {
         return None;
     };
-    state.plain.remove(name);
     let file = state.files.len();
     let mut errors = Vec::new();
     let (base, templates) =
         split(&tokens, file, &mut errors).unwrap_or((tokens.clone(), Vec::new()));
-    state.files.push(FileState::default());
-    state.modules.insert(name.to_string(), file);
-    take_imports(state, file, &base);
-    let at = &mut state.files[file];
-    at.module = Some(name.to_string());
-    at.base = base;
-    at.templates = templates
+    let templates_map: HashMap<String, Rc<Template>> = templates
         .into_iter()
         .map(|t| (t.name.clone(), Rc::new(t)))
         .collect();
+    state.files.push(FileState::default());
+    take_imports(state, file, &base);
+    if !needed_by_importer
+        && !uses_template
+        && !base_uses_template(
+            &base,
+            &templates_map,
+            &state.files[file].imports,
+            &state.files[file].qualifiers,
+            &state.files,
+        )
+    {
+        state.files.pop();
+        state.unneeded.insert(name.to_string());
+        return None;
+    }
+    state.unneeded.remove(name);
+    state.modules.insert(name.to_string(), file);
+    let at = &mut state.files[file];
+    at.module = Some(name.to_string());
+    at.base = base;
+    at.templates = templates_map;
     at.errors = errors;
     Some(file)
 }
@@ -2021,15 +2227,8 @@ pub(crate) fn run(
         None => (tokens.clone(), Vec::new()),
     };
     state.files.push(FileState::default());
-    for line in use_lines(&base) {
-        if line.list.is_some() && line.alias.is_none() && line.module == "std" {
-            for (name, ..) in &line.names {
-                module_file(&mut state, library, &format!("std.{name}"));
-            }
-        } else {
-            module_file(&mut state, library, &line.module);
-        }
-    }
+    let entry_uses = use_lines(&base);
+    visit_use_lines(&mut state, library, &entry_uses);
     if taken.is_empty() && state.modules.is_empty() {
         STATE.with(|s| *s.borrow_mut() = State::default());
         timings.record("prepare", begin.elapsed());
@@ -2111,7 +2310,7 @@ pub(crate) fn run_module(
 ) -> Result<Vec<Error>, Vec<Error>> {
     let mut state = State::default();
     state.files.push(FileState::default());
-    module_file(&mut state, library, name);
+    module_file(&mut state, library, name, false);
     if state.modules.is_empty() {
         STATE.with(|s| *s.borrow_mut() = State::default());
         return f();
