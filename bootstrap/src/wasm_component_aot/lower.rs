@@ -9,7 +9,7 @@ use crate::scalar::{
 };
 use crate::wasm_decode::{ElemItems, ElemMode, ExportKind, FuncType, ImportDesc, Instr, ValType};
 use crate::wasm_lower::{
-    self, EmbedExport, EmbedImport, EmbedOptions, EmbeddableProgram, HostImportContext,
+    self, EmbedExport, EmbedImport, EmbedKind, EmbedOptions, EmbeddableProgram, HostImportContext,
     HostImports, HostMemLayout, LowerError, LoweredModule, SMITH_AOT_ERR_TRAP, SMITH_AOT_OK,
     sanitize_c_ident,
 };
@@ -2970,6 +2970,7 @@ pub fn lower_component_embeddable(
             functions: combined_functions,
             main: main_fn,
         },
+        kind: EmbedKind::Component,
         prefix,
         new_fn,
         new_with_hosts_fn,

@@ -18,7 +18,7 @@ mod new;
 mod watch;
 
 const USAGE: &str =
-    "usage: smith [--timings] build [--target <target>] [--emit staticlib] [--symbol-prefix <name>] [-o <out>] [--map] [--emit-wit] [--check-wit <file>.wit] [<file>.smith | <file>.wasm | <task>]
+    "usage: smith [--timings] build [--target <target>] [--emit staticlib] [--symbol-prefix <name>] [--emit-abi-json] [-o <out>] [--map] [--emit-wit] [--check-wit <file>.wit] [<file>.smith | <file>.wasm | <task>]
        smith [--timings] <task> [--<flag> <value>...]
        smith [--timings] run [--target <target>] [<file>.smith | <file>.wasm [<word>...]]
        smith [--timings] check [<file>.smith | <dir>]
@@ -65,6 +65,8 @@ struct Request {
     emit_staticlib: bool,
     /// Optional C symbol prefix override (`--symbol-prefix <name>`) for `--emit staticlib`.
     symbol_prefix: Option<String>,
+    /// Whether `--emit-abi-json` was passed on `smith build` (requires `--emit staticlib`).
+    emit_abi_json: bool,
     /// Whether `--emit-wit` was explicitly passed on `smith build`.
     emit_wit: bool,
     /// Optional external host `.wit` contract path to verify against (`--check-wit`).
@@ -233,6 +235,7 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
     let mut map = false;
     let mut emit_staticlib = false;
     let mut symbol_prefix = None;
+    let mut emit_abi_json = false;
     let mut emit_wit = false;
     let mut check_wit = None;
     let mut report = None;
@@ -266,6 +269,8 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
                 return Err("--symbol-prefix cannot be empty".to_string());
             }
             symbol_prefix = Some(prefix.to_string());
+        } else if arg == "--emit-abi-json" && !with_words {
+            emit_abi_json = true;
         } else if arg == "-o" && !with_words {
             let Some(path) = args.next() else {
                 return Err("-o needs an output file path".to_string());
@@ -353,6 +358,9 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
     if symbol_prefix.is_some() && !emit_staticlib {
         return Err("`--symbol-prefix` is only supported with `--emit staticlib`".to_string());
     }
+    if emit_abi_json && !emit_staticlib {
+        return Err("`--emit-abi-json` is only supported with `--emit staticlib`".to_string());
+    }
     if emit_staticlib && task.is_some() {
         return Err("`--emit staticlib` requires a `.smith` or `.wasm` input file".to_string());
     }
@@ -379,6 +387,7 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
         map,
         emit_staticlib,
         symbol_prefix,
+        emit_abi_json,
         emit_wit,
         check_wit,
         watched: false,
@@ -1617,6 +1626,7 @@ fn try_build_workspace(args: &[OsString], timings: bool) -> Result<Option<ExitCo
                 map,
                 emit_staticlib: false,
                 symbol_prefix: None,
+                emit_abi_json: false,
                 emit_wit,
                 check_wit: check_wit.clone(),
                 watched: false,
@@ -2184,6 +2194,7 @@ fn build_staticlib(
             .emit_staticlib(&format!("{}.o", embed.prefix), &optimized, &exports)
     })?;
     let header = embed.c_header();
+    let abi_json = request.emit_abi_json.then(|| embed.abi_json());
     let mut beside_paths = vec![header_path.clone()];
     timings
         .stage("write", || -> std::io::Result<()> {
@@ -2194,6 +2205,11 @@ fn build_staticlib(
             }
             write_executable(&archive_path, &archive, false)?;
             write_executable(&header_path, header.as_bytes(), false)?;
+            if let Some(json) = &abi_json {
+                let abi_path = header_path.with_extension("abi.json");
+                write_executable(&abi_path, json.as_bytes(), false)?;
+                beside_paths.push(abi_path);
+            }
             if let Some(wit_bytes) = &wit_output {
                 let wit_path = header_path.with_extension("wit");
                 write_executable(&wit_path, wit_bytes, false)?;
@@ -2510,6 +2526,7 @@ fn run_task(task: &str, flags: &[OsString], timings: bool) -> Result<ExitCode, S
         map: false,
         emit_staticlib: false,
         symbol_prefix: None,
+        emit_abi_json: false,
         emit_wit: false,
         check_wit: None,
         watched: false,
@@ -2658,6 +2675,7 @@ fn watch_command(name: &str, rest: &[OsString], timings: bool) -> Result<ExitCod
                 map: false,
                 emit_staticlib: false,
                 symbol_prefix: None,
+                emit_abi_json: false,
                 emit_wit: false,
                 check_wit: None,
                 watched: true,

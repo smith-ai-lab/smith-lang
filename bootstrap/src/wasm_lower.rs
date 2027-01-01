@@ -992,12 +992,33 @@ pub struct EmbedImport {
     pub results: Vec<ValType>,
 }
 
+/// Kind of WebAssembly binary lowered into an [`EmbeddableProgram`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbedKind {
+    /// Core WebAssembly module (`\0asm\x01\x00\x00\x00`).
+    Core,
+    /// WebAssembly Component Model binary (`\0asm\x0d\x00\x01\x00`).
+    Component,
+}
+
+impl EmbedKind {
+    /// Lowercase string tag used in the JSON ABI manifest (`"core"` or `"component"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EmbedKind::Core => "core",
+            EmbedKind::Component => "component",
+        }
+    }
+}
+
 /// Result of lowering a WebAssembly module or component in embeddable mode.
 #[derive(Clone, Debug)]
 pub struct EmbeddableProgram {
     /// Scalar IR program containing all lowered Wasm functions, runtime
     /// helpers, instance lifecycle functions, and C-ABI export wrappers.
     pub program: Program,
+    /// Whether this staticlib was lowered from a core module or a component.
+    pub kind: EmbedKind,
     /// Sanitized C identifier prefix.
     pub prefix: String,
     /// Index of `<prefix>_new` in `program.functions`.
@@ -1187,6 +1208,181 @@ impl EmbeddableProgram {
         h.push_str("\n#ifdef __cplusplus\n}\n#endif\n");
         h
     }
+
+    /// Generates a deterministic, language-agnostic JSON ABI manifest
+    /// (`schema_version: 1`) capturing the exact C ABI emitted by [`Self::c_header`]:
+    /// lifecycle/helper symbol names, `<prefix>_config` layout, error codes,
+    /// `<prefix>_hosts` callback vtable layout in exact struct field order, and
+    /// every exported function signature.
+    pub fn abi_json(&self) -> String {
+        let p = &self.prefix;
+        let instance_type = format!("{p}_instance");
+        let instance_ptr = format!("{p}_instance*");
+        let mut j = String::new();
+        j.push_str("{\n");
+        j.push_str("  \"schema_version\": 1,\n");
+        j.push_str("  \"kind\": ");
+        push_json_string(&mut j, self.kind.as_str());
+        j.push_str(",\n");
+        j.push_str("  \"prefix\": ");
+        push_json_string(&mut j, p);
+        j.push_str(",\n");
+        j.push_str("  \"instance_type\": ");
+        push_json_string(&mut j, &instance_type);
+        j.push_str(",\n");
+
+        // Error codes
+        j.push_str("  \"error_codes\": {\n");
+        j.push_str(&format!("    \"SMITH_AOT_OK\": {SMITH_AOT_OK},\n"));
+        j.push_str(&format!(
+            "    \"SMITH_AOT_ERR_TRAP\": {SMITH_AOT_ERR_TRAP},\n"
+        ));
+        j.push_str(&format!(
+            "    \"SMITH_AOT_ERR_OOM\": {SMITH_AOT_ERR_OOM},\n"
+        ));
+        j.push_str(&format!(
+            "    \"SMITH_AOT_ERR_OUT_OF_FUEL\": {SMITH_AOT_ERR_OUT_OF_FUEL}\n"
+        ));
+        j.push_str("  },\n");
+
+        // Config struct
+        j.push_str("  \"config_struct\": {\n");
+        j.push_str("    \"c_name\": ");
+        push_json_string(&mut j, &format!("{p}_config"));
+        j.push_str(",\n");
+        j.push_str("    \"fields\": [\n");
+        j.push_str("      { \"name\": \"initial_fuel\", \"c_type\": \"uint64_t\", \"abi_type\": \"u64\", \"size\": 8, \"align\": 8 },\n");
+        j.push_str("      { \"name\": \"max_memory_pages\", \"c_type\": \"uint32_t\", \"abi_type\": \"u32\", \"size\": 4, \"align\": 4 },\n");
+        j.push_str("      { \"name\": \"enable_fuel\", \"c_type\": \"uint8_t\", \"abi_type\": \"u8\", \"size\": 1, \"align\": 1 }\n");
+        j.push_str("    ]\n");
+        j.push_str("  },\n");
+
+        // Lifecycle and helper symbols
+        j.push_str("  \"symbols\": {\n");
+        let syms = [
+            ("new", format!("{p}_new")),
+            ("new_with_hosts", format!("{p}_new_with_hosts")),
+            ("new_with_config", format!("{p}_new_with_config")),
+            ("free", format!("{p}_free")),
+            ("last_error", format!("{p}_last_error")),
+            ("set_user_ctx", format!("{p}_set_user_ctx")),
+            ("get_user_ctx", format!("{p}_get_user_ctx")),
+            ("memory_data", format!("{p}_memory_data")),
+            ("memory_len", format!("{p}_memory_len")),
+            ("set_fuel", format!("{p}_set_fuel")),
+            ("clear_fuel", format!("{p}_clear_fuel")),
+            ("remaining_fuel", format!("{p}_remaining_fuel")),
+            ("set_max_memory_pages", format!("{p}_set_max_memory_pages")),
+        ];
+        for (i, (key, sym)) in syms.iter().enumerate() {
+            j.push_str("    ");
+            push_json_string(&mut j, key);
+            j.push_str(": ");
+            push_json_string(&mut j, sym);
+            if i + 1 < syms.len() {
+                j.push(',');
+            }
+            j.push('\n');
+        }
+        j.push_str("  },\n");
+
+        // Hosts struct (null when there are no host imports)
+        if self.imports.is_empty() {
+            j.push_str("  \"hosts_struct\": null,\n");
+        } else {
+            j.push_str("  \"hosts_struct\": {\n");
+            j.push_str("    \"c_name\": ");
+            push_json_string(&mut j, &format!("{p}_hosts"));
+            j.push_str(",\n");
+            j.push_str("    \"fields\": [\n");
+            for (idx, imp) in self.imports.iter().enumerate() {
+                j.push_str("      {\n");
+                j.push_str(&format!("        \"slot\": {},\n", imp.slot));
+                j.push_str(&format!("        \"offset\": {},\n", imp.slot * 8));
+                j.push_str("        \"c_name\": ");
+                push_json_string(&mut j, &imp.c_field);
+                j.push_str(",\n");
+                j.push_str("        \"wasm_module\": ");
+                push_json_string(&mut j, &imp.wasm_module);
+                j.push_str(",\n");
+                j.push_str("        \"wasm_name\": ");
+                push_json_string(&mut j, &imp.wasm_name);
+                j.push_str(",\n");
+                j.push_str("        \"params\": [\n");
+                j.push_str("          { \"name\": \"user_ctx\", \"c_type\": \"void*\", \"abi_type\": \"ptr\", \"role\": \"user_ctx\" },\n");
+                j.push_str("          { \"name\": \"inst\", \"c_type\": ");
+                push_json_string(&mut j, &instance_ptr);
+                j.push_str(", \"abi_type\": \"ptr\", \"role\": \"instance\" }");
+                for (pi, ty) in imp.params.iter().enumerate() {
+                    j.push_str(",\n          { \"name\": ");
+                    push_json_string(&mut j, &format!("p{pi}"));
+                    j.push_str(", \"c_type\": ");
+                    push_json_string(&mut j, c_type_name(*ty));
+                    j.push_str(", \"abi_type\": ");
+                    push_json_string(&mut j, abi_type_name(*ty));
+                    j.push_str(", \"wasm_type\": ");
+                    push_json_string(&mut j, wasm_type_name(*ty));
+                    j.push_str(", \"role\": \"param\" }");
+                }
+                j.push_str("\n        ],\n");
+                push_json_out_params(&mut j, &imp.results, "        ");
+                j.push_str(",\n");
+                j.push_str("        \"return_c_type\": \"int32_t\",\n");
+                j.push_str("        \"return_abi_type\": \"i32\"\n");
+                j.push_str("      }");
+                if idx + 1 < self.imports.len() {
+                    j.push(',');
+                }
+                j.push('\n');
+            }
+            j.push_str("    ]\n");
+            j.push_str("  },\n");
+        }
+
+        // Exported functions
+        if self.exports.is_empty() {
+            j.push_str("  \"exports\": []\n");
+        } else {
+            j.push_str("  \"exports\": [\n");
+            for (idx, exp) in self.exports.iter().enumerate() {
+                j.push_str("    {\n");
+                j.push_str("      \"c_name\": ");
+                push_json_string(&mut j, &exp.c_name);
+                j.push_str(",\n");
+                j.push_str("      \"wasm_name\": ");
+                push_json_string(&mut j, &exp.wasm_name);
+                j.push_str(",\n");
+                j.push_str("      \"params\": [\n");
+                j.push_str("        { \"name\": \"inst\", \"c_type\": ");
+                push_json_string(&mut j, &instance_ptr);
+                j.push_str(", \"abi_type\": \"ptr\", \"role\": \"instance\" }");
+                for (pi, ty) in exp.params.iter().enumerate() {
+                    j.push_str(",\n        { \"name\": ");
+                    push_json_string(&mut j, &format!("p{pi}"));
+                    j.push_str(", \"c_type\": ");
+                    push_json_string(&mut j, c_type_name(*ty));
+                    j.push_str(", \"abi_type\": ");
+                    push_json_string(&mut j, abi_type_name(*ty));
+                    j.push_str(", \"wasm_type\": ");
+                    push_json_string(&mut j, wasm_type_name(*ty));
+                    j.push_str(", \"role\": \"param\" }");
+                }
+                j.push_str("\n      ],\n");
+                push_json_out_params(&mut j, &exp.results, "      ");
+                j.push_str(",\n");
+                j.push_str("      \"return_c_type\": \"int32_t\",\n");
+                j.push_str("      \"return_abi_type\": \"i32\"\n");
+                j.push_str("    }");
+                if idx + 1 < self.exports.len() {
+                    j.push(',');
+                }
+                j.push('\n');
+            }
+            j.push_str("  ]\n");
+        }
+        j.push_str("}\n");
+        j
+    }
 }
 
 fn c_type_name(ty: ValType) -> &'static str {
@@ -1197,6 +1393,78 @@ fn c_type_name(ty: ValType) -> &'static str {
         ValType::F64 => "double",
         ValType::FuncRef | ValType::ExternRef => "void*",
     }
+}
+
+fn abi_type_name(ty: ValType) -> &'static str {
+    match ty {
+        ValType::I32 => "i32",
+        ValType::I64 => "i64",
+        ValType::F32 => "f32",
+        ValType::F64 => "f64",
+        ValType::FuncRef | ValType::ExternRef => "ptr",
+    }
+}
+
+fn wasm_type_name(ty: ValType) -> &'static str {
+    match ty {
+        ValType::I32 => "i32",
+        ValType::I64 => "i64",
+        ValType::F32 => "f32",
+        ValType::F64 => "f64",
+        ValType::FuncRef => "funcref",
+        ValType::ExternRef => "externref",
+    }
+}
+
+fn push_json_out_params(out: &mut String, results: &[ValType], indent: &str) {
+    if results.is_empty() {
+        out.push_str(indent);
+        out.push_str("\"out_params\": []");
+        return;
+    }
+    out.push_str(indent);
+    out.push_str("\"out_params\": [\n");
+    for (ri, ty) in results.iter().enumerate() {
+        let pointee_c = c_type_name(*ty);
+        out.push_str(indent);
+        out.push_str("  { \"name\": ");
+        push_json_string(out, &format!("out_{ri}"));
+        out.push_str(", \"c_type\": ");
+        push_json_string(out, &format!("{pointee_c}*"));
+        out.push_str(", \"pointee_c_type\": ");
+        push_json_string(out, pointee_c);
+        out.push_str(", \"abi_type\": \"ptr\", \"pointee_abi_type\": ");
+        push_json_string(out, abi_type_name(*ty));
+        out.push_str(", \"wasm_type\": ");
+        push_json_string(out, wasm_type_name(*ty));
+        out.push_str(" }");
+        if ri + 1 < results.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str(indent);
+    out.push(']');
+}
+
+fn push_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 /// Sanitizes an arbitrary string (such as a file stem or Wasm export name) into
@@ -1488,6 +1756,7 @@ pub fn lower_embeddable_with_hosts(
 
     Ok(EmbeddableProgram {
         program,
+        kind: EmbedKind::Core,
         prefix,
         new_fn,
         new_with_hosts_fn,

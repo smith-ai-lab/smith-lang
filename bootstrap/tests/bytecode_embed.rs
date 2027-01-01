@@ -32,6 +32,10 @@ pub const ONCE: &[Test] = &[
         "bytecode_embed_host_callbacks_lowering_and_formats",
         bytecode_embed_host_callbacks_lowering_and_formats,
     ),
+    (
+        "bytecode_embed_abi_json_manifest",
+        bytecode_embed_abi_json_manifest,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -62,6 +66,10 @@ pub const MACHINE: &[Test] = &[
     (
         "bytecode_embed_smith_source_direct_staticlib",
         bytecode_embed_smith_source_direct_staticlib,
+    ),
+    (
+        "bytecode_embed_cli_abi_json_manifest",
+        bytecode_embed_cli_abi_json_manifest,
     ),
 ];
 
@@ -2798,4 +2806,608 @@ int main(void) {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[derive(Debug, PartialEq)]
+enum JsonVal {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Str(String),
+    Arr(Vec<JsonVal>),
+    Obj(Vec<(String, JsonVal)>),
+}
+
+impl JsonVal {
+    fn as_obj(&self) -> &[(String, JsonVal)] {
+        match self {
+            JsonVal::Obj(entries) => entries,
+            other => panic!("expected JSON object, got {other:?}"),
+        }
+    }
+
+    fn get(&self, key: &str) -> &JsonVal {
+        self.as_obj()
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| panic!("missing JSON key `{key}`"))
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            JsonVal::Str(s) => s,
+            other => panic!("expected JSON string, got {other:?}"),
+        }
+    }
+
+    fn as_i64(&self) -> i64 {
+        match self {
+            JsonVal::Int(n) => *n,
+            other => panic!("expected JSON integer, got {other:?}"),
+        }
+    }
+
+    fn as_arr(&self) -> &[JsonVal] {
+        match self {
+            JsonVal::Arr(items) => items,
+            other => panic!("expected JSON array, got {other:?}"),
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn parse(input: &'a str) -> JsonVal {
+        let mut p = Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        };
+        let v = p.parse_value();
+        p.skip_ws();
+        assert_eq!(
+            p.pos,
+            p.bytes.len(),
+            "trailing bytes in JSON at offset {}",
+            p.pos
+        );
+        v
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\n' | b'\r' | b'\t')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> u8 {
+        self.bytes[self.pos]
+    }
+
+    fn expect(&mut self, b: u8) {
+        assert_eq!(
+            self.bytes[self.pos], b,
+            "expected `{}` at offset {}",
+            b as char, self.pos
+        );
+        self.pos += 1;
+    }
+
+    fn parse_value(&mut self) -> JsonVal {
+        self.skip_ws();
+        match self.peek() {
+            b'{' => self.parse_obj(),
+            b'[' => self.parse_arr(),
+            b'"' => JsonVal::Str(self.parse_str()),
+            b't' => {
+                assert!(self.bytes[self.pos..].starts_with(b"true"));
+                self.pos += 4;
+                JsonVal::Bool(true)
+            }
+            b'f' => {
+                assert!(self.bytes[self.pos..].starts_with(b"false"));
+                self.pos += 5;
+                JsonVal::Bool(false)
+            }
+            b'n' => {
+                assert!(self.bytes[self.pos..].starts_with(b"null"));
+                self.pos += 4;
+                JsonVal::Null
+            }
+            b'-' | b'0'..=b'9' => JsonVal::Int(self.parse_int()),
+            other => panic!("unexpected JSON byte `{}` at {}", other as char, self.pos),
+        }
+    }
+
+    fn parse_obj(&mut self) -> JsonVal {
+        self.expect(b'{');
+        self.skip_ws();
+        let mut entries = Vec::new();
+        if self.peek() == b'}' {
+            self.pos += 1;
+            return JsonVal::Obj(entries);
+        }
+        loop {
+            self.skip_ws();
+            let k = self.parse_str();
+            self.skip_ws();
+            self.expect(b':');
+            let v = self.parse_value();
+            entries.push((k, v));
+            self.skip_ws();
+            if self.peek() == b',' {
+                self.pos += 1;
+            } else {
+                self.expect(b'}');
+                break;
+            }
+        }
+        JsonVal::Obj(entries)
+    }
+
+    fn parse_arr(&mut self) -> JsonVal {
+        self.expect(b'[');
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == b']' {
+            self.pos += 1;
+            return JsonVal::Arr(items);
+        }
+        loop {
+            items.push(self.parse_value());
+            self.skip_ws();
+            if self.peek() == b',' {
+                self.pos += 1;
+            } else {
+                self.expect(b']');
+                break;
+            }
+        }
+        JsonVal::Arr(items)
+    }
+
+    fn parse_str(&mut self) -> String {
+        self.expect(b'"');
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'"' {
+                return out;
+            }
+            if b == b'\\' {
+                let esc = self.bytes[self.pos];
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                            .expect("utf8 hex");
+                        let code = u32::from_str_radix(hex, 16).expect("hex");
+                        self.pos += 4;
+                        out.push(char::from_u32(code).expect("unicode scalar"));
+                    }
+                    other => panic!("unexpected JSON escape `\\{}`", other as char),
+                }
+            } else {
+                out.push(b as char);
+            }
+        }
+        panic!("unterminated JSON string");
+    }
+
+    fn parse_int(&mut self) -> i64 {
+        let start = self.pos;
+        if self.bytes[self.pos] == b'-' {
+            self.pos += 1;
+        }
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos]).expect("utf8 int");
+        s.parse::<i64>().expect("valid i64")
+    }
+}
+
+/// Verifies that every symbol, config field, error code, host callback field
+/// (in exact struct order), and export signature in `abi_json` matches the
+/// corresponding C declarations in `header`.
+fn assert_abi_json_matches_header(abi_json: &str, header: &str, expected_kind: &str) -> JsonVal {
+    let manifest = JsonParser::parse(abi_json);
+    assert_eq!(manifest.get("schema_version").as_i64(), 1);
+    assert_eq!(manifest.get("kind").as_str(), expected_kind);
+
+    let prefix = manifest.get("prefix").as_str();
+    let inst_type = manifest.get("instance_type").as_str();
+    assert_eq!(inst_type, format!("{prefix}_instance"));
+    assert!(
+        header.contains(&format!("typedef struct {inst_type} {inst_type};")),
+        "header missing instance typedef `{inst_type}`"
+    );
+
+    // Error codes
+    let errs = manifest.get("error_codes");
+    assert_eq!(errs.get("SMITH_AOT_OK").as_i64(), i64::from(SMITH_AOT_OK));
+    assert_eq!(
+        errs.get("SMITH_AOT_ERR_TRAP").as_i64(),
+        i64::from(SMITH_AOT_ERR_TRAP)
+    );
+    assert_eq!(
+        errs.get("SMITH_AOT_ERR_OOM").as_i64(),
+        i64::from(SMITH_AOT_ERR_OOM)
+    );
+    assert_eq!(
+        errs.get("SMITH_AOT_ERR_OUT_OF_FUEL").as_i64(),
+        i64::from(SMITH_AOT_ERR_OUT_OF_FUEL)
+    );
+    for (name, val) in errs.as_obj() {
+        assert!(
+            header.contains(&format!("#define {name} {}", val.as_i64())),
+            "header missing error define {name}"
+        );
+    }
+
+    // Config struct
+    let cfg = manifest.get("config_struct");
+    let cfg_name = cfg.get("c_name").as_str();
+    assert_eq!(cfg_name, format!("{prefix}_config"));
+    assert!(header.contains(&format!("typedef struct {cfg_name} {{")));
+    let mut cfg_pos = header
+        .find(&format!("typedef struct {cfg_name} {{"))
+        .expect("config struct in header");
+    for field in cfg.get("fields").as_arr() {
+        let decl = format!(
+            "{} {};",
+            field.get("c_type").as_str(),
+            field.get("name").as_str()
+        );
+        let rel = header[cfg_pos..]
+            .find(&decl)
+            .unwrap_or_else(|| panic!("missing config field `{decl}` in order"));
+        cfg_pos += rel + decl.len();
+    }
+
+    // Lifecycle & helper symbols
+    let syms = manifest.get("symbols");
+    assert_eq!(syms.as_obj().len(), 13);
+    for (key, val) in syms.as_obj() {
+        let sym = val.as_str();
+        assert_eq!(sym, format!("{prefix}_{key}"));
+        assert!(
+            header.contains(&format!("{sym}(")),
+            "header missing lifecycle symbol `{sym}`"
+        );
+    }
+
+    // Hosts struct
+    match manifest.get("hosts_struct") {
+        JsonVal::Null => {
+            assert!(
+                header.contains("int _reserved;"),
+                "header should have `_reserved` when hosts_struct is null"
+            );
+        }
+        hosts => {
+            let hosts_name = hosts.get("c_name").as_str();
+            assert_eq!(hosts_name, format!("{prefix}_hosts"));
+            let mut hpos = header
+                .find(&format!("typedef struct {hosts_name} {{"))
+                .expect("hosts struct in header");
+            for (expected_slot, field) in hosts.get("fields").as_arr().iter().enumerate() {
+                assert_eq!(field.get("slot").as_i64(), expected_slot as i64);
+                assert_eq!(field.get("offset").as_i64(), (expected_slot * 8) as i64);
+                let mut sig = format!(
+                    "{} (*{})(",
+                    field.get("return_c_type").as_str(),
+                    field.get("c_name").as_str()
+                );
+                let mut first = true;
+                for p in field.get("params").as_arr() {
+                    if !first {
+                        sig.push_str(", ");
+                    }
+                    first = false;
+                    sig.push_str(&format!(
+                        "{} {}",
+                        p.get("c_type").as_str(),
+                        p.get("name").as_str()
+                    ));
+                }
+                for out_p in field.get("out_params").as_arr() {
+                    if !first {
+                        sig.push_str(", ");
+                    }
+                    first = false;
+                    sig.push_str(&format!(
+                        "{} {}",
+                        out_p.get("c_type").as_str(),
+                        out_p.get("name").as_str()
+                    ));
+                }
+                sig.push_str(");");
+                let rel = header[hpos..]
+                    .find(&sig)
+                    .unwrap_or_else(|| panic!("header missing host callback `{sig}` in order"));
+                hpos += rel + sig.len();
+            }
+        }
+    }
+
+    // Exported functions
+    let mut epos = 0usize;
+    for exp in manifest.get("exports").as_arr() {
+        let mut sig = format!(
+            "{} {}(",
+            exp.get("return_c_type").as_str(),
+            exp.get("c_name").as_str()
+        );
+        let mut first = true;
+        for p in exp.get("params").as_arr() {
+            if !first {
+                sig.push_str(", ");
+            }
+            first = false;
+            sig.push_str(&format!(
+                "{} {}",
+                p.get("c_type").as_str(),
+                p.get("name").as_str()
+            ));
+        }
+        for out_p in exp.get("out_params").as_arr() {
+            if !first {
+                sig.push_str(", ");
+            }
+            first = false;
+            sig.push_str(&format!(
+                "{} {}",
+                out_p.get("c_type").as_str(),
+                out_p.get("name").as_str()
+            ));
+        }
+        sig.push_str(");");
+        let rel = header[epos..]
+            .find(&sig)
+            .unwrap_or_else(|| panic!("header missing export `{sig}` in order"));
+        epos += rel + sig.len();
+    }
+
+    manifest
+}
+
+fn bytecode_embed_abi_json_manifest() {
+    // 1. Core module with no host imports (`hosts_struct: null`) and multi-value exports.
+    let rich = lower_embeddable(
+        &rich_embed_module(),
+        &EmbedOptions {
+            prefix: "rich_mod".to_string(),
+        },
+    )
+    .expect("lower_embeddable rich");
+    let rich_json_a = rich.abi_json();
+    let rich_json_b = rich.abi_json();
+    assert_eq!(rich_json_a, rich_json_b, "abi_json must be deterministic");
+    let rich_manifest = assert_abi_json_matches_header(&rich_json_a, &rich.c_header(), "core");
+    assert_eq!(rich_manifest.get("hosts_struct"), &JsonVal::Null);
+    let multi_ret = rich_manifest
+        .get("exports")
+        .as_arr()
+        .iter()
+        .find(|e| e.get("wasm_name").as_str() == "multi_ret")
+        .expect("multi_ret export");
+    assert_eq!(multi_ret.get("out_params").as_arr().len(), 2);
+
+    // 2. Core module with host imports + exports.
+    let hosted = lower_embeddable(
+        &host_callback_module(),
+        &EmbedOptions {
+            prefix: "hosted_mod".to_string(),
+        },
+    )
+    .expect("lower_embeddable hosted");
+    let hosted_json = hosted.abi_json();
+    let hosted_manifest =
+        assert_abi_json_matches_header(&hosted_json, &hosted.c_header(), "core");
+    let host_fields = hosted_manifest
+        .get("hosts_struct")
+        .get("fields")
+        .as_arr();
+    assert!(
+        !host_fields.is_empty(),
+        "expected non-empty host fields for host_callback_module"
+    );
+}
+
+fn bytecode_embed_cli_abi_json_manifest() {
+    let Some(host) = Target::host() else {
+        return;
+    };
+    if !host.supports_staticlib() {
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "smith_bytecode_embed_abi_json_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let smith_bin = env!("CARGO_BIN_EXE_smith");
+
+    // 1. Core `.smith` program with host imports (`Console`) -> `--emit staticlib --emit-abi-json`.
+    let core_src = br#"
+use std.console (Console, print)
+
+fn main() <Console> {
+  print("abi json core")
+}
+"#;
+    let core_smith = dir.join("core_app.smith");
+    fs::write(&core_smith, core_src).expect("write core_app.smith");
+
+    let core_archive = dir.join("libcore_out.a");
+    let core_header = dir.join("core_out.h");
+    let core_abi = dir.join("core_out.abi.json");
+
+    // Without `--emit-abi-json`, no `.abi.json` file is emitted.
+    let no_abi_build = crate::clock::output_within(
+        Command::new(smith_bin)
+            .arg("build")
+            .arg(&core_smith)
+            .arg("--emit")
+            .arg("staticlib")
+            .arg("-o")
+            .arg(&core_archive),
+        true,
+    )
+    .expect("run smith build without --emit-abi-json");
+    assert!(
+        no_abi_build.status.success(),
+        "staticlib build failed: {}",
+        String::from_utf8_lossy(&no_abi_build.stderr)
+    );
+    assert!(core_archive.is_file());
+    assert!(core_header.is_file());
+    assert!(
+        !core_abi.exists(),
+        ".abi.json must not be emitted without --emit-abi-json"
+    );
+
+    // With `--emit-abi-json` and `--symbol-prefix`, emit `<name>.abi.json` beside `<name>.h`.
+    let core_build = crate::clock::output_within(
+        Command::new(smith_bin)
+            .arg("build")
+            .arg(&core_smith)
+            .arg("--emit")
+            .arg("staticlib")
+            .arg("--symbol-prefix")
+            .arg("landing")
+            .arg("--emit-abi-json")
+            .arg("-o")
+            .arg(&core_archive),
+        true,
+    )
+    .expect("run smith build core --emit staticlib --emit-abi-json");
+    assert!(
+        core_build.status.success(),
+        "core --emit-abi-json build failed: {}",
+        String::from_utf8_lossy(&core_build.stderr)
+    );
+    assert!(core_abi.is_file(), "missing core_out.abi.json");
+    let core_header_text = fs::read_to_string(&core_header).expect("read core_out.h");
+    let core_abi_text = fs::read_to_string(&core_abi).expect("read core_out.abi.json");
+    let core_manifest =
+        assert_abi_json_matches_header(&core_abi_text, &core_header_text, "core");
+    assert_eq!(core_manifest.get("prefix").as_str(), "landing");
+    let core_hosts = core_manifest.get("hosts_struct").get("fields").as_arr();
+    assert!(
+        core_hosts
+            .iter()
+            .any(|f| f.get("c_name").as_str() == "console_print"),
+        "expected console_print in core hosts_struct"
+    );
+    assert!(
+        core_manifest
+            .get("exports")
+            .as_arr()
+            .iter()
+            .any(|e| e.get("c_name").as_str() == "landing_call_main"),
+        "expected landing_call_main in core exports"
+    );
+
+    // 2. Component `.smith` program with host effects + `pub fn` exports -> `--emit staticlib --emit-abi-json`.
+    let comp_src = br#"
+effect Ui {
+  fn measure(label: str) -> i64
+}
+
+pub fn width(title: str) -> i64 <Ui, Alloc> {
+  w = measure(title)
+  if w >= -1000000 and w <= 1000000 {
+    w + 10
+  } else {
+    0
+  }
+}
+"#;
+    let comp_smith = dir.join("ui_comp.smith");
+    fs::write(&comp_smith, comp_src).expect("write ui_comp.smith");
+
+    let comp_build = crate::clock::output_within(
+        Command::new(smith_bin)
+            .arg("build")
+            .arg(&comp_smith)
+            .arg("--emit")
+            .arg("staticlib")
+            .arg("--emit-abi-json")
+            .arg("-o")
+            .arg(&dir),
+        true,
+    )
+    .expect("run smith build component --emit staticlib --emit-abi-json");
+    assert!(
+        comp_build.status.success(),
+        "component --emit-abi-json build failed: {}",
+        String::from_utf8_lossy(&comp_build.stderr)
+    );
+    let comp_header = dir.join("ui_comp.h");
+    let comp_abi = dir.join("ui_comp.abi.json");
+    assert!(comp_header.is_file(), "missing ui_comp.h");
+    assert!(comp_abi.is_file(), "missing ui_comp.abi.json");
+    let comp_header_text = fs::read_to_string(&comp_header).expect("read ui_comp.h");
+    let comp_abi_text = fs::read_to_string(&comp_abi).expect("read ui_comp.abi.json");
+    let comp_manifest =
+        assert_abi_json_matches_header(&comp_abi_text, &comp_header_text, "component");
+    assert_eq!(comp_manifest.get("prefix").as_str(), "ui_comp");
+    let comp_hosts = comp_manifest.get("hosts_struct").get("fields").as_arr();
+    assert!(
+        comp_hosts
+            .iter()
+            .any(|f| f.get("c_name").as_str() == "ui_measure"),
+        "expected ui_measure in component hosts_struct"
+    );
+    let comp_exports = comp_manifest.get("exports").as_arr();
+    assert!(
+        comp_exports
+            .iter()
+            .any(|e| e.get("c_name").as_str() == "ui_comp_call_width"),
+        "expected ui_comp_call_width in component exports"
+    );
+    assert!(
+        comp_exports
+            .iter()
+            .any(|e| e.get("c_name").as_str() == "ui_comp_call_cabi_realloc"),
+        "expected ui_comp_call_cabi_realloc in component exports"
+    );
+
+    // 3. Reject `--emit-abi-json` without `--emit staticlib`.
+    let bad = crate::clock::output_within(
+        Command::new(smith_bin)
+            .arg("build")
+            .arg(&core_smith)
+            .arg("--emit-abi-json"),
+        true,
+    )
+    .expect("run smith build with --emit-abi-json without --emit staticlib");
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("--emit-abi-json") && stderr.contains("--emit staticlib"),
+        "unexpected error: {stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 
