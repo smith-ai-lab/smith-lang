@@ -150,6 +150,90 @@ pub fn textured_quad_vertex_bytes(min: [f32; 2], max: [f32; 2]) -> [u8; 96] {
     bytes
 }
 
+/// Maximum number of concurrent in-flight presentation command buffers
+/// (matches `CAMetalLayer.maximumDrawableCount = 3` for triple-buffered
+/// 120 Hz pacing without stalling frame N+1 encoding on frame N completion).
+pub const MAX_IN_FLIGHT_PRESENTS: usize = 3;
+
+/// Bounded FIFO queue of in-flight presentation frames.
+///
+/// Reaps already-completed frames non-blockingly at the start of each frame
+/// and only blocks on the oldest frame when `len >= max_in_flight`, allowing
+/// up to [`MAX_IN_FLIGHT_PRESENTS`] frames to overlap across CPU and GPU.
+pub struct PresentPipeline<T> {
+    in_flight: std::collections::VecDeque<T>,
+    max_in_flight: usize,
+}
+
+impl<T> PresentPipeline<T> {
+    /// Creates an empty pipeline with the given maximum in-flight depth (at least 1).
+    pub fn new(max_in_flight: usize) -> Self {
+        let cap = max_in_flight.max(1);
+        Self {
+            in_flight: std::collections::VecDeque::with_capacity(cap),
+            max_in_flight: cap,
+        }
+    }
+
+    /// Number of currently in-flight frames.
+    pub fn len(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    /// Returns `true` when no frames are currently in flight.
+    pub fn is_empty(&self) -> bool {
+        self.in_flight.is_empty()
+    }
+
+    /// Maximum number of frames allowed in flight simultaneously.
+    pub fn max_in_flight(&self) -> usize {
+        self.max_in_flight
+    }
+
+    /// Non-blockingly pops and passes all leading completed frames to `on_reap`,
+    /// stopping at the first frame that is still executing on the GPU.
+    pub fn reap_completed<F, R>(&mut self, mut is_complete: F, mut on_reap: R)
+    where
+        F: FnMut(&T) -> bool,
+        R: FnMut(T),
+    {
+        while let Some(front) = self.in_flight.front() {
+            if !is_complete(front) {
+                break;
+            }
+            if let Some(done) = self.in_flight.pop_front() {
+                on_reap(done);
+            }
+        }
+    }
+
+    /// If the pipeline is at capacity (`len >= max_in_flight`), pops and
+    /// returns the oldest in-flight frame so the caller can wait on it before
+    /// encoding a new frame. Otherwise returns `None` without blocking.
+    pub fn pop_if_full(&mut self) -> Option<T> {
+        if self.in_flight.len() >= self.max_in_flight {
+            self.in_flight.pop_front()
+        } else {
+            None
+        }
+    }
+
+    /// Records a newly committed in-flight frame at the tail of the FIFO queue.
+    pub fn push(&mut self, item: T) {
+        self.in_flight.push_back(item);
+    }
+
+    /// Drains all in-flight frames in FIFO submission order.
+    pub fn drain_all<R>(&mut self, mut on_drain: R)
+    where
+        R: FnMut(T),
+    {
+        while let Some(item) = self.in_flight.pop_front() {
+            on_drain(item);
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use std::cell::RefCell;
@@ -161,8 +245,9 @@ mod imp {
     use super::super::msl::CompiledMslKernel;
     use super::super::spirv::ShaderType;
     use super::{
-        BLIT_RGB_F32_TO_RGBA8_MSL_SOURCE, MeshPipelineKey, MslFrameOp, MslOffscreenDraw,
-        TEXTURED_QUAD_MSL_SOURCE, TransferStats, textured_quad_vertex_bytes,
+        BLIT_RGB_F32_TO_RGBA8_MSL_SOURCE, MAX_IN_FLIGHT_PRESENTS, MeshPipelineKey, MslFrameOp,
+        MslOffscreenDraw, PresentPipeline, TEXTURED_QUAD_MSL_SOURCE, TransferStats,
+        textured_quad_vertex_bytes,
     };
 
     type Id = *mut c_void;
@@ -171,6 +256,8 @@ mod imp {
     const RTLD_NOW: c_int = 0x2;
     /// `MTLResourceStorageModeShared` (0 << 4 = 0): CPU and GPU share unified memory.
     const MTL_RESOURCE_STORAGE_MODE_SHARED: usize = 0;
+    /// `MTLCommandBufferStatusCompleted`.
+    const MTL_COMMAND_BUFFER_STATUS_COMPLETED: usize = 4;
     /// `MTLCommandBufferStatusError`.
     const MTL_COMMAND_BUFFER_STATUS_ERROR: usize = 5;
     /// `MTLPixelFormatRGBA8Unorm`.
@@ -1006,12 +1093,11 @@ mod imp {
         batch_cmd: Id,
         batch_enc: Id,
         batch_count: u32,
-        // Previously committed present command buffer (retained) and its transient
-        // vertex/uniform buffers, waited on and recycled before the next frame,
-        // texture update, offscreen render, flush, or Drop so `present_layer_drawable_ops`
-        // does not block the macOS main thread on `waitUntilCompleted`.
-        last_present_cmd: Id,
-        last_present_buffers: Vec<MetalBuffer>,
+        // Triple-buffered queue of committed present command buffers (retained)
+        // and their transient vertex/uniform buffers so `present_layer_drawable_ops`
+        // can overlap up to `MAX_IN_FLIGHT_PRESENTS` (3) frames without stalling
+        // frame N+1 encoding on frame N `waitUntilCompleted`.
+        present_pipeline: PresentPipeline<InFlightPresent>,
         // Size-matched MTLBuffer recycling pool (deferred while `batch_cmd != null`).
         buffer_pool: RefCell<MetalBufferPool>,
         // Cached 2-triangle textured quad render pipeline states (lazily compiled).
@@ -1022,6 +1108,11 @@ mod imp {
         // Cached mesh render pipeline states (lazily compiled, released on Drop).
         mesh_pipelines: HashMap<MeshPipelineKey, Id>,
         render_pipeline_compiles: usize,
+    }
+
+    struct InFlightPresent {
+        cmd: Id,
+        buffers: Vec<MetalBuffer>,
     }
 
     const MTL_BATCH_MAX: u32 = 32;
@@ -1109,8 +1200,7 @@ mod imp {
                 batch_cmd: ptr::null_mut(),
                 batch_enc: ptr::null_mut(),
                 batch_count: 0,
-                last_present_cmd: ptr::null_mut(),
-                last_present_buffers: Vec::new(),
+                present_pipeline: PresentPipeline::new(MAX_IN_FLIGHT_PRESENTS),
                 buffer_pool: RefCell::new(MetalBufferPool::default()),
                 tex_quad_rps_rgba8: ptr::null_mut(),
                 tex_quad_rps_bgra8: ptr::null_mut(),
@@ -1286,23 +1376,19 @@ mod imp {
             Ok(buf)
         }
 
-        /// Waits for any previously committed present command buffer to
-        /// complete, checks its error status, releases it, and recycles its
-        /// transient vertex/uniform buffers.
-        fn wait_for_present(&mut self) -> Result<(), String> {
-            if self.last_present_cmd.is_null() {
-                return Ok(());
-            }
+        /// Finalizes a single in-flight present command buffer (optionally
+        /// blocking on `waitUntilCompleted`), checks its error status, releases
+        /// the command buffer, and recycles its transient vertex/uniform buffers.
+        fn finish_present_frame(&self, frame: InFlightPresent, wait: bool) -> Result<(), String> {
             let _pool = AutoreleasePool::new(&self.libs);
-            let cmd = self.last_present_cmd;
-            self.last_present_cmd = ptr::null_mut();
-
-            unsafe {
-                self.libs.msg_void(cmd, self.sel_wait);
+            if wait {
+                unsafe {
+                    self.libs.msg_void(frame.cmd, self.sel_wait);
+                }
             }
-            let status = unsafe { self.libs.msg_usize(cmd, self.sel_status) };
+            let status = unsafe { self.libs.msg_usize(frame.cmd, self.sel_status) };
             let res = if status == MTL_COMMAND_BUFFER_STATUS_ERROR {
-                let err = unsafe { self.libs.msg_id(cmd, self.sel_error) };
+                let err = unsafe { self.libs.msg_id(frame.cmd, self.sel_error) };
                 Err(format!(
                     "Metal present command buffer failed: {}",
                     self.libs.error_description(err)
@@ -1310,49 +1396,120 @@ mod imp {
             } else {
                 Ok(())
             };
-            unsafe { self.libs.release(cmd) };
-            // GPU has finished executing `cmd`, so its transient buffers are safe to recycle.
-            let buffers: Vec<MetalBuffer> = self.last_present_buffers.drain(..).collect();
-            for buf in buffers {
+            unsafe { self.libs.release(frame.cmd) };
+            // GPU has finished executing `frame.cmd`, so its transient buffers are safe to recycle.
+            for buf in frame.buffers {
                 self.destroy_buffer(buf);
             }
             res
         }
 
-        /// Flushes any pending batched compute dispatches and waits for any
-        /// in-flight present command buffer to complete, draining autoreleased
+        /// Non-blockingly reaps any leading in-flight present command buffers
+        /// that have already completed on the GPU, recycling their transient
+        /// vertex/uniform buffers without stalling the main thread.
+        fn reap_completed_presents(&mut self) -> Result<(), String> {
+            let mut completed: Vec<InFlightPresent> = Vec::new();
+            let libs = &self.libs;
+            let sel_status = self.sel_status;
+            self.present_pipeline.reap_completed(
+                |frame| {
+                    let status = unsafe { libs.msg_usize(frame.cmd, sel_status) };
+                    status >= MTL_COMMAND_BUFFER_STATUS_COMPLETED
+                },
+                |frame| completed.push(frame),
+            );
+            let mut first_err: Option<String> = None;
+            for frame in completed {
+                if let Err(e) = self.finish_present_frame(frame, false)
+                    && first_err.is_none()
+                {
+                    first_err = Some(e);
+                }
+            }
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        }
+
+        /// If `MAX_IN_FLIGHT_PRESENTS` frames are already in flight, waits only
+        /// for the oldest in-flight frame to complete before encoding the next.
+        fn wait_oldest_present_if_full(&mut self) -> Result<(), String> {
+            if let Some(oldest) = self.present_pipeline.pop_if_full() {
+                self.finish_present_frame(oldest, true)?;
+            }
+            Ok(())
+        }
+
+        /// Waits for all previously committed present command buffers to
+        /// complete, checks their error status, releases them, and recycles
+        /// their transient vertex/uniform buffers.
+        fn wait_for_present(&mut self) -> Result<(), String> {
+            if self.present_pipeline.is_empty() {
+                return Ok(());
+            }
+            let mut pending: Vec<InFlightPresent> = Vec::new();
+            self.present_pipeline.drain_all(|frame| pending.push(frame));
+            let mut first_err: Option<String> = None;
+            for frame in pending {
+                if let Err(e) = self.finish_present_frame(frame, true)
+                    && first_err.is_none()
+                {
+                    first_err = Some(e);
+                }
+            }
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        }
+
+        /// Flushes any open batched compute command buffer without draining
+        /// in-flight `CAMetalLayer` presentation frames.
+        fn flush_compute_batch(&mut self) -> Result<(), String> {
+            if self.batch_cmd.is_null() {
+                return Ok(());
+            }
+            let _pool = AutoreleasePool::new(&self.libs);
+            let cmd = self.batch_cmd;
+            let enc = self.batch_enc;
+            self.batch_cmd = ptr::null_mut();
+            self.batch_enc = ptr::null_mut();
+            self.batch_count = 0;
+
+            unsafe {
+                self.libs.msg_void(enc, self.sel_end_enc);
+                self.libs.release(enc);
+                self.libs.msg_void(cmd, self.sel_commit);
+                self.libs.msg_void(cmd, self.sel_wait);
+            }
+            let status = unsafe { self.libs.msg_usize(cmd, self.sel_status) };
+            let res = if status == MTL_COMMAND_BUFFER_STATUS_ERROR {
+                let err = unsafe { self.libs.msg_id(cmd, self.sel_error) };
+                Err(format!(
+                    "Metal command buffer execution failed: {}",
+                    self.libs.error_description(err)
+                ))
+            } else {
+                Ok(())
+            };
+            unsafe { self.libs.release(cmd) };
+            // GPU has finished executing `cmd`, so deferred frees are now hazard-free.
+            let mut pool = self.buffer_pool.borrow_mut();
+            let pending: Vec<PooledMtlBuffer> = pool.pending_free.drain(..).collect();
+            for entry in pending {
+                pool.push_ready(&self.libs, entry);
+            }
+            res
+        }
+
+        /// Flushes any pending batched compute dispatches and waits for all
+        /// in-flight present command buffers to complete, draining autoreleased
         /// Objective-C objects and moving deferred buffers into the ready pool.
         pub fn flush(&mut self) -> Result<(), String> {
             let mut first_err: Option<String> = None;
-            if !self.batch_cmd.is_null() {
-                let _pool = AutoreleasePool::new(&self.libs);
-                let cmd = self.batch_cmd;
-                let enc = self.batch_enc;
-                self.batch_cmd = ptr::null_mut();
-                self.batch_enc = ptr::null_mut();
-                self.batch_count = 0;
-
-                unsafe {
-                    self.libs.msg_void(enc, self.sel_end_enc);
-                    self.libs.release(enc);
-                    self.libs.msg_void(cmd, self.sel_commit);
-                    self.libs.msg_void(cmd, self.sel_wait);
-                }
-                let status = unsafe { self.libs.msg_usize(cmd, self.sel_status) };
-                if status == MTL_COMMAND_BUFFER_STATUS_ERROR {
-                    let err = unsafe { self.libs.msg_id(cmd, self.sel_error) };
-                    first_err = Some(format!(
-                        "Metal command buffer execution failed: {}",
-                        self.libs.error_description(err)
-                    ));
-                }
-                unsafe { self.libs.release(cmd) };
-                // GPU has finished executing `cmd`, so deferred frees are now hazard-free.
-                let mut pool = self.buffer_pool.borrow_mut();
-                let pending: Vec<PooledMtlBuffer> = pool.pending_free.drain(..).collect();
-                for entry in pending {
-                    pool.push_ready(&self.libs, entry);
-                }
+            if let Err(e) = self.flush_compute_batch() {
+                first_err = Some(e);
             }
             if let Err(e) = self.wait_for_present()
                 && first_err.is_none()
@@ -2673,10 +2830,9 @@ mod imp {
 
         /// Acquires the next drawable from a `CAMetalLayer`, clears it to
         /// `clear_color`, executes ordered mesh and 2D textured-quad draws,
-        /// and presents the drawable asynchronously (waiting on the previous
-        /// frame's command buffer before acquiring the next drawable so the
-        /// macOS main thread never stalls on `waitUntilCompleted` after
-        /// `presentDrawable:`).
+        /// and presents the drawable asynchronously using a triple-buffered
+        /// in-flight pipeline (`MAX_IN_FLIGHT_PRESENTS = 3`) so frame N+1
+        /// encoding never stalls on frame N `waitUntilCompleted`.
         ///
         /// If `nextDrawable` returns `nil` (for example while the window is
         /// occluded, minimized, or resizing), skips the frame cleanly with
@@ -2695,9 +2851,12 @@ mod imp {
                 return Err("CAMetalLayer pointer is null".to_string());
             }
             // Flush any open compute batch (preventing FIFO command-queue
-            // deadlock) and finish/recycle the previous frame's present
-            // command buffer before acquiring a new drawable.
-            self.flush()?;
+            // deadlock), non-blockingly recycle any completed present frames,
+            // and only wait on the oldest frame if all 3 triple-buffered
+            // in-flight slots are occupied.
+            self.flush_compute_batch()?;
+            self.reap_completed_presents()?;
+            self.wait_oldest_present_if_full()?;
 
             let pool_libs = Arc::clone(&self.libs);
             let _pool = AutoreleasePool::new(&pool_libs);
@@ -2875,13 +3034,17 @@ mod imp {
             })();
 
             if !committed_cmd.is_null() {
-                self.last_present_cmd = committed_cmd;
+                let mut frame_buffers = Vec::with_capacity(prepared.len() * 2);
                 for d in prepared {
-                    self.last_present_buffers.push(d.vertex_buf);
+                    frame_buffers.push(d.vertex_buf);
                     if let Some(ubo) = d.uniform_buf {
-                        self.last_present_buffers.push(ubo);
+                        frame_buffers.push(ubo);
                     }
                 }
+                self.present_pipeline.push(InFlightPresent {
+                    cmd: committed_cmd,
+                    buffers: frame_buffers,
+                });
             } else {
                 for d in prepared {
                     self.destroy_buffer(d.vertex_buf);
@@ -2898,7 +3061,6 @@ mod imp {
     impl Drop for MetalContext {
         fn drop(&mut self) {
             let _ = self.flush();
-            self.last_present_buffers.clear();
             // Release all pooled buffers and Metal objects BEFORE `self.libs`
             // (`Arc<MetalLibs>`) drops, guaranteeing `dlclose` never runs before `release`.
             let mut pool = self.buffer_pool.borrow_mut();

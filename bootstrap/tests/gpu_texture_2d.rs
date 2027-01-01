@@ -12,15 +12,15 @@
 use std::io::Cursor;
 
 use smith::target::metal::{
-    BLIT_RGB_F32_TO_RGBA8_MSL_SOURCE, MetalContext, MslFrameOp, MslTextureDraw,
-    TEXTURED_QUAD_MSL_SOURCE, textured_quad_vertex_bytes,
+    BLIT_RGB_F32_TO_RGBA8_MSL_SOURCE, MAX_IN_FLIGHT_PRESENTS, MetalContext, MslFrameOp,
+    MslTextureDraw, PresentPipeline, TEXTURED_QUAD_MSL_SOURCE, textured_quad_vertex_bytes,
 };
 use smith::target::spirv::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
 use smith::target::vulkan::{
     VulkanContext, VulkanFrameOp, VulkanTextureDraw, blit_rgb_f32_to_rgba8_spirv,
     textured_quad_spirv,
 };
-use smith::target::window::{WindowConfig, WindowEvent};
+use smith::target::window::{SharedSurfaceCache, WindowConfig, WindowEvent};
 use smith::target::window_runtime::{
     HostDraw, HostFrameOp, MAX_CACHED_MESH_BYTES, OP_WIN_BEGIN_FRAME,
     OP_WIN_BLIT_BUFFER_TO_TEXTURE, OP_WIN_BLIT_SHARED_SURFACE, OP_WIN_CLEAR, OP_WIN_CREATE,
@@ -65,6 +65,10 @@ pub const ONCE: &[Test] = &[
     (
         "window_mesh_free_and_lru_eviction_wire_protocol",
         window_mesh_free_and_lru_eviction_wire_protocol,
+    ),
+    (
+        "double_buffered_shared_surface_ping_pong_cache_and_pipelining",
+        double_buffered_shared_surface_ping_pong_cache_and_pipelining,
     ),
 ];
 
@@ -1996,6 +2000,197 @@ fn main() <Gpu> {
         "LRU cache must evict oldest mesh 3 while keeping newest mesh 6"
     );
 }
+
+fn double_buffered_shared_surface_ping_pong_cache_and_pipelining() {
+    // 1. Double-buffered per-`tex_id` SharedSurfaceCache: O(1) A/B ping-pong
+    //    reuse with zero re-imports after initial warm-up, active-preserving
+    //    eviction on a 3rd surface ID, and clean invalidation on resize.
+    let mut cache: SharedSurfaceCache<String> = SharedSurfaceCache::new();
+    let mut imports = 0usize;
+
+    let hit0 = cache
+        .bind(1, 64, 64, 101, || {
+            imports += 1;
+            Ok::<_, String>("tex1_surf101".to_string())
+        })
+        .expect("bind surface A");
+    assert!(!hit0, "first surface A bind must import");
+    assert_eq!(imports, 1);
+    assert_eq!(cache.cached_slots(1), 1);
+    assert_eq!(cache.active_surface_id(1), Some(101));
+    assert_eq!(cache.active_texture(1).map(String::as_str), Some("tex1_surf101"));
+
+    let hit1 = cache
+        .bind(1, 64, 64, 102, || {
+            imports += 1;
+            Ok::<_, String>("tex1_surf102".to_string())
+        })
+        .expect("bind surface B");
+    assert!(!hit1, "first surface B bind must import");
+    assert_eq!(imports, 2);
+    assert_eq!(cache.cached_slots(1), 2);
+    assert_eq!(cache.active_surface_id(1), Some(102));
+    assert_eq!(cache.active_texture(1).map(String::as_str), Some("tex1_surf102"));
+
+    // 20 alternating ping-pong flips between surface A (101) and surface B (102):
+    // every flip must be an O(1) cache hit with zero additional imports.
+    for step in 0..20 {
+        let sid = if step % 2 == 0 { 101 } else { 102 };
+        let expected_name = if sid == 101 {
+            "tex1_surf101"
+        } else {
+            "tex1_surf102"
+        };
+        let hit = cache
+            .bind(1, 64, 64, sid, || -> Result<String, String> {
+                imports += 1;
+                panic!("unexpected re-import on ping-pong step {step} for surface {sid}");
+            })
+            .expect("ping-pong bind");
+        assert!(hit, "step {step} for surface {sid} must hit cache");
+        assert_eq!(cache.active_surface_id(1), Some(sid));
+        assert_eq!(
+            cache.active_texture(1).map(String::as_str),
+            Some(expected_name)
+        );
+    }
+    assert_eq!(imports, 2, "ping-pong must perform zero extra imports");
+
+    // Currently active is 102 (step 19). Binding a 3rd surface 103 must evict
+    // inactive slot 101 while keeping 102 cached.
+    let hit_c = cache
+        .bind(1, 64, 64, 103, || {
+            imports += 1;
+            Ok::<_, String>("tex1_surf103".to_string())
+        })
+        .expect("bind surface C");
+    assert!(!hit_c);
+    assert_eq!(imports, 3);
+    assert_eq!(cache.cached_slots(1), 2);
+    assert_eq!(cache.active_surface_id(1), Some(103));
+    let hit_b_again = cache
+        .bind(1, 64, 64, 102, || -> Result<String, String> {
+            panic!("previously active surface 102 should remain cached");
+        })
+        .expect("rebind 102");
+    assert!(hit_b_again);
+
+    // Dimension change clears both stale slots and re-imports cleanly.
+    let hit_resize = cache
+        .bind(1, 128, 128, 102, || {
+            imports += 1;
+            Ok::<_, String>("tex1_128_surf102".to_string())
+        })
+        .expect("bind resized surface");
+    assert!(!hit_resize);
+    assert_eq!(cache.cached_slots(1), 1);
+    assert_eq!(
+        cache.active_texture(1).map(String::as_str),
+        Some("tex1_128_surf102")
+    );
+
+    // Independent tex_id does not collide.
+    let _ = cache
+        .bind(2, 32, 32, 201, || Ok::<_, String>("tex2_surf201".to_string()))
+        .expect("bind tex 2");
+    assert_eq!(cache.active_surface_id(1), Some(102));
+    assert_eq!(cache.active_surface_id(2), Some(201));
+    cache.remove(1);
+    assert!(!cache.contains_key(1));
+    assert!(cache.contains_key(2));
+
+    // 2. Triple-buffered PresentPipeline: allows up to MAX_IN_FLIGHT_PRESENTS (3)
+    //    concurrent frames without blocking, reaps completed frames non-blockingly,
+    //    only pops the oldest frame when full, and drains in FIFO order.
+    assert_eq!(MAX_IN_FLIGHT_PRESENTS, 3);
+    let mut pipe: PresentPipeline<(u64, bool)> = PresentPipeline::new(MAX_IN_FLIGHT_PRESENTS);
+    assert_eq!(pipe.max_in_flight(), 3);
+    assert!(pipe.is_empty());
+
+    // Push 3 in-flight frames without any blocking pops.
+    for id in 1..=3u64 {
+        assert_eq!(
+            pipe.pop_if_full(),
+            None,
+            "frame {id} must not block before capacity 3"
+        );
+        pipe.push((id, false));
+    }
+    assert_eq!(pipe.len(), 3);
+
+    // 4th frame arrives while all 3 are still in flight -> only oldest (frame 1) popped.
+    let waited = pipe.pop_if_full();
+    assert_eq!(waited, Some((1, false)));
+    pipe.push((4, false));
+    assert_eq!(pipe.len(), 3);
+
+    // Non-blocking reap stops at the first incomplete frame (frame 4).
+    let mut completed_ids = std::collections::HashSet::from([2u64, 3u64]);
+    let mut reaped = Vec::new();
+    pipe.reap_completed(
+        |(id, _)| completed_ids.contains(id),
+        |(id, _)| reaped.push(id),
+    );
+    assert_eq!(reaped, vec![2, 3]);
+    assert_eq!(pipe.len(), 1);
+    assert_eq!(pipe.pop_if_full(), None);
+
+    // Push frame 5, mark nothing else complete, and verify FIFO drain_all.
+    completed_ids.clear();
+    pipe.push((5, false));
+    let mut drained = Vec::new();
+    pipe.drain_all(|(id, _)| drained.push(id));
+    assert_eq!(drained, vec![4, 5]);
+    assert!(pipe.is_empty());
+
+    // 3. Wire-protocol alternating A/B OP_WIN_BLIT_SHARED_SURFACE across frames.
+    let mut wire = Vec::new();
+    let title = b"pingpong";
+    wire.extend_from_slice(&OP_WIN_CREATE.to_le_bytes());
+    wire.extend_from_slice(&64u32.to_le_bytes());
+    wire.extend_from_slice(&64u32.to_le_bytes());
+    wire.extend_from_slice(&(title.len() as u32).to_le_bytes());
+    wire.extend_from_slice(title);
+
+    // Upload initial 2x2 RGB f32 texture (tex_id = 1).
+    let init_rgb = [0u8; 2 * 2 * 12];
+    wire.extend_from_slice(&OP_WIN_UPLOAD_TEXTURE.to_le_bytes());
+    wire.extend_from_slice(&2u32.to_le_bytes());
+    wire.extend_from_slice(&2u32.to_le_bytes());
+    wire.extend_from_slice(&(init_rgb.len() as u32).to_le_bytes());
+    wire.extend_from_slice(&init_rgb);
+
+    // Alternate surface A (501) and surface B (502) across 4 frames.
+    for sid in [501u32, 502, 501, 502] {
+        wire.extend_from_slice(&OP_WIN_BLIT_SHARED_SURFACE.to_le_bytes());
+        wire.extend_from_slice(&1u64.to_le_bytes());
+        wire.extend_from_slice(&2u32.to_le_bytes());
+        wire.extend_from_slice(&2u32.to_le_bytes());
+        wire.extend_from_slice(&SHARED_SURFACE_IOSURFACE.to_le_bytes());
+        wire.extend_from_slice(&sid.to_le_bytes());
+    }
+
+    let mut stream = ReadWriteBuf {
+        reader: Cursor::new(wire),
+        written: Vec::new(),
+    };
+    let backend = serve_stream_with_backend(&mut stream, SharedSurfaceTestBackend::new(true, true));
+    assert_eq!(
+        backend.shared_blits,
+        vec![
+            (1, 2, 2, SHARED_SURFACE_IOSURFACE, 501),
+            (1, 2, 2, SHARED_SURFACE_IOSURFACE, 502),
+            (1, 2, 2, SHARED_SURFACE_IOSURFACE, 501),
+            (1, 2, 2, SHARED_SURFACE_IOSURFACE, 502),
+        ],
+        "window server must receive alternating double-buffered surface IDs"
+    );
+    assert!(
+        backend.blitted.is_empty(),
+        "shared surface ping-pong must never fall back to CPU blit"
+    );
+}
+
 
 
 
