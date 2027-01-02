@@ -285,6 +285,19 @@ impl Writer[Out] {
     }
     finish_value(mut w)
   }
+  fn floating(w: mut Out, value: f64) <Alloc> {
+    if w.tagged {
+      start_tagged(mut w)
+    } else if w.comma {
+      append_ascii(mut w.bytes, ',')
+    }
+    if value >= -1.7976931348623157e308 and value <= 1.7976931348623157e308 {
+      append(mut w.bytes, Fmt.fmt(value))
+    } else {
+      append(mut w.bytes, "null")
+    }
+    finish_value(mut w)
+  }
   fn text(w: mut Out, value: str) <Alloc> {
     if at_map_key(w) {
       if w.comma {
@@ -566,6 +579,7 @@ impl Writer[Check] {
   fn boolean(w: mut Check, value: bool) <Alloc> { begin(mut w) }
   fn signed(w: mut Check, value: Int) <Alloc> { begin(mut w) }
   fn unsigned(w: mut Check, value: u64) <Alloc> { begin(mut w) }
+  fn floating(w: mut Check, value: f64) <Alloc> { begin(mut w) }
   fn text(w: mut Check, value: str) <Alloc> { begin(mut w) }
   fn nothing(w: mut Check) <Alloc> { begin(mut w) }
   fn absent(w: mut Check) <Alloc> { begin(mut w) }

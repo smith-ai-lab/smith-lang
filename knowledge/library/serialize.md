@@ -5,8 +5,8 @@ description: The Serialize trait, by which a value describes its shape to a writ
 status: partial
 built:
   - "`std.serialize`, with `Serialize` and `Writer`, which a program imports with `use` and which the prelude does not hold"
-  - "`Serialize`, which a whole number, `bool`, `str`, `()`, and every struct, enum, tuple, list, or `Option` is given unless a part lacks it, which `without Serialize for T` takes away, and which a type's own `impl` replaces, written part by part to a `Writer` with no value built between"
-  - "not a float, and so not `Writer`'s `float`, which waits for `f64`; not `Slice` or an array; `Map[str, T]` has `Serialize` in `std.map`"
+  - "`Serialize`, which a whole number, `f32`, `f64`, `bool`, `str`, `()`, and every struct, enum, tuple, list, or `Option` is given unless a part lacks it, which `without Serialize for T` takes away, and which a type's own `impl` replaces, written part by part to a `Writer` with no value built between"
+  - "not `Slice` or an array; `Map[str, T]` has `Serialize` in `std.map`"
 ---
 
 # Serialize
@@ -51,7 +51,7 @@ A value describes itself with twelve shapes and no others. A format is a type th
 | --- | --- | --- |
 | A boolean | `boolean(mut w, value)` | `bool` |
 | A whole number | `signed(mut w, value)` and `unsigned(mut w, value)` | `i8` to `i64`, and `u8` to `u64` |
-| A float | `float(mut w, value)` | `f32`, `f64` |
+| A float | `floating(mut w, value)` | `f32`, `f64` |
 | A text | `text(mut w, value)` | `str` |
 | Nothing | `nothing(mut w)` | `()` |
 | A value that may be missing | `absent(mut w)`, or `present(mut w)` and then the value | `Option[T]` |
@@ -67,6 +67,7 @@ trait Writer[W] {
   fn boolean(w: mut W, value: bool) <Alloc>
   fn signed(w: mut W, value: Int) <Alloc>
   fn unsigned(w: mut W, value: u64) <Alloc>
+  fn floating(w: mut W, value: f64) <Alloc>
   fn text(w: mut W, value: str) <Alloc>
   fn nothing(w: mut W) <Alloc>
   fn absent(w: mut W) <Alloc>
@@ -85,7 +86,7 @@ trait Writer[W] {
 }
 ```
 
-`Writer` has a `float(w: mut W, value: f64) <Alloc>` for the shape of a float, which is written once `f64` is built. `of` names the format that `bytes` are in, as `"json"` does for the text of a [`RawJson`](json.md#a-part-of-the-text-that-is-read-later). A writer of that format writes the bytes where they go, as one value, with nothing copied but the bytes into its output. Any other writer writes them as a text, as `text` does, so bytes are never put into a format they are not in. The bytes are a text until there is a format that is not text and a shape for bytes, so a writer is not given bytes that are not UTF-8. How a shape looks in the output is the format's to say: whether a case of an enum is a text or an object in JSON is said by `std.json`, and `Serialize` says only that it is a case.
+`of` names the format that `bytes` are in, as `"json"` does for the text of a [`RawJson`](json.md#a-part-of-the-text-that-is-read-later). A writer of that format writes the bytes where they go, as one value, with nothing copied but the bytes into its output. Any other writer writes them as a text, as `text` does, so bytes are never put into a format they are not in. The bytes are a text until there is a format that is not text and a shape for bytes, so a writer is not given bytes that are not UTF-8. How a shape looks in the output is the format's to say: whether a case of an enum is a text or an object in JSON is said by `std.json`, and `Serialize` says only that it is a case.
 
 ## Given automatically
 

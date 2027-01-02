@@ -2,6 +2,7 @@ pub trait Writer[W] {
   fn boolean(w: mut W, value: bool) <Alloc>
   fn signed(w: mut W, value: Int) <Alloc>
   fn unsigned(w: mut W, value: u64) <Alloc>
+  fn floating(w: mut W, value: f64) <Alloc>
   fn text(w: mut W, value: str) <Alloc>
   fn nothing(w: mut W) <Alloc>
   fn absent(w: mut W) <Alloc>

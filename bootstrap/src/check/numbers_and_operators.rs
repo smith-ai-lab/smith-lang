@@ -2372,6 +2372,8 @@ impl<'a> Checker<'a> {
             }
             "__f32_to_bits" => Ty::Int(Int::U32),
             "__f32_from_bits" => Ty::Float(Float::F32),
+            "__f64_to_bits" => Ty::Int(Int::U64),
+            "__f64_from_bits" => Ty::Float(Float::F64),
             _ => ty,
         }
     }

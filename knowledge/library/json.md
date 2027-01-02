@@ -10,7 +10,7 @@ built:
   - "`RawJson` written with `encode` as the bytes it holds, with `raw` of `Writer` and `Reader`, and under `value` where a case that is written with a tag holds it, `raw` and `raw_text`, and bytes that are not JSON, or not a text, written as a text"
   - "`string(s)` and `written_member(name, json)`, which give a text as a string of JSON and a field's name as `encode_as` writes it, for a format built on `std.json`, as [JSON Schema](jsonschema.md)"
   - "`Map[str, T]` with `Serialize` and `Deserialize` (and `MapReader` for `std.json`'s reader), written and read as a JSON object with verbatim keys"
-  - "not a float, which waits for `f64`, and not `JsonValue`"
+  - "`f32` and `f64` encoding (finite numbers as JSON numbers, non-finite as `null`); not `JsonValue`"
 ---
 
 # JSON
