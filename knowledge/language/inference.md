@@ -19,6 +19,7 @@ built:
   - "a lambda bound to a name that leaves a type out, with no call of it in the same body to give the types, or called with what its own calls give so that the range grows with each look, refused with where to write them"
   - "a float literal (including unary `-`) in a comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) in either operand order, both in normal code and inside `expect { ... }`, or inside a tuple or `Convert.convert` argument whose expected type or matching `impl` fixes the float type, taking that float type (`f32` or `f64`) without implicit widening between `f32` and `f64`"
   - "a list literal (including `[]` and nested list literals) on either side of `==` or `!=`, both in normal code and inside `expect { ... }`, taking the `List[T]` or fixed-size array type of the other operand"
+  - "a call argument whose own type parameters appear only in its return type (such as `sql.table(\"...\")` or a generic/trait call with a return-only type parameter), waiting for later arguments or the surrounding expected type to settle its type arguments, and refused when nothing settles them"
 ---
 
 # Inference

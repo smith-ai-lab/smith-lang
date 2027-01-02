@@ -2546,6 +2546,68 @@ impl<'a> Checker<'a> {
         cands
     }
 
+    /// Whether `call` has a type parameter that only appears in its return type
+    /// (and is not given in brackets), or wraps such a call in an argument of a
+    /// generic function, so checking it before other arguments settle the
+    /// expected type cannot resolve its type arguments.
+    fn call_needs_expected(&self, body: &Body<'a>, call: &Call) -> bool {
+        if call.through.is_some() || call.base().is_some() {
+            return false;
+        }
+        let defs = self.defs;
+        let name = call.callee.as_str();
+        let has_return_only = |sig: &Signature, outs: Option<&[bool]>| -> bool {
+            if !call.type_args.is_empty() {
+                return false;
+            }
+            (0..sig.scope.names.len()).any(|p| {
+                let is_out = outs.and_then(|o| o.get(p).copied()).unwrap_or(false);
+                !is_out && sig.gives.mentions(p) && !sig.params.iter().any(|(_, t)| t.mentions(p))
+            })
+        };
+        let arg_needs_expected = || {
+            call.args.iter().any(|a| match &a.value {
+                Expr::Call(inner) => self.call_needs_expected(body, inner),
+                _ => false,
+            })
+        };
+        if let Some((q, at)) = &call.qualifier {
+            if let Some(k) = defs.trait_at(*at, q)
+                && let Some(fi) = traits::trait_function(&defs.file.traits[k], name)
+            {
+                let sig = &defs.trait_sigs[k][fi];
+                return has_return_only(sig, Some(&defs.outs[k]))
+                    || (!sig.scope.names.is_empty() && arg_needs_expected());
+            }
+            return false;
+        }
+        if body.names.iter().any(|(n, _)| n == name) {
+            return false;
+        }
+        if let Some(f) = defs.function(call.name_pos, name) {
+            let sig = &defs.signatures[f];
+            let unwrapped;
+            let sig = if code::is_code_fn(defs, sig) && (!body.is_code_fn || body.in_code > 0) {
+                unwrapped = code::unwrapped_signature(defs, sig);
+                &unwrapped
+            } else {
+                sig
+            };
+            return has_return_only(sig, None)
+                || (!sig.scope.names.is_empty() && arg_needs_expected());
+        }
+        let mut of: Vec<(usize, usize)> = defs.trait_fns_at(call.name_pos, name).collect();
+        if let [(k, _)] = of[..] {
+            of.extend(defs.rivals(k, name, call.pos));
+        }
+        if let [(k, fi)] = of[..] {
+            let sig = &defs.trait_sigs[k][fi];
+            return has_return_only(sig, Some(&defs.outs[k]))
+                || (!sig.scope.names.is_empty() && arg_needs_expected());
+        }
+        false
+    }
+
     pub(super) fn arguments(
         &mut self,
         body: &mut Body<'a>,
@@ -2866,6 +2928,7 @@ impl<'a> Checker<'a> {
                 },
                 None => Want::Ty(Ty::Unknown),
             };
+            let mut used_fallback_hint = false;
             let wanted = if self.in_splice_call
                 && let (Some(i), Expr::Lambda(l)) = (param, &arg.value)
                 && matches!(signature.params[i].1, Ty::Param(_))
@@ -2875,6 +2938,7 @@ impl<'a> Checker<'a> {
             } else if matches!(wanted, Want::Any)
                 && let Some(hint) = self.fallback_lhs_want.take()
             {
+                used_fallback_hint = true;
                 Want::Ty(hint)
             } else {
                 wanted
@@ -2912,12 +2976,21 @@ impl<'a> Checker<'a> {
             }
             // A call whose result a literal in it may decide, for a parameter
             // nothing says the type of yet, waits for the other arguments,
-            // unless one of them needs what the earlier ones say.
-            if let (Some(i), Expr::Call(_), Want::Any) = (param, &arg.value, &wanted)
-                && !needs_others
+            // unless one of them needs what the earlier ones say. A call whose
+            // own type arguments depend on an expected type always waits until
+            // other arguments have settled the parameter type, unless an
+            // enclosing `try` or `??` already supplied a direct hint.
+            if let (Some(i), Expr::Call(inner)) = (param, &arg.value)
+                && !used_fallback_hint
             {
-                deferred.push((i, &arg.value, arg_is_mut));
-                continue;
+                let want_has_unknown = matches!(wanted, Want::Any)
+                    || matches!(&wanted, Want::Ty(t) if *t != Ty::Unknown && t.unknown());
+                if (matches!(wanted, Want::Any) && !needs_others)
+                    || (want_has_unknown && self.call_needs_expected(body, inner))
+                {
+                    deferred.push((i, &arg.value, arg_is_mut));
+                    continue;
+                }
             }
             // A list written out whose element type is not settled yet, or on
             // either side of a comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) so
@@ -3090,9 +3163,23 @@ impl<'a> Checker<'a> {
         // A literal takes the type the other arguments settle. When they do
         // not, only the first of them is reported.
         let mut reported = false;
-        let (calls, numbers): (Vec<_>, Vec<_>) =
-            (deferred.into_iter()).partition(|(_, value, _)| matches!(value, Expr::Call(_)));
-        for (i, value, arg_is_mut) in calls.into_iter().chain(numbers) {
+        let mut independent_calls = Vec::new();
+        let mut dependent_calls = Vec::new();
+        let mut numbers = Vec::new();
+        for item in deferred {
+            match item.1 {
+                Expr::Call(inner) if self.call_needs_expected(body, inner) => {
+                    dependent_calls.push(item);
+                }
+                Expr::Call(_) => independent_calls.push(item),
+                _ => numbers.push(item),
+            }
+        }
+        for (i, value, arg_is_mut) in independent_calls
+            .into_iter()
+            .chain(numbers)
+            .chain(dependent_calls)
+        {
             let pattern = &signature.params[i].1;
             let wanted = match pattern.partial(&sol) {
                 // A list written out for a parameter that nothing else settles
@@ -3148,7 +3235,9 @@ impl<'a> Checker<'a> {
                     from_trait.map_or(Want::Any, Want::Ty)
                 }
                 t if t.unknown() && matches!(value, Expr::Call(_)) => {
-                    if comparing
+                    if self.errors.len() > errors_before {
+                        Want::Ty(Ty::Unknown)
+                    } else if comparing
                         && i < 2
                         && sol.len() >= 2
                         && let Some(other) = sol.get(1 - i).and_then(|t| t.as_ref())
