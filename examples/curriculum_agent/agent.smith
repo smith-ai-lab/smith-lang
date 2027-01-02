@@ -16,13 +16,13 @@ use std.random (Key, seeded, split, uniform)
 
 // Environment-agnostic continual-learning Agent built on:
 //   1. Encoder-free linear patch projections for periphery (12 patches),
-//      fovea (12 patches), and 2D STFT audio (8 patches) -> 32 shared tokens.
+//      fovea (12 patches), and 2D STFT audio (8 patches) to 32 shared tokens.
 //   2. Dedicated early in-fusion sensory FFN branch before the shared backbone
 //      (inspired by Meta "Unbundling Multimodal Vision Encoding" & Gemma 4).
 //   3. Shared looped DEQ forget-gated 2-head spatial self-attention with
 //      adaptive loop depth (early exit when calm, deeper on surprise).
 //   4. 3-tier HOPE-style Titans Continuum Memory (`fast`, `medium`, `slow`).
-//   5. Local JEPA-style next-latent predictor `(z_t, a_t) -> z_hat_{t+1}` +
+//   5. Local JEPA-style next-latent predictor `(z_t, a_t) to z_hat_{t+1}` +
 //      top-down dream decoder (100% local learning, zero `std.autodiff`).
 //   6. Active Inference policy emitting `Act` (gaze saccades toward high
 //      uncertainty/salience + mouse/keyboard chord outputs).
@@ -84,7 +84,7 @@ pub struct ContinuumMemory {
   pub slow_decay: f32
 }
 
-// Local JEPA-style next-latent predictor `(z_t, a_t) -> z_hat_{t+1}`.
+// Local JEPA-style next-latent predictor `(z_t, a_t) to z_hat_{t+1}`.
 pub struct JepaPredictor {
   pub w_pred: [20, 28]f32
   pub b_pred: [20]f32
@@ -568,7 +568,7 @@ pub fn encode_act(act: Act) -> [8]f32 {
   ]
 }
 
-// Local JEPA-style next-latent prediction `(z_t, a_t) -> z_hat_{t+1}`.
+// Local JEPA-style next-latent prediction `(z_t, a_t) to z_hat_{t+1}`.
 fn jepa_predict(jepa: JepaPredictor, z: [20]f32, a: [8]f32) -> [20]f32 {
   mut inp: [28]f32 = zeros()
   loop i in 0..20 { inp[i] = z[i] }
@@ -578,7 +578,7 @@ fn jepa_predict(jepa: JepaPredictor, z: [20]f32, a: [8]f32) -> [20]f32 {
   }
 }
 
-// Local normalized delta-rule update of `JepaPredictor` from `(z_prev, a_prev) -> z_curr`.
+// Local normalized delta-rule update of `JepaPredictor` from `(z_prev, a_prev) to z_curr`.
 fn jepa_update(
   jepa: JepaPredictor,
   z_prev: [20]f32,
