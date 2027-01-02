@@ -134,7 +134,12 @@ fn emit_build_id(root: &Path) {
     println!("cargo:rerun-if-changed=src");
     collect_files(&root.join("src"), "src", &["rs", "smith"], &mut files);
     println!("cargo:rerun-if-changed=crates");
-    collect_files(&root.join("crates"), "crates", &["rs", "toml"], &mut files);
+    collect_files(
+        &root.join("crates"),
+        "crates",
+        &["rs", "smith", "toml"],
+        &mut files,
+    );
     collect_files(
         &root.join("..").join("std"),
         "../std",
