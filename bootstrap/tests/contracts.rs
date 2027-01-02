@@ -80,6 +80,18 @@ pub const ONCE: &[Test] = &[
         "default_parameter_requires_checks_work_across_modules_and_ignore_caller_locals",
         default_parameter_requires_checks_work_across_modules_and_ignore_caller_locals,
     ),
+    (
+        "callee_ensures_propagates_to_bound_nested_and_cross_module_calls",
+        callee_ensures_propagates_to_bound_nested_and_cross_module_calls,
+    ),
+    (
+        "boolean_ensures_is_verified_in_callee_and_propagated_into_caller_branches",
+        boolean_ensures_is_verified_in_callee_and_propagated_into_caller_branches,
+    ),
+    (
+        "ensures_propagation_is_sound_under_shadowing_and_mismatched_arguments",
+        ensures_propagation_is_sound_under_shadowing_and_mismatched_arguments,
+    ),
 ];
 
 pub const COMPARISONS: [&str; 6] = ["<", "<=", ">", ">=", "==", "!="];
@@ -1160,3 +1172,390 @@ fn main() <Console, Alloc> {
         "expected error mentioning `need_check`, got {errors:?}"
     );
 }
+
+/// Callee `ensures` propagates into the caller's refinement context for bound
+/// locals, direct nested call arguments, range narrowing, and cross-module
+/// `pub` functions.
+fn callee_ensures_propagates_to_bound_nested_and_cross_module_calls() {
+    let same_module = with_header(
+        "\
+fn non_neg_int(x: Int) -> r: Int
+  ensures r >= 0
+{
+  if x < 0 { 0 } else { x }
+}
+
+fn require_non_neg(n: Int) -> Int
+  requires n >= 0
+{
+  n
+}
+
+fn require_nat(n: Nat) -> Nat {
+  n
+}
+
+fn bound_and_nested(x: Int) -> Int {
+  y = non_neg_int(x)
+  a = require_non_neg(y)
+  b = require_non_neg(non_neg_int(x))
+  c: Nat = non_neg_int(x)
+  _ = require_nat(non_neg_int(x))
+  _ = c
+  if a >= b { a } else { b }
+}
+
+fn main() <Console, Alloc> {
+  print(\"{bound_and_nested(-5)} {bound_and_nested(7)}\")
+}
+"
+        .to_string(),
+    );
+    check(same_module.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{same_module}"));
+    assert_eq!(
+        run(&same_module),
+        Outcome {
+            stdout: b"0 7\n".to_vec(),
+            status: 0,
+        }
+    );
+
+    // Cross-module `pub` callee with `ensures r >= 0` and boolean `ensures`.
+    let helper = "\
+pub fn non_neg_int(x: Int) -> r: Int
+  ensures r >= 0
+{
+  if x < 0 { 0 } else { x }
+}
+
+pub fn can_post(recent_count: Int) -> r: bool
+  ensures (not r) or recent_count < 30
+{
+  recent_count < 30
+}
+
+pub fn is_non_neg(x: Int) -> r: bool
+  ensures r == (x >= 0)
+{
+  x >= 0
+}
+";
+    let caller = "\
+use std.console (Console, print)
+use helper (can_post, is_non_neg, non_neg_int)
+
+fn require_non_neg(n: Int) -> Int
+  requires n >= 0
+{
+  n
+}
+
+fn require_under_30(count: Int) -> Int
+  requires count < 30
+{
+  count + 1
+}
+
+fn check_all(x: Int, count: Int) -> Int {
+  y = non_neg_int(x)
+  _ = require_non_neg(y)
+  _ = require_non_neg(non_neg_int(x))
+  a = if can_post(count) { require_under_30(count) } else { 0 }
+  b = if is_non_neg(x) { require_non_neg(x) } else { 0 }
+  if a >= b { a } else { b }
+}
+
+fn main() <Console, Alloc> {
+  print(\"{check_all(-3, 10)}\")
+}
+";
+    let program = smith::lower_project(caller.as_bytes(), &[("helper", helper)])
+        .unwrap_or_else(|e| panic!("{e:?}\n{caller}"));
+    assert_eq!(
+        scalar::run(&program),
+        Outcome {
+            stdout: b"11\n".to_vec(),
+            status: 0,
+        }
+    );
+}
+
+/// Boolean `ensures` clauses are verified against the callee body (accepted
+/// when proved and rejected when violated) and propagated into caller `if` and
+/// `else` branches, both directly and through bindings.
+fn boolean_ensures_is_verified_in_callee_and_propagated_into_caller_branches() {
+    let valid = with_header(
+        "\
+fn can_post(recent_count: Int) -> r: bool
+  ensures (not r) or recent_count < 30
+{
+  recent_count < 30
+}
+
+fn can_post_if(recent_count: Int) -> r: bool
+  ensures (not r) or recent_count < 30
+{
+  if recent_count < 30 { true } else { false }
+}
+
+fn can_post_gated(ok: bool, recent_count: Int) -> r: bool
+  ensures (not r) or recent_count < 30
+{
+  ok and recent_count < 30
+}
+
+fn can_post_bound(recent_count: Int) -> r: bool
+  ensures (not r) or recent_count < 30
+{
+  ok = recent_count < 30
+  ok
+}
+
+fn can_post_early(recent_count: Int) -> r: bool
+  ensures (not r) or recent_count < 30
+{
+  if recent_count >= 30 {
+    return false
+  }
+  true
+}
+
+fn can_post_wrap(recent_count: Int) -> r: bool
+  ensures (not r) or recent_count < 30
+{
+  can_post(recent_count)
+}
+
+fn is_over_limit(recent_count: Int) -> r: bool
+  ensures r or recent_count < 30
+{
+  recent_count >= 30
+}
+
+fn is_non_neg(x: Int) -> r: bool
+  ensures r == (x >= 0)
+{
+  x >= 0
+}
+
+fn in_bounds(x: Int, n: Int) -> r: bool
+  ensures (not r) or (x >= 0 and x < n)
+{
+  x >= 0 and x < n
+}
+
+fn require_under_30(count: Int) -> Int
+  requires count < 30
+{
+  count + 1
+}
+
+fn require_non_neg(x: Int) -> Int
+  requires x >= 0
+{
+  x
+}
+
+fn require_in_bounds(x: Int, n: Int) -> Int
+  requires x >= 0 and x < n
+{
+  x
+}
+
+fn caller_direct(count: Int) -> Int {
+  if can_post(count) { require_under_30(count) } else { 0 }
+}
+
+fn caller_bound(count: Int) -> Int {
+  allowed = can_post_if(count)
+  if allowed { require_under_30(count) } else { 0 }
+}
+
+fn caller_early_return(count: Int) -> Int {
+  if not can_post_early(count) {
+    return 0
+  }
+  require_under_30(count)
+}
+
+fn caller_eq_true(count: Int) -> Int {
+  if can_post_bound(count) == true { require_under_30(count) } else { 0 }
+}
+
+fn caller_else_branch(count: Int) -> Int {
+  if is_over_limit(count) { 0 } else { require_under_30(count) }
+}
+
+fn caller_bicond(x: Int) -> Int {
+  if is_non_neg(x) { require_non_neg(x) } else { 0 }
+}
+
+fn caller_compound(x: Int, n: Int) -> Int {
+  if in_bounds(x, n) { require_in_bounds(x, n) } else { 0 }
+}
+
+fn caller_gated(ok: bool, count: Int) -> Int {
+  if can_post_gated(ok, count) { require_under_30(count) } else { 0 }
+}
+
+fn caller_wrap(count: Int) -> Int {
+  if can_post_wrap(count) { require_under_30(count) } else { 0 }
+}
+
+fn main() <Console, Alloc> {
+  print(\"{caller_direct(10)} {caller_bound(30)} {caller_early_return(5)} {caller_eq_true(29)} {caller_else_branch(12)} {caller_bicond(4)} {caller_compound(2, 5)} {caller_gated(true, 1)} {caller_wrap(3)}\")
+}
+"
+        .to_string(),
+    );
+    check(valid.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{valid}"));
+    assert_eq!(
+        run(&valid),
+        Outcome {
+            stdout: b"11 0 6 30 13 4 2 2 4\n".to_vec(),
+            status: 0,
+        }
+    );
+
+    // Callee bodies that violate their boolean `ensures` must be rejected.
+    let bad_callees = [
+        (
+            "bad_le",
+            "fn bad_le(recent_count: Int) -> r: bool\n  ensures (not r) or recent_count < 30\n{\n  recent_count <= 30\n}\n",
+            "bad_le(10)",
+        ),
+        (
+            "bad_true",
+            "fn bad_true(recent_count: Int) -> r: bool\n  ensures (not r) or recent_count < 30\n{\n  true\n}\n",
+            "bad_true(10)",
+        ),
+        (
+            "bad_bicond",
+            "fn bad_bicond(ok: bool, x: Int) -> r: bool\n  ensures r == (x >= 0)\n{\n  ok and x >= 0\n}\n",
+            "bad_bicond(true, 1)",
+        ),
+        (
+            "bad_else",
+            "fn bad_else(recent_count: Int) -> r: bool\n  ensures r or recent_count < 30\n{\n  recent_count > 30\n}\n",
+            "bad_else(10)",
+        ),
+    ];
+    for (name, def, call) in bad_callees {
+        let src = with_header(format!(
+            "{def}\nfn main() <Console, Alloc> {{\n  print(\"{{{call}}}\")\n}}\n"
+        ));
+        let errors = check(src.as_bytes()).expect_err(&format!("{name} should be rejected"));
+        assert!(
+            errors.iter().any(|e| e.message.contains(name)),
+            "expected error mentioning `{name}`, got {errors:?}"
+        );
+    }
+}
+
+/// Shadowed names, mismatched arguments, and wrong branches must never allow
+/// callee `ensures` facts to prove unrelated caller requirements.
+fn ensures_propagation_is_sound_under_shadowing_and_mismatched_arguments() {
+    let cases = [
+        (
+            "mismatched_bool_arg",
+            "require_under_30",
+            "bad(10, 5)",
+            "\
+fn can_post(x: Int) -> r: bool
+  ensures (not r) or x < 30
+{
+  x < 30
+}
+
+fn require_under_30(count: Int) -> Int
+  requires count < 30
+{
+  count
+}
+
+fn bad(x: Int, y: Int) -> Int {
+  if can_post(y) { require_under_30(x) } else { 0 }
+}
+",
+        ),
+        (
+            "wrong_branch_else",
+            "require_under_30",
+            "bad(10)",
+            "\
+fn can_post(recent_count: Int) -> r: bool
+  ensures (not r) or recent_count < 30
+{
+  recent_count < 30
+}
+
+fn require_under_30(count: Int) -> Int
+  requires count < 30
+{
+  count
+}
+
+fn bad(count: Int) -> Int {
+  if can_post(count) { 0 } else { require_under_30(count) }
+}
+",
+        ),
+        (
+            "shadowed_result_name",
+            "require_under_30",
+            "bad(10)",
+            "\
+fn can_post(recent_count: Int) -> r: bool
+  ensures (not r) or recent_count < 30
+{
+  recent_count < 30
+}
+
+fn require_under_30(count: Int) -> Int
+  requires count < 30
+{
+  count
+}
+
+fn bad(count: Int) -> Int {
+  r = true
+  _ = can_post(count)
+  if r { require_under_30(count) } else { 0 }
+}
+",
+        ),
+        (
+            "shadowed_param_name_in_int_ensures",
+            "require_ge",
+            "bad(10, 5)",
+            "\
+fn at_least(x: Int) -> r: Int
+  ensures r >= x
+{
+  x
+}
+
+fn require_ge(a: Int, b: Int) -> Int
+  requires a >= b
+{
+  a
+}
+
+fn bad(x: Int, y: Int) -> Int {
+  require_ge(at_least(y), x)
+}
+",
+        ),
+    ];
+    for (label, expected_fn, call, body) in cases {
+        let src = with_header(format!(
+            "{body}\nfn main() <Console, Alloc> {{\n  print(\"{{{call}}}\")\n}}\n"
+        ));
+        let errors = check(src.as_bytes()).expect_err(&format!("{label} should be rejected"));
+        assert!(
+            errors.iter().any(|e| e.message.contains(expected_fn)),
+            "case `{label}`: expected error mentioning `{expected_fn}`, got {errors:?}"
+        );
+    }
+}
+

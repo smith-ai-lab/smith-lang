@@ -14,6 +14,7 @@ built:
   - "not an argument that is a name, a call, or an operation, for the kernel to work out, and not a float"
   - "a `requires` and an `ensures` that say [`boundary(s, i)`](text.md#a-piece-of-a-text) of a text parameter, which a call proves and gives of its arguments"
   - "an `ensures` of a function that changes its `mut` parameters and gives no result, over what they hold when it returns and `old` of each, which `arith` proves at each place it returns, from what a field of a whole number was last assigned; a call of such a function with one `mut` parameter, passed a `mut` or a field of one, knows what it ensures, with `old` of the parameter what the place held before the call; a `requires` over a field of a struct parameter, proven of the argument; and `old` refused outside an `ensures`, and of anything but the name of a `mut` parameter"
+  - "a boolean `ensures` on a function that returns `bool`, using the result's name and `bool` parameters with `not`, `and`, `or`, `==`, `!=`, and comparisons of whole numbers, proven at each return and propagated into the caller's `if` and `else` branches (both directly and through a binding), alongside callee `ensures` propagation for bound and nested call arguments"
 ---
 
 # Contracts
@@ -170,16 +171,42 @@ This is refused: "`bigger` has an `ensures`, and its signature does not name its
 
 ## What the caller then knows
 
-The caller takes the `ensures` as a fact about what the call gave. So a result that is known to be within bounds can be added to.
+The caller takes the `ensures` as a fact about what the call gave, whether the result is bound to a name or passed straight to another call. So a result that is known to be within bounds can be added to or passed where a `requires` expects it.
 
 ```
 fn room(x: Byte) -> Byte {
   c = clamp(x, 0, 100)
   c + 100
 }
+
+fn above_ten(x: Byte) -> Byte {
+  gap(clamp(x, 10, 100), 10)
+}
 ```
 
-`room(250)` is `200`. `clamp(x, 0, 100)` gave a `c` that is at most 100, so `c + 100` fits. With `clamp(x, 0, 200)` it is refused, as `c + 100` may be above 255.
+`room(250)` is `200`, and `above_ten(5)` is `0`. `clamp(x, 0, 100)` gave a `c` that is at most 100, so `c + 100` fits. With `clamp(x, 0, 200)` it is refused, as `c + 100` may be above 255. In `above_ten`, `clamp(x, 10, 100)` ensures its result is at least 10, which proves `gap`'s `requires a >= b` with no binding or `if` guard.
+
+A function that returns `bool` may write an `ensures` over its named result with `not`, `and`, `or`, `==`, `!=`, and comparisons of its parameters.
+
+```
+fn can_post(recent_count: Int) -> r: bool
+  ensures (not r) or recent_count < 30
+{
+  recent_count < 30
+}
+
+fn post(count: Int) -> Int
+  requires count < 30
+{
+  count + 1
+}
+
+fn try_post(count: Int) -> Int {
+  if can_post(count) { post(count) } else { 0 }
+}
+```
+
+`try_post(10)` is `11` and `try_post(30)` is `0`. Inside the `if`, `r` is `true`, so `(not r) or count < 30` gives `count < 30` and proves `post(count)`. In an `else` block, `r` is `false`, so an `ensures r or ...` gives the other side. A function whose body does not prove its boolean `ensures` is refused at the return that fails it, as any `ensures` is.
 
 ## A requirement that is worked out
 
