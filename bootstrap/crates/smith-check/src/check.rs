@@ -33,7 +33,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 mod arith;
-pub(crate) use arith::record_proofs;
+pub use arith::record_proofs;
 mod code;
 mod core_term;
 mod effects_with_and_try;
@@ -4093,11 +4093,11 @@ pub struct Checked {
     /// proved for every value of their parameter types, and which are not run.
     pub proved: std::collections::BTreeSet<usize>,
     /// Extracted GPU compute kernels when requested via [`check_gpu_kernels`].
-    pub gpu_kernels: Vec<crate::target::spirv::KernelSpec>,
+    pub gpu_kernels: Vec<crate::gpu::KernelSpec>,
     /// Extracted GPU graphics pipelines (`std.gpu.pipeline`) when requested via [`check_gpu_kernels`].
-    pub gpu_graphics_pipelines: Vec<crate::target::spirv::GraphicsPipelineSpec>,
+    pub gpu_graphics_pipelines: Vec<crate::gpu::GraphicsPipelineSpec>,
     /// Extracted WebAssembly Component specification when requested via [`check_component`].
-    pub component: Option<crate::target::wasm_component::ComponentSpec>,
+    pub component: Option<crate::component::ComponentSpec>,
 }
 
 /// `check`, and the core term of the functions of the file that have one.
@@ -4132,7 +4132,7 @@ pub fn check_only(file: File, library: &Library) -> Result<Checked, Vec<Error>> 
 }
 
 /// `check`, with the text of the prelude given, which is divided now.
-pub(crate) fn check_with_source(
+pub fn check_with_source(
     file: File,
     library: &Library,
     prelude: &str,
@@ -6607,7 +6607,7 @@ impl<'a> Library<'a> {
     }
 
     /// The library with the module of the name given the text.
-    pub(crate) fn with_module(mut self, name: &str, text: &'static str) -> Library<'a> {
+    pub fn with_module(mut self, name: &str, text: &'static str) -> Library<'a> {
         if let Some(slot) = self.overrides.get_mut(name) {
             *slot = (text, false);
         } else if self.include_std
@@ -6715,7 +6715,7 @@ impl<'a> Library<'a> {
     /// `std` is always a module group. Any other prefix is a module group when
     /// `<prefix>` itself is not a module and at least one `<prefix>.<name>` is
     /// a module.
-    pub(crate) fn is_module_group(&self, prefix: &str, names: &[&str]) -> bool {
+    pub fn is_module_group(&self, prefix: &str, names: &[&str]) -> bool {
         if prefix == "std" {
             return true;
         }

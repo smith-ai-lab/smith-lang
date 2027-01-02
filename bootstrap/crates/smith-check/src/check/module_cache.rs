@@ -63,7 +63,7 @@ fn builtin_std_meta(std_idx: usize) -> Option<&'static BuiltinStdMeta> {
 pub(super) fn builtin_std_disk_key(std_idx: usize) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"smith-std-disk-v1");
-    h.update_len_prefixed(cache::BUILD_ID.as_bytes());
+    h.update_len_prefixed(cache::build_id().as_bytes());
     h.update_len_prefixed(library_name(std_idx).as_bytes());
     h.finalize()
 }
@@ -73,7 +73,7 @@ pub(super) fn builtin_std_disk_key(std_idx: usize) -> [u8; 32] {
 pub(super) fn prelude_disk_key() -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"smith-prelude-disk-v1");
-    h.update_len_prefixed(cache::BUILD_ID.as_bytes());
+    h.update_len_prefixed(cache::build_id().as_bytes());
     h.finalize()
 }
 
@@ -114,7 +114,7 @@ impl MerkleGraph {
 
         let mut h = Sha256::new();
         h.update(b"smith-chk-v2");
-        h.update_len_prefixed(cache::BUILD_ID.as_bytes());
+        h.update_len_prefixed(cache::build_id().as_bytes());
         h.update(&[u8::from(build), u8::from(want_component)]);
         h.update_len_prefixed(entry_path.as_bytes());
         h.update_len_prefixed(entry_source.as_bytes());
@@ -151,7 +151,7 @@ impl MerkleGraph {
         {
             let mut h = Sha256::new();
             h.update(b"smith-builtin-std-mod-v1");
-            h.update_len_prefixed(cache::BUILD_ID.as_bytes());
+            h.update_len_prefixed(cache::build_id().as_bytes());
             h.update(&(std_idx as u64).to_le_bytes());
             return Some(h.finalize());
         }
@@ -178,7 +178,7 @@ impl MerkleGraph {
 
         let mut h = Sha256::new();
         h.update(b"smith-mod-v1");
-        h.update_len_prefixed(cache::BUILD_ID.as_bytes());
+        h.update_len_prefixed(cache::build_id().as_bytes());
         h.update_len_prefixed(name.as_bytes());
         h.update(&[u8::from(library.is_embedded(name))]);
         h.update(&source_hash);

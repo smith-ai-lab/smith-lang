@@ -30,7 +30,7 @@ thread_local! {
 }
 
 /// Runs `f` while recording every `(facts, goal, proof)` that `arith` decides.
-pub(crate) fn record_proofs<T>(f: impl FnOnce() -> T) -> (T, Vec<Recorded>) {
+pub fn record_proofs<T>(f: impl FnOnce() -> T) -> (T, Vec<Recorded>) {
     struct Guard(bool);
     impl Drop for Guard {
         fn drop(&mut self) {
