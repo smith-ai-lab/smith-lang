@@ -858,20 +858,14 @@ fn blend_rgba(fg: Rgba, bg: Rgba) -> Rgba {
   if fg.a == 0 {
     return bg
   }
-  fa: u32 = fg.a
-  inv: u32 = 255 - fa
-  fr: u32 = fg.r
-  fg_g: u32 = fg.g
-  fb: u32 = fg.b
-  br: u32 = bg.r
-  bg_g: u32 = bg.g
-  bb: u32 = bg.b
-  r_u: u32 = (fr * fa + br * inv + 127) / 255
-  g_u: u32 = (fg_g * fa + bg_g * inv + 127) / 255
-  b_u: u32 = (fb * fa + bb * inv + 127) / 255
-  r_b: Byte = if r_u <= 255 { r_u } else { 255 }
-  g_b: Byte = if g_u <= 255 { g_u } else { 255 }
-  b_b: Byte = if b_u <= 255 { b_u } else { 255 }
+  fa = fg.a
+  inv = 255 - fa
+  r_v = (fg.r * fa + bg.r * inv + 127) / 255
+  g_v = (fg.g * fa + bg.g * inv + 127) / 255
+  b_v = (fg.b * fa + bg.b * inv + 127) / 255
+  r_b: Byte = if r_v <= 255 { r_v } else { 255 }
+  g_b: Byte = if g_v <= 255 { g_v } else { 255 }
+  b_b: Byte = if b_v <= 255 { b_v } else { 255 }
   Rgba(r: r_b, g: g_b, b: b_b, a: 255)
 }
 
@@ -1003,8 +997,8 @@ pub fn eval_formula[F: Formula[F]](formula: F, trace: List[UiState]) -> EvalOutc
 
 // Atomic boolean predicate over a single `UiState`.
 pub struct StateProp {
-  name: str
-  check: fn(UiState) -> bool
+  pub name: str
+  pub check: fn(UiState) -> bool
 }
 
 impl Formula[StateProp] {
@@ -1031,8 +1025,8 @@ pub fn prop(name: str, check: fn(UiState) -> bool) -> StateProp {
 
 // Atomic diagnostic predicate returning `.none` on pass or `.some(message)` on failure.
 pub struct DiagnosticProp {
-  name: str
-  check: fn(UiState) -> Option[str] <Alloc>
+  pub name: str
+  pub check: fn(UiState) -> Option[str]
 }
 
 impl Formula[DiagnosticProp] {
@@ -1052,13 +1046,13 @@ impl Formula[DiagnosticProp] {
 }
 
 // Builds an atomic diagnostic predicate returning `.none` on pass or `.some(reason)` on failure.
-pub fn check_state(name: str, check: fn(UiState) -> Option[str] <Alloc>) -> DiagnosticProp {
+pub fn check_state(name: str, check: fn(UiState) -> Option[str]) -> DiagnosticProp {
   DiagnosticProp(name: name, check: check)
 }
 
 // Built-in atomic formula: zero horizontal overflow on the current state's `std.view` layout.
 pub struct OverflowProp {
-  tolerance: f32
+  pub tolerance: f32
 }
 
 impl Formula[OverflowProp] {
@@ -1112,7 +1106,7 @@ pub fn valid_a11y() -> A11yProp {
 
 // Built-in atomic formula: WCAG contrast ratio over laid-out `std.view` text boxes.
 pub struct ViewContrastProp {
-  min_ratio: f64
+  pub min_ratio: f64
 }
 
 impl Formula[ViewContrastProp] {
@@ -1139,8 +1133,8 @@ pub fn wcag_contrast(; min_ratio: f64 = 4.5) -> ViewContrastProp {
 
 // Built-in atomic formula: WCAG contrast ratio over `std.style` color token pairs.
 pub struct TokenContrastProp {
-  pairs: List[ContrastPair]
-  dark: bool
+  pub pairs: List[ContrastPair]
+  pub dark: bool
 }
 
 impl Formula[TokenContrastProp] {
@@ -1821,7 +1815,9 @@ fn truncate_step_choices(xs: List[StepChoice], len: Nat) -> List[StepChoice] <Al
   mut acc: List[StepChoice] = []
   limit = if len < xs.size { len } else { xs.size }
   loop i in 0..limit {
-    push(mut acc, copy_step_choice(xs[i]))
+    if i < xs.size {
+      push(mut acc, copy_step_choice(xs[i]))
+    }
   }
   acc
 }
@@ -2125,18 +2121,21 @@ fn explore_app_inner[A: UiApp[A, Model], Model, F: Formula[F]](
           }
           .none {
             // Try shrinking text to 1 character.
-            if si < best_steps.size and best_steps[si].text_choices.size > 1 and evals < max_evals {
-              evals = wrapping_add(evals, 1)
-              one_cand = with_text_choices(best_steps, si, [best_steps[si].text_choices[0]])
-              match replay_candidate(app, spec, one_cand, viewport_w, viewport_h, initial_location) {
-                .some(hit) {
-                  best_steps = hit.steps
-                  best_fail_step = hit.fail_step
-                  best_reason = hit.reason
-                  shrinks = wrapping_add(shrinks, 1)
-                  progressed = true
+            if si < best_steps.size and evals < max_evals {
+              tc = best_steps[si].text_choices
+              if tc.size > 1 {
+                evals = wrapping_add(evals, 1)
+                one_cand = with_text_choices(best_steps, si, [tc[0]])
+                match replay_candidate(app, spec, one_cand, viewport_w, viewport_h, initial_location) {
+                  .some(hit) {
+                    best_steps = hit.steps
+                    best_fail_step = hit.fail_step
+                    best_reason = hit.reason
+                    shrinks = wrapping_add(shrinks, 1)
+                    progressed = true
+                  }
+                  .none { }
                 }
-                .none { }
               }
             }
           }

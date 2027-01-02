@@ -611,7 +611,7 @@ When a trial violates `spec`, `explore` shrinks the failing `UiAction` trace det
 | Combinator | Meaning at trace index `i` |
 | --- | --- |
 | `prop(name, fn(UiState) -> bool)` | Atomic boolean predicate checked on `trace[i]` |
-| `check_state(name, fn(UiState) -> Option[str] <Alloc>)` | Atomic diagnostic predicate (`.none` passes, `.some(reason)` fails) |
+| `check_state(name, fn(UiState) -> Option[str])` | Atomic diagnostic predicate (`.none` passes, `.some(reason)` fails) |
 | `always(f)` | `f` holds at every `j` in `i..trace.size` |
 | `eventually(f)` | `f` holds at some `j` in `i..trace.size` |
 | `next(f)` | `i + 1 < trace.size` and `f` holds at `i + 1` |
