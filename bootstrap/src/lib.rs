@@ -1,26 +1,25 @@
 //! The bootstrap compiler for Smith. It is written in Rust with no
 //! dependencies, and is retired once Smith compiles itself.
 
-pub mod cache;
-mod check;
+pub use smith_check::cache;
+use smith_check::check;
+pub use smith_check::core;
+pub use smith_check::diag;
 pub use smith_syntax::ast;
 pub use smith_syntax::comments;
-pub mod core;
-pub mod diag;
-mod divide;
 pub mod fmt;
-mod function_args;
-pub(crate) use smith_scalar::hash;
-mod item_notes;
-pub mod kernel;
+use smith_check::function_args;
+use smith_check::item_notes;
+pub use smith_check::kernel;
 pub use smith_syntax::lexer;
 pub use smith_syntax::parser;
 pub mod project;
 pub use smith_scalar::scalar;
 pub use smith_target::target;
+mod target_hooks;
 pub mod testing;
-pub mod timings;
-mod values;
+pub use smith_check::timings;
+use smith_check::values;
 pub mod wasm_component_aot;
 pub use wasm_component_aot as bytecode_component;
 pub mod wasm_decode;
@@ -105,6 +104,7 @@ pub fn lower(source: &[u8]) -> Result<scalar::Program, Vec<diag::Error>> {
 }
 
 fn check_gpu_kernels_from_source(source: &[u8]) -> Result<check::Checked, Vec<diag::Error>> {
+    target_hooks::ensure_registered();
     let library = check::Library::standard();
     let mut timings = Timings::new();
     let tokens = lexer::lex(source).map_err(in_order)?;
@@ -133,7 +133,8 @@ pub fn emit_gpu_kernels(
     let checked = check_gpu_kernels_from_source(source)?;
     let mut compiled = Vec::with_capacity(checked.gpu_kernels.len());
     for spec in &checked.gpu_kernels {
-        let kernel = target::spirv::emit_kernel(spec).map_err(|msg| {
+        let target_spec = target_hooks::to_target_kernel(spec);
+        let kernel = target::spirv::emit_kernel(&target_spec).map_err(|msg| {
             vec![diag::Error::new(
                 diag::Pos { line: 1, col: 1 },
                 format!("SPIR-V emission failed for `{}`: {msg}", spec.name),
@@ -153,7 +154,8 @@ pub fn emit_gpu_msl_kernels(
     let checked = check_gpu_kernels_from_source(source)?;
     let mut compiled = Vec::with_capacity(checked.gpu_kernels.len());
     for spec in &checked.gpu_kernels {
-        let kernel = target::msl::emit_kernel(spec).map_err(|msg| {
+        let target_spec = target_hooks::to_target_kernel(spec);
+        let kernel = target::msl::emit_kernel(&target_spec).map_err(|msg| {
             vec![diag::Error::new(
                 diag::Pos { line: 1, col: 1 },
                 format!("MSL emission failed for `{}`: {msg}", spec.name),
@@ -172,7 +174,8 @@ pub fn emit_gpu_graphics_pipelines(
     let checked = check_gpu_kernels_from_source(source)?;
     let mut compiled = Vec::with_capacity(checked.gpu_graphics_pipelines.len());
     for spec in &checked.gpu_graphics_pipelines {
-        let pipe = target::spirv::emit_graphics_pipeline(spec).map_err(|msg| {
+        let target_spec = target_hooks::to_target_graphics_pipeline(spec);
+        let pipe = target::spirv::emit_graphics_pipeline(&target_spec).map_err(|msg| {
             vec![diag::Error::new(
                 diag::Pos { line: 1, col: 1 },
                 format!("SPIR-V graphics emission failed for `{}`: {msg}", spec.name),
@@ -191,7 +194,8 @@ pub fn emit_gpu_msl_graphics_pipelines(
     let checked = check_gpu_kernels_from_source(source)?;
     let mut compiled = Vec::with_capacity(checked.gpu_graphics_pipelines.len());
     for spec in &checked.gpu_graphics_pipelines {
-        let pipe = target::msl::emit_graphics_pipeline(spec).map_err(|msg| {
+        let target_spec = target_hooks::to_target_graphics_pipeline(spec);
+        let pipe = target::msl::emit_graphics_pipeline(&target_spec).map_err(|msg| {
             vec![diag::Error::new(
                 diag::Pos { line: 1, col: 1 },
                 format!("MSL graphics emission failed for `{}`: {msg}", spec.name),
@@ -226,6 +230,7 @@ pub fn prelude_numeric_read(source: &[u8]) -> Result<Vec<String>, Vec<diag::Erro
 /// here as `build.rs` divides `std/prelude.smith`, so that a test can add to a
 /// copy of it.
 pub fn prelude_read_with(prelude: &str, source: &[u8]) -> Result<usize, Vec<diag::Error>> {
+    target_hooks::ensure_registered();
     let tokens = lexer::lex(source).map_err(in_order)?;
     let file = parser::parse(&tokens).map_err(in_order)?;
     check::check_with_source(file, &check::Library::standard(), prelude)
@@ -276,19 +281,7 @@ pub fn holes(source: &[u8]) -> Result<Vec<diag::Error>, Vec<diag::Error>> {
         .map(|checked| in_order(checked.holes.into_iter().map(|h| h.report).collect()))
 }
 
-/// Where a project's modules are.
-pub trait Source {
-    /// The source of the module with a name written as in a `use`, such as
-    /// `db.transaction`, or `None` when no file holds it. A module of the
-    /// standard library is never asked for.
-    fn source(&self, module: &str) -> Option<String>;
-}
-
-impl<F: Fn(&str) -> Option<String>> Source for F {
-    fn source(&self, module: &str) -> Option<String> {
-        self(module)
-    }
-}
+pub use smith_check::Source;
 
 /// The files a project's modules are in.
 pub struct Project<'a> {
@@ -345,6 +338,7 @@ fn check_reports(checked: check::Checked) -> Vec<diag::Error> {
 /// that no file that is built reaches: what its `use` lines and its syntax
 /// say.
 pub fn check_module(name: &str, project: &Project) -> Vec<diag::Error> {
+    target_hooks::ensure_registered();
     let library = project.library();
     match values::run_module(name, &library, || check::check_module(name, &library)) {
         Ok(found) | Err(found) => in_order(found),
@@ -425,6 +419,7 @@ pub fn compile_component(
     let checked = checked_component_in(source, &check::Library::standard(), &mut timings)?;
     let mut spec = checked
         .component
+        .map(target_hooks::to_target_component_spec)
         .unwrap_or_else(|| target::wasm_component::default_spec(&checked.program));
     let program = optimize_component_program(checked.program, &mut spec, &mut timings);
     Ok(target::wasm_component::emit_with_spec(&program, &spec))
@@ -556,6 +551,7 @@ fn emit_component(
 ) -> Result<Built, Vec<diag::Error>> {
     let mut spec = checked
         .component
+        .map(target_hooks::to_target_component_spec)
         .unwrap_or_else(|| target::wasm_component::default_spec(&checked.program));
     let program = optimize_component_program(checked.program, &mut spec, timings);
     Ok(timings.stage("emit", || {
@@ -630,6 +626,7 @@ pub fn lower_in(
     source: &[u8],
     library: &[(&str, &str)],
 ) -> Result<scalar::Program, Vec<diag::Error>> {
+    target_hooks::ensure_registered();
     let tokens = lexer::lex(source).map_err(in_order)?;
     let modules = check::Library::new(library);
     values::run(
@@ -706,6 +703,7 @@ pub fn check_in_embedded(
 /// function made of whole numbers and `bool`, or the errors `compile` reports
 /// before a target is involved.
 pub fn core_terms(source: &[u8]) -> Result<Vec<core::Function>, Vec<diag::Error>> {
+    target_hooks::ensure_registered();
     let tokens = lexer::lex(source).map_err(in_order)?;
     let modules = check::Library::standard();
     values::run(
@@ -751,6 +749,7 @@ fn checked_in_mode(
     timings: &mut Timings,
     build: bool,
 ) -> Result<check::Checked, Vec<diag::Error>> {
+    target_hooks::ensure_registered();
     let tokens = timings
         .stage("lex", || lexer::lex(source))
         .map_err(in_order)?;
@@ -782,6 +781,7 @@ fn checked_component_in(
     library: &check::Library,
     timings: &mut Timings,
 ) -> Result<check::Checked, Vec<diag::Error>> {
+    target_hooks::ensure_registered();
     let tokens = timings
         .stage("lex", || lexer::lex(source))
         .map_err(in_order)?;
@@ -828,6 +828,7 @@ fn in_order(mut errors: Vec<diag::Error>) -> Vec<diag::Error> {
 /// library, each read whole and checked whole, whether or not a program reaches
 /// what is in it. The parts, numbered from 0, hold every module once.
 pub fn check_standard_library_part(part: usize, parts: usize) -> Vec<diag::Error> {
+    target_hooks::ensure_registered();
     in_order(check::check_standard_library_part(part, parts))
 }
 
@@ -840,5 +841,6 @@ pub fn modules_whose_held_names_differ() -> Vec<String> {
 /// The errors in every module of a library, given as a name and a source each,
 /// read whole and checked whole.
 pub fn check_library(modules: &[(&str, &str)]) -> Vec<diag::Error> {
+    target_hooks::ensure_registered();
     in_order(check::check_library(&check::Library::new(modules)))
 }

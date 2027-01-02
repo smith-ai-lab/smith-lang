@@ -14,7 +14,7 @@ use smith_scalar::scalar_codec::{decode_program, encode_program};
 
 use super::codec::{Decoder, Encoder};
 
-use crate::target::wasm_component::{ComponentSpec, WitFunc, WitInterface, WitType};
+use crate::component::{ComponentSpec, WitFunc, WitInterface, WitType};
 
 /// Encodes a `Checked` result (valid program, warnings, holes, proved tests,
 /// prelude telemetry, and optional WebAssembly component spec) into bytes.
@@ -85,7 +85,7 @@ fn decode_component_spec(r: &mut Decoder<'_>, program: &Program) -> Option<Compo
     let imports = r.vec(decode_wit_interface)?;
     let exports = r.vec(decode_wit_func)?;
     let export_start_as_main = r.bool()?;
-    let builtin_imports = crate::target::wasm::imports(program);
+    let builtin_imports = crate::hooks::get().wasm_builtin_imports(program);
     Some(ComponentSpec {
         package,
         world,
