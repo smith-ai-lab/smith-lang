@@ -1,13 +1,13 @@
 ---
 type: specification
 title: UI
-description: std.ui and std.ui.explore, with the client Ui effect (render, swap, set_attr, measure, get_value, set_value, get_checked, set_checked, push_url, replace_url, location, focus, blur, scroll_into_view, show_modal, close_dialog, show_popover, hide_popover, toggle_popover, set_timeout, clear_timeout, request_animation_frame, cancel_animation_frame, storage_get, storage_set, storage_remove, idb_get, idb_set, idb_delete, idb_list, webauthn_create, webauthn_get, clipboard_write, is_online), Rect, SwapMode (including morph and outer_morph), the in-memory capture handler, declarative hypermedia, OOB, and client event helpers built on std.html, typed event dispatch, the strict-CSP browser runtime script, and autonomous temporal UI exploration with LTL combinators, interactive extractors, and structural/a11y/WCAG contrast invariants.
+description: std.ui, std.ui.explore, and std.ui.cdp, with the client Ui effect (render, swap, set_attr, measure, get_value, set_value, get_checked, set_checked, push_url, replace_url, location, focus, blur, scroll_into_view, show_modal, close_dialog, show_popover, hide_popover, toggle_popover, set_timeout, clear_timeout, request_animation_frame, cancel_animation_frame, storage_get, storage_set, storage_remove, idb_get, idb_set, idb_delete, idb_list, webauthn_create, webauthn_get, clipboard_write, is_online), Rect, SwapMode (including morph and outer_morph), the in-memory capture handler, declarative hypermedia, OOB, and client event helpers built on std.html, typed event dispatch, the strict-CSP browser runtime script, autonomous temporal UI exploration with LTL combinators, interactive extractors, and structural/a11y/WCAG contrast invariants, and an optional headless Chromium CDP driver with action traces and failure screenshots.
 status: built
 ---
 
 # UI
 
-`std.ui` provides declarative hypermedia and client event markup helpers built on [`std.html`](html.md), alongside the client `Ui` [effect](../language/effect-declarations.md), its in-memory `capture` handler for unit tests, typed JSON event dispatch for `--target wasm_component` clients, and the strict-CSP browser runtime (`runtime_js`). Its submodule `std.ui.explore` provides Bombadil-style autonomous temporal UI exploration over an in-memory `Ui` / [`std.view`](view.md) runtime with LTL combinators, interactive element extractors, structural/ARIA/WCAG contrast invariants, and deterministic trace shrinking.
+`std.ui` provides declarative hypermedia and client event markup helpers built on [`std.html`](html.md), alongside the client `Ui` [effect](../language/effect-declarations.md), its in-memory `capture` handler for unit tests, typed JSON event dispatch for `--target wasm_component` clients, and the strict-CSP browser runtime (`runtime_js`). Its submodule `std.ui.explore` provides Bombadil-style autonomous temporal UI exploration over an in-memory `Ui` / [`std.view`](view.md) runtime with LTL combinators, interactive element extractors, structural/ARIA/WCAG contrast invariants, and deterministic trace shrinking. Its optional submodule `std.ui.cdp` runs the exact same `std.ui.explore` temporal `Formula` specifications against a live HTTP/Wasm server in headless Chromium over Chrome DevTools Protocol (CDP), recording action traces and capturing PNG screenshots on failure.
 
 ## Types
 
@@ -636,6 +636,130 @@ Each `UiState` snapshot exposes the parsed `root: view.Node`, computed `layout: 
 - **ARIA, landmark, list, and label checks (`valid_a11y()` / `check_a11y(root)`)**: verifies no duplicate `id` attributes, at most one `<main>` / `role="main"` landmark, valid `<ul>`/`<ol>`/`<li>` nesting, accessible names on `<button>` and `<a href>`, `alt` attributes on non-decorative `<img>`, labels on interactive form controls, and valid `aria-labelledby` targets.
 - **WCAG 2.1 contrast (`wcag_contrast(; min_ratio: f64 = 4.5)` / `check_view_contrast(layout; min_ratio)` and `wcag_token_contrast(pairs; dark)` / `check_token_contrast(pairs; dark)`)**: computes exact WCAG 2.1 relative luminance (`relative_luminance`), alpha-composited contrast ratios (`rgba_contrast_ratio`, `contrast_ratio(fg, bg; dark)` over [`std.style`](style.md) `Color` tokens), and checks both `ContrastPair` token lists (in light or dark mode) and inherited foreground/background colors across laid-out `std.view` text boxes.
 
+## Headless Chromium CDP driver (`std.ui.cdp`)
+
+`std.ui.cdp` runs the exact same `std.ui.explore` `Formula[F]` temporal specifications against a live HTTP/Wasm application in headless Chromium over Chrome DevTools Protocol (CDP), using [`std.net`](net.md) (`Net`) for HTTP `/json` target discovery and RFC 6455 WebSocket JSON-RPC transport.
+
+### Running a spec against headless Chromium
+
+Start Chromium with remote debugging enabled (or build the argument list with `chromium_args`):
+
+```sh
+chromium --headless=new --remote-debugging-port=9222 --disable-gpu http://127.0.0.1:8080/
+```
+
+Then pass the exact same `Formula[F]` you use with `std.ui.explore.explore` to `explore_cdp` or `explore_cdp_report`:
+
+```
+use std.net (Net)
+use std.test (Failed)
+use std.ui.cdp (cdp_config, explore_cdp)
+use std.ui.explore (always, both, eventually, implies, no_horizontal_overflow, prop, valid_a11y, wcag_contrast)
+
+fn verify_in_chromium() -> Result[(), Failed] <Net, Alloc> {
+  spec = both(
+    always(both(no_horizontal_overflow(), both(valid_a11y(), wcag_contrast()))),
+    always(implies(
+      prop("at_root") { s -> s.location == "/" },
+      eventually(prop("confirmed") { s -> s.location == "/done" }),
+    )),
+  )
+  cfg = cdp_config(
+    "http://127.0.0.1:8080/",
+    port: 9222,
+    viewport_width: 360.0,
+    viewport_height: 640.0,
+    trials: 5,
+    max_steps: 10,
+    seed: 1,
+  )
+  explore_cdp(cfg, spec)
+}
+```
+
+When `ws_path` is empty, `explore_cdp` discovers the first page target's `webSocketDebuggerUrl` from `http://{host}:{port}/json`. On each trial it navigates to `config.url` via `Page.navigate`, snapshots the live DOM, location, form control values/checked state, and computed bounding rectangles and colors (`getBoundingClientRect` and `getComputedStyle`) into `std.ui.explore.UiState`, executes seeded `UiAction`s via `Runtime.evaluate`, and evaluates the `Formula[F]` trace unchanged.
+
+When a trial fails, `explore_cdp_report` prefix-truncates to the failing step when possible, captures a PNG screenshot via `Page.captureScreenshot` (decoded from base64 into `CdpFailure.screenshot_png: Option[List[Byte]]`), and returns the failing `actions`, formatted `trace`, `seed`, `trial`, `fail_step`, and `reason`. Write the PNG bytes to disk with `save_screenshot(path, bytes)` under [`Fs`](fs.md).
+
+### Low-level CDP session API
+
+```
+enum CdpError {
+  connect_failed: str
+  http_error: str
+  websocket_error: str
+  protocol_error: str
+  invalid_url: str
+  target_not_found: str
+  screenshot_error: str
+}
+
+struct WsEndpoint {
+  host: str
+  port: 1..65536
+  path: str
+}
+
+struct CdpConfig {
+  host: str
+  port: 1..65536
+  ws_path: str
+  url: str
+  viewport_width: f32
+  viewport_height: f32
+  trials: Nat
+  max_steps: Nat
+  seed: u64
+  capture_screenshot: bool
+}
+
+struct CdpFailure {
+  reason: str
+  seed: u64
+  trial: Nat
+  fail_step: Nat
+  actions: List[UiAction]
+  trace: str
+  screenshot_png: Option[List[Byte]]
+}
+
+enum CdpOutcome {
+  passed
+  failed: CdpFailure
+}
+
+fn cdp_config(
+  url: str;
+  host: str = "127.0.0.1",
+  port: 1..65536 = 9222,
+  ws_path: str = "",
+  viewport_width: f32 = 1280.0,
+  viewport_height: f32 = 720.0,
+  trials: Nat = 10,
+  max_steps: Nat = 20,
+  seed: u64 = 1,
+  capture_screenshot: bool = true,
+) -> CdpConfig
+
+fn chromium_args(url: str; port: 1..65536 = 9222, headless: bool = true, no_sandbox: bool = false) -> List[str] <Alloc>
+fn parse_ws_url(url: str) -> Result[WsEndpoint, CdpError] <Alloc>
+fn discover_ws_url(host: str, port: 1..65536) -> Result[str, CdpError] <Net, Alloc>
+fn connect(host: str, port: 1..65536, ws_path: str) -> Result[CdpSession, CdpError] <Net, Alloc>
+fn close_session(session: take CdpSession) <Net, Alloc>
+fn send_command(session: mut CdpSession, method: str, params_json: str) -> Result[str, CdpError] <Net, Alloc>
+fn navigate(session: mut CdpSession, url: str) -> Result[(), CdpError] <Net, Alloc>
+fn set_viewport(session: mut CdpSession, width: f32, height: f32) -> Result[(), CdpError] <Net, Alloc>
+fn evaluate(session: mut CdpSession, expression: str) -> Result[str, CdpError] <Net, Alloc>
+fn capture_screenshot(session: mut CdpSession) -> Result[List[Byte], CdpError] <Net, Alloc>
+fn snapshot_state(session: mut CdpSession, step: Nat, viewport_width: f32, viewport_height: f32) -> Result[UiState, CdpError] <Net, Alloc>
+fn execute_action(session: mut CdpSession, action: UiAction) -> Result[(), CdpError] <Net, Alloc>
+fn explore_cdp_report[F: Formula[F]](config: CdpConfig, spec: F) -> Result[CdpOutcome, CdpError] <Net, Alloc>
+fn explore_cdp[F: Formula[F]](config: CdpConfig, spec: F) -> Result[(), Failed] <Net, Alloc>
+fn save_screenshot(path: str, png_bytes: List[Byte]) -> Result[(), FsError] <Fs>
+```
+
+`CdpSession` is linear (`without Copy`, `without Discard`) and must be closed with `close_session(take session)`.
+
 ## The forms
 
 | Written | Is |
@@ -666,3 +790,5 @@ Each `UiState` snapshot exposes the parsed `root: view.Node`, computed `layout: 
 | `always` / `eventually` / `next` / `implies` / `both` / `either` / `negate` / `prop` / `check_state` | LTL combinators evaluated over `List[UiState]` traces (`std.ui.explore`) |
 | `extract_links` / `extract_buttons` / `extract_forms` / `extract_inputs` / `extract_actions` | Built-in interactive element extractors over `std.view.Node` and `UiState` (`std.ui.explore`) |
 | `no_horizontal_overflow` / `valid_a11y` / `wcag_contrast` / `wcag_token_contrast` / `contrast_ratio` | Built-in structural overflow, ARIA/landmark/list, and WCAG 2.1 contrast invariants (`std.ui.explore`) |
+| `explore_cdp(config, spec)` / `explore_cdp_report(config, spec)` | Runs the same `Formula[F]` temporal spec against headless Chromium over CDP with failure action traces and PNG screenshots (`std.ui.cdp`) |
+| `discover_ws_url` / `connect` / `close_session` / `navigate` / `set_viewport` / `evaluate` / `snapshot_state` / `execute_action` / `capture_screenshot` / `save_screenshot` | Low-level CDP HTTP `/json` discovery, WebSocket JSON-RPC session, DOM snapshot, action execution, and PNG screenshot helpers (`std.ui.cdp`) |
