@@ -19,6 +19,7 @@ built:
   - "a lambda bound to a name that leaves a type out, with no call of it in the same body to give the types, or called with what its own calls give so that the range grows with each look, refused with where to write them"
   - "a float literal (including unary `-`) in a comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) in either operand order, both in normal code and inside `expect { ... }`, or inside a tuple or `Convert.convert` argument whose expected type or matching `impl` fixes the float type, taking that float type (`f32` or `f64`) without implicit widening between `f32` and `f64`"
   - "a list literal (including `[]` and nested list literals) on either side of `==` or `!=`, both in normal code and inside `expect { ... }`, taking the `List[T]` or fixed-size array type of the other operand"
+  - "an enum shorthand (such as `.none`, `.some(42)`, `.ok(1)`, `.err(\"bad\")`, or a custom enum case) or unannotated generic enum case (such as `Option.none`, `Option.some(42)`, or `Result.ok(1)`) on either side of `==` or `!=`, both in normal code and inside `expect { ... }`, taking the enum type and type arguments of the other operand"
   - "a call argument whose own type parameters appear only in its return type (such as `sql.table(\"...\")` or a generic/trait call with a return-only type parameter), waiting for later arguments or the surrounding expected type to settle its type arguments, and refused when nothing settles them"
 ---
 
@@ -329,7 +330,7 @@ fn none() {
 
 This is refused: "an array of nothing has no element to say its type, so it is written where a type is expected", with the fix "write its type, as in `xs: List[Nat] = []`".
 
-A use settles it too: `xs = []` that is passed to a function whose parameter is a `List[0..256]` is that list. An option settles the same way, so `mut o = .none` with `o = .some(7)` in one branch and `o` as the result of a function that gives an `Option[Nat]` is an `Option[Nat]`. A use gives the type where it holds everything that is put in, and where it does not, the elements are what is put in and the use is refused.
+A use settles it too: `xs = []` that is passed to a function whose parameter is a `List[0..256]` is that list. An option settles the same way, so `mut o = .none` with `o = .some(7)` in one branch and `o` as the result of a function that gives an `Option[Nat]` is an `Option[Nat]`. In a comparison (`==` or `!=`), in either operand order and both in normal expressions and inside `expect { ... }`, an enum shorthand (such as `.none`, `.some(42)`, `.ok(1)`, `.err("bad")`) or unannotated generic enum case (such as `Option.none`, `Option.some(42)`, or `Result.ok(1)`) takes the enum type and type arguments of the other operand. A use gives the type where it holds everything that is put in, and where it does not, the elements are what is put in and the use is refused.
 
 ```
 use std.list (push)

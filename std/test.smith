@@ -34,8 +34,16 @@ fn is_literal[T](side: Code[T]) -> bool {
   }
 }
 
-fn is_list_literal[T](side: Code[T]) -> bool {
-  __code_kind(side) == "make" and __code_label(side) == "list"
+fn needs_peer_type[T](side: Code[T]) -> bool {
+  if __code_kind(side) != "make" {
+    return false
+  }
+  label = __code_label(side)
+  if label == "list" {
+    return true
+  }
+  bytes = label.bytes
+  bytes.size > 0 and bytes[0] == 46
 }
 
 fn expect_eq_same[T](
@@ -161,8 +169,8 @@ pub fn expect(check: Code[fn() -> bool]) -> Code[Result[(), Failed]] {
     code { run(a) == run(b) } {
       a_lit = is_literal(a)
       b_lit = is_literal(b)
-      a_list = is_list_literal(a)
-      b_list = is_list_literal(b)
+      a_peer = needs_peer_type(a)
+      b_peer = needs_peer_type(b)
       if a_lit and b_lit {
         code {
           res: Result[(), Failed] = if run(a) == run(b) {
@@ -216,11 +224,11 @@ pub fn expect(check: Code[fn() -> bool]) -> Code[Result[(), Failed]] {
           }
           res
         }
-      } else if b_list and not a_list {
+      } else if b_peer and not a_peer {
         code {
           expect_eq_same(run(a), run(b), run(path), run(line), run(column), run(text))
         }
-      } else if a_list and not b_list {
+      } else if a_peer and not b_peer {
         code {
           expect_eq_same_rev(run(b), run(a), run(path), run(line), run(column), run(text))
         }
@@ -248,8 +256,8 @@ pub fn expect(check: Code[fn() -> bool]) -> Code[Result[(), Failed]] {
     code { run(a) != run(b) } {
       a_lit = is_literal(a)
       b_lit = is_literal(b)
-      a_list = is_list_literal(a)
-      b_list = is_list_literal(b)
+      a_peer = needs_peer_type(a)
+      b_peer = needs_peer_type(b)
       if a_lit and b_lit {
         code {
           res: Result[(), Failed] = if run(a) != run(b) {
@@ -303,11 +311,11 @@ pub fn expect(check: Code[fn() -> bool]) -> Code[Result[(), Failed]] {
           }
           res
         }
-      } else if b_list and not a_list {
+      } else if b_peer and not a_peer {
         code {
           expect_ne_same(run(a), run(b), run(path), run(line), run(column), run(text))
         }
-      } else if a_list and not b_list {
+      } else if a_peer and not b_peer {
         code {
           expect_ne_same_rev(run(b), run(a), run(path), run(line), run(column), run(text))
         }
