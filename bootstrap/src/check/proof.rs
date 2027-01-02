@@ -192,10 +192,16 @@ pub(super) struct Facts {
     /// The variable of each field, by its path: one field is one variable,
     /// whichever range the place that made it knew, and the narrowest is kept.
     fields: HashMap<String, usize>,
+    /// The variable of each call, by `addr(call)`: one call is one variable,
+    /// whichever range the place that made it knew, and the narrowest is kept.
+    calls: HashMap<usize, usize>,
     fresh: usize,
     /// While a function's contract is read at a call, the sum each of its
     /// parameters, and its result, stands for there.
     subst: Option<HashMap<String, Lin>>,
+    /// While a function's contract is read at a call, the `(true, false)`
+    /// formulas each `bool` parameter and `bool` result stands for there.
+    bool_subst: Option<HashMap<String, (Formula, Formula)>>,
     /// All names bound in the active `subst` scope (parameters, struct fields,
     /// `result_name`, and enum `ensures` pattern bindings), so a bound name
     /// without a `Lin` or `place` never falls through to an imported top-level
@@ -249,6 +255,9 @@ pub(super) struct Facts {
     /// Postcondition argument snapshots for calls that return an enum whose
     /// function has an `ensures match r { ... }`, keyed by `addr(call)`.
     enum_calls: HashMap<usize, EnumEnsures>,
+    /// Variable IDs (0..=1) for calls returning `bool` whose callee has
+    /// boolean `ensures` postconditions, keyed by `addr(call)`.
+    bool_calls: HashMap<usize, usize>,
     /// Local bindings (by index in `body.names`) that hold the result of an
     /// enum-returning call with an `ensures match r { ... }`.
     enum_names: Vec<(usize, EnumEnsures)>,
@@ -444,6 +453,18 @@ impl Facts {
                 return id;
             }
             self.fields.insert(path.clone(), self.keys.len());
+            self.keys.push(key);
+            return self.keys.len() - 1;
+        }
+        if let Key::Call(call_addr, lo, hi) = &key {
+            if let Some(&id) = self.calls.get(call_addr) {
+                if let Key::Call(_, least, most) = &mut self.keys[id] {
+                    *least = (*least).max(*lo);
+                    *most = (*most).min(*hi);
+                }
+                return id;
+            }
+            self.calls.insert(*call_addr, self.keys.len());
             self.keys.push(key);
             return self.keys.len() - 1;
         }
@@ -1382,6 +1403,22 @@ fn at_least_zero(lin: Lin) -> Formula {
     Formula::Ge(lin)
 }
 
+/// `id == 1` when `holds`, or `id == 0` when `!holds`, for a `0..=1` bool variable.
+fn bool_atom(id: usize, holds: bool) -> Formula {
+    let lin = if holds {
+        Lin {
+            terms: BTreeMap::from([(id, 1)]),
+            constant: -1,
+        }
+    } else {
+        Lin {
+            terms: BTreeMap::from([(id, -1)]),
+            constant: 0,
+        }
+    };
+    Formula::Ge(lin)
+}
+
 impl<'a> Checker<'a> {
     fn builder<'b>(
         &'b self,
@@ -1448,20 +1485,6 @@ impl<'a> Checker<'a> {
             (Some(a), Some(b)) => Some(Formula::Or(vec![a, b])),
             _ => None,
         };
-        let bool_atom = |id: usize, holds: bool| {
-            let lin = if holds {
-                Lin {
-                    terms: BTreeMap::from([(id, 1)]),
-                    constant: -1,
-                }
-            } else {
-                Lin {
-                    terms: BTreeMap::from([(id, -1)]),
-                    constant: 0,
-                }
-            };
-            Formula::Ge(lin)
-        };
         match cond {
             Expr::Name { name, .. }
             | Expr::Case {
@@ -1476,7 +1499,11 @@ impl<'a> Checker<'a> {
                     Formula::Or(Vec::new())
                 })
             }
-            Expr::Name { name, .. } if facts.subst.is_none() => {
+            Expr::Name { name, .. } if facts.subst.is_some() => {
+                let (t, f) = facts.bool_subst.as_ref()?.get(name)?;
+                Some(if holds { t.clone() } else { f.clone() })
+            }
+            Expr::Name { name, .. } => {
                 let at = body.names.iter().rposition(|(n, _)| n == name)?;
                 if body.names[at].1 != self.defs.bool_ty() || body.vars.contains(name) {
                     return None;
@@ -1485,11 +1512,14 @@ impl<'a> Checker<'a> {
                     return Some(if holds { t.clone() } else { f.clone() });
                 }
                 if !exact {
-                    return facts
-                        .bool_facts
-                        .iter()
-                        .rfind(|(k, ..)| *k == at)
-                        .and_then(|(_, t, f)| if holds { t.clone() } else { f.clone() });
+                    if let Some((_, t, f)) = facts.bool_facts.iter().rfind(|(k, ..)| *k == at) {
+                        return if holds { t.clone() } else { f.clone() };
+                    }
+                    if body.contract {
+                        let id = facts.id(Key::Name(at, 0, 1));
+                        return Some(bool_atom(id, holds));
+                    }
+                    return None;
                 }
                 let id = facts.id(Key::Name(at, 0, 1));
                 Some(bool_atom(id, holds))
@@ -1563,32 +1593,28 @@ impl<'a> Checker<'a> {
                         Some(Formula::Or(vec![up, down]))
                     };
                 }
-                if exact && facts.subst.is_none() {
-                    let bool_ty = self.defs.bool_ty();
-                    if self.expr_type(addr(a)) == Some(&bool_ty)
-                        && self.expr_type(addr(b)) == Some(&bool_ty)
-                    {
-                        let lt = self.said_in(body, facts, a, true, true)?;
-                        let lf = self.said_in(body, facts, a, false, true)?;
-                        let rt = self.said_in(body, facts, b, true, true)?;
-                        let rf = self.said_in(body, facts, b, false, true)?;
-                        return Some(if holds {
-                            Formula::Or(vec![
-                                Formula::And(vec![lt, rt]),
-                                Formula::And(vec![lf, rf]),
-                            ])
-                        } else {
-                            Formula::Or(vec![
-                                Formula::And(vec![lt, rf]),
-                                Formula::And(vec![lf, rt]),
-                            ])
-                        });
-                    }
+                if let (Some(lt), Some(lf), Some(rt), Some(rf)) = (
+                    self.said_in(body, facts, a, true, true),
+                    self.said_in(body, facts, a, false, true),
+                    self.said_in(body, facts, b, true, true),
+                    self.said_in(body, facts, b, false, true),
+                ) {
+                    return Some(if holds {
+                        Formula::Or(vec![Formula::And(vec![lt, rt]), Formula::And(vec![lf, rf])])
+                    } else {
+                        Formula::Or(vec![Formula::And(vec![lt, rf]), Formula::And(vec![lf, rt])])
+                    });
                 }
                 None
             }
             Expr::Call(call) if super::lists_and_text::is_boundary(self.defs, call) => {
                 self.said_boundary(body, facts, call, holds)
+            }
+            Expr::Call(call)
+                if facts.subst.is_none() && facts.bool_calls.contains_key(&addr(call)) =>
+            {
+                let id = facts.bool_calls[&addr(call)];
+                Some(bool_atom(id, holds))
             }
             Expr::Call(call) => match self.trait_function_of(facts, call) {
                 Some((k, fi)) => self.said_trait(body, facts, call, (k, fi), holds, exact),
@@ -3550,11 +3576,33 @@ fn boundary_ways(facts: &Facts, bound: &Bound, known: &[usize]) -> Option<Vec<Fo
     Some(ways)
 }
 
+/// Whether `m` is a desugared `<`, `<=`, `>`, or `>=` comparison (`match Ord.compare(a, b) { ... }`).
+fn is_order_comparison(m: &Match) -> bool {
+    matches!(m.form, Form::Match)
+        && matches!(
+            &m.of,
+            Expr::Call(call)
+                if call.qualifier.as_ref().is_some_and(|(q, _)| q.split('@').next() == Some("Ord"))
+                    && call.callee == "compare"
+                    && call.args.len() == 2
+        )
+        && m.arms.iter().all(|arm| {
+            matches!(&arm.pattern, Pattern::Case { name, .. } if matches!(name.as_str(), "less" | "equal" | "greater"))
+                && matches!(
+                    arm.body.as_slice(),
+                    [Stmt::Expr(Expr::Name { name, .. } | Expr::Case { name, .. })]
+                        if matches!(name.split('@').next(), Some("true" | "false"))
+                )
+        })
+}
+
 /// The places of the expressions that `expr` can end with: `expr` itself, or
 /// those the blocks of an `if` or `match` end with.
 pub(super) fn expr_tails(expr: &Expr, out: &mut Vec<usize>) {
     match expr {
-        Expr::Match(m) if matches!(m.form, Form::If { .. } | Form::Match) => {
+        Expr::Match(m)
+            if matches!(m.form, Form::If { .. } | Form::Match) && !is_order_comparison(m) =>
+        {
             for arm in &m.arms {
                 tails(&arm.body, out);
             }
@@ -3809,11 +3857,21 @@ impl<'a> Checker<'a> {
                 }
                 Form::If { .. } | Form::Try | Form::Fallback | Form::Is => false,
             },
-            Expr::Name { name, .. } => name == "true" || name == "false",
+            Expr::Name { name, .. } => {
+                name == "true"
+                    || name == "false"
+                    || body
+                        .names
+                        .iter()
+                        .rev()
+                        .find(|(n, _)| n == name)
+                        .is_some_and(|(_, ty)| *ty == self.defs.bool_ty())
+            }
             _ => {
                 let mut facts = Facts::default();
                 matches!(e, Expr::Call(_))
-                    && (self.said(body, &mut facts, e, true).is_some()
+                    && (self.said_exact(body, &mut facts, e, true).is_some()
+                        || self.said(body, &mut facts, e, true).is_some()
                         || matches!(e, Expr::Call(c) if self.kernel_predicate(c).is_some()))
             }
         }
@@ -3866,6 +3924,7 @@ impl<'a> Checker<'a> {
         }
         let mut facts = std::mem::take(&mut body.facts);
         let mut sums = HashMap::new();
+        let mut bool_subst: HashMap<String, (Formula, Formula)> = HashMap::new();
         let mut texts: HashMap<String, String> = HashMap::new();
         let mut paths: HashMap<String, String> = HashMap::new();
         let mut places: HashMap<String, String> = HashMap::new();
@@ -3941,6 +4000,44 @@ impl<'a> Checker<'a> {
                 texts.insert(name.clone(), written_expr(arg));
                 continue;
             }
+            if *ty == self.defs.bool_ty() {
+                if !is_default {
+                    let pair = match (
+                        self.said_exact(body, &mut facts, arg, true),
+                        self.said_exact(body, &mut facts, arg, false),
+                    ) {
+                        (Some(t), Some(f)) => (t, f),
+                        _ => {
+                            facts.fresh += 1;
+                            let id = facts.id(Key::Fresh(facts.fresh, 0, 1));
+                            (bool_atom(id, true), bool_atom(id, false))
+                        }
+                    };
+                    bool_subst.insert(name.clone(), pair);
+                } else if let Expr::Name { name: lit, .. }
+                | Expr::Case {
+                    name: lit,
+                    payload: None,
+                    ..
+                } = arg
+                    && matches!(lit.split('@').next(), Some("true" | "false"))
+                {
+                    let is_true = lit.split('@').next() == Some("true");
+                    let t = if is_true {
+                        Formula::And(Vec::new())
+                    } else {
+                        Formula::Or(Vec::new())
+                    };
+                    let f = if is_true {
+                        Formula::Or(Vec::new())
+                    } else {
+                        Formula::And(Vec::new())
+                    };
+                    bool_subst.insert(name.clone(), (t, f));
+                }
+                texts.insert(name.clone(), written_expr(arg));
+                continue;
+            }
             if !matches!(ty, Ty::Int(_)) {
                 continue;
             }
@@ -3965,6 +4062,7 @@ impl<'a> Checker<'a> {
         }
         let bound: HashSet<String> = callee.params.iter().map(|p| p.name.clone()).collect();
         facts.subst = Some(sums);
+        facts.bool_subst = Some(bool_subst);
         facts.subst_bound = Some(bound);
         facts.paths = Some(paths);
         facts.places = Some(places);
@@ -4077,6 +4175,29 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        if let Some((name, _)) = &callee.result_name
+            && sig.gives == self.defs.bool_ty()
+            && !callee.ensures.is_empty()
+        {
+            let id = facts.id(Key::Call(key, 0, 1));
+            facts.bool_calls.insert(key, id);
+            facts
+                .bool_subst
+                .as_mut()
+                .expect("set above")
+                .insert(name.clone(), (bool_atom(id, true), bool_atom(id, false)));
+            for ensured in &callee.ensures {
+                if matches!(ensured, Expr::Match(m) if matches!(m.form, Form::Match)) {
+                    continue;
+                }
+                if let Some(said) = self
+                    .said_exact(body, &mut facts, ensured, true)
+                    .or_else(|| self.said(body, &mut facts, ensured, true))
+                {
+                    facts.known.push(said);
+                }
+            }
+        }
         if callee.result_name.is_some()
             && matches!(sig.gives, Ty::Enum(..))
             && !callee.ensures.is_empty()
@@ -4114,6 +4235,7 @@ impl<'a> Checker<'a> {
             facts.known.extend(said);
         }
         facts.subst = None;
+        facts.bool_subst = None;
         facts.subst_bound = None;
         facts.paths = None;
         facts.places = None;
@@ -4335,6 +4457,13 @@ impl<'a> Checker<'a> {
         if let (Some((name, _)), Ty::Enum(enum_id, enum_args)) =
             (&f.result_name, body.gives.clone())
         {
+            if body.gives == self.defs.bool_ty()
+                && f.ensures
+                    .iter()
+                    .all(|e| !matches!(e, Expr::Match(m) if matches!(m.form, Form::Match)))
+            {
+                return self.ensure_bool(body, f, e, name);
+            }
             return self.ensure_enum(body, f, e, name, enum_id, &enum_args);
         }
         let (Some((name, _)), Ty::Int(t)) = (&f.result_name, body.gives.clone()) else {
@@ -4411,6 +4540,64 @@ impl<'a> Checker<'a> {
         }
         facts.reset(&mark);
         body.facts = facts;
+    }
+
+    /// At the end of a body that returns `bool`, proves every boolean `ensures`
+    /// about the result name `name` against the returned expression `e`.
+    fn ensure_bool(&mut self, body: &mut Body<'a>, f: &'a Function, e: &Expr, name: &str) {
+        if body.skip_proofs || matches!(e, Expr::Hole { .. }) || !Self::decided(body) {
+            return;
+        }
+        let mut facts = std::mem::take(&mut body.facts);
+        let mark = facts.mark();
+        // Translate `e` in the outer scope before pushing `name` so `name`
+        // cannot shadow anything referenced in `e`.
+        let t_said = self.said(body, &mut facts, e, true);
+        let f_said = self.said(body, &mut facts, e, false);
+        let t_exact = self.said_exact(body, &mut facts, e, true);
+        let f_exact = self.said_exact(body, &mut facts, e, false);
+        let at = body.names.len();
+        body.names.push((name.to_string(), body.gives.clone()));
+        let id = facts.id(Key::Name(at, 0, 1));
+        for t in [t_said, t_exact].into_iter().flatten() {
+            let fact = Formula::Or(vec![bool_atom(id, false), t]);
+            if !facts.known.contains(&fact) {
+                facts.known.push(fact);
+            }
+        }
+        for fl in [f_said, f_exact].into_iter().flatten() {
+            let fact = Formula::Or(vec![bool_atom(id, true), fl]);
+            if !facts.known.contains(&fact) {
+                facts.known.push(fact);
+            }
+        }
+        for ensured in &f.ensures {
+            let said = self
+                .said_exact(body, &mut facts, ensured, true)
+                .or_else(|| self.said(body, &mut facts, ensured, true));
+            let proved = said
+                .as_ref()
+                .is_some_and(|g| proves(&background(&facts, std::iter::once(g)), g));
+            if !proved {
+                let goal = written_contract(&|_| None, ensured);
+                self.errors.push(
+                    Error::new(
+                        e.pos(),
+                        format!(
+                            "cannot prove that `{goal}`, which `{}` ensures, where `{name}` is `{}`",
+                            f.name,
+                            written_expr(e)
+                        ),
+                    )
+                    .with_fix(
+                        "state what is needed in a `requires`, or check it first with an `if`",
+                    ),
+                );
+            }
+        }
+        facts.reset(&mark);
+        body.facts = facts;
+        body.names.pop();
     }
 
     /// At the end of a body that returns an enum, proves every `ensures match`
