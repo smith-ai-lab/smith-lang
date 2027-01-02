@@ -5,6 +5,7 @@ Smith's compiler is an optimizing compiler built around `for` expressions. Its o
 ## Pipeline and IR
 
 - [structure.md](structure.md): the compiler's stages, keeping nothing of an older Smith, errors and warnings, and commands that report.
+- [boundaries.md](boundaries.md): the four compiler crates, the thin CLI driver, and the binary codec schemas at each stage boundary.
 - [for.md](for.md): how `for` expressions, element-wise operators, reductions, and `@` lower through the kernel form.
 - [scalar-form.md](scalar-form.md): the typed SSA scalar IR shared by all targets, floats, vectors, `Secret`, and the evaluator.
 - [scalar-passes.md](scalar-passes.md): the fixed list of optimization and transformation passes over the scalar form.

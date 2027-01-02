@@ -6,6 +6,7 @@ use smith_check::check;
 pub use smith_check::core;
 pub use smith_check::diag;
 pub use smith_syntax::ast;
+pub use smith_syntax::ast_codec;
 pub use smith_syntax::comments;
 pub mod fmt;
 use smith_check::function_args;
@@ -15,6 +16,7 @@ pub use smith_syntax::lexer;
 pub use smith_syntax::parser;
 pub mod project;
 pub use smith_scalar::scalar;
+pub use smith_scalar::scalar_codec;
 pub use smith_target::target;
 mod target_hooks;
 pub mod testing;
@@ -843,4 +845,87 @@ pub fn modules_whose_held_names_differ() -> Vec<String> {
 pub fn check_library(modules: &[(&str, &str)]) -> Vec<diag::Error> {
     target_hooks::ensure_registered();
     in_order(check::check_library(&check::Library::new(modules)))
+}
+
+/// Boundary 1 producer (`smith-syntax`): lexes and parses a Smith source file
+/// and encodes the resulting AST (`parser::File`) into binary boundary bytes.
+pub fn parse_ast_bytes(source: &[u8]) -> Result<Vec<u8>, Vec<diag::Error>> {
+    let library = check::Library::standard();
+    let tokens = lexer::lex(source).map_err(in_order)?;
+    let file = parser::parse_with_groups(&tokens, &|p, n| library.is_module_group(p, n))
+        .map_err(in_order)?;
+    Ok(ast_codec::encode_file_bytes(&file))
+}
+
+/// Boundary 1 consumer / Boundary 2 producer (`smith-check`): decodes binary
+/// AST bytes, checks and lowers the program, and encodes the resulting
+/// `scalar::Program` into binary boundary bytes.
+pub fn check_ast_bytes(source: &[u8], ast_bytes: &[u8]) -> Result<Vec<u8>, Vec<diag::Error>> {
+    target_hooks::ensure_registered();
+    let mut file = ast_codec::decode_file_bytes(ast_bytes).ok_or_else(|| {
+        vec![diag::Error::new(
+            diag::Pos { line: 1, col: 1 },
+            "malformed binary AST boundary payload",
+        )]
+    })?;
+    with_function_args(&mut file, source);
+    let library = check::Library::standard();
+    let checked = check::check(file, &library).map_err(in_order)?;
+    Ok(scalar_codec::encode_program_bytes(&checked.program))
+}
+
+/// Boundary 2 middle stage (`smith-scalar`): decodes binary `scalar::Program`
+/// bytes, runs the scalar optimization pipeline, and re-encodes the optimized
+/// program into binary boundary bytes.
+pub fn optimize_scalar_bytes(program_bytes: &[u8]) -> Option<Vec<u8>> {
+    let program = scalar_codec::decode_program_bytes(program_bytes)?;
+    let optimized = scalar::passes(&program);
+    Some(scalar_codec::encode_program_bytes(&optimized))
+}
+
+/// Boundary 2 consumer (`smith-target`): decodes binary `scalar::Program`
+/// bytes and emits the target executable or module.
+pub fn emit_scalar_bytes(program_bytes: &[u8], target: Target) -> Option<Vec<u8>> {
+    let program = scalar_codec::decode_program_bytes(program_bytes)?;
+    Some(target.emit(&program))
+}
+
+/// Compiles a component program through both binary stage boundaries
+/// (`ast_codec` between `smith-syntax` and `smith-check`, and `scalar_codec`
+/// around `smith-scalar` optimization before `smith-target` emission).
+pub fn compile_component_via_boundaries(
+    source: &[u8],
+) -> Result<target::wasm_component::CompiledComponent, Vec<diag::Error>> {
+    target_hooks::ensure_registered();
+    let ast_bytes = parse_ast_bytes(source)?;
+    let mut file = ast_codec::decode_file_bytes(&ast_bytes).ok_or_else(|| {
+        vec![diag::Error::new(
+            diag::Pos { line: 1, col: 1 },
+            "malformed binary AST boundary payload",
+        )]
+    })?;
+    with_function_args(&mut file, source);
+    let library = check::Library::standard();
+    let checked = check::check_component(file, &library).map_err(in_order)?;
+    let raw_scalar = scalar_codec::encode_program_bytes(&checked.program);
+    let decoded_raw = scalar_codec::decode_program_bytes(&raw_scalar).ok_or_else(|| {
+        vec![diag::Error::new(
+            diag::Pos { line: 1, col: 1 },
+            "malformed binary scalar IR boundary payload",
+        )]
+    })?;
+    let mut spec = checked
+        .component
+        .map(target_hooks::to_target_component_spec)
+        .unwrap_or_else(|| target::wasm_component::default_spec(&decoded_raw));
+    let mut timings = Timings::new();
+    let optimized = optimize_component_program(decoded_raw, &mut spec, &mut timings);
+    let opt_scalar = scalar_codec::encode_program_bytes(&optimized);
+    let decoded_opt = scalar_codec::decode_program_bytes(&opt_scalar).ok_or_else(|| {
+        vec![diag::Error::new(
+            diag::Pos { line: 1, col: 1 },
+            "malformed optimized binary scalar IR boundary payload",
+        )]
+    })?;
+    Ok(target::wasm_component::emit_with_spec(&decoded_opt, &spec))
 }
