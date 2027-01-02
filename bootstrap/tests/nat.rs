@@ -167,13 +167,12 @@ fn an_operator_between_two_types_compiles_exactly_when_they_are_one_type_for_nat
                 // A difference is not proven to fit from the ranges of its sides,
                 // and a product of two variables is not one `arith` reasons about.
                 let op = ["+", "-", "*"][(i / 2 + j) % 3];
-                // The numbers of the sides are below 9, and the result is the exact
-                // range of the operation, in two words when no type of 64 bits holds
-                // it, so what must fit is the result where it is given: a sum does,
-                // a difference does where the type takes a negative number, and a
-                // product of two variables is not one `arith` reasons about.
+                // The numbers of the sides are in 0..9, so a sum (`0..17`) and
+                // a product (`0..65`, via path-sensitive range narrowing) fit
+                // every whole-number type, while a difference (`-8..9`) fits
+                // only where the type takes a negative number.
                 expected = match op {
-                    "+" => true,
+                    "+" | "*" => true,
                     "-" => a.min < 0,
                     _ => false,
                 };

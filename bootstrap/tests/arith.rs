@@ -576,9 +576,10 @@ fn each_operation_of_an_expression_is_proven_by_itself() {
     }
 }
 
-/// A product of two values that are not constants is one unknown quantity,
-/// so `x * y` is refused even where both are no more than 1, where its exact
-/// range is not one that a type holds, as a product of two numbers of 64 bits.
+/// A product of two values that are not constants is one unknown quantity for
+/// `arith`, so `x * y` is refused when only a relational fact (`x + y <= 1`)
+/// constrains them and neither operand's narrowed range alone proves the
+/// product fits.
 fn a_product_of_two_values_that_are_not_constants_is_refused() {
     for ty in INTS.iter().filter(|t| t.bits == 64) {
         // Only a type with numbers below 0 has a lower bound to say.
@@ -588,7 +589,7 @@ fn a_product_of_two_values_that_are_not_constants_is_refused() {
             ("", "")
         };
         let source = with_header(format!(
-            "fn f(x: {0}, y: {0}) -> {0} {{\n  if {low_x}x <= 1 and {low_y}y <= 1 {{\n    x * y\n  }} else {{\n    0\n  }}\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f(1, 1)}}\")\n}}\n",
+            "fn f(x: {0}, y: {0}) -> {0} {{\n  if {low_x}{low_y}x + y <= 1 {{\n    x * y\n  }} else {{\n    0\n  }}\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f(1, 0)}}\")\n}}\n",
             ty.name
         ));
         let errors = check(source.as_bytes()).expect_err("a product of two unknowns");
