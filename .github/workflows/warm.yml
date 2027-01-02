@@ -57,7 +57,7 @@ jobs:
           cargo test --no-run --locked
           if [ "${{ matrix.os }}" = ubuntu-latest ]; then
             cargo build --locked
-            cargo clippy --all-targets --locked -- -D warnings
+            cargo clippy --workspace --all-targets --locked -- -D warnings
           fi
       - name: Prune old incremental sessions
         if: steps.cargo.outputs.cache-hit != 'true'

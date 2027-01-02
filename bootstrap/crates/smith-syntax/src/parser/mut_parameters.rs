@@ -12,7 +12,7 @@ use super::*;
 
 /// A place a call changes: the name, where it is, the fields after it, and the
 /// item they name, if it is one.
-pub(crate) type Place = (String, Pos, Vec<Named>, Element);
+pub type Place = (String, Pos, Vec<Named>, Element);
 
 /// Lowers each function of `functions`, of an implementation, of a trait,
 /// and each operation of an effect, that has a parameter marked `mut`, each
@@ -34,7 +34,7 @@ pub(super) fn lower(
             held_by_lambdas(f, errors);
             give_back(f, errors, unbuilt);
         }
-        for stmt in crate::check::statements(&f.body) {
+        for stmt in crate::ast::statements(&f.body) {
             if let Stmt::Define {
                 value: Expr::Lambda(l),
                 ..
@@ -222,7 +222,7 @@ fn names_in_block(
 
 /// Whether a function was lowered to give back the parameters it marks
 /// `mut`, so that its result is not one its source writes.
-pub(crate) fn gives_back(f: &Function) -> bool {
+pub fn gives_back(f: &Function) -> bool {
     f.params.iter().any(|p| p.mutable && p.take)
 }
 
@@ -230,7 +230,7 @@ pub(crate) fn gives_back(f: &Function) -> bool {
 /// gives besides them, as its source writes it after `->`. The lowered result
 /// is the one parameter, or a tuple of the parameters, when there is none,
 /// and a tuple of the parameters and it when there is one.
-pub(crate) fn own_result(f: &Function) -> Option<&Type> {
+pub fn own_result(f: &Function) -> Option<&Type> {
     if !gives_back(f) {
         return None;
     }
@@ -560,7 +560,7 @@ fn lowered(call: &Call) -> Option<Vec<Place>> {
 
 /// The place an expression names, if it names one: a name, or a field or an
 /// item of one.
-pub(crate) fn changed_place(e: &Expr) -> Option<Place> {
+pub fn changed_place(e: &Expr) -> Option<Place> {
     match e {
         Expr::Name { name, pos } => Some((name.clone(), *pos, Vec::new(), None)),
         e => place(e),

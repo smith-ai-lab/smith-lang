@@ -1247,9 +1247,9 @@ const USES: &str = "use std.console (Console, print)\n\n";
 
 /// The files that come before the target seam.
 const BEFORE_THE_SEAM: &[(&str, &str)] = &[
-    ("diag.rs", include_str!("../src/diag.rs")),
-    ("lexer.rs", include_str!("../src/lexer.rs")),
-    ("parser.rs", include_str!("../src/parser.rs")),
+    ("diag.rs", include_str!("../crates/smith-syntax/src/diag.rs")),
+    ("lexer.rs", include_str!("../crates/smith-syntax/src/lexer.rs")),
+    ("parser.rs", include_str!("../crates/smith-syntax/src/parser.rs")),
     ("check.rs", include_str!("../src/check.rs")),
     (
         "check/to_scalar.rs",

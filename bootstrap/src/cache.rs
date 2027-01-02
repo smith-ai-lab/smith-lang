@@ -21,8 +21,8 @@ use std::time::{Duration, SystemTime};
 use crate::check::Checked;
 use crate::diag::{Error, Pos};
 
-pub(crate) mod ast_codec;
-mod codec;
+pub(crate) use smith_syntax::ast_codec;
+use smith_syntax::codec;
 pub(crate) mod scalar_codec;
 pub(crate) mod sha256;
 

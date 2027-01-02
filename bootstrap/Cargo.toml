@@ -1,3 +1,7 @@
+[workspace]
+members = ["crates/smith-syntax"]
+default-members = ["."]
+
 [package]
 name = "smith"
 version = "0.0.0"
@@ -23,6 +27,7 @@ path = "tests/main.rs"
 harness = false
 
 [dependencies]
+smith-syntax = { path = "crates/smith-syntax" }
 
 # The tests run the compiler over hundreds of generated programs, and a build
 # with no optimization is four times slower at it than a build with the

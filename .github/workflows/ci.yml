@@ -75,7 +75,9 @@ jobs:
       - name: Format
         run: cargo fmt --check
       - name: Lint
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test syntax crate
+        run: cargo test -p smith-syntax --locked
       - name: Test
         run: cargo test --locked -- --group=once
       - name: Test what depends on the machine

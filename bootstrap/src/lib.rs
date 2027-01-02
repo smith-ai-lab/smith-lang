@@ -3,7 +3,8 @@
 
 pub mod cache;
 mod check;
-mod comments;
+pub use smith_syntax::ast;
+pub use smith_syntax::comments;
 pub mod core;
 pub mod diag;
 mod divide;
@@ -12,8 +13,8 @@ mod function_args;
 mod hash;
 mod item_notes;
 pub mod kernel;
-mod lexer;
-mod parser;
+pub use smith_syntax::lexer;
+pub use smith_syntax::parser;
 pub mod project;
 pub mod scalar;
 pub mod target;

@@ -14,9 +14,9 @@ mod for_arrays;
 pub use for_arrays::For;
 mod functions_calls_and_lambdas;
 mod mut_parameters;
-pub(crate) use mut_parameters::{changed_place, gives_back, own_result};
+pub use mut_parameters::{changed_place, gives_back, own_result};
 mod lift;
-pub(crate) use lift::{call_env_name, env_name};
+pub use lift::{call_env_name, env_name};
 mod lists_and_text;
 mod loops;
 pub use loops::{Loop, Over, Range};
@@ -26,10 +26,10 @@ pub mod outline;
 mod structs_tuples_and_enums;
 pub use structs_tuples_and_enums::{CaseDef, Enum, Field, Struct};
 mod top_values;
-pub(crate) use top_values::{function_name as top_value_fn_name, value_name};
+pub use top_values::{function_name as top_value_fn_name, value_name};
 mod traits;
 mod units;
-pub(crate) use units::gcd_u128;
+pub use units::gcd_u128;
 pub use units::{UnitDef, UnitExpr};
 
 use effects_with_and_try::{Block, Line, split};
@@ -198,7 +198,7 @@ type Effects = Vec<(String, Pos)>;
 
 /// Whether each parameter of a function type is marked `take`, and whether
 /// each is marked `mut`.
-pub(crate) type Marks = (Vec<bool>, Vec<bool>);
+pub type Marks = (Vec<bool>, Vec<bool>);
 
 /// A function's name and where it is, its type parameters, its
 /// parameters, its result with the name it is given, and its effects.
@@ -1267,11 +1267,11 @@ fn ident_uses(tokens: &[Token], before: Option<&Tok>, into: &mut Vec<(String, Po
 }
 
 /// A name and where it is.
-type Named = (String, Pos);
+pub type Named = (String, Pos);
 
 /// The name, its place, and the fields a place names, if the expression is
 /// one: a field of a name, or of a field of one.
-type Element = Option<Box<(Expr, Expr)>>;
+pub type Element = Option<Box<(Expr, Expr)>>;
 
 /// Maps a compound assignment operator to its arithmetic operator.
 fn compound_arith_op(op: &str) -> ArithOp {

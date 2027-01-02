@@ -17,12 +17,12 @@ use super::mut_parameters::{each_block, each_child, each_expr};
 use super::*;
 
 /// The name of the function that gives the value `name`.
-pub(crate) fn function_name(name: &str) -> String {
+pub fn function_name(name: &str) -> String {
     format!("{VALUE}{name}")
 }
 
 /// The name of the value a function gives, when it is one.
-pub(crate) fn value_name(function: &str) -> Option<&str> {
+pub fn value_name(function: &str) -> Option<&str> {
     function.strip_prefix(VALUE)
 }
 

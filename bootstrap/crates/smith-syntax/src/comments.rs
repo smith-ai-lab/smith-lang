@@ -9,7 +9,7 @@
 /// joined by a line break. A blank line, or a line that is not a comment,
 /// ends the run, so a comment with a blank line after it is no one's. An item
 /// with no comment above it has the empty text.
-pub(crate) fn above(source: &str, line: usize) -> String {
+pub fn above(source: &str, line: usize) -> String {
     // The start of each line from the line above the item up, until a line
     // that is not a comment.
     let mut rows: Vec<&str> = Vec::new();
@@ -45,7 +45,7 @@ fn start_of(source: &str, line: usize) -> usize {
 /// from 1, starts its line: nothing but spaces comes before it. A parameter, a
 /// field, or a case written on the line of what it belongs to has no comment
 /// of its own, and the comment above that line is the whole thing's.
-pub(crate) fn starts_line(source: &str, line: usize, col: usize) -> bool {
+pub fn starts_line(source: &str, line: usize, col: usize) -> bool {
     let start = start_of(source, line);
     let row = source[start..].split('\n').next().unwrap_or("");
     // A column is counted in characters. A public field writes `pub ` before

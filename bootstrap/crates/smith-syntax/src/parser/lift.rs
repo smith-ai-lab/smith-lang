@@ -27,7 +27,7 @@ pub(super) fn lift(functions: &mut Vec<Function>, structs: &mut Vec<Struct>) {
     let mut lifted = Vec::new();
     for f in functions.iter_mut() {
         let mut around: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
-        for stmt in crate::check::statements(&f.body) {
+        for stmt in crate::ast::statements(&f.body) {
             match stmt {
                 Stmt::Define { name, .. } => {
                     around.insert(name.clone());
@@ -184,7 +184,7 @@ fn value_of(cx: &Cx, value: &mut Expr, kept: Kept, out: &mut Vec<Function>) {
 /// can monomorphize over the concrete closure type at each call site.
 fn call_lambdas(cx: &Cx, expr: &Expr) {
     let mut all = Vec::new();
-    crate::check::walk(expr, &mut all);
+    crate::ast::walk(expr, &mut all);
     for e in all {
         if let Expr::Call(call) = e
             && !is_struct(cx, call)
@@ -304,7 +304,7 @@ fn lift_lambda(cx: &Cx, l: &Lambda, kept: Kept) -> Option<Function> {
         return None;
     }
     let mut mine: HashSet<&str> = l.params.iter().map(|(n, _)| n.as_str()).collect();
-    for stmt in crate::check::statements(&l.body) {
+    for stmt in crate::ast::statements(&l.body) {
         if let Stmt::Define { name, .. } = stmt {
             // A name of the function that is defined again is assigned.
             if cx.around.contains(name) && !mine.contains(name.as_str()) {
@@ -314,18 +314,18 @@ fn lift_lambda(cx: &Cx, l: &Lambda, kept: Kept) -> Option<Function> {
         }
     }
     let mut used = Vec::new();
-    for stmt in crate::check::statements(&l.body) {
+    for stmt in crate::ast::statements(&l.body) {
         match stmt {
             Stmt::Define { value, .. } | Stmt::Destructure { value, .. } => {
-                crate::check::walk(value, &mut used)
+                crate::ast::walk(value, &mut used)
             }
             Stmt::Assign { name, value, .. } => {
                 if cx.around.contains(name) && !mine.contains(name.as_str()) {
                     return None;
                 }
-                crate::check::walk(value, &mut used)
+                crate::ast::walk(value, &mut used)
             }
-            Stmt::Expr(value) => crate::check::walk(value, &mut used),
+            Stmt::Expr(value) => crate::ast::walk(value, &mut used),
         }
     }
     for e in used {
@@ -364,12 +364,12 @@ fn type_names<'a>(t: &'a Type, out: &mut HashSet<&'a str>) {
 }
 
 /// The name of the struct that holds what a lambda reads: where it is written.
-pub(crate) fn env_name(pos: super::Pos) -> String {
+pub fn env_name(pos: super::Pos) -> String {
     format!("env@lambda@{}:{}", pos.line, pos.col)
 }
 
 /// The name of the struct that holds what a lambda passed to a call reads.
-pub(crate) fn call_env_name(pos: super::Pos) -> String {
+pub fn call_env_name(pos: super::Pos) -> String {
     format!("env@call@{}:{}", pos.line, pos.col)
 }
 
@@ -413,7 +413,7 @@ fn env_struct_named(cx: &Cx, l: &Lambda, inferred: bool, name: String) -> Option
         return None;
     }
     let mut mine: HashSet<&str> = l.params.iter().map(|(n, _)| n.as_str()).collect();
-    for stmt in crate::check::statements(&l.body) {
+    for stmt in crate::ast::statements(&l.body) {
         if let Stmt::Define { name, .. } = stmt {
             // A name of the function that is defined again is assigned.
             if cx.around.contains(name) && !mine.contains(name.as_str()) {
@@ -425,16 +425,16 @@ fn env_struct_named(cx: &Cx, l: &Lambda, inferred: bool, name: String) -> Option
     let outside = |name: &String| cx.around.contains(name) && !mine.contains(name.as_str());
     let mut reads: Vec<(&String, super::Pos)> = Vec::new();
     let mut used = Vec::new();
-    for stmt in crate::check::statements(&l.body) {
+    for stmt in crate::ast::statements(&l.body) {
         match stmt {
             Stmt::Define { value, .. } | Stmt::Destructure { value, .. } | Stmt::Expr(value) => {
-                crate::check::walk(value, &mut used)
+                crate::ast::walk(value, &mut used)
             }
             Stmt::Assign { name, value, .. } => {
                 if outside(name) {
                     return None;
                 }
-                crate::check::walk(value, &mut used)
+                crate::ast::walk(value, &mut used)
             }
         }
     }
