@@ -80,6 +80,8 @@ jobs:
         run: cargo test -p smith-syntax --locked
       - name: Test scalar crate
         run: cargo test -p smith-scalar --locked
+      - name: Test target crate
+        run: cargo test -p smith-target --locked
       - name: Test
         run: cargo test --locked -- --group=once
       - name: Test what depends on the machine

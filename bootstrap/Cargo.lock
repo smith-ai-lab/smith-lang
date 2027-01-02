@@ -8,6 +8,7 @@ version = "0.0.0"
 dependencies = [
  "smith-scalar",
  "smith-syntax",
+ "smith-target",
 ]
 
 [[package]]
@@ -20,3 +21,10 @@ dependencies = [
 [[package]]
 name = "smith-syntax"
 version = "0.0.0"
+
+[[package]]
+name = "smith-target"
+version = "0.0.0"
+dependencies = [
+ "smith-scalar",
+]

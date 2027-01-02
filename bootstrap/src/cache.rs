@@ -24,7 +24,7 @@ use crate::diag::{Error, Pos};
 pub(crate) use smith_syntax::ast_codec;
 use smith_syntax::codec;
 pub(crate) mod scalar_codec;
-pub(crate) mod sha256;
+pub(crate) use smith_scalar::sha256;
 
 pub(crate) use ast_codec::{CachedPreludeDisk, CachedStdDisk, CachedUserModule};
 pub(crate) use sha256::Sha256;
