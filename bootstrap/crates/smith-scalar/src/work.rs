@@ -33,54 +33,64 @@ thread_local! {
 }
 
 /// A part of the compiler took this many steps.
+#[inline]
 pub fn step(steps: u64) {
     STEPS.set(STEPS.get() + steps);
 }
 
 /// The steps taken so far, in the thread that asks.
+#[inline]
 pub fn steps() -> u64 {
     STEPS.get()
 }
 
 /// The register allocator took this many basic steps.
+#[inline]
 pub fn alloc_step(steps: u64) {
     ALLOC_STEPS.set(ALLOC_STEPS.get() + steps);
 }
 
 /// How many basic steps the register allocator has taken so far, in the thread
 /// that asks.
+#[inline]
 pub fn alloc_steps() -> u64 {
     ALLOC_STEPS.get()
 }
 
 /// `arith` was asked to prove a goal.
+#[inline]
 pub fn proof() {
     PROOFS.set(PROOFS.get() + 1);
 }
 
 /// How many times `arith` has been asked to prove a goal so far, in the thread
 /// that asks.
+#[inline]
 pub fn proofs() -> u64 {
     PROOFS.get()
 }
 
 /// The checker searched for a trait implementation (a cache miss).
+#[inline]
 pub fn trait_search() {
     TRAIT_SEARCHES.set(TRAIT_SEARCHES.get() + 1);
 }
 
 /// How many uncached trait implementation searches this thread has performed.
+#[inline]
 pub fn trait_searches() -> u64 {
     TRAIT_SEARCHES.get()
 }
 
 /// Inlining moved or copied a block of this many parameters and instructions
 /// into a caller.
+#[inline]
 pub fn moved(size: usize) {
     MOVED.set(MOVED.get() + size as u64);
 }
 
 /// Threading went through a block of this many parameters and instructions.
+#[inline]
 pub fn gone_through(size: usize) {
     GONE_THROUGH.set(GONE_THROUGH.get() + size as u64);
 }
@@ -97,6 +107,7 @@ pub struct Looked {
 }
 
 /// What the scalar passes have looked at so far, in the thread that asks.
+#[inline]
 pub fn looked() -> Looked {
     Looked {
         moved: MOVED.get(),
@@ -105,11 +116,13 @@ pub fn looked() -> Looked {
 }
 
 /// A definition was compared with another.
+#[inline]
 pub fn item() {
     ITEMS.set(ITEMS.get() + 1);
 }
 
 /// A copy of a function was compared with another.
+#[inline]
 pub fn instance() {
     INSTANCES.set(INSTANCES.get() + 1);
 }
@@ -124,6 +137,7 @@ pub struct Compared {
 }
 
 /// The comparisons made so far by the thread that asks.
+#[inline]
 pub fn compared() -> Compared {
     Compared {
         items: ITEMS.get(),
