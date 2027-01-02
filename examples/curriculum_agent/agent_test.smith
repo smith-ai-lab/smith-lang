@@ -1,5 +1,18 @@
 use agent (agent_step, init_agent, run_steps)
+use curriculum (
+  PhysicsEnv,
+  RuleShiftEnv,
+  SymbolicEnv,
+  fovea_crop_origin,
+  init_curriculum_env,
+  init_curriculum_env_with_thresholds,
+  init_physics_env,
+  init_rule_shift_env,
+  init_symbolic_env,
+  tf_u64,
+)
 use env (
+  Act,
   Percept,
   audio_to_stft_2d,
   init_probe_env,
@@ -253,7 +266,7 @@ pub fn test_viz_reticle_audio_heatmap_and_hud_bounds() -> Result[(), Failed] <Ti
   try expect { should_rebuild_hud(true, true, t0, 50) }
 
   hud = HudSnapshot(
-    stage_name: stage_name(e1),
+    stage_name: "1A-PHYS [R]",
     mastery: mastery_score(e1),
     deq_iters: res.telemetry.deq_iters,
     surprise: res.telemetry.surprise,
@@ -273,5 +286,163 @@ pub fn test_viz_reticle_audio_heatmap_and_hud_bounds() -> Result[(), Failed] <Ti
     try expect { is_finite(v.color.y) and v.color.y >= 0.0 and v.color.y <= 1.0 }
     try expect { is_finite(v.color.z) and v.color.z >= 0.0 and v.color.z <= 1.0 }
   }
+  .ok(())
+}
+
+pub fn test_threefry_determinism_and_fovea_crop_coordinates() -> Result[(), Failed] {
+  // Deterministic Threefry generation: identical inputs match, distinct seeds diverge.
+  try expect { tf_u64(42, 7, 10) == tf_u64(42, 7, 10) }
+  try expect { tf_u64(42, 7, 10) != tf_u64(43, 7, 10) }
+
+  p1 = init_physics_env(1234)
+  p2 = init_physics_env(1234)
+  p3 = init_physics_env(5678)
+  try expect { p1.bx[0] == p2.bx[0] and p1.by[0] == p2.by[0] and p1.occ_y0 == p2.occ_y0 }
+  try expect { p1.bx[0] != p3.bx[0] or p1.by[0] != p3.by[0] }
+
+  s1 = init_symbolic_env(9001)
+  s2 = init_symbolic_env(9001)
+  s3 = init_symbolic_env(9002)
+  try expect { s1.lhs == s2.lhs and s1.rhs == s2.rhs and s1.answer == s2.answer and s1.correct_slot == s2.correct_slot }
+  try expect { s1.lhs != s3.lhs or s1.rhs != s3.rhs or s1.correct_slot != s3.correct_slot }
+
+  // 1:1 64x48 fovea crop origins over the 512x384 virtual canvas.
+  (tl_x, tl_y) = fovea_crop_origin(-1.0, 1.0)
+  try expect { tl_x == 0.0 and tl_y == 0.0 }
+  (c_x, c_y) = fovea_crop_origin(0.0, 0.0)
+  try expect { c_x == 224.0 and c_y == 168.0 }
+  (br_x, br_y) = fovea_crop_origin(1.0, -1.0)
+  try expect { br_x == 448.0 and br_y == 336.0 }
+  // Out-of-bounds gaze clamps cleanly inside [0, 448] x [0, 336].
+  (cl_x, cl_y) = fovea_crop_origin(5.0, -5.0)
+  try expect { cl_x == 448.0 and cl_y == 336.0 }
+
+  // Saccading the 1:1 fovea onto the Stage 1B equation card produces a distinct
+  // high-contrast fovea crop compared to gazing at the empty top-left corner.
+  sym_eq = SymbolicEnv(..s1, gaze_x: 0.0, gaze_y: 0.42)
+  sym_bg = SymbolicEnv(..s1, gaze_x: -0.95, gaze_y: 0.95)
+  obs_eq = observe(sym_eq)
+  obs_bg = observe(sym_bg)
+  mut fovea_diff: f32 = 0.0
+  loop r in 0..48 {
+    loop c in 0..64 {
+      fovea_diff = fovea_diff + abs(obs_eq.fovea[r, c, 0] - obs_bg.fovea[r, c, 0])
+    }
+  }
+  try expect { fovea_diff > 10.0 }
+  .ok(())
+}
+
+pub fn test_stage1_physics_symbolic_and_rule_shift_contract() -> Result[(), Failed] {
+  // Stage 1A: gravity, paddle control via mouse + keys, and occluder bar hiding ball.
+  p0 = init_physics_env(77)
+  try expect { stage_name(p0) == "STAGE-1A-PHYS" }
+  try expect { percept_in_bounds(observe(p0)) }
+  act_right = with_key(Act(..zero_act(), mouse_dx: 0.8, gaze_dx: 0.4), 68)
+  p1 = step(p0, act_right)
+  try expect { p1.paddle_x > p0.paddle_x }
+  try expect { p1.gaze_x > p0.gaze_x }
+  try expect { p1.vy[0] != p0.vy[0] }
+  // Place ball 0 directly behind the occluder bar and verify the occluder renders on top.
+  occ_mx = 0.5 * (p0.occ_x0 + p0.occ_x1)
+  occ_my = 0.5 * (p0.occ_y0 + p0.occ_y1)
+  p_occ = PhysicsEnv(..p0, bx: [occ_mx, 40.0, 460.0], by: [occ_my, 40.0, 40.0], gaze_x: 0.0, gaze_y: 0.0)
+  obs_occ = observe(p_occ)
+  try expect { percept_in_bounds(obs_occ) }
+  // Center of occluder should be slate-gray (b >= r), NOT bright amber-gold ball (r >> b).
+  try expect { obs_occ.fovea[24, 32, 2] >= obs_occ.fovea[24, 32, 0] }
+
+  // Stage 1B: crisp rendered symbolic equation + keyboard/mouse answer selection.
+  s0 = init_symbolic_env(88)
+  try expect { stage_name(s0) == "STAGE-1B-SYM" }
+  try expect { percept_in_bounds(observe(s0)) }
+  correct_key: 0..128 = 49 + s0.correct_slot
+  s1 = step(s0, with_key(zero_act(), correct_key))
+  try expect { s1.solved == 1 }
+  try expect { s1.episode == 1 }
+  try expect { s1.feedback == 1 }
+  try expect { percept_in_bounds(observe(s1)) }
+
+  // Stage 1C: mid-episode rule shift flips rule_phase and changes motor response.
+  r0 = RuleShiftEnv(..init_rule_shift_env(99), shift_period: 6)
+  try expect { stage_name(r0) == "STAGE-1C-SHIFT" }
+  try expect { r0.rule_phase == 0 and r0.shift_count == 0 }
+  mut r_cur = r0
+  loop _ in 0..8 {
+    r_cur = step(r_cur, Act(..zero_act(), mouse_dx: 0.5, mouse_dy: 0.5))
+  }
+  try expect { r_cur.shift_count == 1 }
+  try expect { r_cur.rule_phase != 0 }
+  try expect { percept_in_bounds(observe(r_cur)) }
+  .ok(())
+}
+
+pub fn test_curriculum_env_mastery_gate_progression_and_replay() -> Result[(), Failed] {
+  // Use fast mastery thresholds & short replay window to verify full 1A -> 1B -> 1C
+  // progression and deterministic Threefry replay mixing in a compact rollout.
+  c0 = init_curriculum_env_with_thresholds(4242, 0.25, 0.90, 6, 4)
+  try expect { c0.grade == 0 }
+  try expect { stage_name(c0) == "1A-PHYS" }
+
+  mut cur = c0
+  mut saw_1b = false
+  mut saw_1c = false
+  mut saw_replay_label = false
+  loop i in 0..120 {
+    // Steer gently toward center/targets so mastery rises smoothly.
+    act = if cur.active_stage == 1 {
+      key_c: 0..128 = 49 + cur.stage_1b.correct_slot
+      with_key(zero_act(), key_c)
+    } else {
+      Act(..zero_act(), gaze_dx: if i % 2 == 0 { 0.2 } else { -0.2 }, mouse_dx: 0.1)
+    }
+    cur = step(cur, act)
+    sname = stage_name(cur)
+    if cur.grade >= 1 { saw_1b = true }
+    if cur.grade == 2 { saw_1c = true }
+    if cur.is_replay and (sname == "1A-PHYS [R]" or sname == "1B-SYM [R]") {
+      saw_replay_label = true
+    }
+  }
+  try expect { saw_1b }
+  try expect { saw_1c }
+  try expect { cur.promotions == 2 }
+  try expect { cur.replay_steps_total > 0 }
+  try expect { saw_replay_label }
+  try expect { percept_in_bounds(observe(cur)) }
+
+  // Determinism: repeating with the exact same seed gives identical progression & replay counts.
+  mut cur2 = init_curriculum_env_with_thresholds(4242, 0.25, 0.90, 6, 4)
+  loop i in 0..120 {
+    act = if cur2.active_stage == 1 {
+      key_c: 0..128 = 49 + cur2.stage_1b.correct_slot
+      with_key(zero_act(), key_c)
+    } else {
+      Act(..zero_act(), gaze_dx: if i % 2 == 0 { 0.2 } else { -0.2 }, mouse_dx: 0.1)
+    }
+    cur2 = step(cur2, act)
+  }
+  try expect { cur2.grade == cur.grade }
+  try expect { cur2.active_stage == cur.active_stage }
+  try expect { cur2.promotions == cur.promotions }
+  try expect { cur2.replay_steps_total == cur.replay_steps_total }
+  .ok(())
+}
+
+pub fn test_single_agent_transfers_across_all_stage1_environments() -> Result[(), Failed] {
+  // Exact same Agent value steps across Stage 1A, 1B, 1C, and CurriculumEnv with zero resets.
+  ag0 = init_agent(2081)
+  (e_a, ag1, t_a) = run_steps(init_physics_env(11), ag0, 4)
+  (e_b, ag2, t_b) = run_steps(init_symbolic_env(22), ag1, 4)
+  (e_c, ag3, t_c) = run_steps(init_rule_shift_env(33), ag2, 4)
+  (e_m, ag4, t_m) = run_steps(init_curriculum_env(44), ag3, 4)
+
+  try expect { ag4.step_count == 16 }
+  try expect { is_finite(t_a.jepa_error) and is_finite(t_b.jepa_error) }
+  try expect { is_finite(t_c.jepa_error) and is_finite(t_m.jepa_error) }
+  try expect { mastery_score(e_a) >= 0.0 and mastery_score(e_a) <= 1.0 }
+  try expect { mastery_score(e_b) >= 0.0 and mastery_score(e_b) <= 1.0 }
+  try expect { mastery_score(e_c) >= 0.0 and mastery_score(e_c) <= 1.0 }
+  try expect { mastery_score(e_m) >= 0.0 and mastery_score(e_m) <= 1.0 }
   .ok(())
 }
