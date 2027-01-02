@@ -8,6 +8,7 @@ use super::*;
 struct Leaf {
     block: usize,
     gives: Vec<form::Value>,
+    owned_flag: Option<form::Value>,
     names: Vec<Vec<Vec<form::Value>>>,
 }
 
@@ -41,6 +42,10 @@ struct Arms<'a, 'p> {
     /// Whether the `match` consumed its scrutinee (so `Pattern::List` arms
     /// free the outer list's backing buffer).
     consumed: bool,
+    /// When `Some(owned_arms)`, this `match` is a mixed-ownership `Flow::Lend`
+    /// join that threads a 1-byte `B8` flag indicating whether the chosen arm
+    /// yielded a newly-owned temporary that must be dropped at statement end.
+    mixed: Option<&'p HashSet<usize>>,
 }
 
 impl Out<'_> {
@@ -207,6 +212,8 @@ impl<'a> Lowering<'a> {
         let was: Vec<Vec<Vec<form::Value>>> = (out.frames.iter())
             .map(|f| f.iter().map(|l| l.values.clone()).collect())
             .collect();
+        let mixed_entry = self.typed.drops.mixed_match_temps.get(&addr(m));
+        let mixed = mixed_entry.map(|(owned_arms, _)| owned_arms);
         let arms = Arms {
             arms: &m.arms,
             env,
@@ -214,6 +221,7 @@ impl<'a> Lowering<'a> {
             before,
             was: &was,
             consumed: self.typed.drops.consumed_matches.contains(&addr(m)),
+            mixed,
         };
         let rows = (m.arms.iter().enumerate())
             .map(|(arm, a)| Row {
@@ -235,6 +243,9 @@ impl<'a> Lowering<'a> {
             }
         }
         let mut join_types = types.clone();
+        if mixed.is_some() {
+            join_types.push(form::Type::Int(form::Bits::B8));
+        }
         for &(f, at) in &changed {
             join_types.extend(was[f][at].iter().map(|v| out.types[v.0]));
         }
@@ -249,6 +260,12 @@ impl<'a> Lowering<'a> {
                 while args.len() < types.len() {
                     args.push(out.zero(types[args.len()]));
                 }
+                if mixed.is_some() {
+                    let flag = leaf
+                        .owned_flag
+                        .unwrap_or_else(|| out.zero(form::Type::Int(form::Bits::B8)));
+                    args.push(flag);
+                }
                 out.current = current;
                 for &(f, at) in &changed {
                     args.extend(leaf.names[f][at].clone());
@@ -257,13 +274,29 @@ impl<'a> Lowering<'a> {
             })
             .collect();
         let params = out.join(&join_types, ends);
+        let result = params[..types.len()].to_vec();
         let mut at_param = types.len();
+        if let Some((_, drop_here)) = mixed_entry {
+            let flag = params[at_param];
+            at_param += 1;
+            if *drop_here {
+                if !self.holds_none(ty) {
+                    if let Some(scope) = out.temp_drops.last_mut() {
+                        scope.push((ty.clone(), result.clone(), Some(flag)));
+                    } else {
+                        self.drop_temp_entry(out, ty, &result, Some(flag));
+                    }
+                }
+            } else {
+                out.last_mixed_flag = Some(flag);
+            }
+        }
         for (f, at) in changed {
             let size = was[f][at].len();
             out.frames[f][at].values = params[at_param..at_param + size].to_vec();
             at_param += size;
         }
-        params[..types.len()].to_vec()
+        result
     }
 
     /// Lowers a `match` or `try` on what the block of a `loop` over a value
@@ -622,12 +655,21 @@ impl<'a> Lowering<'a> {
             out.define(&name, ty, value);
             out.fused_scalars.remove(&name);
         }
+        let saved_mixed_flag = out.last_mixed_flag.take();
         let gives = self.block(out, &arms.arms[row.arm].body, arms.env);
+        let nested_mixed_flag = out.last_mixed_flag.take();
+        out.last_mixed_flag = saved_mixed_flag;
         if let Some(prev) = saved_fused_scalars {
             out.fused_scalars = prev;
         }
         // What the pattern bound, and what another arm handed on, ends here.
         self.drop_at(out, Site::Arm(addr(&arms.arms[row.arm])));
+        let owned_flag = arms.mixed.map(|owned_arms| {
+            nested_mixed_flag.unwrap_or_else(|| {
+                let is_owned = owned_arms.contains(&addr(&arms.arms[row.arm]));
+                out.int(form::Bits::B8, i128::from(is_owned))
+            })
+        });
         let names = self.names(out, arms);
         // A block defines names and assigns to those before it, and nothing
         // else: put each frame back as it was.
@@ -642,6 +684,7 @@ impl<'a> Lowering<'a> {
         Leaf {
             block: out.current,
             gives,
+            owned_flag,
             names,
         }
     }
@@ -651,6 +694,7 @@ impl<'a> Lowering<'a> {
         Leaf {
             block: out.current,
             gives: arms.types.iter().map(|t| out.zero(*t)).collect(),
+            owned_flag: None,
             names: self.names(out, arms),
         }
     }

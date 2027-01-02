@@ -82,6 +82,10 @@ pub const ONCE: &[Test] = &[
         "pushing_lent_copy_structs_from_loop_into_secondary_lists_no_uaf_or_leak",
         pushing_lent_copy_structs_from_loop_into_secondary_lists_no_uaf_or_leak,
     ),
+    (
+        "mixed_if_arms_and_nested_field_temp_match_no_uaf_or_leak",
+        mixed_if_arms_and_nested_field_temp_match_no_uaf_or_leak,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -1379,4 +1383,126 @@ int main(void) {{
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Regression for review items on `#2063`:
+/// 1. Mixed lent parameter + newly-owned arm under `Flow::Lend` frees only the
+///    newly-owned arm without leaking and still enforces `Discard`.
+/// 2. Mixed outer-owned-place / `mut` param + newly-owned arm under `Flow::Lend`
+///    keeps the outer binding unmoved and live, including 3-branch `else if`.
+/// 3. Nested 2-level field projections `(if c { make_outer() } else { ... }).inner.x`
+///    and `.inner.xs.size` free the temporary `Outer` and `inner.xs` without leaking.
+fn mixed_if_arms_and_nested_field_temp_match_no_uaf_or_leak() {
+    let source = r#"use std.console (Console, print)
+use std.int (wrapping_add)
+use std.list (push, with_capacity)
+
+struct Inner {
+  xs: List[u64]
+  x: u64
+}
+
+struct Outer {
+  inner: Inner
+  extra: List[u64]
+}
+
+fn make_big(seed: u64) -> List[u64] <Alloc> {
+  mut xs: List[u64] = with_capacity(128)
+  push(mut xs, seed)
+  push(mut xs, wrapping_add(seed, 1))
+  xs
+}
+
+fn make_outer(seed: u64) -> Outer <Alloc> {
+  Outer(inner: Inner(xs: make_big(seed), x: seed), extra: make_big(wrapping_add(seed, 100)))
+}
+
+fn sum_with_churn(xs: List[u64]) -> u64 <Alloc> {
+  c = make_big(900)
+  _ = c.size
+  mut total: u64 = 0
+  loop v in xs {
+    total = wrapping_add(total, v)
+  }
+  total
+}
+
+fn mixed_lent_param(a: List[u64], cond: bool) -> u64 <Alloc> {
+  (if cond { a } else { make_big(10) }).size
+}
+
+fn mixed_mut_param(b: mut List[u64], cond: bool) -> u64 <Alloc> {
+  (if cond { make_big(20) } else { b }).size
+}
+
+fn main() <Console, Alloc> {
+  mut acc: u64 = 0
+  a: List[u64] = [1, 2, 3]
+  mut b: List[u64] = [4, 5, 6, 7]
+  loop i in 0..40 {
+    cond = i % 2 == 0
+    // 1. Mixed lent param + newly-owned arm (no leak on false, no UAF on true).
+    acc = wrapping_add(acc, mixed_lent_param(a, cond))
+    // 2. Mixed outer-owned place + newly-owned arm (a stays live & unmoved).
+    n = (if cond { a } else { make_big(i) }).size
+    acc = wrapping_add(acc, wrapping_add(a.size, n))
+    // 3. Mixed mut param + newly-owned arm.
+    m = mixed_mut_param(mut b, cond)
+    acc = wrapping_add(acc, m)
+    // 4. 3-branch mixed if / else if / else passed to lending callee.
+    mode = i % 3
+    acc = wrapping_add(acc, sum_with_churn(if mode == 0 {
+      a
+    } else if mode == 1 {
+      make_big(1)
+    } else {
+      b
+    }))
+    // 5. 2-level nested field projections over a temporary if/else struct.
+    v = (if cond { make_outer(1) } else { make_outer(2) }).inner.x
+    sz = (if cond { make_outer(3) } else { make_outer(4) }).inner.xs.size
+    acc = wrapping_add(acc, wrapping_add(v, sz))
+  }
+  // Verify outer bindings are still intact after all mixed-arm lends.
+  acc = wrapping_add(acc, a[0])
+  if b.size > 0 {
+    acc = wrapping_add(acc, b[0])
+  }
+  print("{acc}")
+}
+"#;
+    let out = run_poisoned(source);
+    assert!(!out.is_empty());
+    let program = smith::lower(source.as_bytes()).expect("compiles");
+    let (_, peak) = scalar::run_peak_memory(&program, usize::MAX);
+    assert!(
+        peak <= 256 * 1024,
+        "mixed-arm if/else or nested field temp match leaked memory: peak = {peak} bytes"
+    );
+
+    // Mixed lent + newly-owned arm dropping a `without Discard` value must still be refused.
+    let bad_discard = r#"struct Linear {
+  xs: List[u64]
+}
+without Discard for Linear
+
+fn f(a: Linear, cond: bool) -> u64 <Alloc> {
+  (if cond { a } else { Linear(xs: [1, 2]) }).xs.size
+}
+
+fn main() <Alloc> {
+  x = Linear(xs: [3])
+  _ = f(x, true)
+  ys = x.xs
+  _ = ys.size
+}
+"#;
+    let err = smith::check(bad_discard.as_bytes())
+        .expect_err("dropping undiscardable value from mixed if/else arm must be refused");
+    assert!(
+        err.iter().any(|e| e.message.contains("Discard")),
+        "unexpected error: {err:?}"
+    );
+}
+
 

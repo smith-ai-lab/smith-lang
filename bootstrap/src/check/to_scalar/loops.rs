@@ -673,7 +673,8 @@ impl<'a> Lowering<'a> {
             && let Some(snap) = self.snapshot_list_buffer(out, &of[0], &walked_values)
         {
             walked_values = snap.walked;
-            out.temp_drops.push(vec![(snap.drop_ty, snap.drop_values)]);
+            out.temp_drops
+                .push(vec![(snap.drop_ty, snap.drop_values, None)]);
             snapshot_scope = true;
         }
         let walked = Bound {
