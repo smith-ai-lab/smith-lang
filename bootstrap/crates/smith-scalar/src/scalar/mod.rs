@@ -20,7 +20,7 @@ mod exp;
 mod exp_fast;
 mod fold;
 mod fuse;
-mod gpu;
+pub mod gpu;
 mod graph;
 pub mod handler;
 mod hoist;
@@ -50,7 +50,7 @@ mod unroll;
 mod vector;
 mod wellformed;
 mod wide;
-mod window;
+pub mod window;
 mod words;
 pub mod workspace;
 
@@ -1878,7 +1878,7 @@ impl Program {
     /// Whether the program invokes the native windowing runtime (`std.window`
     /// default handlers) over `WINDOW_FD`.
     pub fn uses_window(&self) -> bool {
-        self.uses_ipc_fd(crate::target::window_runtime::WINDOW_FD)
+        self.uses_ipc_fd(window::WINDOW_FD)
     }
 
     /// Whether the program asks the system for memory.

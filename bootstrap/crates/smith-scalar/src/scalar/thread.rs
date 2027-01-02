@@ -24,7 +24,7 @@
 //! through stays for the jumps that could not be sent past it, and `remove`
 //! takes it away when none is left.
 
-use crate::target::is_structured;
+use crate::structure::is_structured;
 
 use super::eval::{binary, bits_of, compare, mask, narrow, widen};
 use super::{Constant, End, Function, Instruction, Jump, Op, Place, Program, Type, Value};

@@ -13,7 +13,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 /// The hasher.
 #[derive(Default, Clone, Copy)]
-pub(crate) struct Fast(u64);
+pub struct Fast(u64);
 
 const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
 
@@ -60,5 +60,5 @@ impl Hasher for Fast {
     }
 }
 
-pub(crate) type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fast>>;
-pub(crate) type Set<K> = HashSet<K, BuildHasherDefault<Fast>>;
+pub type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fast>>;
+pub type Set<K> = HashSet<K, BuildHasherDefault<Fast>>;

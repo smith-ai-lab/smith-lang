@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/smith-syntax"]
+members = ["crates/smith-syntax", "crates/smith-scalar"]
 default-members = ["."]
 
 [package]
@@ -27,6 +27,7 @@ path = "tests/main.rs"
 harness = false
 
 [dependencies]
+smith-scalar = { path = "crates/smith-scalar" }
 smith-syntax = { path = "crates/smith-syntax" }
 
 # The tests run the compiler over hundreds of generated programs, and a build
