@@ -951,18 +951,20 @@ pub fn save[M](path: Code[str], model: Code[M]) -> Code[Result[(), SafetensorsEr
   loop k in 0..n_items {
     if k < n_items {
       idx: Nat = n_items - 1 - k
-      body = match gen.items[idx] {
-        .scalar(el) {
-          mut push_args: List[Code[()]] = []
-          push(mut push_args, __code_var(buf_name))
-          push(mut push_args, el)
-          pushed = __code_call(__code_cast(code { save_push_f32 }), push_args)
-          __code_assign(buf_name, pushed, body)
-        }
-        .nd((arr, dims)) {
-          empty_idxs: List[Code[()]] = []
-          looped = emit_save_item_loops(buf_name, arr, dims, 0, empty_idxs, mut gen.next_tmp, body, 16)
-          looped
+      if idx < gen.items.size {
+        body = match gen.items[idx] {
+          .scalar(el) {
+            mut push_args: List[Code[()]] = []
+            push(mut push_args, __code_var(buf_name))
+            push(mut push_args, el)
+            pushed = __code_call(__code_cast(code { save_push_f32 }), push_args)
+            __code_assign(buf_name, pushed, body)
+          }
+          .nd((arr, dims)) {
+            empty_idxs: List[Code[()]] = []
+            looped = emit_save_item_loops(buf_name, arr, dims, 0, empty_idxs, mut gen.next_tmp, body, 16)
+            looped
+          }
         }
       }
     }

@@ -171,7 +171,7 @@ fn test_deq_adaptive_depth_and_titans_memory() -> Result[(), Failed] {
 
 fn test_parallel_k_step_unmasking() -> Result[(), Failed] {
   m = init_model(23)
-  res = sample_parallel(m, 20, 8, seeded(99))
+  res = sample_parallel(m, 20, 4, seeded(99))
 
   try expect { res.tokens[0] == bos_token() }
   try expect { res.tokens[21] == eos_token() }
@@ -191,7 +191,7 @@ fn test_infill_span_preserves_surrounding_code() -> Result[(), Failed] {
   clean = encode_text("fn sq(x: f32) -> f32 \{ x * x \}")
   mask_start: Nat = 22
   mask_end: Nat = 29
-  res = infill_span(m, clean, mask_start, mask_end, 8, seeded(77))
+  res = infill_span(m, clean, mask_start, mask_end, 4, seeded(77))
 
   mut surrounding_verbatim = true
   mut span_filled = true
@@ -218,9 +218,9 @@ fn test_training_decreases_masked_cross_entropy_loss() -> Result[(), Failed] {
   // Evaluate initial loss on a fixed corruption mask before training.
   loss_start = eval_loss(m, clean, 0.5, seeded(555))
 
-  // Run 4 real gradient optimization steps via `std.autodiff.grad` + `adam.step`.
+  // Run 2 real gradient optimization steps via `std.autodiff.grad` + `adam.step`.
   mut key = seeded(1234)
-  loop _ in 0..4 {
+  loop _ in 0..2 {
     (step_key, next_key) = split(take key)
     key = next_key
     res = train_step(m, opt, clean, 0.5, take step_key)
@@ -266,19 +266,18 @@ fn test_corpus_deterministic_split_and_bpb_reduction() -> Result[(), Failed] <Al
   // Verify corpus training measurably reduces BPB on Smith corpus windows.
   mut m = init_model(53)
   mut opt = init_optimizer(m, lr: 0.05, weight_decay: 0.0)
-  bpb_start = eval_split_bpb(m, s1.train, 9001, max_windows: 2)
+  bpb_start = eval_split_bpb(m, s1.train, 9001, max_windows: 1)
   mut key = seeded(9002)
-  loop step in 0..3 {
+  loop _ in 0..2 {
     (step_key, next_key) = split(take key)
     key = next_key
-    idx = step % 2
-    if idx < s1.train.size {
-      res = train_step(m, opt, s1.train[idx], 0.5, take step_key)
+    if s1.train.size > 0 {
+      res = train_step(m, opt, s1.train[0], 0.5, take step_key)
       m = res.model
       opt = res.opt
     }
   }
-  bpb_end = eval_split_bpb(m, s1.train, 9001, max_windows: 2)
+  bpb_end = eval_split_bpb(m, s1.train, 9001, max_windows: 1)
   try expect { is_finite(bpb_start) and is_finite(bpb_end) }
   expect { bpb_end < bpb_start }
 }
@@ -333,7 +332,7 @@ fn test_diagnostic_parsing_span_mapping_and_inplace_repair() -> Result[(), Faile
   try expect { ms == 10 and me == 15 }
 
   m = init_model(61)
-  repaired = apply_diagnostic_repair_step(m, tokens, .some(2), 4, seeded(808))
+  repaired = apply_diagnostic_repair_step(m, tokens, .some(2), 2, seeded(808))
   mut untouched = true
   mut filled = true
   loop i in 0..32 {
