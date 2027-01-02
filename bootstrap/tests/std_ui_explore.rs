@@ -460,7 +460,7 @@ fn test_ui_invariants() -> Result[(), Failed] {
     )
     .unwrap();
 
-    let out = smith(&dir, &["test", src.to_str().unwrap()]);
+    let out = smith(&dir, &["test", "app_test.smith"]);
     assert!(
         out.status.success(),
         "smith test failed:\nstdout:\n{}\nstderr:\n{}",
