@@ -400,22 +400,23 @@ fn example_code_synth() {
     );
 
     assert_smith_ok(&dir, &["build"]);
-    let test_out = assert_smith_ok(&dir, &["test", "code_synth_test.smith"]);
-    for expected in [
-        "passed code_synth_test.smith test_vocab_roundtrip_and_token_seq_prefix",
-        "passed code_synth_test.smith test_threefry_forward_masking_determinism_and_prefix_lock",
-        "passed code_synth_test.smith test_deq_adaptive_depth_and_titans_memory",
-        "passed code_synth_test.smith test_parallel_k_step_unmasking",
-        "passed code_synth_test.smith test_infill_span_preserves_surrounding_code",
-        "passed code_synth_test.smith test_training_decreases_masked_cross_entropy_loss",
-        "passed code_synth_test.smith test_corpus_deterministic_split_and_bpb_reduction",
-        "passed code_synth_test.smith test_safetensors_checkpoint_bit_exact_roundtrip",
-        "passed code_synth_test.smith test_diagnostic_parsing_span_mapping_and_inplace_repair",
-        "passed code_synth_test.smith test_compiler_verifier_end_to_end_when_available",
-        "passed code_synth_test.smith test_scoreboard_row_json_encoding_and_cli_flags",
+    for name in [
+        "test_vocab_roundtrip_and_token_seq_prefix",
+        "test_threefry_forward_masking_determinism_and_prefix_lock",
+        "test_deq_adaptive_depth_and_titans_memory",
+        "test_parallel_k_step_unmasking",
+        "test_infill_span_preserves_surrounding_code",
+        "test_training_decreases_masked_cross_entropy_loss",
+        "test_corpus_deterministic_split_and_bpb_reduction",
+        "test_safetensors_checkpoint_bit_exact_roundtrip",
+        "test_diagnostic_parsing_span_mapping_and_inplace_repair",
+        "test_compiler_verifier_end_to_end_when_available",
+        "test_scoreboard_row_json_encoding_and_cli_flags",
     ] {
+        let test_out = assert_smith_ok(&dir, &["test", "code_synth_test.smith", "--name", name]);
+        let expected = format!("passed code_synth_test.smith {name}");
         assert!(
-            test_out.contains(expected),
+            test_out.contains(&expected),
             "expected `{expected}` in test output:\n{test_out}"
         );
     }

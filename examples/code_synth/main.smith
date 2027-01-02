@@ -29,7 +29,7 @@ pub struct CodeSynthArgs {
   // Directory of `.smith` source files for corpus training (empty uses built-in corpus).
   pub corpus: str = ""
   // Number of Discrete Flow Matching optimization steps.
-  pub steps: u64 = 4
+  pub steps: u64 = 2
   // Optional `.safetensors` path to save trained `FlowHead` weights.
   pub save: str = ""
   // Optional `.safetensors` path to load `FlowHead` weights before training/eval.
@@ -91,7 +91,7 @@ pub fn run_code_synth(cfg: CodeSynthArgs) -> Result[(), str] <Console, Fs, Proce
   train_secs: f32 = if train_ms > 0 { float(train_ms) / 1000.0 } else { 0.001 }
   tok_per_sec: f32 = float(total_tokens) / train_secs
 
-  heldout_bpb = eval_split_bpb(m, split_data.val, 2027, max_windows: 2)
+  heldout_bpb = eval_split_bpb(m, split_data.val, 2027, max_windows: 1)
 
   if cfg.save.size > 0 {
     match save_checkpoint(cfg.save, m) {
@@ -103,8 +103,8 @@ pub fn run_code_synth(cfg: CodeSynthArgs) -> Result[(), str] <Console, Fs, Proce
   snippet = "fn sq(x: f32) -> f32 \{ x * x \}"
   clean = encode_text(snippet)
   (sample_key, infill_key) = split(take key)
-  sampled = sample_parallel(m, 30, 8, take sample_key)
-  repaired = infill_span(m, clean, 24, 29, 8, take infill_key)
+  sampled = sample_parallel(m, 24, 4, take sample_key)
+  repaired = infill_span(m, clean, 24, 29, 4, take infill_key)
 
   with arena()
   sample_text = decode_tokens(sampled.tokens)
