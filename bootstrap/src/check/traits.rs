@@ -3905,21 +3905,36 @@ impl<'a> Checker<'a> {
             self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], mistakes);
             return Ty::Unknown;
         }
-        if matches!(want, Want::Any | Want::Unused)
-            && (sol.iter().zip(outs).enumerate())
-                .any(|(i, (t, out))| !out && t.is_none() && only_result(i))
+        if (sol.iter().zip(outs).enumerate())
+            .any(|(i, (t, out))| !out && t.is_none() && only_result(i))
             && self.errors.len() == mistakes
         {
-            self.errors.push(
-                Error::new(
-                    call.pos,
-                    format!(
-                        "`{}` gives the type that is expected here, and none is",
-                        call.callee
-                    ),
-                )
-                .with_fix("write the type, as in `y: u32 = Convert.convert(x)`"),
-            );
+            match want {
+                Want::Ty(Ty::Unknown) if !self.errors.is_empty() => {}
+                Want::Ty(needed) if !needed.unknown() => {
+                    self.errors.push(Error::new(
+                        call.pos,
+                        format!(
+                            "`{}` gives {}, where {} is needed",
+                            call.callee,
+                            defs.describe_pattern(&sig.gives, &sol, &sig.scope, body.scope),
+                            defs.describe(needed, body.scope),
+                        ),
+                    ));
+                }
+                _ => {
+                    self.errors.push(
+                        Error::new(
+                            call.pos,
+                            format!(
+                                "`{}` gives the type that is expected here, and none is",
+                                call.callee
+                            ),
+                        )
+                        .with_fix("write the type, as in `y: u32 = Convert.convert(x)`"),
+                    );
+                }
+            }
             self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], mistakes);
             return Ty::Unknown;
         }
@@ -3941,7 +3956,9 @@ impl<'a> Checker<'a> {
             .collect();
         self.own_bounds(body, call, sig, n, &sol);
         if sol[n..].iter().any(Option::is_none) {
-            if self.errors.len() == mistakes {
+            if self.errors.len() == mistakes
+                && !(matches!(want, Want::Ty(Ty::Unknown)) && !self.errors.is_empty())
+            {
                 let t = &defs.file.traits[k];
                 let own_generics = &t.functions[fi].generics;
                 for (offset, g) in own_generics.iter().enumerate() {
@@ -3950,12 +3967,12 @@ impl<'a> Checker<'a> {
                         && !sig.scope.invalid[p]
                         && !t.generics.iter().any(|h| h.name == g.name)
                         && !own_generics[..offset].iter().any(|h| h.name == g.name)
-                        && sig.scope.requires.iter().any(|r| {
+                        && (sig.scope.requires.iter().any(|r| {
                             r.types
                                 .iter()
                                 .zip(&defs.outs[r.of])
                                 .any(|(ty, out)| *out && ty.mentions(p))
-                        })
+                        }) || only_result(p))
                     {
                         self.errors.push(Error::new(
                             call.pos,
