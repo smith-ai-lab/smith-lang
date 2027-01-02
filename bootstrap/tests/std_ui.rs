@@ -91,6 +91,14 @@ pub const ONCE: &[Test] = &[
         "ui_unhandled_in_main_is_refused",
         ui_unhandled_in_main_is_refused,
     ),
+    (
+        "ui_dispatch_event_is_effect_polymorphic_and_decode_event_decodes_payloads",
+        ui_dispatch_event_is_effect_polymorphic_and_decode_event_decodes_payloads,
+    ),
+    (
+        "ui_runtime_js_link_click_dispose_submit_arg_and_component_mount_in_node",
+        ui_runtime_js_link_click_dispose_submit_arg_and_component_mount_in_node,
+    ),
 ];
 
 fn run_stdout(source: &str) -> String {
@@ -2723,5 +2731,413 @@ const ui = SmithUi.createUiImports(root, () => fakeExports, {
         "ALL_BROWSER_APIS_RUNTIME_OK"
     );
 }
+
+fn ui_dispatch_event_is_effect_polymorphic_and_decode_event_decodes_payloads() {
+    let source = r##"use std.console (Console, print)
+use std.deserialize (ReadError)
+use std.json (encode)
+use std.ui (Ui, capture, decode_event, dispatch_event, swap)
+
+effect Api {
+  fn post(path: str, body: str) -> str
+}
+
+struct CreateGoal {
+  id: Int
+  title: str
+}
+
+fn handle_event(id: str, payload: str) -> Result[(), ReadError] <Ui, Api, Alloc> {
+  match id {
+    "create_goal" {
+      dispatch_event(payload) { arg: CreateGoal ->
+        resp = post("/goals/{arg.id}", arg.title)
+        swap("#status", .inner, "<span>{resp}</span>")
+      }
+    }
+    _ { .ok(()) }
+  }
+}
+
+fn main() <Console, Alloc> {
+  wire = encode(CreateGoal(id: 42, title: "Ship"))
+
+  // 1. decode_event decodes typed payloads directly (and fails on bad JSON)
+  r1: Result[CreateGoal, ReadError] = decode_event(wire)
+  decoded = match r1 {
+    .ok(g) { "{g.id}:{g.title}" }
+    .err(_) { "err" }
+  }
+  r2: Result[CreateGoal, ReadError] = decode_event("\{bad")
+  bad_decoded = match r2 {
+    .ok(_) { false }
+    .err(_) { true }
+  }
+  print("decoded={decoded} bad={bad_decoded}")
+
+  // 2. dispatch_event works with a pure/Alloc-only lambda (no Ui effect required)
+  mut seen = ""
+  _ = dispatch_event(wire) { g: CreateGoal ->
+    seen = "{g.id}={g.title}"
+  }
+  print("pure={seen}")
+
+  // 3. dispatch_event works with handlers combining Ui + custom effects (e.g. Api/Http)
+  mut api_log = ""
+  ops = Api(
+    post: fn(path, body) {
+      api_log = "{path}|{body}"
+      "saved:{body}"
+    },
+    body: {
+      capture {
+        _ = handle_event("create_goal", wire)
+      }
+    },
+  )
+  print("api={api_log}")
+  print("ops={ops.size}")
+  loop op in ops {
+    match op {
+      .swap(s) { print("swap:{s.target}:{s.html}") }
+      _ { }
+    }
+  }
+}
+"##;
+    let out = run_stdout(source);
+    assert_eq!(
+        out,
+        concat!(
+            "decoded=42:Ship bad=true\n",
+            "pure=42=Ship\n",
+            "api=/goals/42|Ship\n",
+            "ops=1\n",
+            "swap:#status:<span>saved:Ship</span>\n",
+        )
+    );
+}
+
+fn ui_runtime_js_link_click_dispose_submit_arg_and_component_mount_in_node() {
+    if !node() {
+        return;
+    }
+
+    let js_out = run_stdout(
+        r##"use std.console (Console, print)
+use std.ui (runtime_js)
+
+fn main() <Console> {
+  print(runtime_js())
+}
+"##,
+    );
+
+    let comp_source = br##"use std.ui (Ui, dispatch_event, render, set_timeout, swap)
+
+struct ClickArg {
+  label: str
+}
+
+pub fn init() <Ui> {
+  render("<div id=\"app\"><button id=\"btn\" data-smith-click=\"go\">Go</button><span id=\"out\">init</span></div>")
+  _ = set_timeout(500, "later", "")
+}
+
+pub fn on_event(id: str, payload: str) <Ui, Alloc> {
+  match id {
+    "go" {
+      _ = dispatch_event(payload) { arg: ClickArg ->
+        swap("#out", .inner, "<b>{arg.label}</b>")
+      }
+    }
+    _ { }
+  }
+}
+"##;
+    let compiled = smith::compile_component(comp_source).unwrap_or_else(|e| panic!("{e:?}"));
+
+    let dir = folder("std_ui_browser_ergonomics_node");
+    let runtime_path = dir.join("smith_ui.js");
+    std::fs::write(&runtime_path, js_out.as_bytes()).unwrap();
+    let comp_path = dir.join("app.comp.bin");
+    std::fs::write(&comp_path, &compiled.bytes).unwrap();
+
+    let script = r##"
+const fs = require("fs");
+const assert = require("assert");
+
+require("./smith_ui.js");
+const { SmithUi } = globalThis;
+
+class MiniEl {
+  constructor(tag, attrs = {}) {
+    this.nodeType = 1;
+    this.tagName = tag.toUpperCase();
+    this._attrs = new Map();
+    for (const [k, v] of Object.entries(attrs)) this._attrs.set(k, String(v));
+    this.childNodes = [];
+    this.parentNode = null;
+    this.listeners = new Map();
+    this.value = "";
+    this.checked = false;
+    this.name = attrs.name || "";
+    this.type = attrs.type || "";
+    this._innerHTML = "";
+  }
+  get id() { return this._attrs.get("id") || ""; }
+  get innerHTML() { return this._innerHTML; }
+  set innerHTML(v) { this._innerHTML = String(v); }
+  getAttribute(k) { return this._attrs.has(k) ? this._attrs.get(k) : null; }
+  hasAttribute(k) { return this._attrs.has(k); }
+  setAttribute(k, v) { this._attrs.set(k, String(v)); }
+  removeAttribute(k) { this._attrs.delete(k); }
+  appendChild(c) { c.parentNode = this; this.childNodes.push(c); return c; }
+  addEventListener(type, fn, cap) {
+    const key = type + (cap ? ":cap" : "");
+    if (!this.listeners.has(key)) this.listeners.set(key, []);
+    this.listeners.get(key).push(fn);
+  }
+  removeEventListener(type, fn, cap) {
+    const key = type + (cap ? ":cap" : "");
+    const list = this.listeners.get(key);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx >= 0) list.splice(idx, 1);
+    if (list.length === 0) this.listeners.delete(key);
+  }
+  fire(type, ev, cap) {
+    const key = type + (cap ? ":cap" : "");
+    for (const fn of Array.from(this.listeners.get(key) || [])) fn(ev);
+  }
+  querySelector(sel) {
+    if (sel.startsWith("#")) {
+      const want = sel.slice(1);
+      const walk = (n) => {
+        if (n.id === want) return n;
+        for (const c of n.childNodes) { const r = walk(c); if (r) return r; }
+        return null;
+      };
+      return walk(this);
+    }
+    return null;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const attrMatch = sel.match(/^\[([^\]]+)\]$/);
+    const walk = (n) => {
+      for (const c of n.childNodes) {
+        if (attrMatch && c.hasAttribute(attrMatch[1])) out.push(c);
+        else if (!attrMatch && sel.split(",").map(s => s.trim().toUpperCase()).includes(c.tagName)) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+}
+
+(async () => {
+  // 1. a[data-smith-click] plain left-click vs modifier/middle-click
+  const root1 = new MiniEl("div");
+  const link = root1.appendChild(new MiniEl("a", { href: "/goals/1", "data-smith-click": "open_goal", "data-smith-arg": '{"id":1}' }));
+  const innerSpan = link.appendChild(new MiniEl("span"));
+  const btn = root1.appendChild(new MiniEl("button", { "data-smith-click": "save", "data-smith-arg": '{"ok":true}' }));
+  const clicks = [];
+  const rt1 = SmithUi.attachRuntime(root1, (a, p) => clicks.push([a, p]));
+
+  function sendClick(target, extra = {}) {
+    let prevented = false;
+    root1.fire("click", Object.assign({ target, button: 0, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, preventDefault() { prevented = true; } }, extra));
+    return prevented;
+  }
+
+  assert.strictEqual(sendClick(link), true, "plain left-click on a[data-smith-click] must preventDefault");
+  assert.strictEqual(sendClick(innerSpan), true, "plain left-click on child of a[data-smith-click] must preventDefault");
+  assert.strictEqual(clicks.length, 2);
+  assert.deepStrictEqual(clicks[0], ["open_goal", '{"id":1}']);
+
+  // Modifier and middle clicks must NOT preventDefault and must NOT dispatch
+  assert.strictEqual(sendClick(link, { metaKey: true }), false);
+  assert.strictEqual(sendClick(link, { ctrlKey: true }), false);
+  assert.strictEqual(sendClick(link, { shiftKey: true }), false);
+  assert.strictEqual(sendClick(link, { altKey: true }), false);
+  assert.strictEqual(sendClick(link, { button: 1 }), false);
+  assert.strictEqual(clicks.length, 2, "modifier/middle clicks on a[href] must not dispatch");
+
+  // Regular button does not call preventDefault and dispatches normally
+  assert.strictEqual(sendClick(btn), false);
+  assert.strictEqual(clicks.length, 3);
+  assert.deepStrictEqual(clicks[2], ["save", '{"ok":true}']);
+  rt1.dispose();
+
+  // 2. submit with data-smith-arg preserves both arg and form fields
+  const root2 = new MiniEl("div");
+  const formObj = root2.appendChild(new MiniEl("form", {
+    "data-smith-submit": "add_task",
+    "data-smith-arg": '{"goal_id":42,"title":"default"}',
+  }));
+  const titleIn = formObj.appendChild(new MiniEl("input", { name: "title" }));
+  titleIn.value = "Ship it";
+  const prioIn = formObj.appendChild(new MiniEl("input", { name: "priority" }));
+  prioIn.value = "high";
+
+  const formPrim = root2.appendChild(new MiniEl("form", {
+    "data-smith-submit": "tag_form",
+    "data-smith-arg": '"raw-tag"',
+  }));
+  const kIn = formPrim.appendChild(new MiniEl("input", { name: "k" }));
+  kIn.value = "v";
+
+  const submits = [];
+  const rt2 = SmithUi.attachRuntime(root2, (a, p) => submits.push([a, JSON.parse(p)]));
+  let subPrevented = false;
+  root2.fire("submit", { target: formObj, preventDefault() { subPrevented = true; } });
+  assert.strictEqual(subPrevented, true);
+  assert.strictEqual(submits[0][0], "add_task");
+  assert.strictEqual(submits[0][1].goal_id, 42);
+  assert.strictEqual(submits[0][1].title, "Ship it");
+  assert.strictEqual(submits[0][1].priority, "high");
+  assert.deepStrictEqual(submits[0][1].fields, [
+    { name: "title", value: "Ship it" },
+    { name: "priority", value: "high" },
+  ]);
+  assert.strictEqual(submits[0][1].query, "title=Ship+it&priority=high");
+
+  root2.fire("submit", { target: formPrim, preventDefault() {} });
+  assert.strictEqual(submits[1][0], "tag_form");
+  assert.strictEqual(submits[1][1].arg, "raw-tag");
+  assert.deepStrictEqual(submits[1][1].fields, [{ name: "k", value: "v" }]);
+  assert.strictEqual(submits[1][1].query, "k=v");
+  rt2.dispose();
+
+  // 3. attachRuntime().dispose() removes all listeners, disconnects observer, clears timers/rAF idempotently
+  const winListeners = new Map();
+  const fakeWin = {
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = winListeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+      if (list.length === 0) winListeners.delete(type);
+    },
+  };
+  let obsDisconnected = 0;
+  const origMO = globalThis.MutationObserver;
+  globalThis.MutationObserver = class {
+    observe() {}
+    disconnect() { obsDisconnected++; }
+  };
+  const pendingTimers = new Map();
+  let tSeq = 1;
+  const mockSetTimeout = (fn) => { const h = tSeq++; pendingTimers.set(h, fn); return h; };
+  const mockClearTimeout = (h) => { pendingTimers.delete(h); };
+  const pendingRafs = new Map();
+  let rSeq = 1;
+  const mockReqRaf = (fn) => { const h = rSeq++; pendingRafs.set(h, fn); return h; };
+  const mockCancelRaf = (h) => { pendingRafs.delete(h); };
+
+  const root3 = new MiniEl("div");
+  const debInput = root3.appendChild(new MiniEl("input", { "data-smith-input": "search", "data-smith-debounce": "200" }));
+  debInput.value = "abc";
+  const disp3 = [];
+  const mem = new WebAssembly.Memory({ initial: 1 });
+  let bump = 1024;
+  const fakeEx = { memory: mem, cabi_realloc(_op, _ol, _a, nl) { const p = bump; bump += (nl + 7) & ~7; return p; } };
+  const enc = new TextEncoder();
+  const allocStr = (s) => { const b = enc.encode(s); const p = fakeEx.cabi_realloc(0, 0, 1, b.length); new Uint8Array(mem.buffer, p, b.length).set(b); return [p, b.length]; };
+  const ui3 = SmithUi.createUiImports(root3, () => fakeEx, {
+    window: fakeWin,
+    setTimeout: mockSetTimeout,
+    clearTimeout: mockClearTimeout,
+    requestAnimationFrame: mockReqRaf,
+    cancelAnimationFrame: mockCancelRaf,
+    dispatch: (a, p) => disp3.push([a, p]),
+  });
+  const rt3 = SmithUi.attachRuntime(root3, (a, p) => disp3.push([a, p]), {
+    window: fakeWin,
+    setTimeout: mockSetTimeout,
+    clearTimeout: mockClearTimeout,
+    uiImports: ui3,
+  });
+  root3.fire("input", { target: debInput });
+  ui3["set-timeout"](100, ...allocStr("t_act"), ...allocStr(""));
+  ui3["request-animation-frame"](...allocStr("r_act"), ...allocStr(""));
+  assert.strictEqual(pendingTimers.size, 2);
+  assert.strictEqual(pendingRafs.size, 1);
+  assert.ok(root3.listeners.size >= 10);
+  assert.strictEqual(winListeners.size, 3);
+
+  const staleCallbacks = [...pendingTimers.values()];
+  const staleRafs = [...pendingRafs.values()];
+  rt3.dispose();
+  rt3.dispose(); // idempotent!
+  globalThis.MutationObserver = origMO;
+
+  assert.strictEqual(root3.listeners.size, 0, "all root listeners must be removed");
+  assert.strictEqual(winListeners.size, 0, "all window listeners must be removed");
+  assert.strictEqual(obsDisconnected, 1, "MutationObserver must be disconnected once");
+  assert.strictEqual(pendingTimers.size, 0, "all pending timers must be cleared");
+  assert.strictEqual(pendingRafs.size, 0, "all pending rAFs must be cleared");
+  for (const fn of staleCallbacks) fn();
+  for (const fn of staleRafs) fn(16);
+  assert.strictEqual(disp3.length, 0, "disposed timers/rAFs must not dispatch");
+
+  // 4. extractCoreModule & mountSmithComponent on a real Component Model binary
+  const compBytes = new Uint8Array(fs.readFileSync("app.comp.bin"));
+  assert.strictEqual(compBytes[4], 0x0d, "compiled binary must be a Component Model binary");
+  const coreBytes = SmithUi.extractCoreModule(compBytes);
+  assert.strictEqual(coreBytes[4], 0x01, "extracted bytes must be a core Wasm module");
+  assert.strictEqual(SmithUi.extractCoreModule(coreBytes), coreBytes, "core bytes pass through unchanged");
+  assert.throws(() => SmithUi.extractCoreModule(new Uint8Array([1, 2, 3, 4])));
+
+  const mountTimers = new Map();
+  let mtSeq = 1;
+  const mountRoot = new MiniEl("div");
+  const outSpan = new MiniEl("span", { id: "out" });
+  const mountBtn = new MiniEl("button", { id: "btn", "data-smith-click": "go", "data-smith-arg": '{"label":"Mounted"}' });
+  mountRoot.appendChild(mountBtn);
+  mountRoot.appendChild(outSpan);
+
+  const mounted = await SmithUi.mountSmithComponent(compBytes, mountRoot, {
+    window: fakeWin,
+    setTimeout: (fn) => { const h = mtSeq++; mountTimers.set(h, fn); return h; },
+    clearTimeout: (h) => { mountTimers.delete(h); },
+  });
+  assert.ok(mountRoot.innerHTML.includes('id="out"'), "init() must have rendered into root");
+  assert.strictEqual(mountTimers.size, 1, "init() scheduled a timer");
+  mountRoot.fire("click", { target: mountBtn, button: 0 });
+  assert.strictEqual(outSpan.innerHTML, "<b>Mounted</b>", "click dispatched into Wasm on-event and swapped #out");
+  mounted.dispose();
+  assert.strictEqual(mountTimers.size, 0, "mounted.dispose() cleared component timers");
+  assert.strictEqual(mountRoot.listeners.size, 0, "mounted.dispose() removed root listeners");
+
+  console.log("ALL_BROWSER_ERGONOMICS_OK");
+})();
+"##;
+
+    let script_path = dir.join("test_browser_ergonomics.js");
+    std::fs::write(&script_path, script).unwrap();
+    let output = crate::clock::output_within(
+        Command::new("node").arg(&script_path).current_dir(&dir),
+        true,
+    )
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "node browser ergonomics runtime_js test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr(&output)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "ALL_BROWSER_ERGONOMICS_OK"
+    );
+}
+
 
 
