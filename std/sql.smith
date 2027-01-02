@@ -1361,8 +1361,200 @@ pub fn append_fragment(f: Fragment, other: Fragment) -> Fragment <Alloc> {
   Fragment(parts: parts)
 }
 
+fn sql_ascii_upper(b: Byte) -> Byte {
+  if b >= 'a' and b <= 'z' { b - 32 } else { b }
+}
+
+fn sql_is_space(b: Byte) -> bool {
+  b == ' ' or b == '\t' or b == '\n' or b == '\r' or b == 11 or b == 12
+}
+
+fn sql_is_ident_start(b: Byte) -> bool {
+  (b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z') or b == '_'
+}
+
+fn sql_is_ident_continue(b: Byte) -> bool {
+  sql_is_ident_start(b) or (b >= '0' and b <= '9') or b == '$'
+}
+
+fn sql_word_eq(bytes: Slice[Byte], start: Nat, end: Nat, kw: str) -> bool {
+  kb = kw.bytes
+  if end < start {
+    return false
+  }
+  len = end - start
+  if len != kb.size {
+    return false
+  }
+  loop k in 0..kb.size {
+    idx = start + k
+    if idx >= bytes.size {
+      return false
+    }
+    if sql_ascii_upper(bytes[idx]) != kb[k] {
+      return false
+    }
+  }
+  true
+}
+
+fn is_forbidden_ro_keyword(bytes: Slice[Byte], start: Nat, end: Nat) -> bool {
+  if end < start {
+    return false
+  }
+  len = end - start
+  if len == 4 {
+    return sql_word_eq(bytes, start, end, "DROP") or sql_word_eq(bytes, start, end, "COPY") or sql_word_eq(bytes, start, end, "CALL") or sql_word_eq(bytes, start, end, "EXEC")
+  }
+  if len == 5 {
+    return sql_word_eq(bytes, start, end, "MERGE") or sql_word_eq(bytes, start, end, "ALTER") or sql_word_eq(bytes, start, end, "BEGIN") or sql_word_eq(bytes, start, end, "GRANT")
+  }
+  if len == 6 {
+    if sql_word_eq(bytes, start, end, "INSERT") or sql_word_eq(bytes, start, end, "UPDATE") or sql_word_eq(bytes, start, end, "DELETE") or sql_word_eq(bytes, start, end, "UPSERT") {
+      return true
+    }
+    return sql_word_eq(bytes, start, end, "CREATE") or sql_word_eq(bytes, start, end, "ATTACH") or sql_word_eq(bytes, start, end, "DETACH") or sql_word_eq(bytes, start, end, "PRAGMA") or sql_word_eq(bytes, start, end, "VACUUM") or sql_word_eq(bytes, start, end, "COMMIT") or sql_word_eq(bytes, start, end, "REVOKE")
+  }
+  if len == 7 {
+    return sql_word_eq(bytes, start, end, "REPLACE") or sql_word_eq(bytes, start, end, "REINDEX") or sql_word_eq(bytes, start, end, "RELEASE") or sql_word_eq(bytes, start, end, "EXECUTE")
+  }
+  if len == 8 {
+    return sql_word_eq(bytes, start, end, "TRUNCATE") or sql_word_eq(bytes, start, end, "ROLLBACK")
+  }
+  if len == 9 {
+    return sql_word_eq(bytes, start, end, "SAVEPOINT")
+  }
+  false
+}
+
+fn fragment_sql_text(f: Fragment) -> str <Alloc> {
+  mut buf = new_text()
+  loop i in 0..f.parts.size {
+    match f.parts[i] {
+      .sql(chunk) { append(mut buf, chunk) }
+      .bound(_) { append(mut buf, "?") }
+    }
+  }
+  finish(take buf)
+}
+
+fn validate_readonly_sql(sql: str) -> Result[(), Error] {
+  bytes = sql.bytes
+  n = bytes.size
+  mut i: Nat = 0
+  mut saw_first = false
+  mut saw_semi = false
+  loop _step in 0..n {
+    if i >= n {
+      break
+    }
+    b = bytes[i]
+    if sql_is_space(b) {
+      i = i + 1
+    } else if b == '-' and i + 1 < n and bytes[i + 1] == '-' {
+      i = i + 2
+      loop _c in 0..n {
+        if i >= n {
+          break
+        }
+        ch = bytes[i]
+        i = i + 1
+        if ch == '\n' {
+          break
+        }
+      }
+    } else if b == '/' and i + 1 < n and bytes[i + 1] == '*' {
+      i = i + 2
+      mut closed = false
+      loop _c in 0..n {
+        if i >= n {
+          break
+        }
+        if bytes[i] == '*' and i + 1 < n and bytes[i + 1] == '/' {
+          i = i + 2
+          closed = true
+          break
+        }
+        i = i + 1
+      }
+      if not closed {
+        return .err(.query("read-only SQL fragment has an unterminated block comment"))
+      }
+    } else {
+      if saw_semi {
+        return .err(.query("read-only SQL fragment must contain a single statement"))
+      }
+      if b == '\'' or b == '"' or b == '`' {
+        if not saw_first {
+          return .err(.query("read-only SQL fragment must start with SELECT or WITH"))
+        }
+        quote = b
+        i = i + 1
+        mut closed = false
+        loop _q in 0..n {
+          if i >= n {
+            break
+          }
+          if bytes[i] == quote {
+            if i + 1 < n and bytes[i + 1] == quote {
+              i = i + 2
+            } else {
+              i = i + 1
+              closed = true
+              break
+            }
+          } else {
+            i = i + 1
+          }
+        }
+        if not closed {
+          return .err(.query("read-only SQL fragment has an unterminated quoted literal or identifier"))
+        }
+      } else if b == ';' {
+        if not saw_first {
+          return .err(.query("read-only SQL fragment must start with SELECT or WITH"))
+        }
+        saw_semi = true
+        i = i + 1
+      } else if sql_is_ident_start(b) {
+        start = i
+        i = i + 1
+        loop _id in 0..n {
+          if i >= n or not sql_is_ident_continue(bytes[i]) {
+            break
+          }
+          i = i + 1
+        }
+        end = i
+        if not saw_first {
+          saw_first = true
+          if not (sql_word_eq(bytes, start, end, "SELECT") or sql_word_eq(bytes, start, end, "WITH")) {
+            return .err(.query("read-only SQL fragment must start with SELECT or WITH"))
+          }
+        } else if is_forbidden_ro_keyword(bytes, start, end) {
+          return .err(.query("read-only SQL fragment cannot contain write, DDL, transaction, or pragma statements"))
+        }
+      } else {
+        if not saw_first {
+          return .err(.query("read-only SQL fragment must start with SELECT or WITH"))
+        }
+        i = i + 1
+      }
+    }
+  }
+  if not saw_first {
+    return .err(.query("read-only SQL fragment must not be empty"))
+  }
+  .ok(())
+}
+
+fn validate_readonly_fragment(f: Fragment) -> Result[(), Error] <Alloc> {
+  validate_readonly_sql(fragment_sql_text(f))
+}
+
 pub trait QueryFragment[Row] {
   fn query_fragment(f: Fragment) -> Result[List[Row], Error] <SqlRo, Alloc>
+  fn query_fragment_ro(f: Fragment) -> Result[List[Row], Error] <SqlRo, Alloc>
 }
 
 impl[Row] QueryFragment[Row]
@@ -1370,6 +1562,12 @@ impl[Row] QueryFragment[Row]
   requires Discard[Row]
 {
   fn query_fragment(f: Fragment) -> Result[List[Row], Error] <SqlRo, Alloc> {
+    rows = try query(.fragment(clone_fragment(f)))
+    decode_rows(rows)
+  }
+
+  fn query_fragment_ro(f: Fragment) -> Result[List[Row], Error] <SqlRo, Alloc> {
+    _ = try validate_readonly_fragment(f)
     rows = try query(.fragment(clone_fragment(f)))
     decode_rows(rows)
   }
