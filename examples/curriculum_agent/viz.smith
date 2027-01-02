@@ -1,0 +1,612 @@
+use agent (Agent, AgentTelemetry, agent_step)
+use env (Environment, Percept, mastery_score, observe, stage_name, step)
+use std.alloc (arena)
+use std.bits (bit_and, shift_right)
+use std.console (Console, print)
+use std.float (abs, clamp, floor)
+use std.gpu as gpu (Mesh, Texture, Vec2, Vec3, vec2, vec3, vec4)
+use std.int
+use std.list (push, with_capacity)
+use std.process (rss_bytes)
+use std.time (Instant, Time, elapsed_ms, ms, now, sleep)
+use std.window
+
+// Environment-agnostic 120 FPS live visualizer for any `E: Environment[E]`.
+// Renders:
+//   - Periphery `[48, 64, 3]` overview with a live fovea reticle at `(gaze_x, gaze_y)`
+//   - Crisp 1:1 Fovea `[48, 64, 3]` inset
+//   - Agent dream prediction or toggleable pixel surprise heatmap (`[S]`)
+//   - 2D STFT `audio_2d` `[16, 32]` spectrogram strip
+//   - Unified 20 Hz cached HUD (`STAGE`, `MASTERY`, `DEQ`, `TITANS`, `FPS`, live OS `MEM` RSS)
+//
+// Every HUD mesh rebuild runs inside `with arena()`, so `run_window` carries no
+// `Alloc` effect and emits zero unbounded-loop arena warnings from `smith check`.
+
+pub struct VizVertex {
+  pub pos: Vec2
+  pub color: Vec3
+}
+
+pub struct VizUniforms {
+  pub dummy: f32
+}
+
+pub struct VizInter {
+  pub color: Vec3
+}
+
+pub struct HudSnapshot {
+  pub stage_name: str
+  pub mastery: f32
+  pub deq_iters: Nat
+  pub surprise: f32
+  pub jepa_error: f32
+  pub fps: f32
+  pub mem_mb: f32
+  pub paused: bool
+  pub show_surprise: bool
+}
+
+fn viz_vertex_shader(v: VizVertex, _u: VizUniforms) -> (gpu.Vec4, VizInter) {
+  (vec4(v.pos.x, v.pos.y, 0.0, 1.0), VizInter(color: v.color))
+}
+
+fn viz_fragment_shader(inter: VizInter, _u: VizUniforms) -> gpu.Vec4 {
+  vec4(inter.color.x, inter.color.y, inter.color.z, 1.0)
+}
+
+fn safe_clamp(x: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+  if x != x or x < -1.0e30 or x > 1.0e30 {
+    fallback
+  } else {
+    clamp(x, lo, hi)
+  }
+}
+
+// Reads the live OS resident set size (RSS) of this process in megabytes.
+pub fn live_rss_mb() -> f32 {
+  float(rss_bytes()) / 1048576.0
+}
+
+// Decides whether the cached HUD mesh should be rebuilt (20 Hz / 50 ms cadence).
+pub fn should_rebuild_hud(
+  has_cached: bool,
+  dirty: bool,
+  last_build: Instant,
+  interval_ms: Nat,
+) -> bool <Time> {
+  if not has_cached or dirty {
+    true
+  } else {
+    elapsed_ms(last_build) >= interval_ms
+  }
+}
+
+// Maps a normalized intensity in `[0, 1]` to a black -> red -> orange -> yellow heat color.
+pub fn heat_color(level: f32) -> Vec3 {
+  t = safe_clamp(level, 0.0, 1.0, 0.0)
+  if t <= 0.0 {
+    vec3(0.0, 0.0, 0.0)
+  } else if t < 0.4 {
+    s = t / 0.4
+    vec3(0.75 * s, 0.08 * s, 0.04 * s)
+  } else if t < 0.75 {
+    s = (t - 0.4) / 0.35
+    vec3(0.75 + 0.23 * s, 0.08 + 0.56 * s, 0.04 + 0.06 * s)
+  } else {
+    s = (t - 0.75) / 0.25
+    vec3(0.98 + 0.02 * s, 0.64 + 0.34 * s, 0.10 + 0.80 * s)
+  }
+}
+
+// Overlays a crisp cyan fovea crop reticle centered at `(gaze_x, gaze_y)` onto `periphery`.
+pub fn render_periphery_with_reticle(
+  periphery: [48, 64, 3]f32,
+  gaze_x: f32,
+  gaze_y: f32,
+) -> [48, 64, 3]f32 {
+  gx = safe_clamp(gaze_x, -1.0, 1.0, 0.0)
+  gy = safe_clamp(gaze_y, -1.0, 1.0, 0.0)
+  cx: f32 = ((gx + 1.0) * 0.5) * 63.0
+  cy: f32 = ((1.0 - gy) * 0.5) * 47.0
+  half_w: f32 = 9.0
+  half_h: f32 = 7.0
+  for r, c, ch {
+    fr: f32 = float(r)
+    fc: f32 = float(c)
+    dx = abs(fc - cx)
+    dy = abs(fr - cy)
+    on_box = (dx <= half_w + 0.6 and dy <= half_h + 0.6) and (dx >= half_w - 0.6 or dy >= half_h - 0.6)
+    on_cross = (dx <= 2.5 and dy <= 0.6) or (dy <= 2.5 and dx <= 0.6)
+    if on_box or on_cross {
+      if ch == 0 { 0.25 } else if ch == 1 { 0.96 } else { 1.0 }
+    } else {
+      safe_clamp(periphery[r, c, ch], 0.0, 1.0, 0.0)
+    }
+  }
+}
+
+// Computes a pixel-wise surprise heatmap between `obs_rgb` and `dream_rgb`.
+pub fn render_surprise_heatmap(
+  obs_rgb: [48, 64, 3]f32,
+  dream_rgb: [48, 64, 3]f32,
+) -> [48, 64, 3]f32 {
+  for r, c, ch {
+    dr = abs(obs_rgb[r, c, 0] - dream_rgb[r, c, 0])
+    dg = abs(obs_rgb[r, c, 1] - dream_rgb[r, c, 1])
+    db = abs(obs_rgb[r, c, 2] - dream_rgb[r, c, 2])
+    hc = heat_color(((dr + dg + db) / 3.0) * 2.5)
+    if ch == 0 { hc.x } else if ch == 1 { hc.y } else { hc.z }
+  }
+}
+
+// Converts the `[16, 32]f32` 2D STFT spectrogram into an RGB texture strip.
+pub fn render_audio_strip_rgb(audio_2d: [16, 32]f32) -> [16, 32, 3]f32 {
+  for r, c, ch {
+    v = safe_clamp(audio_2d[r, c], 0.0, 1.0, 0.0)
+    if v <= 0.001 {
+      if ch == 0 { 0.04 } else if ch == 1 { 0.06 } else { 0.10 }
+    } else {
+      hc = heat_color(v)
+      if ch == 0 { hc.x } else if ch == 1 { hc.y } else { hc.z }
+    }
+  }
+}
+
+fn clamp_pos(p: Vec2) -> Vec2 {
+  vec2(safe_clamp(p.x, -1.0, 1.0, 0.0), safe_clamp(p.y, -1.0, 1.0, 0.0))
+}
+
+fn clamp_color(c: Vec3) -> Vec3 {
+  vec3(safe_clamp(c.x, 0.0, 1.0, 0.0), safe_clamp(c.y, 0.0, 1.0, 0.0), safe_clamp(c.z, 0.0, 1.0, 0.0))
+}
+
+fn push_tri(verts: mut List[VizVertex], p0: Vec2, p1: Vec2, p2: Vec2, color: Vec3) <Alloc> {
+  c = clamp_color(color)
+  push(mut verts, VizVertex(pos: clamp_pos(p0), color: c))
+  push(mut verts, VizVertex(pos: clamp_pos(p1), color: c))
+  push(mut verts, VizVertex(pos: clamp_pos(p2), color: c))
+}
+
+fn push_rect(verts: mut List[VizVertex], x0: f32, y0: f32, x1: f32, y1: f32, color: Vec3) <Alloc> {
+  bl = vec2(x0, y0)
+  br = vec2(x1, y0)
+  tr = vec2(x1, y1)
+  tl = vec2(x0, y1)
+  push_tri(mut verts, bl, br, tr, color)
+  push_tri(mut verts, bl, tr, tl, color)
+}
+
+fn push_box(
+  verts: mut List[VizVertex],
+  x0: f32,
+  y0: f32,
+  x1: f32,
+  y1: f32,
+  pad_x: f32,
+  pad_y: f32,
+  border: Vec3,
+  fill: Vec3,
+) <Alloc> {
+  push_rect(mut verts, x0, y0, x1, y1, border)
+  push_rect(mut verts, x0 + pad_x, y0 + pad_y, x1 - pad_x, y1 - pad_y, fill)
+}
+
+fn pack_glyph(r0: 0..8, r1: 0..8, r2: 0..8, r3: 0..8, r4: 0..8) -> u32 {
+  r0 * 4096 + r1 * 512 + r2 * 64 + r3 * 8 + r4
+}
+
+fn glyph_mask(ch: Byte) -> u32 {
+  c: Byte = if ch >= 'a' and ch <= 'z' { ch - 32 } else { ch }
+  match c {
+    '0' { pack_glyph(7, 5, 5, 5, 7) }
+    '1' { pack_glyph(2, 6, 2, 2, 7) }
+    '2' { pack_glyph(7, 1, 7, 4, 7) }
+    '3' { pack_glyph(7, 1, 7, 1, 7) }
+    '4' { pack_glyph(5, 5, 7, 1, 1) }
+    '5' { pack_glyph(7, 4, 7, 1, 7) }
+    '6' { pack_glyph(7, 4, 7, 5, 7) }
+    '7' { pack_glyph(7, 1, 1, 2, 2) }
+    '8' { pack_glyph(7, 5, 7, 5, 7) }
+    '9' { pack_glyph(7, 5, 7, 1, 7) }
+    'A' { pack_glyph(2, 5, 7, 5, 5) }
+    'B' { pack_glyph(6, 5, 6, 5, 6) }
+    'C' { pack_glyph(7, 4, 4, 4, 7) }
+    'D' { pack_glyph(6, 5, 5, 5, 6) }
+    'E' { pack_glyph(7, 4, 6, 4, 7) }
+    'F' { pack_glyph(7, 4, 6, 4, 4) }
+    'G' { pack_glyph(7, 4, 5, 5, 7) }
+    'H' { pack_glyph(5, 5, 7, 5, 5) }
+    'I' { pack_glyph(7, 2, 2, 2, 7) }
+    'J' { pack_glyph(7, 1, 1, 5, 7) }
+    'K' { pack_glyph(5, 5, 6, 5, 5) }
+    'L' { pack_glyph(4, 4, 4, 4, 7) }
+    'M' { pack_glyph(5, 7, 7, 5, 5) }
+    'N' { pack_glyph(6, 5, 5, 5, 5) }
+    'O' { pack_glyph(7, 5, 5, 5, 7) }
+    'P' { pack_glyph(7, 5, 7, 4, 4) }
+    'Q' { pack_glyph(7, 5, 5, 7, 1) }
+    'R' { pack_glyph(6, 5, 6, 5, 5) }
+    'S' { pack_glyph(7, 4, 7, 1, 7) }
+    'T' { pack_glyph(7, 2, 2, 2, 2) }
+    'U' { pack_glyph(5, 5, 5, 5, 7) }
+    'V' { pack_glyph(5, 5, 5, 5, 2) }
+    'W' { pack_glyph(5, 5, 7, 7, 5) }
+    'X' { pack_glyph(5, 5, 2, 5, 5) }
+    'Y' { pack_glyph(5, 5, 2, 2, 2) }
+    'Z' { pack_glyph(7, 1, 2, 4, 7) }
+    ':' { pack_glyph(0, 2, 0, 2, 0) }
+    '-' { pack_glyph(0, 0, 7, 0, 0) }
+    '.' { pack_glyph(0, 0, 0, 0, 2) }
+    '%' { pack_glyph(5, 1, 2, 4, 5) }
+    _ { 0 }
+  }
+}
+
+fn push_glyph(
+  verts: mut List[VizVertex],
+  x: f32,
+  y: f32,
+  px_w: f32,
+  px_h: f32,
+  ch: Byte,
+  color: Vec3,
+) <Alloc> {
+  mask = glyph_mask(ch)
+  if mask == 0 { return }
+  loop row in 0..5 {
+    row_shift: Byte = (4 - row) * 3
+    row_bits = bit_and(shift_right(mask, row_shift), 7)
+    py0 = y + float(4 - row) * px_h
+    py1 = py0 + px_h
+    if row_bits == 7 {
+      push_rect(mut verts, x, py0, x + 3.0 * px_w, py1, color)
+    } else if row_bits == 6 {
+      push_rect(mut verts, x, py0, x + 2.0 * px_w, py1, color)
+    } else if row_bits == 3 {
+      push_rect(mut verts, x + px_w, py0, x + 3.0 * px_w, py1, color)
+    } else if row_bits == 5 {
+      push_rect(mut verts, x, py0, x + px_w, py1, color)
+      push_rect(mut verts, x + 2.0 * px_w, py0, x + 3.0 * px_w, py1, color)
+    } else if row_bits == 4 {
+      push_rect(mut verts, x, py0, x + px_w, py1, color)
+    } else if row_bits == 2 {
+      push_rect(mut verts, x + px_w, py0, x + 2.0 * px_w, py1, color)
+    } else if row_bits == 1 {
+      push_rect(mut verts, x + 2.0 * px_w, py0, x + 3.0 * px_w, py1, color)
+    }
+  }
+}
+
+fn push_text(
+  verts: mut List[VizVertex],
+  x: f32,
+  y: f32,
+  px_w: f32,
+  px_h: f32,
+  text: str,
+  color: Vec3,
+) <Alloc> {
+  adv = 4.0 * px_w
+  loop i in 0..text.size {
+    push_glyph(mut verts, x + float(i) * adv, y, px_w, px_h, text[i], color)
+  }
+}
+
+fn push_nat(
+  verts: mut List[VizVertex],
+  x: f32,
+  y: f32,
+  px_w: f32,
+  px_h: f32,
+  value: Nat,
+  color: Vec3,
+) -> f32 <Alloc> {
+  mut digits: [10]Byte = for _ { '0' }
+  mut n: Nat = value
+  mut count: 0..11 = 0
+  if n == 0 {
+    digits[0] = '0'
+    count = 1
+  } else {
+    loop step_i in 0..10 {
+      if n == 0 { break }
+      d: 0..10 = n % 10
+      digits[step_i] = '0' + d
+      count = step_i + 1
+      n = n / 10
+    }
+  }
+  adv = 4.0 * px_w
+  mut cur_x = x
+  loop i in 0..count {
+    idx: 0..10 = count - 1 - i
+    push_glyph(mut verts, cur_x, y, px_w, px_h, digits[idx], color)
+    cur_x = cur_x + adv
+  }
+  cur_x
+}
+
+fn f32_to_nat_rounded(x: f32) -> Nat {
+  v = safe_clamp(x, 0.0, 99999.0, 0.0)
+  u: u32 = int.clamp(floor(v + 0.5))
+  u
+}
+
+fn push_fixed_1(
+  verts: mut List[VizVertex],
+  x: f32,
+  y: f32,
+  px_w: f32,
+  px_h: f32,
+  value: f32,
+  color: Vec3,
+) -> f32 <Alloc> {
+  scaled = f32_to_nat_rounded(safe_clamp(value, 0.0, 9999.0, 0.0) * 10.0)
+  whole = scaled / 10
+  frac = scaled % 10
+  adv = 4.0 * px_w
+  after_whole = push_nat(mut verts, x, y, px_w, px_h, whole, color)
+  push_glyph(mut verts, after_whole, y, px_w, px_h, '.', color)
+  push_nat(mut verts, after_whole + adv, y, px_w, px_h, frac, color)
+}
+
+// Builds all chrome and HUD vertices for the 4-panel layout:
+//   - Top-left:  PERIPHERY + FOVEA RETICLE
+//   - Top-mid:   FOVEA 1:1
+//   - Top-right: DREAM / SURPRISE
+//   - Mid-strip: AUDIO 2D STFT
+//   - Bottom:    STAGE, MASTERY, DEQ, TITANS, FPS, MEM RSS
+pub fn build_hud_vertices(hud: HudSnapshot) -> List[VizVertex] <Alloc> {
+  mut verts: List[VizVertex] = with_capacity(2048)
+  border = vec3(0.24, 0.30, 0.42)
+  fill = vec3(0.06, 0.08, 0.12)
+  hdr = vec3(0.09, 0.12, 0.18)
+  lbl_c = vec3(0.76, 0.86, 0.96)
+  val_c = vec3(0.44, 0.96, 0.74)
+  warn_c = vec3(0.98, 0.72, 0.28)
+
+  // Three top viewport frames
+  push_box(mut verts, -0.98, -0.22, -0.34, 0.96, 0.005, 0.012, border, fill)
+  push_rect(mut verts, -0.97, 0.85, -0.35, 0.94, hdr)
+  push_text(mut verts, -0.955, 0.868, 0.0030, 0.010, "PERIPHERY", lbl_c)
+
+  push_box(mut verts, -0.32, -0.22, 0.32, 0.96, 0.005, 0.012, border, fill)
+  push_rect(mut verts, -0.31, 0.85, 0.31, 0.94, hdr)
+  push_text(mut verts, -0.295, 0.868, 0.0030, 0.010, "FOVEA 1:1", vec3(0.32, 0.94, 0.98))
+
+  push_box(mut verts, 0.34, -0.22, 0.98, 0.96, 0.005, 0.012, border, fill)
+  push_rect(mut verts, 0.35, 0.85, 0.97, 0.94, hdr)
+  if hud.show_surprise {
+    push_text(mut verts, 0.365, 0.868, 0.0030, 0.010, "SURPRISE", warn_c)
+  } else {
+    push_text(mut verts, 0.365, 0.868, 0.0030, 0.010, "DREAM", val_c)
+  }
+
+  // Audio 2D spectrogram strip frame
+  push_box(mut verts, -0.98, -0.62, 0.98, -0.25, 0.005, 0.010, border, fill)
+  push_text(mut verts, -0.955, -0.33, 0.0028, 0.009, "AUDIO 2D", lbl_c)
+
+  // Unified HUD telemetry bar
+  push_box(mut verts, -0.98, -0.98, 0.98, -0.65, 0.005, 0.010, border, fill)
+  pw: f32 = 0.0030
+  ph: f32 = 0.010
+  y1: f32 = -0.78
+  y2: f32 = -0.92
+
+  push_text(mut verts, -0.95, y1, pw, ph, "STAGE:", lbl_c)
+  push_text(mut verts, -0.84, y1, pw, ph, hud.stage_name, vec3(0.98, 0.86, 0.38))
+
+  push_text(mut verts, -0.38, y1, pw, ph, "MASTERY:", lbl_c)
+  m_end = push_nat(mut verts, -0.24, y1, pw, ph, f32_to_nat_rounded(hud.mastery * 100.0), val_c)
+  push_text(mut verts, m_end, y1, pw, ph, "%", val_c)
+
+  push_text(mut verts, 0.08, y1, pw, ph, "DEQ:", lbl_c)
+  _d_end = push_nat(mut verts, 0.16, y1, pw, ph, hud.deq_iters, if hud.deq_iters > 2 { warn_c } else { val_c })
+
+  push_text(mut verts, 0.36, y1, pw, ph, "TITANS:", lbl_c)
+  _s_end = push_fixed_1(mut verts, 0.49, y1, pw, ph, hud.surprise, warn_c)
+
+  push_text(mut verts, -0.95, y2, pw, ph, "FPS:", lbl_c)
+  _f_end = push_nat(mut verts, -0.87, y2, pw, ph, f32_to_nat_rounded(hud.fps), val_c)
+
+  push_text(mut verts, -0.58, y2, pw, ph, "MEM:", lbl_c)
+  mem_end = push_fixed_1(mut verts, -0.50, y2, pw, ph, hud.mem_mb, vec3(0.98, 0.84, 0.36))
+  push_text(mut verts, mem_end + 0.005, y2, pw, ph, "MB", lbl_c)
+
+  push_text(mut verts, -0.05, y2, pw, ph, "JEPA:", lbl_c)
+  _j_end = push_fixed_1(mut verts, 0.05, y2, pw, ph, hud.jepa_error * 100.0, lbl_c)
+
+  if hud.paused {
+    push_text(mut verts, 0.65, y2, pw, ph, "PAUSED", warn_c)
+  }
+
+  verts
+}
+
+fn pack_vertices[n: Pos](verts: List[VizVertex]) -> [n]VizVertex {
+  pad = VizVertex(pos: vec2(0.0, 0.0), color: vec3(0.0, 0.0, 0.0))
+  for i {
+    if i < verts.size { verts[i] } else { pad }
+  }
+}
+
+fn build_hud_packed(hud: HudSnapshot) -> [4096]VizVertex {
+  with arena()
+  verts = build_hud_vertices(hud)
+  pack_vertices[4096](verts)
+}
+
+// Arena-scoped HUD mesh builder: allocates and frees temporary `List[VizVertex]`
+// inside `with arena()`, so callers carry zero `Alloc` effect and flat RSS.
+fn build_hud_mesh(hud: HudSnapshot) -> Mesh[VizVertex] <Gpu> {
+  gpu.mesh[4096](build_hud_packed(hud))
+}
+
+fn pace_frame_120fps(frame_start: Instant) <Time> {
+  spent = elapsed_ms(frame_start)
+  if spent < 8 {
+    sleep(ms(8 - spent))
+  }
+}
+
+// Opens a 1280x640 live native visualizer parameterized over ANY `E: Environment[E]`.
+// Zero `Alloc` effect in the event loop -> flat OS RSS and zero `smith check` warnings.
+pub fn run_window[E: Environment[E]](
+  env: E,
+  agent: Agent,
+) <window.Window, Gpu, Console, Time, Diverge>
+  requires Discard[E]
+{
+  print("curriculum_agent --window | [S] Surprise/Dream  [Space] Pause  [Esc] Quit")
+  pipe = gpu.pipeline(
+    vertex: viz_vertex_shader,
+    fragment: viz_fragment_shader,
+  )
+
+  mut cur_env = env
+  mut cur_agent = agent
+  mut cur_percept: Percept = observe(cur_env)
+  mut cur_dream: [48, 64, 3]f32 = cur_percept.periphery
+  mut cur_telem = AgentTelemetry(
+    jepa_error: 0.0,
+    pixel_error: 0.0,
+    surprise: 0.0,
+    memory_gate: 0.0,
+    deq_iters: 1,
+    deq_residual: 0.0,
+    sensory_activity: 0.0,
+    fast_delta: 0.0,
+    slow_delta: 0.0,
+    dream_rgb: cur_dream,
+    patch_surprise: for _ { 0.0 },
+  )
+
+  mut periph_tex: Texture[48, 64] = gpu.texture_rgb[48, 64](cur_percept.periphery)
+  mut fovea_tex: Texture[48, 64] = gpu.texture_rgb[48, 64](cur_percept.fovea)
+  mut dream_tex: Texture[48, 64] = gpu.texture_rgb[48, 64](cur_dream)
+  mut audio_tex: Texture[16, 32] = gpu.texture_rgb[16, 32](render_audio_strip_rgb(cur_percept.audio_2d))
+
+  mut paused = false
+  mut show_surprise = false
+  mut cur_fps: f32 = 120.0
+  mut cached_mem_mb: f32 = live_rss_mb()
+  mut prev_frame_time: Instant = now()
+  mut has_prev_frame_time = false
+  mut last_hud_build: Instant = now()
+  mut has_cached_hud = false
+  mut hud_dirty = true
+
+  init_hud = HudSnapshot(
+    stage_name: stage_name(cur_env),
+    mastery: mastery_score(cur_env),
+    deq_iters: cur_telem.deq_iters,
+    surprise: cur_telem.surprise,
+    jepa_error: cur_telem.jepa_error,
+    fps: cur_fps,
+    mem_mb: cached_mem_mb,
+    paused: paused,
+    show_surprise: show_surprise,
+  )
+  mut cached_hud_mesh: Mesh[VizVertex] = build_hud_mesh(init_hud)
+
+  window.open("Smith Curriculum Agent — Foveated 2D Visualizer", 1280, 640) { win: mut window.Win ->
+    loop {
+      ev = window.next_event(mut win)
+      match ev {
+        .close { break }
+        .key_down(.escape) { break }
+        .key_down(.space) {
+          paused = not paused
+          hud_dirty = true
+          window.request_redraw(mut win)
+        }
+        .key_down(.char('s')) {
+          show_surprise = not show_surprise
+          hud_dirty = true
+          window.request_redraw(mut win)
+        }
+        .key_down(.char('S')) {
+          show_surprise = not show_surprise
+          hud_dirty = true
+          window.request_redraw(mut win)
+        }
+        .resize(_) {
+          hud_dirty = true
+          window.request_redraw(mut win)
+        }
+        .redraw {
+          frame_start = now()
+          if has_prev_frame_time {
+            dt_ms: f32 = float(elapsed_ms(prev_frame_time))
+            dt_clamped: f32 = if dt_ms > 1.0 { dt_ms } else { 1.0 }
+            inst_fps = safe_clamp(1000.0 / dt_clamped, 0.0, 999.0, 120.0)
+            cur_fps = safe_clamp(0.85 * cur_fps + 0.15 * inst_fps, 0.0, 999.0, 120.0)
+          }
+          prev_frame_time = frame_start
+          has_prev_frame_time = true
+
+          if not paused {
+            cur_percept = observe(cur_env)
+            res = agent_step(cur_agent, cur_percept)
+            cur_env = step(cur_env, res.act)
+            cur_agent = res.agent
+            cur_telem = res.telemetry
+            cur_dream = res.telemetry.dream_rgb
+          }
+
+          periph_vis = render_periphery_with_reticle(cur_percept.periphery, cur_percept.gaze_x, cur_percept.gaze_y)
+          right_vis = if show_surprise {
+            render_surprise_heatmap(cur_percept.periphery, cur_dream)
+          } else {
+            cur_dream
+          }
+          audio_vis = render_audio_strip_rgb(cur_percept.audio_2d)
+
+          gpu.update_texture_rgb[48, 64](mut periph_tex, periph_vis)
+          gpu.update_texture_rgb[48, 64](mut fovea_tex, cur_percept.fovea)
+          gpu.update_texture_rgb[48, 64](mut dream_tex, right_vis)
+          gpu.update_texture_rgb[16, 32](mut audio_tex, audio_vis)
+
+          if should_rebuild_hud(has_cached_hud, hud_dirty, last_hud_build, 50) {
+            cached_mem_mb = live_rss_mb()
+            hud = HudSnapshot(
+              stage_name: stage_name(cur_env),
+              mastery: mastery_score(cur_env),
+              deq_iters: cur_telem.deq_iters,
+              surprise: cur_telem.surprise,
+              jepa_error: cur_telem.jepa_error,
+              fps: cur_fps,
+              mem_mb: cached_mem_mb,
+              paused: paused,
+              show_surprise: show_surprise,
+            )
+            cached_hud_mesh = build_hud_mesh(hud)
+            last_hud_build = frame_start
+            has_cached_hud = true
+            hud_dirty = false
+          }
+
+          window.render(mut win) { frame: mut gpu.Frame ->
+            gpu.clear(mut frame, vec4(0.04, 0.05, 0.08, 1.0))
+            gpu.draw(mut frame, pipe, cached_hud_mesh, VizUniforms(dummy: 0.0))
+            gpu.draw_texture[48, 64](mut frame, periph_tex, vec2(-0.97, -0.20), vec2(-0.35, 0.84))
+            gpu.draw_texture[48, 64](mut frame, fovea_tex, vec2(-0.31, -0.20), vec2(0.31, 0.84))
+            gpu.draw_texture[48, 64](mut frame, dream_tex, vec2(0.35, -0.20), vec2(0.97, 0.84))
+            gpu.draw_texture[16, 32](mut frame, audio_tex, vec2(-0.80, -0.60), vec2(0.96, -0.27))
+          }
+
+          pace_frame_120fps(frame_start)
+          if not paused {
+            window.request_redraw(mut win)
+          }
+        }
+        _ {
+          if not paused {
+            window.request_redraw(mut win)
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,921 @@
+use env (
+  Act,
+  Environment,
+  Percept,
+  mouse_button_down,
+  observe,
+  step,
+  with_key,
+  with_mouse_button,
+)
+use std.float (abs, clamp, cos, exp, sin, sqrt)
+use std.int (wrapping_add)
+use std.nn (avg_pool_2d, patchify, rms_norm, sigmoid, silu, tanh, unpatchify)
+use std.nn.titans
+use std.random (Key, seeded, split, uniform)
+
+// Environment-agnostic continual-learning Agent built on:
+//   1. Encoder-free linear patch projections for periphery (12 patches),
+//      fovea (12 patches), and 2D STFT audio (8 patches) to 32 shared tokens.
+//   2. Dedicated early in-fusion sensory FFN branch before the shared backbone
+//      (inspired by Meta "Unbundling Multimodal Vision Encoding" & Gemma 4).
+//   3. Shared looped DEQ forget-gated 2-head spatial self-attention with
+//      adaptive loop depth (early exit when calm, deeper on surprise).
+//   4. 3-tier HOPE-style Titans Continuum Memory (`fast`, `medium`, `slow`).
+//   5. Local JEPA-style next-latent predictor `(z_t, a_t) to z_hat_{t+1}` +
+//      top-down dream decoder (100% local learning, zero `std.autodiff`).
+//   6. Active Inference policy emitting `Act` (gaze saccades toward high
+//      uncertainty/salience + mouse/keyboard chord outputs).
+//
+// Strictly zero imports from any concrete `Environment`.
+
+// Early in-fusion sensory FFN branch operating on raw multimodal patch tokens
+// before they enter the shared DEQ spatial self-attention backbone.
+pub struct SensoryBranch {
+  pub w1: [32, 16]f32
+  pub b1: [32]f32
+  pub w2: [16, 32]f32
+  pub b2: [16]f32
+  pub gate: [16]f32
+}
+
+// Encoder-free linear patch projections + 2D positional embeddings + shared
+// looped DEQ spatial self-attention + top-down dream decoder.
+pub struct UnifiedCortex {
+  pub w_periph: [16, 192]f32
+  pub b_periph: [16]f32
+  pub w_fovea: [16, 192]f32
+  pub b_fovea: [16]f32
+  pub w_audio: [16, 64]f32
+  pub b_audio: [16]f32
+  pub sensory: SensoryBranch
+  pub w_q: [16, 16]f32
+  pub w_k: [16, 16]f32
+  pub w_v: [16, 16]f32
+  pub w_o: [16, 16]f32
+  pub w_fg: [16, 16]f32
+  pub b_fg: [16]f32
+  pub w_pool: [20, 38]f32
+  pub b_pool: [20]f32
+  pub w_td: [192, 20]f32
+  pub b_td: [12, 16]f32
+  pub w_dec: [192, 16]f32
+  pub b_dec: [192]f32
+  pub deq_alpha: f32
+  pub deq_tol: f32
+  pub max_deq_iters: Nat
+}
+
+// 3-tier HOPE-style Continuum Memory System (`fast`, `medium`, `slow`) with
+// strictly ordered adaptation and retention timescales.
+pub struct ContinuumMemory {
+  pub fast: titans.Titans[20, 20]
+  pub medium: titans.Titans[20, 20]
+  pub slow: titans.Titans[20, 20]
+  pub tier_weights: [3]f32
+  pub fast_lr: f32
+  pub fast_momentum: f32
+  pub fast_decay: f32
+  pub medium_lr: f32
+  pub medium_momentum: f32
+  pub medium_decay: f32
+  pub slow_lr: f32
+  pub slow_momentum: f32
+  pub slow_decay: f32
+}
+
+// Local JEPA-style next-latent predictor `(z_t, a_t) to z_hat_{t+1}`.
+pub struct JepaPredictor {
+  pub w_pred: [20, 28]f32
+  pub b_pred: [20]f32
+  pub lr: f32
+}
+
+// Active Inference policy emitting universal `Act` (gaze + mouse + keyboard).
+pub struct ActivePolicy {
+  pub w_act: [8, 20]f32
+  pub b_act: [8]f32
+  pub lr: f32
+}
+
+// Complete environment-agnostic continual-learning Agent state.
+pub struct Agent {
+  pub cortex: UnifiedCortex
+  pub memory: ContinuumMemory
+  pub jepa: JepaPredictor
+  pub policy: ActivePolicy
+  pub last_latent: [20]f32
+  pub pred_next_latent: [20]f32
+  pub last_action_vec: [8]f32
+  pub last_periph_patches: [12, 192]f32
+  pub has_prev: bool
+  pub baseline_err: f32
+  pub surprise_threshold: f32
+  pub step_count: u64
+}
+
+// Telemetry returned on every agent step for diagnostics and the 120 FPS HUD.
+pub struct AgentTelemetry {
+  pub jepa_error: f32
+  pub pixel_error: f32
+  pub surprise: f32
+  pub memory_gate: f32
+  pub deq_iters: Nat
+  pub deq_residual: f32
+  pub sensory_activity: f32
+  pub fast_delta: f32
+  pub slow_delta: f32
+  pub dream_rgb: [48, 64, 3]f32
+  pub patch_surprise: [12]f32
+}
+
+// Result of a single environment-agnostic agent perception + learning + action step.
+pub struct AgentStep {
+  pub agent: Agent
+  pub act: Act
+  pub telemetry: AgentTelemetry
+}
+
+fn safe_clamp(x: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+  if x != x or x < -1.0e30 or x > 1.0e30 {
+    fallback
+  } else {
+    clamp(x, lo, hi)
+  }
+}
+
+fn init_mat[r: Pos, c: Pos](key: take Key, scale: f32) -> [r, c]f32 {
+  u: [r, c]f32 = uniform(take key)
+  for i, j { (u[i, j] - 0.5) * scale }
+}
+
+fn init_continuum_memory(key: take Key) -> ContinuumMemory {
+  base: titans.Titans[20, 20] = titans.init(take key)
+  ContinuumMemory(
+    fast: base,
+    medium: base,
+    slow: base,
+    tier_weights: [0.70, 0.20, 0.10],
+    fast_lr: 0.08,
+    fast_momentum: 0.80,
+    fast_decay: 0.01,
+    medium_lr: 0.025,
+    medium_momentum: 0.86,
+    medium_decay: 0.0025,
+    slow_lr: 0.004,
+    slow_momentum: 0.90,
+    slow_decay: 0.0003,
+  )
+}
+
+// Deterministically initializes a fresh environment-agnostic `Agent`.
+pub fn init_agent(seed: u64) -> Agent {
+  k0 = seeded(seed)
+  (k1, k2) = split(take k0)
+  (k3, k4) = split(take k1)
+  (k5, k6) = split(take k2)
+  (k7, k8) = split(take k3)
+  (k9, k10) = split(take k4)
+  (k11, k12) = split(take k5)
+  (k13, k14) = split(take k6)
+  (k15, k16) = split(take k7)
+  (k17, k18) = split(take k8)
+  (k19, k20) = split(take k9)
+  (k21, k22) = split(take k10)
+  (k23, k24) = split(take k11)
+  (k25, k26) = split(take k12)
+  (k27, k28) = split(take k13)
+
+  sensory = SensoryBranch(
+    w1: init_mat[32, 16](take k14, 0.35),
+    b1: for _ { 0.0 },
+    w2: init_mat[16, 32](take k15, 0.25),
+    b2: for _ { 0.0 },
+    gate: for _ { 0.2 },
+  )
+
+  cortex = UnifiedCortex(
+    w_periph: init_mat[16, 192](take k16, 0.14),
+    b_periph: for _ { 0.0 },
+    w_fovea: init_mat[16, 192](take k17, 0.14),
+    b_fovea: for _ { 0.0 },
+    w_audio: init_mat[16, 64](take k18, 0.22),
+    b_audio: for _ { 0.0 },
+    sensory: sensory,
+    w_q: init_mat[16, 16](take k19, 0.35),
+    w_k: init_mat[16, 16](take k20, 0.35),
+    w_v: init_mat[16, 16](take k21, 0.35),
+    w_o: init_mat[16, 16](take k22, 0.30),
+    w_fg: init_mat[16, 16](take k23, 0.20),
+    b_fg: for _ { 0.35 },
+    w_pool: init_mat[20, 38](take k24, 0.28),
+    b_pool: for _ { 0.0 },
+    w_td: init_mat[192, 20](take k25, 0.22),
+    b_td: zeros(),
+    w_dec: init_mat[192, 16](take k26, 0.18),
+    b_dec: for _ { 0.0 },
+    deq_alpha: 0.45,
+    deq_tol: 0.035,
+    max_deq_iters: 6,
+  )
+
+  memory = init_continuum_memory(take k27)
+  (k_jepa, k_pol) = split(take k28)
+
+  jepa = JepaPredictor(
+    w_pred: init_mat[20, 28](take k_jepa, 0.18),
+    b_pred: for _ { 0.0 },
+    lr: 0.08,
+  )
+
+  policy = ActivePolicy(
+    w_act: init_mat[8, 20](take k_pol, 0.32),
+    b_act: for _ { 0.0 },
+    lr: 0.04,
+  )
+
+  Agent(
+    cortex: cortex,
+    memory: memory,
+    jepa: jepa,
+    policy: policy,
+    last_latent: for _ { 0.0 },
+    pred_next_latent: for _ { 0.0 },
+    last_action_vec: for _ { 0.0 },
+    last_periph_patches: zeros(),
+    has_prev: false,
+    baseline_err: 0.12,
+    surprise_threshold: 1.05,
+    step_count: 0,
+  )
+}
+
+// Extracts 12 centered 8x8x3 patches from a `[48, 64, 3]f32` frame via 2x2 avg pool.
+fn extract_visual_patches(rgb: [48, 64, 3]f32) -> [12, 192]f32 {
+  pooled: [24, 32, 3]f32 = avg_pool_2d[48, 64, 3, 2, 2](rgb)
+  raw: [12, 192]f32 = patchify(pooled, 8)
+  for p, c { 2.0 * safe_clamp(raw[p, c], 0.0, 1.0, 0.0) - 1.0 }
+}
+
+// Extracts 8 centered 8x8 patches from the `[16, 32]f32` 2D spectrogram.
+fn extract_audio_patches(audio: [16, 32]f32) -> [8, 64]f32 {
+  for p, k {
+    pr = p / 4
+    pc = p % 4
+    lr = k / 8
+    lc = k % 8
+    r: 0..16 = pr * 8 + lr
+    c: 0..32 = pc * 8 + lc
+    safe_clamp(audio[r, c], 0.0, 1.0, 0.0)
+  }
+}
+
+// Builds 2D sinusoidal positional + modality embeddings for the 32 unified tokens:
+//   [0..12]  periphery 3x4 grid in [-1, 1]^2
+//   [12..24] fovea 3x4 grid centered at `(gaze_x, gaze_y)`
+//   [24..32] audio_2d 2x4 time-frequency grid
+fn build_multimodal_pos_emb(gaze_x: f32, gaze_y: f32) -> [32, 16]f32 {
+  freqs: [4]f32 = [1.0, 2.0, 4.0, 8.0]
+  gx = safe_clamp(gaze_x, -1.0, 1.0, 0.0)
+  gy = safe_clamp(gaze_y, -1.0, 1.0, 0.0)
+  mut pe: [32, 16]f32 = zeros()
+  loop t in 0..32 {
+    x_coord: f32 = if t < 12 {
+      ((float(t % 4) + 0.5) / 4.0) * 2.0 - 1.0
+    } else if t < 24 {
+      ft = t - 12
+      clamp(gx + (((float(ft % 4) + 0.5) / 4.0) * 2.0 - 1.0) * 0.3, -1.0, 1.0)
+    } else {
+      at = t - 24
+      ((float(at % 4) + 0.5) / 4.0) * 2.0 - 1.0
+    }
+    y_coord: f32 = if t < 12 {
+      1.0 - ((float(t / 4) + 0.5) / 3.0) * 2.0
+    } else if t < 24 {
+      ft = t - 12
+      clamp(gy + (1.0 - ((float(ft / 4) + 0.5) / 3.0) * 2.0) * 0.3, -1.0, 1.0)
+    } else {
+      at = t - 24
+      1.0 - ((float(at / 4) + 0.5) / 2.0) * 2.0
+    }
+    mod_tag: f32 = if t < 12 { -0.15 } else if t < 24 { 0.15 } else { 0.30 }
+    loop k in 0..4 {
+      f = freqs[k]
+      pe[t, k * 2] = 0.14 * sin(x_coord * f) + mod_tag
+      pe[t, k * 2 + 1] = 0.14 * cos(x_coord * f)
+      pe[t, 8 + k * 2] = 0.14 * sin(y_coord * f)
+      pe[t, 8 + k * 2 + 1] = 0.14 * cos(y_coord * f)
+    }
+  }
+  pe
+}
+
+// Encoder-free linear patch projections into one shared `[32, 16]f32` token space.
+fn project_multimodal_tokens(
+  cx: UnifiedCortex,
+  periph_p: [12, 192]f32,
+  fovea_p: [12, 192]f32,
+  audio_p: [8, 64]f32,
+  gaze_x: f32,
+  gaze_y: f32,
+) -> [32, 16]f32 {
+  pe = build_multimodal_pos_emb(gaze_x, gaze_y)
+  periph_tok: [12, 16]f32 = for p, d {
+    dot = sum(for c { cx.w_periph[d, c] * periph_p[p, c] }) + cx.b_periph[d]
+    tanh(dot)
+  }
+  fovea_tok: [12, 16]f32 = for p, d {
+    dot = sum(for c { cx.w_fovea[d, c] * fovea_p[p, c] }) + cx.b_fovea[d]
+    tanh(dot)
+  }
+  audio_tok: [8, 16]f32 = for p, d {
+    dot = sum(for c { cx.w_audio[d, c] * audio_p[p, c] }) + cx.b_audio[d]
+    tanh(dot)
+  }
+  mut tokens: [32, 16]f32 = zeros()
+  loop t in 0..32 {
+    loop d in 0..16 {
+      base_v = if t < 12 {
+        periph_tok[t, d]
+      } else if t < 24 {
+        fovea_tok[t - 12, d]
+      } else {
+        audio_tok[t - 24, d]
+      }
+      tokens[t, d] = base_v + pe[t, d]
+    }
+  }
+  tokens
+}
+
+struct SensoryOut {
+  fused: [32, 16]f32
+  normed: [32, 16]f32
+  hidden: [32, 32]f32
+  activity: f32
+}
+
+// Early in-fusion sensory FFN branch providing dedicated low-level capacity
+// for raw visual/fovea/spectrogram patches before the shared DEQ backbone.
+fn apply_sensory_branch(sb: SensoryBranch, tok_in: [32, 16]f32) -> SensoryOut {
+  normed: [32, 16]f32 = rms_norm(tok_in)
+  hidden: [32, 32]f32 = for t, h {
+    silu(sum(for d { sb.w1[h, d] * normed[t, d] }) + sb.b1[h])
+  }
+  delta: [32, 16]f32 = for t, d {
+    sum(for h { sb.w2[d, h] * hidden[t, h] }) + sb.b2[d]
+  }
+  g: [16]f32 = for d { sigmoid(sb.gate[d]) }
+  fused: [32, 16]f32 = for t, d {
+    clamp(tok_in[t, d] + g[d] * delta[t, d], -2.0, 2.0)
+  }
+  act = sqrt(mean(for t, d { (g[d] * delta[t, d]) * (g[d] * delta[t, d]) }) + 1.0e-8)
+  SensoryOut(fused: fused, normed: normed, hidden: hidden, activity: act)
+}
+
+struct DeqOut {
+  attended: [32, 16]f32
+  iters: Nat
+  residual: f32
+}
+
+fn softmax_32(scores: [2, 32, 32]f32) -> [2, 32, 32]f32 {
+  row_max: [2, 32]f32 = for h, i {
+    mut m = scores[h, i, 0]
+    loop k in 1..32 {
+      v = scores[h, i, k]
+      if v > m { m = v }
+    }
+    m
+  }
+  exps: [2, 32, 32]f32 = for h, i, j {
+    exp(clamp(scores[h, i, j] - row_max[h, i], -20.0, 0.0))
+  }
+  row_sum: [2, 32]f32 = for h, i {
+    s = sum(for j { exps[h, i, j] })
+    if s > 1.0e-6 { s } else { 1.0 }
+  }
+  for h, i, j { exps[h, i, j] / row_sum[h, i] }
+}
+
+// Shared looped DEQ forget-gated 2-head spatial self-attention over 32 tokens.
+// Exits early when fixed-point residual drops below `eff_tol`; deepens on surprise.
+fn run_deq_attention(
+  cx: UnifiedCortex,
+  tok_fused: [32, 16]f32,
+  surprise_hint: f32,
+) -> DeqOut {
+  // Higher surprise tightens convergence tolerance so the DEQ loops deeper.
+  tol_scale = clamp(1.0 / (1.0 + 0.8 * clamp(surprise_hint, 0.0, 4.0)), 0.2, 1.0)
+  eff_tol = cx.deq_tol * tol_scale
+  max_it: Nat = if cx.max_deq_iters < 1 { 1 } else { cx.max_deq_iters }
+  // 1 / sqrt(8)
+  inv_sqrt_hd: f32 = 0.35355339
+
+  mut h: [32, 16]f32 = tok_fused
+  mut iters: Nat = 0
+  mut last_res: f32 = 0.0
+
+  loop step in 0..max_it {
+    h_norm: [32, 16]f32 = rms_norm(h)
+    q: [32, 16]f32 = for t, d { sum(for k { cx.w_q[d, k] * h_norm[t, k] }) }
+    k_mat: [32, 16]f32 = for t, d { sum(for k { cx.w_k[d, k] * h_norm[t, k] }) }
+    v_mat: [32, 16]f32 = for t, d { sum(for k { cx.w_v[d, k] * h_norm[t, k] }) }
+
+    scores: [2, 32, 32]f32 = for hd, i, j {
+      base = hd * 8
+      prods: [8]f32 = for d { q[i, base + d] * k_mat[j, base + d] }
+      sum(prods) * inv_sqrt_hd
+    }
+    attn = softmax_32(scores)
+    ctx: [32, 16]f32 = for i, d {
+      hd: 0..2 = d / 8
+      sum(for j { attn[hd, i, j] * v_mat[j, d] })
+    }
+    attn_out: [32, 16]f32 = for t, d { sum(for k { cx.w_o[d, k] * ctx[t, k] }) }
+    fg: [32, 16]f32 = for t, d {
+      sigmoid(sum(for k { cx.w_fg[d, k] * h_norm[t, k] }) + cx.b_fg[d])
+    }
+
+    h_next: [32, 16]f32 = for t, d {
+      a = cx.deq_alpha * fg[t, d]
+      target = tok_fused[t, d] + attn_out[t, d]
+      clamp((1.0 - a) * h[t, d] + a * target, -2.0, 2.0)
+    }
+    res = sqrt(mean(for t, d {
+      diff = h_next[t, d] - h[t, d]
+      diff * diff
+    }) + 1.0e-10)
+    h = h_next
+    iters = step + 1
+    last_res = res
+    if res < eff_tol {
+      break
+    }
+  }
+  DeqOut(attended: h, iters: iters, residual: last_res)
+}
+
+// Pools the 32 attended tokens (periphery mean + fovea mean + audio mean) plus
+// gaze `(gaze_x, gaze_y)` and `homeostasis: [4]f32` into the 20-dim latent `z_t`.
+fn pool_to_latent(
+  cx: UnifiedCortex,
+  attended: [32, 16]f32,
+  percept: Percept,
+) -> [20]f32 {
+  mut feat: [38]f32 = zeros()
+  loop d in 0..16 {
+    mut p_sum: f32 = 0.0
+    mut f_sum: f32 = 0.0
+    loop i in 0..12 {
+      p_sum = p_sum + attended[i, d]
+      f_sum = f_sum + attended[12 + i, d]
+    }
+    mut a_sum: f32 = 0.0
+    loop i in 0..8 {
+      a_sum = a_sum + attended[24 + i, d]
+    }
+    feat[d] = 0.5 * (p_sum / 12.0 + f_sum / 12.0)
+    feat[16 + d] = a_sum / 8.0
+  }
+  feat[32] = safe_clamp(percept.gaze_x, -1.0, 1.0, 0.0)
+  feat[33] = safe_clamp(percept.gaze_y, -1.0, 1.0, 0.0)
+  loop i in 0..4 {
+    feat[34 + i] = 2.0 * safe_clamp(percept.homeostasis[i], 0.0, 1.0, 0.0) - 1.0
+  }
+  for o {
+    tanh(sum(for j { cx.w_pool[o, j] * feat[j] }) + cx.b_pool[o])
+  }
+}
+
+// Queries the 3-tier Titans Continuum Memory (`fast`, `medium`, `slow`).
+pub fn query_continuum_memory(mem: ContinuumMemory, q: [20]f32) -> [20]f32 {
+  p_fast = titans.query(mem.fast, q)
+  p_med = titans.query(mem.medium, q)
+  p_slow = titans.query(mem.slow, q)
+  w0 = mem.tier_weights[0]
+  w1 = mem.tier_weights[1]
+  w2 = mem.tier_weights[2]
+  inv = if w0 + w1 + w2 > 1.0e-5 { 1.0 / (w0 + w1 + w2) } else { 1.0 }
+  for k {
+    (w0 * p_fast[k] + w1 * p_med[k] + w2 * p_slow[k]) * inv
+  }
+}
+
+fn titans_param_delta(a: titans.Titans[20, 20], b: titans.Titans[20, 20]) -> f32 {
+  m1: [20, 20]f32 = for r, c { abs(a.w1[r, c] - b.w1[r, c]) }
+  m2: [20, 20]f32 = for r, c { abs(a.w2[r, c] - b.w2[r, c]) }
+  0.5 * (mean(m1) + mean(m2))
+}
+
+// Surprise-gated update of all 3 Continuum Memory tiers.
+fn update_continuum_memory(
+  mem: ContinuumMemory,
+  key_z: [20]f32,
+  val_z: [20]f32,
+  gate: f32,
+) -> (ContinuumMemory, f32, f32) {
+  g = clamp(gate, 0.05, 1.0)
+  next_fast = titans.update(
+    mem.fast,
+    key_z,
+    val_z,
+    lr: mem.fast_lr * g,
+    momentum: mem.fast_momentum,
+    decay: mem.fast_decay,
+  )
+  next_med = titans.update(
+    mem.medium,
+    key_z,
+    val_z,
+    lr: mem.medium_lr * (0.25 + 0.75 * g),
+    momentum: mem.medium_momentum,
+    decay: mem.medium_decay,
+  )
+  next_slow = titans.update(
+    mem.slow,
+    key_z,
+    val_z,
+    lr: mem.slow_lr * (0.10 + 0.90 * g),
+    momentum: mem.slow_momentum,
+    decay: mem.slow_decay,
+  )
+  fd = titans_param_delta(mem.fast, next_fast)
+  sd = titans_param_delta(mem.slow, next_slow)
+  updated = ContinuumMemory(
+    ..mem,
+    fast: next_fast,
+    medium: next_med,
+    slow: next_slow,
+  )
+  (updated, fd, sd)
+}
+
+// Encodes `Act` into an 8-dim continuous vector in `[-1, 1]` for JEPA prediction.
+pub fn encode_act(act: Act) -> [8]f32 {
+  left_b: f32 = if mouse_button_down(act, 0) { 1.0 } else { 0.0 }
+  right_b: f32 = if mouse_button_down(act, 1) { 1.0 } else { 0.0 }
+  key_act: f32 = if act.keys[0] != 0 or act.keys[1] != 0 { 1.0 } else { 0.0 }
+  [
+    safe_clamp(act.gaze_dx, -1.0, 1.0, 0.0),
+    safe_clamp(act.gaze_dy, -1.0, 1.0, 0.0),
+    safe_clamp(act.mouse_dx, -1.0, 1.0, 0.0),
+    safe_clamp(act.mouse_dy, -1.0, 1.0, 0.0),
+    safe_clamp(act.scroll_dy, -1.0, 1.0, 0.0),
+    left_b,
+    right_b,
+    key_act,
+  ]
+}
+
+// Local JEPA-style next-latent prediction `(z_t, a_t) to z_hat_{t+1}`.
+fn jepa_predict(jepa: JepaPredictor, z: [20]f32, a: [8]f32) -> [20]f32 {
+  mut inp: [28]f32 = zeros()
+  loop i in 0..20 { inp[i] = z[i] }
+  loop i in 0..8 { inp[20 + i] = a[i] }
+  for o {
+    clamp(z[o] + 0.5 * tanh(sum(for j { jepa.w_pred[o, j] * inp[j] }) + jepa.b_pred[o]), -1.5, 1.5)
+  }
+}
+
+// Local normalized delta-rule update of `JepaPredictor` from `(z_prev, a_prev) to z_curr`.
+fn jepa_update(
+  jepa: JepaPredictor,
+  z_prev: [20]f32,
+  a_prev: [8]f32,
+  z_pred: [20]f32,
+  z_curr: [20]f32,
+  gate: f32,
+) -> JepaPredictor {
+  mut inp: [28]f32 = zeros()
+  loop i in 0..20 { inp[i] = z_prev[i] }
+  loop i in 0..8 { inp[20 + i] = a_prev[i] }
+  norm2 = sum(for j { inp[j] * inp[j] }) + 1.0
+  step = (jepa.lr * (0.4 + 0.6 * clamp(gate, 0.0, 1.0))) / norm2
+  err: [20]f32 = for o { clamp(z_curr[o] - z_pred[o], -1.0, 1.0) }
+  w_next: [20, 28]f32 = for o, j {
+    clamp(jepa.w_pred[o, j] + step * err[o] * inp[j], -2.0, 2.0)
+  }
+  b_next: [20]f32 = for o {
+    clamp(jepa.b_pred[o] + step * err[o], -1.5, 1.5)
+  }
+  JepaPredictor(w_pred: w_next, b_pred: b_next, lr: jepa.lr)
+}
+
+// Top-down dream decoder mapping 20-dim latent `z` -> `[48, 64, 3]f32` RGB frame.
+pub fn decode_dream_rgb(cx: UnifiedCortex, z: [20]f32) -> [48, 64, 3]f32 {
+  td_tok: [12, 16]f32 = for p, d {
+    row_idx = p * 16 + d
+    tanh(sum(for k { cx.w_td[row_idx, k] * z[k] }) + cx.b_td[p, d])
+  }
+  patches_c: [12, 192]f32 = for p, c {
+    tanh(sum(for d { cx.w_dec[c, d] * td_tok[p, d] }) + cx.b_dec[c])
+  }
+  patches_01: [12, 192]f32 = for p, c {
+    clamp(0.5 * (patches_c[p, c] + 1.0), 0.0, 1.0)
+  }
+  low: [24, 32, 3]f32 = unpatchify(patches_01, 8)
+  for r, c, ch {
+    low[r / 2, c / 2, ch]
+  }
+}
+
+// Local top-down decoder & early sensory FFN update driven by periphery patch error.
+fn update_local_cortex(
+  cx: UnifiedCortex,
+  z: [20]f32,
+  periph_patches: [12, 192]f32,
+  sensory_out: SensoryOut,
+  attended: [32, 16]f32,
+  lr: f32,
+) -> (UnifiedCortex, [12]f32, f32) {
+  td_tok: [12, 16]f32 = for p, d {
+    row_idx = p * 16 + d
+    tanh(sum(for k { cx.w_td[row_idx, k] * z[k] }) + cx.b_td[p, d])
+  }
+  pred_patches: [12, 192]f32 = for p, c {
+    tanh(sum(for d { cx.w_dec[c, d] * td_tok[p, d] }) + cx.b_dec[c])
+  }
+  patch_err: [12, 192]f32 = for p, c {
+    clamp(periph_patches[p, c] - pred_patches[p, c], -1.0, 1.0)
+  }
+  patch_surprise: [12]f32 = for p {
+    sqrt(mean(for c { patch_err[p, c] * patch_err[p, c] }) + 1.0e-8)
+  }
+  pixel_mse = mean(for p, c { patch_err[p, c] * patch_err[p, c] }) * 0.25
+
+  // Local delta update for shared patch decoder `w_dec`, `b_dec`.
+  tok_norm2 = sum(for p, d { td_tok[p, d] * td_tok[p, d] }) + 12.0
+  dec_step = lr / tok_norm2
+  w_dec_next: [192, 16]f32 = for c, d {
+    grad = sum(for p { patch_err[p, c] * td_tok[p, d] })
+    clamp(cx.w_dec[c, d] + dec_step * grad, -2.0, 2.0)
+  }
+  b_dec_next: [192]f32 = for c {
+    grad = mean(for p { patch_err[p, c] })
+    clamp(cx.b_dec[c] + lr * 0.5 * grad, -1.5, 1.5)
+  }
+
+  // Local predictive update for early sensory FFN output weights `w2`, `b2`.
+  tok_err: [32, 16]f32 = for t, d {
+    clamp(attended[t, d] - sensory_out.fused[t, d], -1.0, 1.0)
+  }
+  hid_sq: [32, 32]f32 = for t, h { sensory_out.hidden[t, h] * sensory_out.hidden[t, h] }
+  hid_norm2 = sum(hid_sq) + 32.0
+  sf_step = (lr * 0.35) / hid_norm2
+  w2_next: [16, 32]f32 = for d, h {
+    grad = sum(for t { tok_err[t, d] * sensory_out.hidden[t, h] })
+    clamp(cx.sensory.w2[d, h] + sf_step * grad, -1.5, 1.5)
+  }
+  b2_next: [16]f32 = for d {
+    grad = mean(for t { tok_err[t, d] })
+    clamp(cx.sensory.b2[d] + lr * 0.15 * grad, -1.0, 1.0)
+  }
+
+  next_sensory = SensoryBranch(..cx.sensory, w2: w2_next, b2: b2_next)
+  next_cx = UnifiedCortex(..cx, sensory: next_sensory, w_dec: w_dec_next, b_dec: b_dec_next)
+  (next_cx, patch_surprise, pixel_mse)
+}
+
+// Active Inference policy:
+//   - Saccades gaze `(gaze_dx, gaze_dy)` toward the periphery patch with the
+//     highest prediction uncertainty / visual salience (epistemic foraging).
+//   - Emits continuous `(mouse_dx, mouse_dy, scroll_dy)`, `mouse_buttons`,
+//     and 128-bit `keys` bitmask from the latent state `z`.
+fn select_active_action(
+  pol: ActivePolicy,
+  z: [20]f32,
+  percept: Percept,
+  patch_surprise: [12]f32,
+) -> Act {
+  // Find most uncertain / salient periphery patch in the 3x4 grid.
+  mut best_p: 0..12 = 0
+  mut best_s: f32 = patch_surprise[0]
+  loop p in 1..12 {
+    if patch_surprise[p] > best_s {
+      best_s = patch_surprise[p]
+      best_p = p
+    }
+  }
+  bp_col: f32 = float(best_p % 4)
+  bp_row: f32 = float(best_p / 4)
+  target_gx: f32 = ((bp_col + 0.5) / 4.0) * 2.0 - 1.0
+  target_gy: f32 = 1.0 - ((bp_row + 0.5) / 3.0) * 2.0
+  epistemic_dx: f32 = clamp(target_gx - percept.gaze_x, -1.0, 1.0)
+  epistemic_dy: f32 = clamp(target_gy - percept.gaze_y, -1.0, 1.0)
+
+  raw: [8]f32 = for k {
+    tanh(sum(for j { pol.w_act[k, j] * z[j] }) + pol.b_act[k])
+  }
+  gaze_dx = clamp(0.65 * epistemic_dx + 0.35 * raw[0], -1.0, 1.0)
+  gaze_dy = clamp(0.65 * epistemic_dy + 0.35 * raw[1], -1.0, 1.0)
+  mouse_dx = clamp(0.55 * epistemic_dx + 0.45 * raw[2], -1.0, 1.0)
+  mouse_dy = clamp(0.55 * epistemic_dy + 0.45 * raw[3], -1.0, 1.0)
+  scroll_dy = clamp(raw[4], -1.0, 1.0)
+
+  mut act = Act(
+    gaze_dx: gaze_dx,
+    gaze_dy: gaze_dy,
+    mouse_dx: mouse_dx,
+    mouse_dy: mouse_dy,
+    scroll_dy: scroll_dy,
+    mouse_buttons: 0,
+    keys: [0, 0],
+  )
+  if raw[5] > 0.35 {
+    act = with_mouse_button(act, 0)
+  }
+  if raw[6] > 0.55 {
+    act = with_mouse_button(act, 1)
+  }
+  if raw[7] > 0.40 {
+    // Space key bit.
+    act = with_key(act, 32)
+  }
+  act
+}
+
+// Local homeostatic policy update nudging policy outputs toward higher
+// `homeostasis[0]` (satisfaction) and lower `homeostasis[1]` (error).
+fn update_policy_local(
+  pol: ActivePolicy,
+  z: [20]f32,
+  a_vec: [8]f32,
+  homeostasis: [4]f32,
+) -> ActivePolicy {
+  drive = clamp(homeostasis[0] - homeostasis[1], -1.0, 1.0)
+  z_norm2 = sum(for j { z[j] * z[j] }) + 1.0
+  step = (pol.lr * drive) / z_norm2
+  w_next: [8, 20]f32 = for k, j {
+    clamp(pol.w_act[k, j] + step * a_vec[k] * z[j], -1.5, 1.5)
+  }
+  b_next: [8]f32 = for k {
+    clamp(pol.b_act[k] + pol.lr * 0.25 * drive * a_vec[k], -1.0, 1.0)
+  }
+  ActivePolicy(w_act: w_next, b_act: b_next, lr: pol.lr)
+}
+
+// Runs one complete continual-learning step of the environment-agnostic Agent
+// on a single `Percept`, returning the updated `Agent`, chosen `Act`, and telemetry.
+pub fn agent_step(agent: Agent, percept: Percept) -> AgentStep {
+  periph_p = extract_visual_patches(percept.periphery)
+  fovea_p = extract_visual_patches(percept.fovea)
+  audio_p = extract_audio_patches(percept.audio_2d)
+
+  // 1. Encoder-free linear patch projections + 2D pos embeddings.
+  tok_in = project_multimodal_tokens(
+    agent.cortex,
+    periph_p,
+    fovea_p,
+    audio_p,
+    percept.gaze_x,
+    percept.gaze_y,
+  )
+
+  // 2. Early in-fusion sensory FFN branch before shared backbone.
+  sensory_out = apply_sensory_branch(agent.cortex.sensory, tok_in)
+
+  // 3. Shared looped DEQ spatial self-attention with adaptive compute depth.
+  // Use homeostatic novelty + prior baseline as the surprise hint for DEQ depth.
+  novelty_hint = safe_clamp(percept.homeostasis[3], 0.0, 1.0, 0.0) * 2.0
+  deq_out = run_deq_attention(agent.cortex, sensory_out.fused, novelty_hint)
+
+  // 4. Pool attended tokens + gaze + homeostasis into shared 20-dim latent `z_t`.
+  z_raw = pool_to_latent(agent.cortex, deq_out.attended, percept)
+  mem_prior = query_continuum_memory(agent.memory, z_raw)
+  z_curr: [20]f32 = for k {
+    clamp(0.80 * z_raw[k] + 0.20 * clamp(mem_prior[k], -1.0, 1.0), -1.5, 1.5)
+  }
+
+  // 5. Local JEPA prediction error & surprise-gated 3-tier Titans updates.
+  jepa_err: f32 = if agent.has_prev {
+    mean(for k {
+      d = z_curr[k] - agent.pred_next_latent[k]
+      d * d
+    })
+  } else {
+    0.0
+  }
+  surprise = jepa_err / (agent.baseline_err + 0.01)
+  mem_gate = sigmoid(clamp(3.0 * (surprise - agent.surprise_threshold), -10.0, 10.0))
+
+  mut next_jepa = agent.jepa
+  mut next_mem = agent.memory
+  mut fast_delta: f32 = 0.0
+  mut slow_delta: f32 = 0.0
+  mut next_pol = agent.policy
+
+  if agent.has_prev {
+    next_jepa = jepa_update(
+      agent.jepa,
+      agent.last_latent,
+      agent.last_action_vec,
+      agent.pred_next_latent,
+      z_curr,
+      mem_gate,
+    )
+    (upd_mem, fd, sd) = update_continuum_memory(
+      agent.memory,
+      agent.last_latent,
+      z_curr,
+      mem_gate,
+    )
+    next_mem = upd_mem
+    fast_delta = fd
+    slow_delta = sd
+    next_pol = update_policy_local(
+      agent.policy,
+      agent.last_latent,
+      agent.last_action_vec,
+      percept.homeostasis,
+    )
+  }
+
+  // 6. Local cortex update (top-down patch dream decoder + early sensory branch).
+  (next_cx, patch_surprise, pixel_err) = update_local_cortex(
+    agent.cortex,
+    z_curr,
+    periph_p,
+    sensory_out,
+    deq_out.attended,
+    0.06,
+  )
+
+  // 7. Active Inference policy emits `Act`, then predict `z_hat_{t+1}` & dream.
+  act = select_active_action(next_pol, z_curr, percept, patch_surprise)
+  a_vec = encode_act(act)
+  z_hat_next = jepa_predict(next_jepa, z_curr, a_vec)
+  dream_rgb = decode_dream_rgb(next_cx, z_hat_next)
+
+  next_baseline = if agent.has_prev {
+    clamp(0.92 * agent.baseline_err + 0.08 * jepa_err, 0.005, 2.0)
+  } else {
+    agent.baseline_err
+  }
+
+  next_agent = Agent(
+    cortex: next_cx,
+    memory: next_mem,
+    jepa: next_jepa,
+    policy: next_pol,
+    last_latent: z_curr,
+    pred_next_latent: z_hat_next,
+    last_action_vec: a_vec,
+    last_periph_patches: periph_p,
+    has_prev: true,
+    baseline_err: next_baseline,
+    surprise_threshold: agent.surprise_threshold,
+    step_count: wrapping_add(agent.step_count, 1),
+  )
+
+  telem = AgentTelemetry(
+    jepa_error: jepa_err,
+    pixel_error: pixel_err,
+    surprise: surprise,
+    memory_gate: mem_gate,
+    deq_iters: deq_out.iters,
+    deq_residual: deq_out.residual,
+    sensory_activity: sensory_out.activity,
+    fast_delta: fast_delta,
+    slow_delta: slow_delta,
+    dream_rgb: dream_rgb,
+    patch_surprise: patch_surprise,
+  )
+
+  AgentStep(agent: next_agent, act: act, telemetry: telem)
+}
+
+// Generic continual-learning rollout over ANY `E: Environment[E]`.
+// Proves the exact same `Agent` value moves cleanly across distinct
+// environments with zero weight or shape resets.
+pub fn run_steps[E: Environment[E]](
+  env: E,
+  agent: Agent,
+  steps: Nat,
+) -> (E, Agent, AgentTelemetry)
+  requires Discard[E]
+{
+  mut cur_env = env
+  mut cur_agent = agent
+  mut last_telem = AgentTelemetry(
+    jepa_error: 0.0,
+    pixel_error: 0.0,
+    surprise: 0.0,
+    memory_gate: 0.0,
+    deq_iters: 0,
+    deq_residual: 0.0,
+    sensory_activity: 0.0,
+    fast_delta: 0.0,
+    slow_delta: 0.0,
+    dream_rgb: zeros(),
+    patch_surprise: zeros(),
+  )
+  loop _ in 0..steps {
+    p = observe(cur_env)
+    res = agent_step(cur_agent, p)
+    cur_env = step(cur_env, res.act)
+    cur_agent = res.agent
+    last_telem = res.telemetry
+  }
+  (cur_env, cur_agent, last_telem)
+}
