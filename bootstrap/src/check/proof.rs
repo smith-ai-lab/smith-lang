@@ -4187,7 +4187,8 @@ impl<'a> Checker<'a> {
                 .expect("set above")
                 .insert(name.clone(), (bool_atom(id, true), bool_atom(id, false)));
             for ensured in &callee.ensures {
-                if matches!(ensured, Expr::Match(m) if matches!(m.form, Form::Match)) {
+                if matches!(ensured, Expr::Match(m) if matches!(m.form, Form::Match) && !is_order_comparison(m))
+                {
                     continue;
                 }
                 if let Some(said) = self
@@ -4458,9 +4459,9 @@ impl<'a> Checker<'a> {
             (&f.result_name, body.gives.clone())
         {
             if body.gives == self.defs.bool_ty()
-                && f.ensures
-                    .iter()
-                    .all(|e| !matches!(e, Expr::Match(m) if matches!(m.form, Form::Match)))
+                && f.ensures.iter().all(|e| {
+                    !matches!(e, Expr::Match(m) if matches!(m.form, Form::Match) && !is_order_comparison(m))
+                })
             {
                 return self.ensure_bool(body, f, e, name);
             }
@@ -4558,6 +4559,14 @@ impl<'a> Checker<'a> {
         let f_exact = self.said_exact(body, &mut facts, e, false);
         let at = body.names.len();
         body.names.push((name.to_string(), body.gives.clone()));
+        // A local `mut` with the same name as the result must not hide `name`
+        // from `said_exact` while proving `f.ensures`.
+        let had_mut_result = body.vars.iter().any(|v| v == name);
+        let saved_vars = had_mut_result.then(|| {
+            let prev = body.vars.clone();
+            body.vars.retain(|v| v != name);
+            prev
+        });
         let id = facts.id(Key::Name(at, 0, 1));
         for t in [t_said, t_exact].into_iter().flatten() {
             let fact = Formula::Or(vec![bool_atom(id, false), t]);
@@ -4572,9 +4581,9 @@ impl<'a> Checker<'a> {
             }
         }
         for ensured in &f.ensures {
-            let said = self
-                .said_exact(body, &mut facts, ensured, true)
-                .or_else(|| self.said(body, &mut facts, ensured, true));
+            // Goals MUST use `said_exact` only: `said` (`exact = false`) drops
+            // unknown conjuncts, which is sound for assumptions but unsound for goals.
+            let said = self.said_exact(body, &mut facts, ensured, true);
             let proved = said
                 .as_ref()
                 .is_some_and(|g| proves(&background(&facts, std::iter::once(g)), g));
@@ -4598,6 +4607,9 @@ impl<'a> Checker<'a> {
         facts.reset(&mark);
         body.facts = facts;
         body.names.pop();
+        if let Some(prev) = saved_vars {
+            body.vars = prev;
+        }
     }
 
     /// At the end of a body that returns an enum, proves every `ensures match`

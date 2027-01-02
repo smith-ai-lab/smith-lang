@@ -1344,6 +1344,13 @@ fn in_bounds(x: Int, n: Int) -> r: bool
   x >= 0 and x < n
 }
 
+fn bare_cmp(x: Int) -> r: bool
+  requires x < 30
+  ensures x < 30
+{
+  x < 30
+}
+
 fn require_under_30(count: Int) -> Int
   requires count < 30
 {
@@ -1402,8 +1409,15 @@ fn caller_wrap(count: Int) -> Int {
   if can_post_wrap(count) { require_under_30(count) } else { 0 }
 }
 
+fn caller_bare_cmp(count: Int) -> Int
+  requires count < 30
+{
+  _ = bare_cmp(count)
+  require_under_30(count)
+}
+
 fn main() <Console, Alloc> {
-  print(\"{caller_direct(10)} {caller_bound(30)} {caller_early_return(5)} {caller_eq_true(29)} {caller_else_branch(12)} {caller_bicond(4)} {caller_compound(2, 5)} {caller_gated(true, 1)} {caller_wrap(3)}\")
+  print(\"{caller_direct(10)} {caller_bound(30)} {caller_early_return(5)} {caller_eq_true(29)} {caller_else_branch(12)} {caller_bicond(4)} {caller_compound(2, 5)} {caller_gated(true, 1)} {caller_wrap(3)} {caller_bare_cmp(7)}\")
 }
 "
         .to_string(),
@@ -1412,7 +1426,7 @@ fn main() <Console, Alloc> {
     assert_eq!(
         run(&valid),
         Outcome {
-            stdout: b"11 0 6 30 13 4 2 2 4\n".to_vec(),
+            stdout: b"11 0 6 30 13 4 2 2 4 8\n".to_vec(),
             status: 0,
         }
     );
@@ -1438,6 +1452,11 @@ fn main() <Console, Alloc> {
             "bad_else",
             "fn bad_else(recent_count: Int) -> r: bool\n  ensures r or recent_count < 30\n{\n  recent_count > 30\n}\n",
             "bad_else(10)",
+        ),
+        (
+            "evil",
+            "fn evil(x: Int) -> r: bool\n  requires x >= 0\n  ensures r and x >= 0\n{\n  mut r = false\n  r = false\n  r\n}\n",
+            "evil(0)",
         ),
     ];
     for (name, def, call) in bad_callees {
@@ -1543,6 +1562,55 @@ fn require_ge(a: Int, b: Int) -> Int
 
 fn bad(x: Int, y: Int) -> Int {
   require_ge(at_least(y), x)
+}
+",
+        ),
+        (
+            "mut_x_reassigned_after_bool_ensures",
+            "require_under_30",
+            "bad(10)",
+            "\
+fn can_post(recent_count: Int) -> r: bool
+  ensures (not r) or recent_count < 30
+{
+  recent_count < 30
+}
+
+fn require_under_30(count: Int) -> Int
+  requires count < 30
+{
+  count
+}
+
+fn bad(seed: Int) -> Int {
+  mut x: Int = seed
+  b = can_post(x)
+  x = 100
+  if b { require_under_30(x) } else { 0 }
+}
+",
+        ),
+        (
+            "mut_b_reassigned_to_true",
+            "require_under_30",
+            "bad(100)",
+            "\
+fn can_post(recent_count: Int) -> r: bool
+  ensures (not r) or recent_count < 30
+{
+  recent_count < 30
+}
+
+fn require_under_30(count: Int) -> Int
+  requires count < 30
+{
+  count
+}
+
+fn bad(x: Int) -> Int {
+  mut b = can_post(x)
+  b = true
+  if b { require_under_30(x) } else { 0 }
 }
 ",
         ),
