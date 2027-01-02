@@ -242,6 +242,10 @@ pub const ONCE: &[Test] = &[
         "sql_real_f64_end_to_end_wal_rendering_and_option_columns",
         sql_real_f64_end_to_end_wal_rendering_and_option_columns,
     ),
+    (
+        "sql_query_fragment_ro_validation_and_handlers",
+        sql_query_fragment_ro_validation_and_handlers,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -8743,6 +8747,180 @@ fn test_mem_11_sequential() -> Result[(), Failed] <Alloc> {
         "expected all 11 tests to pass, got:\n{out}"
     );
 }
+
+fn sql_query_fragment_ro_validation_and_handlers() {
+    let source = r#"
+use std.console (Console, print)
+use std.sql
+use std.sql (SqlRo)
+
+struct Summary {
+  label: str
+  cnt: Int
+}
+
+fn run_ro_agg(status: str, min_cnt: Int) -> Result[List[Summary], sql.Error] <SqlRo, Alloc> {
+  f = sql.fragment("  -- leading line comment\n  /* leading block comment */\n  SELECT u.name AS label, COUNT(*) AS cnt FROM users u INNER JOIN orders o ON u.id = o.user_id WHERE o.status = ")
+    |> sql.param(status)
+    |> sql.text(" AND u.deleted_at IS NULL AND u.updated_at >= u.created_at GROUP BY u.name HAVING COUNT(*) >= ")
+    |> sql.param(min_cnt)
+    |> sql.text("; -- trailing comment")
+  sql.query_fragment_ro(f)
+}
+
+fn run_ro_cte(note_filter: str) -> Result[List[Summary], sql.Error] <SqlRo, Alloc> {
+  f = sql.fragment("WITH active AS (SELECT \"delete\" AS label, 1 AS cnt FROM notes WHERE body = 'DELETE FROM users; DROP TABLE x' AND extra = 'it''s UPDATE' AND tag = ")
+    |> sql.param(note_filter)
+    |> sql.text(") SELECT label, cnt FROM active /* DELETE; DROP */ ; ")
+  sql.query_fragment_ro(f)
+}
+
+fn check_ro_frag(f: sql.Fragment) -> Result[List[Summary], sql.Error] <SqlRo, Alloc> {
+  sql.query_fragment_ro(f)
+}
+
+fn expect_rejected(tag: str, f: sql.Fragment) <SqlRo, Console, Alloc> {
+  match check_ro_frag(f) {
+    .ok(_) { print("{tag}:unexpected_ok") }
+    .err(_) { print("{tag}:rejected") }
+  }
+}
+
+fn main() <Console, Alloc> {
+  mut calls: 0..100 = 0
+  sql.SqlRo(
+    query: fn(stmt) {
+      c = calls
+      if c < 99 {
+        calls = c + 1
+      }
+      match stmt {
+        .fragment(frag) {
+          rendered = sql.render_fragment_sqlite(frag)
+          row = sql.RowData(columns: [
+            sql.ColumnValue(name: "label", value: .text(rendered.sql)),
+            sql.ColumnValue(name: "cnt", value: .integer(rendered.params.size)),
+          ])
+          .ok([row])
+        }
+        _ { .ok([]) }
+      }
+    },
+    body: {
+      // 1. Valid SELECT ... JOIN ... GROUP BY ... HAVING with params + comments + trailing ;
+      match run_ro_agg("paid", 2) {
+        .ok(rows) {
+          if rows.size > 0 {
+            print("agg:ok:{rows.size}:{rows[0].cnt}")
+          } else {
+            print("agg:empty")
+          }
+        }
+        .err(e) { print("agg:err:{e}") }
+      }
+
+      // 2. Valid WITH ... SELECT CTE with write keywords inside quotes, comments, and bound param
+      match run_ro_cte("DELETE FROM users; DROP TABLE x") {
+        .ok(rows) {
+          if rows.size > 0 {
+            print("cte:ok:{rows.size}:{rows[0].cnt}")
+          } else {
+            print("cte:empty")
+          }
+        }
+        .err(e) { print("cte:err:{e}") }
+      }
+
+      // 3. Works under sql.read_only(...) bridging an active SqlRo handler
+      sql.read_only {
+        match run_ro_agg("open", 1) {
+          .ok(rows) {
+            if rows.size > 0 {
+              print("ro_bridge:ok:{rows.size}:{rows[0].cnt}")
+            } else {
+              print("ro_bridge:empty")
+            }
+          }
+          .err(e) { print("ro_bridge:err:{e}") }
+        }
+      }
+
+      // 4. Rejects non-SELECT, write/DDL/pragma, stacked statements, write CTEs, empty, unterminated
+      expect_rejected("insert", sql.fragment("INSERT INTO users (id) VALUES (1)"))
+      expect_rejected("update", sql.fragment("UPDATE users SET name = 'bad'"))
+      expect_rejected("delete", sql.fragment("DELETE FROM users WHERE id = 1"))
+      expect_rejected("drop", sql.fragment("DROP TABLE users"))
+      expect_rejected("create", sql.fragment("CREATE TABLE evil (id INT)"))
+      expect_rejected("pragma", sql.fragment("PRAGMA journal_mode = WAL"))
+      expect_rejected("stacked_del", sql.fragment("SELECT 1; DELETE FROM users"))
+      expect_rejected("stacked_sel", sql.fragment("SELECT 1; SELECT 2"))
+      expect_rejected("cte_del", sql.fragment("WITH x AS (DELETE FROM users RETURNING *) SELECT * FROM x"))
+      expect_rejected("cte_ins", sql.fragment("WITH x AS (INSERT INTO users VALUES (1) RETURNING *) SELECT * FROM x"))
+      expect_rejected("empty", sql.fragment("   -- only a comment\n"))
+      expect_rejected("unterm_str", sql.fragment("SELECT 'unterminated"))
+      expect_rejected("unterm_cmt", sql.fragment("SELECT /* unterminated"))
+    },
+  )
+  // Only the 3 valid queries should have reached the SqlRo handler; all 13 rejected ones must not!
+  print("calls:{calls}")
+
+  // 5. Works under sql.memory + sql.read_only (validation rejects write before reaching engine,
+  //    valid SELECT reaches built-in engine cleanly without panic)
+  with sql.memory()
+  sql.read_only {
+    match check_ro_frag(sql.fragment("DELETE FROM users")) {
+      .ok(_) { print("mem_del:unexpected_ok") }
+      .err(e) { print("mem_del:err:{e}") }
+    }
+    match run_ro_agg("paid", 1) {
+      .ok(_) { print("mem_sel:ok") }
+      .err(e) { print("mem_sel:err:{e}") }
+    }
+  }
+}
+"#;
+    let out = run_eval(source);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "agg:ok:1:2");
+    assert_eq!(lines[1], "cte:ok:1:1");
+    assert_eq!(lines[2], "ro_bridge:ok:1:2");
+    for (idx, tag) in [
+        "insert",
+        "update",
+        "delete",
+        "drop",
+        "create",
+        "pragma",
+        "stacked_del",
+        "stacked_sel",
+        "cte_del",
+        "cte_ins",
+        "empty",
+        "unterm_str",
+        "unterm_cmt",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(
+            lines[3 + idx],
+            format!("{tag}:rejected"),
+            "case `{tag}` was not rejected"
+        );
+    }
+    assert_eq!(lines[16], "calls:3");
+    assert!(
+        lines[17].contains("SELECT or WITH"),
+        "expected read-only validation error before engine, got: {}",
+        lines[17]
+    );
+    assert!(
+        lines[18].starts_with("mem_sel:err:"),
+        "expected built-in engine error for valid raw SELECT fragment, got: {}",
+        lines[18]
+    );
+}
+
 
 
 
