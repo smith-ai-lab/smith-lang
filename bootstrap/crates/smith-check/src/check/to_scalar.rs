@@ -108,18 +108,18 @@ fn finalize_gpu_function(body: &mut form::Function, functions: &[form::Function]
                 {
                     match callee.name.as_str() {
                         "<exp>" => {
-                            *function = crate::target::spirv::GPU_INTRINSIC_EXP;
+                            *function = crate::gpu::GPU_INTRINSIC_EXP;
                             args.truncate(1);
                         }
                         "<ln>" => {
-                            *function = crate::target::spirv::GPU_INTRINSIC_LN;
+                            *function = crate::gpu::GPU_INTRINSIC_LN;
                             args.truncate(1);
                         }
                         "<sin>" => {
-                            *function = crate::target::spirv::GPU_INTRINSIC_SIN;
+                            *function = crate::gpu::GPU_INTRINSIC_SIN;
                         }
                         "<cos>" => {
-                            *function = crate::target::spirv::GPU_INTRINSIC_COS;
+                            *function = crate::gpu::GPU_INTRINSIC_COS;
                         }
                         _ => {}
                     }
@@ -150,8 +150,8 @@ pub(super) fn lower_gpu_kernels(
     start: Instance,
 ) -> Result<
     (
-        Vec<crate::target::spirv::KernelSpec>,
-        Vec<crate::target::spirv::GraphicsPipelineSpec>,
+        Vec<crate::gpu::KernelSpec>,
+        Vec<crate::gpu::GraphicsPipelineSpec>,
     ),
     Vec<Error>,
 > {
@@ -194,19 +194,11 @@ pub(super) fn lower_gpu_kernels(
     }
     let raw_kernels = lowering.gpu_kernels.take().unwrap_or_default();
     let mut kernels = Vec::with_capacity(raw_kernels.len());
+    let hooks = crate::hooks::get();
     for (mut spec, pos) in raw_kernels {
         finalize_gpu_function(&mut spec.body, &functions);
-        if let Err(msg) = crate::target::spirv::emit_kernel(&spec) {
-            lowering.errors.push(Error::new(
-                pos,
-                format!("cannot compile GPU kernel to SPIR-V: {msg}"),
-            ));
-        }
-        if let Err(msg) = crate::target::msl::emit_kernel(&spec) {
-            lowering.errors.push(Error::new(
-                pos,
-                format!("cannot compile GPU kernel to MSL: {msg}"),
-            ));
+        for msg in hooks.validate_gpu_kernel(&spec) {
+            lowering.errors.push(Error::new(pos, msg));
         }
         kernels.push(spec);
     }
@@ -222,11 +214,7 @@ pub(super) fn lower_gpu_kernels(
 }
 
 /// Converts a checked Smith `Ty` to a WebAssembly Component Model `WitType`.
-fn ty_to_wit(
-    defs: &Defs<'_>,
-    ty: &Ty,
-    pos: Pos,
-) -> Result<crate::target::wasm_component::WitType, Error> {
+fn ty_to_wit(defs: &Defs<'_>, ty: &Ty, pos: Pos) -> Result<crate::component::WitType, Error> {
     let mut visiting = Vec::new();
     ty_to_wit_inner(defs, ty, pos, &mut visiting)
 }
@@ -236,8 +224,8 @@ fn ty_to_wit_inner(
     ty: &Ty,
     pos: Pos,
     visiting: &mut Vec<Def>,
-) -> Result<crate::target::wasm_component::WitType, Error> {
-    use crate::target::wasm_component::{WitType, to_kebab_case};
+) -> Result<crate::component::WitType, Error> {
+    use crate::component::{WitType, to_kebab_case};
     match ty {
         Ty::Int(int_ty) => {
             if int_ty.wide() {
@@ -430,15 +418,8 @@ fn ty_to_wit_inner(
 pub(super) fn lower_component(
     typed: &Typed,
     entrypoints: &[usize],
-) -> Result<
-    (
-        form::Program,
-        crate::target::wasm_component::ComponentSpec,
-        Vec<Error>,
-    ),
-    Vec<Error>,
-> {
-    use crate::target::wasm_component::{ComponentSpec, WitFunc, WitInterface, to_kebab_case};
+) -> Result<(form::Program, crate::component::ComponentSpec, Vec<Error>), Vec<Error>> {
+    use crate::component::{ComponentSpec, WitFunc, WitInterface, to_kebab_case};
 
     let defs = typed.defs;
     let allow_boxed_arrays = entrypoints
@@ -695,7 +676,7 @@ pub(super) fn lower_component(
         })
         .collect();
 
-    let builtin_imports = crate::target::wasm::imports(&program);
+    let builtin_imports = crate::hooks::get().wasm_builtin_imports(&program);
     let spec = ComponentSpec {
         package: "smith:app".to_string(),
         world: "app".to_string(),
@@ -722,7 +703,7 @@ impl<'a> Lowering<'a> {
         gives: Ty,
         env: &[Ty],
     ) -> (Ty, Vec<form::Value>) {
-        use crate::target::wasm_component::{WitFunc, to_kebab_case};
+        use crate::component::{WitFunc, to_kebab_case};
 
         let defs = self.typed.defs;
         let params = defs.params(instance.template);
@@ -870,28 +851,27 @@ fn lower_with_boxed_diagnosed(
             std::mem::take(&mut lowering.pending_compute_blobs)
         {
             finalize_gpu_function(&mut spec.body, &functions);
-            let spirv_blob =
-                match crate::target::gpu_runtime::encode_kernel_blob(kernel_id, &spec, false) {
-                    Ok(b) => b,
-                    Err(msg) => {
-                        lowering.errors.push(Error::new(
-                            pos,
-                            format!("cannot compile GPU kernel to SPIR-V: {msg}"),
-                        ));
-                        Vec::new()
-                    }
-                };
-            let msl_blob =
-                match crate::target::gpu_runtime::encode_kernel_blob(kernel_id, &spec, true) {
-                    Ok(b) => b,
-                    Err(msg) => {
-                        lowering.errors.push(Error::new(
-                            pos,
-                            format!("cannot compile GPU kernel to MSL: {msg}"),
-                        ));
-                        Vec::new()
-                    }
-                };
+            let hooks = crate::hooks::get();
+            let spirv_blob = match hooks.encode_compute_kernel(kernel_id, &spec, false) {
+                Ok(b) => b,
+                Err(msg) => {
+                    lowering.errors.push(Error::new(
+                        pos,
+                        format!("cannot compile GPU kernel to SPIR-V: {msg}"),
+                    ));
+                    Vec::new()
+                }
+            };
+            let msl_blob = match hooks.encode_compute_kernel(kernel_id, &spec, true) {
+                Ok(b) => b,
+                Err(msg) => {
+                    lowering.errors.push(Error::new(
+                        pos,
+                        format!("cannot compile GPU kernel to MSL: {msg}"),
+                    ));
+                    Vec::new()
+                }
+            };
             // Deduplicate identical compiled kernels (keyed on SPIR-V's
             // binding/dispatch/local header + full MSL blob after kernel_id)
             // so repeated shapes/ops differing only in SPIR-V `OpName` debug
@@ -983,12 +963,13 @@ fn lower_with_boxed_diagnosed(
         for (datum_idx, mut spec) in lowering.pending_graphics_blobs {
             finalize_gpu_function(&mut spec.vertex_body, &functions);
             finalize_gpu_function(&mut spec.fragment_body, &functions);
-            let spirv_blob =
-                crate::target::window_runtime::encode_graphics_pipeline_blob(&spec, false)
-                    .unwrap_or_default();
-            let msl_blob =
-                crate::target::window_runtime::encode_graphics_pipeline_blob(&spec, true)
-                    .unwrap_or_default();
+            let hooks = crate::hooks::get();
+            let spirv_blob = hooks
+                .encode_graphics_pipeline(&spec, false)
+                .unwrap_or_default();
+            let msl_blob = hooks
+                .encode_graphics_pipeline(&spec, true)
+                .unwrap_or_default();
             let mut combined = Vec::with_capacity(8 + spirv_blob.len() + msl_blob.len());
             combined.extend_from_slice(&(spirv_blob.len() as u32).to_le_bytes());
             combined.extend_from_slice(&(msl_blob.len() as u32).to_le_bytes());
@@ -1165,17 +1146,17 @@ struct Lowering<'a> {
     /// Nesting depth inside `std.gpu.run_f16` (`f16` storage with `f32` accumulation).
     in_f16_device: usize,
     /// When `Some`, collects extracted GPU compute kernel specifications with source positions.
-    gpu_kernels: Option<Vec<(crate::target::spirv::KernelSpec, Pos)>>,
+    gpu_kernels: Option<Vec<(crate::gpu::KernelSpec, Pos)>>,
     /// Deferred compute kernel specs whose SPIR-V/MSL blobs are encoded into
     /// `self.data[datum_idx]` once all helper functions have been lowered and
     /// can be inlined into the kernel bodies.
-    pending_compute_blobs: Vec<(usize, u32, crate::target::spirv::KernelSpec, Pos)>,
+    pending_compute_blobs: Vec<(usize, u32, crate::gpu::KernelSpec, Pos)>,
     /// When `Some`, collects extracted GPU graphics pipeline specifications.
-    gpu_graphics_pipelines: Option<Vec<crate::target::spirv::GraphicsPipelineSpec>>,
+    gpu_graphics_pipelines: Option<Vec<crate::gpu::GraphicsPipelineSpec>>,
     /// Deferred graphics pipeline specs whose SPIR-V/MSL blobs are encoded into
     /// `self.data[datum_idx]` once all helper functions have been lowered and
     /// can be inlined into the vertex/fragment shader bodies.
-    pending_graphics_blobs: Vec<(usize, crate::target::spirv::GraphicsPipelineSpec)>,
+    pending_graphics_blobs: Vec<(usize, crate::gpu::GraphicsPipelineSpec)>,
     /// Whether vector swizzles emit `Op::Swizzle` (for GPU shaders/kernels) rather
     /// than direct scalar component selection (for CPU).
     emit_swizzle_op: bool,
@@ -1257,7 +1238,7 @@ struct ComponentImportCollector {
     /// `(effect_idx, fn_idx) -> import_id`
     seen: Map<(usize, usize), u32>,
     /// Ordered list of `(effect_idx, WitFunc)` entries.
-    entries: Vec<(usize, crate::target::wasm_component::WitFunc)>,
+    entries: Vec<(usize, crate::component::WitFunc)>,
 }
 
 impl<'a> Lowering<'a> {
@@ -5525,7 +5506,7 @@ impl<'a> Lowering<'a> {
         values[start..start + size].to_vec()
     }
 
-    /// Extracts a [`crate::target::spirv::GraphicsPipelineSpec`] from a call to
+    /// Extracts a [`crate::gpu::GraphicsPipelineSpec`] from a call to
     /// `std.gpu.pipeline(vertex: ..., fragment: ...)`.
     fn extract_graphics_pipeline(
         &mut self,
@@ -5533,8 +5514,8 @@ impl<'a> Lowering<'a> {
         call: &'a Call,
         instance: &Instance,
         env: &[Ty],
-    ) -> Option<crate::target::spirv::GraphicsPipelineSpec> {
-        use crate::target::spirv::{GraphicsPipelineSpec, ShaderField};
+    ) -> Option<crate::gpu::GraphicsPipelineSpec> {
+        use crate::gpu::{GraphicsPipelineSpec, ShaderField};
 
         if instance.args.len() < 3 {
             return None;
@@ -5635,10 +5616,10 @@ impl<'a> Lowering<'a> {
         ty: &Ty,
         prefix: &str,
         std140: bool,
-        out: &mut Vec<crate::target::spirv::ShaderField>,
+        out: &mut Vec<crate::gpu::ShaderField>,
         offset: &mut u32,
     ) -> bool {
-        use crate::target::spirv::{ShaderField, ShaderType};
+        use crate::gpu::{ShaderField, ShaderType};
 
         let mut push_field = |st: ShaderType| {
             let align = if std140 { st.std140_align() } else { 4 };

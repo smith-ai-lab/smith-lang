@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/smith-syntax", "crates/smith-scalar"]
+members = ["crates/smith-syntax", "crates/smith-scalar", "crates/smith-check"]
 default-members = ["."]
 
 [package]
@@ -27,6 +27,7 @@ path = "tests/main.rs"
 harness = false
 
 [dependencies]
+smith-check = { path = "crates/smith-check" }
 smith-scalar = { path = "crates/smith-scalar" }
 smith-syntax = { path = "crates/smith-syntax" }
 

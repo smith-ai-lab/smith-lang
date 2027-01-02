@@ -8,7 +8,7 @@ use crate::parser::File;
 
 /// Whether the file writes the name of the trait `Describe`, or imports the
 /// module that defines it, `std.mcp`, or `std.cli`, whose types are described.
-pub(crate) fn asks(file: &File) -> bool {
+pub fn asks(file: &File) -> bool {
     file.idents.iter().any(|(name, _)| name == "Describe")
         || file.uses.iter().any(|u| {
             (u.module.len() == 2
@@ -29,7 +29,7 @@ pub(crate) fn asks(file: &File) -> bool {
 /// has one, by the item's name and, for a field or a case, the name of what
 /// it is part of before its own, as `Note.title`. A field or a case written
 /// on the line of what it belongs to has none of its own.
-pub(crate) fn add(file: &mut File, source: &str, number: usize) {
+pub fn add(file: &mut File, source: &str, number: usize) {
     let offset = number * crate::check::STEP;
     let mut found: Vec<(String, String)> = Vec::new();
     let mut note = |name: String, pos: crate::diag::Pos, part: bool| {

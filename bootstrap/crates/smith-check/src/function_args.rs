@@ -8,7 +8,7 @@ use crate::comments;
 use crate::parser::{self, Field, File, Struct};
 
 /// Whether the file writes the name of the trait `Function`.
-pub(crate) fn asks(file: &File) -> bool {
+pub fn asks(file: &File) -> bool {
     file.idents.iter().any(|(name, _)| name == "Function")
 }
 
@@ -17,7 +17,7 @@ pub(crate) fn asks(file: &File) -> bool {
 /// number of the module, whose places are that many steps on. A function that is
 /// an operation of an effect, has type parameters, takes a function, or has a
 /// pattern for a parameter, has none.
-pub(crate) fn add(file: &mut File, source: &str, number: usize) {
+pub fn add(file: &mut File, source: &str, number: usize) {
     let mut made = Vec::new();
     for f in &file.functions {
         if parser::is_operation(f)

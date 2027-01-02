@@ -1,0 +1,9 @@
+[package]
+name = "smith-check"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+smith-scalar = { path = "../smith-scalar" }
+smith-syntax = { path = "../smith-syntax" }
