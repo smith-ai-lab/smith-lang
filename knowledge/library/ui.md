@@ -463,12 +463,22 @@ fn sse(url: str; on: str = "", swap: str = "") <Markup>
 
 ## Dispatching client events and browser runtime
 
-`dispatch_event` decodes a JSON `data-smith-arg` or event payload string (`SubmitEvent`, `InputEvent`, `KeyEvent`, `PopstateEvent`, `ToggleEvent`, `TimerEvent`, `FrameEvent`, `IdbEvent`, `WebAuthnEvent`, `OnlineEvent`, or any `Deserialize` struct) into `T` and invokes `handler`. Inside a `--target wasm_component` module, an exported `pub fn on_event(id: str, payload: str) <Ui, Alloc>` matches on `id` and delegates each case to `dispatch_event`.
+`decode_event` decodes a JSON `data-smith-arg` or event payload string into `T`. `dispatch_event` decodes the payload into `T` and invokes `handler`; because `handler` has type `fn(T)`, it may perform any effects permitted by the caller (for example `<Ui, Alloc>`, `<Ui, Http, Alloc>`, or a custom effect). Inside a `--target wasm_component` module, an exported `pub fn on_event(id: str, payload: str) <Ui, Alloc>` matches on `id` and delegates each case to `dispatch_event` or `decode_event`.
 
-`runtime_js() -> str` returns the self-contained strict-CSP browser script exposing `globalThis.SmithUi` (`morphInner`, `morphOuter`, `applySwap`, `createUiImports`, `attachRuntime`, `currentLocation`, `isSafeHistoryUrl`, `parseOobSpec`, `base64UrlToBytes`, `bytesToBase64Url`, `decodeCreationOptions`, `decodeRequestOptions`, `serializeForm`, `serializeInput`, `serializeKey`, `serializeToggle`, `matchesPreventKeys`). It intercepts `<form>` submit (`preventDefault()`), debounces `on_input`, checks `data-smith-prevent-default` / `data-smith-prevent-keys` on `on_keydown`, delegates `focusin`/`focusout` for `on_focus`/`on_blur`, captures non-bubbling `toggle` and `cancel` events for `<details>`/`[popover]`/`<dialog>`, listens for `window` `popstate`, `online`, and `offline` events, extracts and applies `data-smith-oob` out-of-band elements during `applySwap`, bridges all `Ui` WIT imports (`render`, `swap`, `set-attr`, `measure`, `get-value`, `set-value`, `get-checked`, `set-checked`, `push-url`, `replace-url`, `location`, `focus`, `blur`, `scroll-into-view`, `show-modal`, `close-dialog`, `show-popover`, `hide-popover`, `toggle-popover`, `set-timeout`, `clear-timeout`, `request-animation-frame`, `cancel-animation-frame`, `storage-get`, `storage-set`, `storage-remove`, `idb-get`, `idb-set`, `idb-delete`, `idb-list`, `webauthn-create`, `webauthn-get`, `clipboard-write`, `is-online`), and implements Idiomorph-style `morph` / `outer_morph` preserving active input focus and caret selection, scroll position, `<details>`/`<dialog>` `open` state, and keyed `id` elements. All browser APIs are wrapped in defensive `try`/`catch` so unavailable or denied permissions report clean error events or no-ops without crashing WebAssembly.
+`runtime_js() -> str` returns the self-contained strict-CSP browser script exposing `globalThis.SmithUi` (`morphInner`, `morphOuter`, `applySwap`, `createUiImports`, `attachRuntime`, `extractCoreModule`, `mountSmithComponent`, `currentLocation`, `isSafeHistoryUrl`, `parseOobSpec`, `base64UrlToBytes`, `bytesToBase64Url`, `decodeCreationOptions`, `decodeRequestOptions`, `serializeForm`, `serializeSubmitPayload`, `serializeInput`, `serializeKey`, `serializeToggle`, `matchesPreventKeys`).
+
+- **Link clicks:** Plain left-clicks (`button === 0` with no `metaKey`, `ctrlKey`, `shiftKey`, or `altKey`) on `<a href>` elements matching `[data-smith-click]` (or descendants thereof) call `ev.preventDefault()` before dispatching so Wasm handles navigation without a full-page reload; modifier and middle clicks fall through to the browser unchanged.
+- **Form submission:** `<form data-smith-submit>` calls `ev.preventDefault()` and serializes form fields into `{ fields, query }`. When `data-smith-arg` is also present, both are preserved: a JSON object `data-smith-arg` is merged with the form's input key-value pairs plus `fields` and `query` (form inputs override matching static defaults); a non-object `data-smith-arg` is wrapped as `{ arg, fields, query }`.
+- **Lifecycle cleanup:** `attachRuntime(root, dispatch, opts)` returns `{ applySwap, morphInner, morphOuter, dispose }`. Calling `dispose()` is idempotent and removes all `root` and `window` listeners, disconnects the `MutationObserver`, clears pending `on_input` debounce timers, and (when `opts.uiImports` is passed or via `mountSmithComponent`) cancels pending `setTimeout` and `requestAnimationFrame` handles. `createUiImports(...)` also attaches a non-enumerable `dispose()` method.
+- **Direct browser mounting:** `extractCoreModule(bytes)` accepts either a core Wasm module (`\0asm\x01\0\0\0`) or a `--target wasm_component` binary (`\0asm\x0d\0\x01\0`, extracting its core module section `id = 1`). `mountSmithComponent(urlOrBytes, root, opts)` fetches or accepts raw bytes, extracts the core module, instantiates it with `createUiImports` (merged with any extra `opts.imports`), attaches the runtime, invokes `exports.init()` when present (unless `opts.init === false`), and returns `{ instance, exports, dispatch, applySwap, dispose }`.
+- **Events, swaps, and `Ui` bridge:** Debounces `on_input`, checks `data-smith-prevent-default` / `data-smith-prevent-keys` on `on_keydown`, delegates `focusin`/`focusout` for `on_focus`/`on_blur`, captures non-bubbling `toggle` and `cancel` events for `<details>`/`[popover]`/`<dialog>`, listens for `window` `popstate`, `online`, and `offline` events, extracts and applies `data-smith-oob` out-of-band elements during `applySwap`, bridges all `Ui` WIT imports (`render`, `swap`, `set-attr`, `measure`, `get-value`, `set-value`, `get-checked`, `set-checked`, `push-url`, `replace-url`, `location`, `focus`, `blur`, `scroll-into-view`, `show-modal`, `close-dialog`, `show-popover`, `hide-popover`, `toggle-popover`, `set-timeout`, `clear-timeout`, `request-animation-frame`, `cancel-animation-frame`, `storage-get`, `storage-set`, `storage-remove`, `idb-get`, `idb-set`, `idb-delete`, `idb-list`, `webauthn-create`, `webauthn-get`, `clipboard-write`, `is-online`), and implements Idiomorph-style `morph` / `outer_morph` preserving active input focus and caret selection, scroll position, `<details>`/`<dialog>` `open` state, and keyed `id` elements. All browser APIs are wrapped in defensive `try`/`catch` so unavailable or denied permissions report clean error events or no-ops without crashing WebAssembly.
 
 ```
-fn dispatch_event[T](payload: str, handler: fn(T) <Ui, Alloc>) -> Result[(), ReadError] <Alloc>
+fn decode_event[T](payload: str) -> Result[T, ReadError] <Alloc>
+  requires Deserialize[T]
+  requires Discard[T]
+
+fn dispatch_event[T](payload: str, handler: fn(T)) -> Result[(), ReadError] <Alloc>
   requires Deserialize[T]
   requires Discard[T]
 
@@ -508,6 +518,14 @@ pub fn on_event(id: str, payload: str) <Ui, Alloc> {
 }
 ```
 
+In the browser, serve `runtime_js()` as a static script and boot a `--target wasm_component` binary directly:
+
+```html
+<div id="app"></div>
+<script src="/smith-ui.js"></script>
+<script>SmithUi.mountSmithComponent("/app.wasm", document.getElementById("app"));</script>
+```
+
 ## The forms
 
 | Written | Is |
@@ -530,6 +548,7 @@ pub fn on_event(id: str, payload: str) <Ui, Alloc> {
 | `on_mount` / `on_click` / `on_unmount` / `on_pointer_move` / `on_submit` / `on_input` / `on_change` / `on_keydown` / `on_focus` / `on_blur` / `on_popstate` / `on_toggle` / `on_cancel` / `on_online` / `on_offline` | Strict-CSP `data-smith-*` event and lifecycle attributes |
 | `on_*_with(action, payload)` | Strict-CSP `data-smith-*` plus JSON `data-smith-arg` checked for `Serialize` + `Deserialize` |
 | `oob(target; mode)` | Out-of-band `data-smith-oob` swap attribute for multi-target fragment responses |
-| `dispatch_event(payload) { arg: T -> ... }` | Decodes a JSON payload (`SubmitEvent`, `InputEvent`, `KeyEvent`, `PopstateEvent`, `ToggleEvent`, `TimerEvent`, `FrameEvent`, `IdbEvent`, `WebAuthnEvent`, `OnlineEvent`, or custom struct) and runs a `Ui` handler |
+| `decode_event(payload)` | Decodes a JSON payload into `T` |
+| `dispatch_event(payload) { arg: T -> ... }` | Decodes a JSON payload (`SubmitEvent`, `InputEvent`, `KeyEvent`, `PopstateEvent`, `ToggleEvent`, `TimerEvent`, `FrameEvent`, `IdbEvent`, `WebAuthnEvent`, `OnlineEvent`, or custom struct) and runs a handler with any effects permitted by the caller |
 | `post(url; swap, target, on)` / `get(url; swap, target, on)` / `sse(url; on, swap)` | Declarative hypermedia attributes on `Markup` |
-| `runtime_js()` | Self-contained strict-CSP browser runtime script for `std.ui` components |
+| `runtime_js()` | Self-contained strict-CSP browser runtime script for `std.ui` components (including `extractCoreModule` and `mountSmithComponent`) |
