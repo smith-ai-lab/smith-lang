@@ -447,6 +447,62 @@ pub enum TextWrap {
   pretty
 }
 
+pub enum TextAlign {
+  left
+  center
+  right
+  justify
+  start
+  end
+}
+
+pub enum WhiteSpace {
+  normal
+  nowrap
+  pre
+  pre_wrap
+  pre_line
+  break_spaces
+}
+
+pub enum OverflowWrap {
+  normal
+  break_word
+  anywhere
+}
+
+pub enum Cursor {
+  auto
+  default
+  pointer
+  not_allowed
+  text
+  grab
+  grabbing
+  move
+  wait
+  crosshair
+}
+
+pub enum UserSelect {
+  auto
+  none
+  text
+  all
+}
+
+pub enum PointerEvents {
+  auto
+  none
+}
+
+pub enum Resize {
+  none
+  both
+  horizontal
+  vertical
+}
+
 pub enum Filter {
   blur: f32
   saturate: f32
@@ -521,6 +577,9 @@ pub struct VariantStyle {
   pub text_transform: Option[TextTransform] = .none
   pub text_decoration: Option[TextDecoration] = .none
   pub text_wrap: Option[TextWrap] = .none
+  pub text_align: Option[TextAlign] = .none
+  pub white_space: Option[WhiteSpace] = .none
+  pub overflow_wrap: Option[OverflowWrap] = .none
   pub truncate: bool = false
   pub color: Option[Color] = .none
   pub bg: Option[Color] = .none
@@ -541,6 +600,28 @@ pub struct VariantStyle {
   pub outline_width: Option[Length] = .none
   pub outline_color: Option[Color] = .none
   pub outline_offset: Option[Length] = .none
+  pub cursor: Option[Cursor] = .none
+  pub user_select: Option[UserSelect] = .none
+  pub pointer_events: Option[PointerEvents] = .none
+  pub resize: Option[Resize] = .none
+}
+
+pub struct AttrVariant {
+  pub selector: str
+  pub style: VariantStyle
+}
+
+pub fn attr_variant(selector: str, style: VariantStyle) -> AttrVariant {
+  AttrVariant(selector: selector, style: style)
+}
+
+pub struct MediaVariant {
+  pub query: str
+  pub style: VariantStyle
+}
+
+pub fn media_variant(query: str, style: VariantStyle) -> MediaVariant {
+  MediaVariant(query: query, style: style)
 }
 
 pub struct Style {
@@ -580,6 +661,9 @@ pub struct Style {
   pub text_transform: Option[TextTransform] = .none
   pub text_decoration: Option[TextDecoration] = .none
   pub text_wrap: Option[TextWrap] = .none
+  pub text_align: Option[TextAlign] = .none
+  pub white_space: Option[WhiteSpace] = .none
+  pub overflow_wrap: Option[OverflowWrap] = .none
   pub truncate: bool = false
   pub color: Option[Color] = .none
   pub bg: Option[Color] = .none
@@ -600,15 +684,24 @@ pub struct Style {
   pub outline_width: Option[Length] = .none
   pub outline_color: Option[Color] = .none
   pub outline_offset: Option[Length] = .none
+  pub cursor: Option[Cursor] = .none
+  pub user_select: Option[UserSelect] = .none
+  pub pointer_events: Option[PointerEvents] = .none
+  pub resize: Option[Resize] = .none
+  pub placeholder: Option[VariantStyle] = .none
   pub hover: Option[VariantStyle] = .none
   pub focus: Option[VariantStyle] = .none
   pub focus_visible: Option[VariantStyle] = .none
+  pub focus_within: Option[VariantStyle] = .none
   pub active: Option[VariantStyle] = .none
+  pub disabled: Option[VariantStyle] = .none
   pub dark: Option[VariantStyle] = .none
   pub reduced_motion: Option[VariantStyle] = .none
   pub sm: Option[VariantStyle] = .none
   pub md: Option[VariantStyle] = .none
   pub lg: Option[VariantStyle] = .none
+  pub attr_variants: Slice[AttrVariant] = []
+  pub media_variants: Slice[MediaVariant] = []
 }
 
 pub struct KeyframeStop {
@@ -624,10 +717,13 @@ pub fn keyframe(offset: str, style: VariantStyle) -> KeyframeStop {
 
 enum VariantKind {
   base
+  placeholder
   hover
   focus
   focus_visible
+  focus_within
   active
+  disabled
   dark
   reduced_motion
   sm
@@ -658,6 +754,18 @@ struct SupportsRule {
   decl: str
 }
 
+struct AttrRule {
+  selector: str
+  class_name: str
+  decl: str
+}
+
+struct MediaRule {
+  query: str
+  class_name: str
+  decl: str
+}
+
 struct AtomicRule {
   variant: VariantKind
   class_name: str
@@ -677,6 +785,10 @@ pub struct Sheet {
   seen_keyframes: Set[str]
   rules: List[AtomicRule]
   seen_rules: Set[str]
+  attr_rules: List[AttrRule]
+  seen_attr_rules: Set[str]
+  media_rules: List[MediaRule]
+  seen_media_rules: Set[str]
   supports_rules: List[SupportsRule]
   seen_supports: Set[str]
   capture_decls: bool
@@ -703,6 +815,10 @@ pub fn new_sheet(
     seen_keyframes: [],
     rules: [],
     seen_rules: [],
+    attr_rules: [],
+    seen_attr_rules: [],
+    media_rules: [],
+    seen_media_rules: [],
     supports_rules: [],
     seen_supports: [],
     capture_decls: false,
@@ -899,6 +1015,131 @@ fn sanitize_css_ident(raw: str) -> str <Alloc> {
   finish(take t)
 }
 
+fn sanitize_attr_selector(raw: str) -> str {
+  bs = raw.bytes
+  if bs.size < 3 {
+    return ""
+  }
+  mut in_bracket = false
+  mut in_double = false
+  mut in_single = false
+  mut has_content = false
+  mut prev: Byte = 0
+  loop i in 0..bs.size {
+    b = bs[i]
+    if b < 32 or b == 127 or b == '{' or b == '}' or b == ';' or b == '<' or b == '>' or b == '\\' {
+      return ""
+    }
+    if i > 0 and ((prev == '/' and b == '*') or (prev == '*' and b == '/')) {
+      return ""
+    }
+    if not in_bracket {
+      if b != '[' {
+        return ""
+      }
+      in_bracket = true
+      has_content = false
+    } else if in_double {
+      if b == '"' {
+        in_double = false
+      }
+      has_content = true
+    } else if in_single {
+      if b == '\'' {
+        in_single = false
+      }
+      has_content = true
+    } else if b == '"' {
+      in_double = true
+      has_content = true
+    } else if b == '\'' {
+      in_single = true
+      has_content = true
+    } else if b == '[' {
+      return ""
+    } else if b == ']' {
+      if not has_content {
+        return ""
+      }
+      in_bracket = false
+    } else {
+      has_content = true
+    }
+    prev = b
+  }
+  if in_bracket or in_double or in_single {
+    return ""
+  }
+  raw
+}
+
+fn sanitize_media_query(raw: str) -> str <Alloc> {
+  bs = raw.bytes
+  mut start: Nat = 0
+  loop i in 0..bs.size {
+    b = bs[i]
+    if b == ' ' or b == '\t' {
+      start = i + 1
+    } else {
+      break
+    }
+  }
+  mut end: Nat = bs.size
+  loop i in 0..bs.size {
+    idx = bs.size - 1 - i
+    b = bs[idx]
+    if b == ' ' or b == '\t' {
+      end = idx
+    } else {
+      break
+    }
+  }
+  if start >= end or end > bs.size {
+    return ""
+  }
+  mut paren_depth: Nat = 0
+  mut has_colon = false
+  mut has_paren = false
+  mut prev: Byte = 0
+  loop i in start..end {
+    b = bs[i]
+    if (b < 32 and b != '\t') or b == 127 or b == '{' or b == '}' or b == ';' or b == '<' or b == '>' or b == '\\' {
+      return ""
+    }
+    if i > start and ((prev == '/' and b == '*') or (prev == '*' and b == '/')) {
+      return ""
+    }
+    if b == '(' {
+      has_paren = true
+      if paren_depth < bs.size {
+        paren_depth = paren_depth + 1
+      } else {
+        return ""
+      }
+    } else if b == ')' {
+      if paren_depth == 0 {
+        return ""
+      }
+      paren_depth = paren_depth - 1
+    } else if b == ':' {
+      has_colon = true
+    }
+    prev = b
+  }
+  if paren_depth != 0 {
+    return ""
+  }
+  trimmed = slice_str(raw, start, end)
+  if trimmed.size == 0 {
+    return ""
+  }
+  if has_colon and not has_paren {
+    "({trimmed})"
+  } else {
+    trimmed
+  }
+}
+
 fn format_length_atom_css(a: LengthAtom) -> str <Alloc> {
   match a {
     .px(n) { "{format_num_css(n)}px" }
@@ -1024,10 +1265,13 @@ fn length_pair(s: mut Sheet, l: Length) -> (str, str) <Alloc> {
 fn variant_prefix(v: VariantKind) -> str {
   match v {
     .base { "" }
+    .placeholder { "placeholder:" }
     .hover { "hover:" }
     .focus { "focus:" }
     .focus_visible { "focus-visible:" }
+    .focus_within { "focus-within:" }
     .active { "active:" }
+    .disabled { "disabled:" }
     .dark { "dark:" }
     .reduced_motion { "motion-reduce:" }
     .sm { "sm:" }
@@ -1039,10 +1283,13 @@ fn variant_prefix(v: VariantKind) -> str {
 fn variant_key(v: VariantKind) -> str {
   match v {
     .base { "b" }
+    .placeholder { "ph" }
     .hover { "h" }
     .focus { "f" }
     .focus_visible { "fv" }
+    .focus_within { "fw" }
     .active { "a" }
+    .disabled { "dis" }
     .dark { "d" }
     .reduced_motion { "rm" }
     .sm { "sm" }
@@ -1303,6 +1550,30 @@ fn emit_variant_fields(s: mut Sheet, classes: mut List[str], variant: VariantKin
     .some(.pretty) { add_rule(mut s, mut classes, variant, "text-pretty", "text-wrap: pretty") }
     .none { }
   }
+  match v.text_align {
+    .some(.left) { add_rule(mut s, mut classes, variant, "text-left", "text-align: left") }
+    .some(.center) { add_rule(mut s, mut classes, variant, "text-center", "text-align: center") }
+    .some(.right) { add_rule(mut s, mut classes, variant, "text-right", "text-align: right") }
+    .some(.justify) { add_rule(mut s, mut classes, variant, "text-justify", "text-align: justify") }
+    .some(.start) { add_rule(mut s, mut classes, variant, "text-start", "text-align: start") }
+    .some(.end) { add_rule(mut s, mut classes, variant, "text-end", "text-align: end") }
+    .none { }
+  }
+  match v.white_space {
+    .some(.normal) { add_rule(mut s, mut classes, variant, "whitespace-normal", "white-space: normal") }
+    .some(.nowrap) { add_rule(mut s, mut classes, variant, "whitespace-nowrap", "white-space: nowrap") }
+    .some(.pre) { add_rule(mut s, mut classes, variant, "whitespace-pre", "white-space: pre") }
+    .some(.pre_wrap) { add_rule(mut s, mut classes, variant, "whitespace-pre-wrap", "white-space: pre-wrap") }
+    .some(.pre_line) { add_rule(mut s, mut classes, variant, "whitespace-pre-line", "white-space: pre-line") }
+    .some(.break_spaces) { add_rule(mut s, mut classes, variant, "whitespace-break-spaces", "white-space: break-spaces") }
+    .none { }
+  }
+  match v.overflow_wrap {
+    .some(.normal) { add_rule(mut s, mut classes, variant, "overflow-wrap-normal", "overflow-wrap: normal") }
+    .some(.break_word) { add_rule(mut s, mut classes, variant, "overflow-wrap-break-word", "overflow-wrap: break-word") }
+    .some(.anywhere) { add_rule(mut s, mut classes, variant, "overflow-wrap-anywhere", "overflow-wrap: anywhere") }
+    .none { }
+  }
   if v.truncate {
     add_rule(mut s, mut classes, variant, "truncate", "overflow: hidden; text-overflow: ellipsis; white-space: nowrap")
   }
@@ -1445,6 +1716,38 @@ fn emit_variant_fields(s: mut Sheet, classes: mut List[str], variant: VariantKin
     .some(l) { add_length_rule(mut s, mut classes, variant, "outline-offset-", "outline-offset", l) }
     .none { }
   }
+  match v.cursor {
+    .some(.auto) { add_rule(mut s, mut classes, variant, "cursor-auto", "cursor: auto") }
+    .some(.default) { add_rule(mut s, mut classes, variant, "cursor-default", "cursor: default") }
+    .some(.pointer) { add_rule(mut s, mut classes, variant, "cursor-pointer", "cursor: pointer") }
+    .some(.not_allowed) { add_rule(mut s, mut classes, variant, "cursor-not-allowed", "cursor: not-allowed") }
+    .some(.text) { add_rule(mut s, mut classes, variant, "cursor-text", "cursor: text") }
+    .some(.grab) { add_rule(mut s, mut classes, variant, "cursor-grab", "cursor: grab") }
+    .some(.grabbing) { add_rule(mut s, mut classes, variant, "cursor-grabbing", "cursor: grabbing") }
+    .some(.move) { add_rule(mut s, mut classes, variant, "cursor-move", "cursor: move") }
+    .some(.wait) { add_rule(mut s, mut classes, variant, "cursor-wait", "cursor: wait") }
+    .some(.crosshair) { add_rule(mut s, mut classes, variant, "cursor-crosshair", "cursor: crosshair") }
+    .none { }
+  }
+  match v.user_select {
+    .some(.auto) { add_rule(mut s, mut classes, variant, "select-auto", "user-select: auto") }
+    .some(.none) { add_rule(mut s, mut classes, variant, "select-none", "user-select: none") }
+    .some(.text) { add_rule(mut s, mut classes, variant, "select-text", "user-select: text") }
+    .some(.all) { add_rule(mut s, mut classes, variant, "select-all", "user-select: all") }
+    .none { }
+  }
+  match v.pointer_events {
+    .some(.auto) { add_rule(mut s, mut classes, variant, "pointer-events-auto", "pointer-events: auto") }
+    .some(.none) { add_rule(mut s, mut classes, variant, "pointer-events-none", "pointer-events: none") }
+    .none { }
+  }
+  match v.resize {
+    .some(.none) { add_rule(mut s, mut classes, variant, "resize-none", "resize: none") }
+    .some(.both) { add_rule(mut s, mut classes, variant, "resize-both", "resize: both") }
+    .some(.horizontal) { add_rule(mut s, mut classes, variant, "resize-horizontal", "resize: horizontal") }
+    .some(.vertical) { add_rule(mut s, mut classes, variant, "resize-vertical", "resize: vertical") }
+    .none { }
+  }
 }
 
 fn style_base_variant(st: Style) -> VariantStyle {
@@ -1485,6 +1788,9 @@ fn style_base_variant(st: Style) -> VariantStyle {
     text_transform: st.text_transform,
     text_decoration: st.text_decoration,
     text_wrap: st.text_wrap,
+    text_align: st.text_align,
+    white_space: st.white_space,
+    overflow_wrap: st.overflow_wrap,
     truncate: st.truncate,
     color: st.color,
     bg: st.bg,
@@ -1505,12 +1811,20 @@ fn style_base_variant(st: Style) -> VariantStyle {
     outline_width: st.outline_width,
     outline_color: st.outline_color,
     outline_offset: st.outline_offset,
+    cursor: st.cursor,
+    user_select: st.user_select,
+    pointer_events: st.pointer_events,
+    resize: st.resize,
   )
 }
 
 pub fn class_of(s: mut Sheet, style: Style) -> str <Alloc> {
   mut classes: List[str] = []
   emit_variant_fields(mut s, mut classes, .base, style_base_variant(style))
+  match style.placeholder {
+    .some(v) { emit_variant_fields(mut s, mut classes, .placeholder, v) }
+    .none { }
+  }
   match style.hover {
     .some(v) { emit_variant_fields(mut s, mut classes, .hover, v) }
     .none { }
@@ -1523,8 +1837,16 @@ pub fn class_of(s: mut Sheet, style: Style) -> str <Alloc> {
     .some(v) { emit_variant_fields(mut s, mut classes, .focus_visible, v) }
     .none { }
   }
+  match style.focus_within {
+    .some(v) { emit_variant_fields(mut s, mut classes, .focus_within, v) }
+    .none { }
+  }
   match style.active {
     .some(v) { emit_variant_fields(mut s, mut classes, .active, v) }
+    .none { }
+  }
+  match style.disabled {
+    .some(v) { emit_variant_fields(mut s, mut classes, .disabled, v) }
     .none { }
   }
   match style.dark {
@@ -1546,6 +1868,56 @@ pub fn class_of(s: mut Sheet, style: Style) -> str <Alloc> {
   match style.lg {
     .some(v) { emit_variant_fields(mut s, mut classes, .lg, v) }
     .none { }
+  }
+  loop av in style.attr_variants {
+    safe_sel = sanitize_attr_selector(av.selector)
+    if safe_sel.size > 0 {
+      sel_hash = fnv1a_hex(safe_sel)
+      s.capture_decls = true
+      s.captured_decls = []
+      mut dummy: List[str] = []
+      emit_variant_fields(mut s, mut dummy, .base, av.style)
+      s.capture_decls = false
+      loop i in 0..s.captured_decls.size {
+        if i < s.captured_decls.size {
+          pair = s.captured_decls[i]
+          (raw_name, decl) = pair
+          cls = "attr-{sel_hash}:{s.prefix}{raw_name}"
+          key = "{safe_sel}|{cls}"
+          added = set_insert(mut s.seen_attr_rules, key)
+          if added {
+            push(mut s.attr_rules, AttrRule(selector: safe_sel, class_name: cls, decl: decl))
+          }
+          push(mut classes, cls)
+        }
+      }
+      s.captured_decls = []
+    }
+  }
+  loop mv in style.media_variants {
+    safe_query = sanitize_media_query(mv.query)
+    if safe_query.size > 0 {
+      q_hash = fnv1a_hex(safe_query)
+      s.capture_decls = true
+      s.captured_decls = []
+      mut dummy: List[str] = []
+      emit_variant_fields(mut s, mut dummy, .base, mv.style)
+      s.capture_decls = false
+      loop i in 0..s.captured_decls.size {
+        if i < s.captured_decls.size {
+          pair = s.captured_decls[i]
+          (raw_name, decl) = pair
+          cls = "media-{q_hash}:{s.prefix}{raw_name}"
+          key = "{safe_query}|{cls}"
+          added = set_insert(mut s.seen_media_rules, key)
+          if added {
+            push(mut s.media_rules, MediaRule(query: safe_query, class_name: cls, decl: decl))
+          }
+          push(mut classes, cls)
+        }
+      }
+      s.captured_decls = []
+    }
   }
   mut t = new_text()
   loop i in 0..classes.size {
@@ -1819,10 +2191,22 @@ fn emit_rule_blocks(t: mut Text, s: Sheet, theme_attr: str) <Alloc> {
   explicit_dark_prefix = "{explicit_dark_root} "
 
   emit_rules_for(mut t, s.rules, .base, "", "")
+  emit_rules_for(mut t, s.rules, .placeholder, "::placeholder", "")
   emit_rules_for(mut t, s.rules, .hover, ":hover", "")
   emit_rules_for(mut t, s.rules, .focus, ":focus", "")
   emit_rules_for(mut t, s.rules, .focus_visible, ":focus-visible", "")
+  emit_rules_for(mut t, s.rules, .focus_within, ":focus-within", "")
   emit_rules_for(mut t, s.rules, .active, ":active", "")
+  emit_rules_for(mut t, s.rules, .disabled, ":disabled", "")
+
+  loop ar in s.attr_rules {
+    append_ascii(mut t, '.')
+    append_escaped_selector(mut t, ar.class_name)
+    append(mut t, ar.selector)
+    append(mut t, " \{ ")
+    append(mut t, ar.decl)
+    append(mut t, "; \}\n")
+  }
 
   if has_rules_for(s.rules, .dark) {
     emit_media_rules_with_prefix(mut t, s.rules, .dark, "(prefers-color-scheme: dark)", media_dark_prefix)
@@ -1833,6 +2217,26 @@ fn emit_rule_blocks(t: mut Text, s: Sheet, theme_attr: str) <Alloc> {
   emit_media_rules(mut t, s.rules, .sm, "(min-width: 640px)")
   emit_media_rules(mut t, s.rules, .md, "(min-width: 768px)")
   emit_media_rules(mut t, s.rules, .lg, "(min-width: 1024px)")
+
+  mut emitted_media: Set[str] = []
+  loop mr in s.media_rules {
+    first = set_insert(mut emitted_media, mr.query)
+    if first {
+      append(mut t, "@media ")
+      append(mut t, mr.query)
+      append(mut t, " \{\n")
+      loop r2 in s.media_rules {
+        if r2.query == mr.query {
+          append(mut t, "  .")
+          append_escaped_selector(mut t, r2.class_name)
+          append(mut t, " \{ ")
+          append(mut t, r2.decl)
+          append(mut t, "; \}\n")
+        }
+      }
+      append(mut t, "\}\n")
+    }
+  }
 
   loop kf in s.keyframes_list {
     append(mut t, "@keyframes ")
@@ -1889,7 +2293,7 @@ pub fn css(s: Sheet) -> str <Alloc> {
       emit_token_blocks(mut t, s, theme_attr)
       append(mut t, "\}\n")
     }
-    has_rules = s.rules.size > 0 or s.keyframes_list.size > 0 or s.supports_rules.size > 0
+    has_rules = s.rules.size > 0 or s.attr_rules.size > 0 or s.media_rules.size > 0 or s.keyframes_list.size > 0 or s.supports_rules.size > 0
     if has_rules {
       if safe_layer.size > 0 {
         append(mut t, "@layer ")

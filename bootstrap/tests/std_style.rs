@@ -58,6 +58,14 @@ pub const ONCE: &[Test] = &[
         "style_literals_and_updates_stay_compact_in_scalar_ir",
         style_literals_and_updates_stay_compact_in_scalar_ir,
     ),
+    (
+        "style_emits_component_properties_and_pseudo_variants",
+        style_emits_component_properties_and_pseudo_variants,
+    ),
+    (
+        "style_emits_attr_variants_and_custom_media_queries_with_dedup_and_sanitization",
+        style_emits_attr_variants_and_custom_media_queries_with_dedup_and_sanitization,
+    ),
 ];
 
 fn eval_stdout(source: &str) -> String {
@@ -1143,4 +1151,383 @@ base_card = Style(
     assert!(out.contains("width: 250px;"), "missing updated width:\n{out}");
     assert!(out.contains("margin: 17px;"), "missing updated margin:\n{out}");
 }
+
+fn style_emits_component_properties_and_pseudo_variants() {
+    let source = r##"use std.console (Console, print)
+use std.style (
+  Style, VariantStyle, class_of, css, css_color, hex, new_sheet, px
+)
+
+fn main() <Console, Alloc> {
+  muted = css_color("--muted", hex("#71717a"))
+  accent = css_color("--accent", hex("#2563eb"))
+
+  mut sheet = new_sheet()
+  textarea = Style(
+    cursor: .some(.text),
+    text_align: .some(.left),
+    white_space: .some(.pre_wrap),
+    overflow_wrap: .some(.anywhere),
+    user_select: .some(.text),
+    pointer_events: .some(.auto),
+    resize: .some(.vertical),
+    placeholder: .some(VariantStyle(
+      color: .some(muted),
+      user_select: .some(.none),
+    )),
+    focus_within: .some(VariantStyle(
+      border_color: .some(accent),
+      outline_width: .some(px(2.0)),
+    )),
+    disabled: .some(VariantStyle(
+      cursor: .some(.not_allowed),
+      pointer_events: .some(.none),
+      opacity: .some(0.5),
+    )),
+  )
+  btn = Style(
+    ..textarea,
+    cursor: .some(.pointer),
+    text_align: .some(.center),
+    white_space: .some(.nowrap),
+    overflow_wrap: .some(.break_word),
+    user_select: .some(.none),
+    resize: .some(.none),
+    hover: .some(VariantStyle(cursor: .some(.grab))),
+    active: .some(VariantStyle(cursor: .some(.grabbing))),
+  )
+  extra = Style(
+    cursor: .some(.default),
+    text_align: .some(.right),
+    white_space: .some(.break_spaces),
+    overflow_wrap: .some(.normal),
+    user_select: .some(.all),
+    resize: .some(.horizontal),
+  )
+
+  c1 = class_of(mut sheet, textarea)
+  c2 = class_of(mut sheet, btn)
+  c3 = class_of(mut sheet, extra)
+  print("C1:{c1}")
+  print("C2:{c2}")
+  print("C3:{c3}")
+  print("{css(sheet)}")
+}
+"##;
+
+    let out = eval_stdout(source);
+    let c1 = out
+        .lines()
+        .find_map(|l| l.strip_prefix("C1:"))
+        .expect("C1 line");
+    let c2 = out
+        .lines()
+        .find_map(|l| l.strip_prefix("C2:"))
+        .expect("C2 line");
+
+    assert!(c1.contains("cursor-text"), "c1: {c1}");
+    assert!(c1.contains("text-left"), "c1: {c1}");
+    assert!(c1.contains("whitespace-pre-wrap"), "c1: {c1}");
+    assert!(c1.contains("overflow-wrap-anywhere"), "c1: {c1}");
+    assert!(c1.contains("select-text"), "c1: {c1}");
+    assert!(c1.contains("pointer-events-auto"), "c1: {c1}");
+    assert!(c1.contains("resize-vertical"), "c1: {c1}");
+    assert!(c1.contains("placeholder:text-muted"), "c1: {c1}");
+    assert!(c1.contains("placeholder:select-none"), "c1: {c1}");
+    assert!(c1.contains("focus-within:border-accent"), "c1: {c1}");
+    assert!(c1.contains("disabled:cursor-not-allowed"), "c1: {c1}");
+    assert!(c1.contains("disabled:pointer-events-none"), "c1: {c1}");
+
+    assert!(c2.contains("cursor-pointer"), "c2: {c2}");
+    assert!(c2.contains("hover:cursor-grab"), "c2: {c2}");
+    assert!(c2.contains("active:cursor-grabbing"), "c2: {c2}");
+
+    assert!(out.contains(".cursor-text { cursor: text; }"), "out:\n{out}");
+    assert!(
+        out.contains(".cursor-pointer { cursor: pointer; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".cursor-default { cursor: default; }"),
+        "out:\n{out}"
+    );
+    assert!(out.contains(".text-left { text-align: left; }"), "out:\n{out}");
+    assert!(
+        out.contains(".text-center { text-align: center; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".text-right { text-align: right; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".whitespace-pre-wrap { white-space: pre-wrap; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".whitespace-nowrap { white-space: nowrap; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".whitespace-break-spaces { white-space: break-spaces; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".overflow-wrap-anywhere { overflow-wrap: anywhere; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".overflow-wrap-break-word { overflow-wrap: break-word; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".overflow-wrap-normal { overflow-wrap: normal; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".select-text { user-select: text; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".select-none { user-select: none; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".select-all { user-select: all; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".pointer-events-auto { pointer-events: auto; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".resize-vertical { resize: vertical; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".resize-none { resize: none; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".resize-horizontal { resize: horizontal; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".placeholder\\:text-muted::placeholder { color: var(--muted); }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".placeholder\\:select-none::placeholder { user-select: none; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".focus-within\\:border-accent:focus-within { border-color: var(--accent); }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".disabled\\:cursor-not-allowed:disabled { cursor: not-allowed; }"),
+        "out:\n{out}"
+    );
+    assert!(
+        out.contains(".disabled\\:pointer-events-none:disabled { pointer-events: none; }"),
+        "out:\n{out}"
+    );
+    assert_eq!(
+        out.matches(".disabled\\:cursor-not-allowed:disabled { cursor: not-allowed; }")
+            .count(),
+        1,
+        "expected deduplicated :disabled rule across Style update in:\n{out}"
+    );
+}
+
+fn style_emits_attr_variants_and_custom_media_queries_with_dedup_and_sanitization() {
+    let source = r##"use std.console (Console, print)
+use std.style (
+  Style, VariantStyle, attr_variant, class_of, css, css_color, hex, media_variant, new_sheet, px
+)
+
+fn main() <Console, Alloc> {
+  surface = css_color("--surface", hex("#18181b"))
+  accent = css_color("--accent", hex("#2563eb"))
+
+  mut sheet = new_sheet(layer: "components", token_layer: "theme")
+
+  capsule = Style(
+    display: .some(.flex),
+    attr_variants: [
+      attr_variant("[data-multiline=\"true\"]", VariantStyle(white_space: .some(.pre_wrap), padding: .none)),
+      attr_variant("[aria-pressed=\"true\"]", VariantStyle(bg: .some(accent))),
+      attr_variant("[open]", VariantStyle(border_color: .some(surface))),
+      attr_variant("[open][data-active=\"true\"]", VariantStyle(opacity: .some(1.0))),
+      // Malformed / injection selectors must be rejected cleanly.
+      attr_variant("[open] \{ body \{ color: red \} \}", VariantStyle(opacity: .some(0.1))),
+      attr_variant("[open], body", VariantStyle(opacity: .some(0.2))),
+      attr_variant("[open]; </style><script>", VariantStyle(opacity: .some(0.3))),
+      attr_variant("[]", VariantStyle(opacity: .some(0.4))),
+      attr_variant("[unclosed", VariantStyle(opacity: .some(0.6))),
+      attr_variant("[open\n]", VariantStyle(opacity: .some(0.7))),
+      attr_variant("", VariantStyle(opacity: .some(0.8))),
+    ],
+    media_variants: [
+      media_variant("(min-width: 300px)", VariantStyle(grid_cols: .some(2))),
+      // Bare feature query without parens must normalize to (min-width: 300px) and share block + dedup!
+      media_variant("min-width: 300px", VariantStyle(grid_cols: .some(2), gap: .some(px(12.0)))),
+      media_variant("(min-width: 300px) and (max-width: 800px)", VariantStyle(padding: .none, opacity: .some(0.95))),
+      media_variant("print", VariantStyle(display: .some(.none))),
+      // Malformed / injection queries must be rejected cleanly.
+      media_variant("(min-width: 300px) \{ body \{ color: red \} \}", VariantStyle(opacity: .some(0.11))),
+      media_variant("min-width: 300px; \} </style>", VariantStyle(opacity: .some(0.22))),
+      media_variant("min-width: 300px\nbody \{\}", VariantStyle(opacity: .some(0.33))),
+      media_variant("(min-width: 300px", VariantStyle(opacity: .some(0.44))),
+      media_variant("", VariantStyle(opacity: .some(0.55))),
+    ],
+  )
+
+  c1 = class_of(mut sheet, capsule)
+  // Second registration must deduplicate all attr and media rules.
+  c2 = class_of(mut sheet, capsule)
+  print("C1:{c1}")
+  print("C2:{c2}")
+  print("SHEET_BEGIN")
+  print("{css(sheet)}")
+  print("SHEET_END")
+
+  // Sheet with only attr/media rules and separate token_layer must still emit @layer components.
+  mut only_variants = new_sheet(layer: "components", token_layer: "theme")
+  _ = class_of(mut only_variants, Style(
+    attr_variants: [attr_variant("[open]", VariantStyle(cursor: .some(.pointer)))],
+    media_variants: [media_variant("min-width: 420px", VariantStyle(grid_cols: .some(3)))],
+  ))
+  print("ONLY_BEGIN")
+  print("{css(only_variants)}")
+  print("ONLY_END")
+}
+"##;
+
+    let out = eval_stdout(source);
+    let c1 = out
+        .lines()
+        .find_map(|l| l.strip_prefix("C1:"))
+        .expect("C1 line");
+    let c2 = out
+        .lines()
+        .find_map(|l| l.strip_prefix("C2:"))
+        .expect("C2 line");
+    assert_eq!(c1, c2, "deterministic class names for attr/media variants");
+    assert!(c1.contains("attr-"), "c1: {c1}");
+    assert!(c1.contains("media-"), "c1: {c1}");
+
+    let sheet_start = out.find("SHEET_BEGIN\n").expect("SHEET_BEGIN") + "SHEET_BEGIN\n".len();
+    let sheet_end = out.find("\nSHEET_END").expect("SHEET_END");
+    let sheet_css = &out[sheet_start..sheet_end];
+
+    assert!(
+        sheet_css.contains("@layer theme {"),
+        "expected @layer theme:\n{sheet_css}"
+    );
+    assert!(
+        sheet_css.contains("@layer components {"),
+        "expected @layer components:\n{sheet_css}"
+    );
+    assert_eq!(
+        sheet_css
+            .matches("[data-multiline=\"true\"] { white-space: pre-wrap; }")
+            .count(),
+        1,
+        "expected deduplicated [data-multiline=\"true\"] rule:\n{sheet_css}"
+    );
+    assert_eq!(
+        sheet_css
+            .matches("[aria-pressed=\"true\"] { background-color: var(--accent); }")
+            .count(),
+        1,
+        "expected deduplicated [aria-pressed=\"true\"] rule:\n{sheet_css}"
+    );
+    assert_eq!(
+        sheet_css
+            .matches("[open] { border-color: var(--surface); }")
+            .count(),
+        1,
+        "expected deduplicated [open] rule:\n{sheet_css}"
+    );
+    assert_eq!(
+        sheet_css
+            .matches("[open][data-active=\"true\"] { opacity: 1; }")
+            .count(),
+        1,
+        "expected deduplicated chained attr rule:\n{sheet_css}"
+    );
+
+    // Custom @media (min-width: 300px) normalized and grouped into a single block with deduplicated grid-cols-2.
+    assert_eq!(
+        sheet_css.matches("@media (min-width: 300px) {").count(),
+        1,
+        "expected single grouped @media (min-width: 300px) block:\n{sheet_css}"
+    );
+    assert_eq!(
+        sheet_css
+            .matches("grid-template-columns: repeat(2, minmax(0, 1fr));")
+            .count(),
+        1,
+        "expected deduplicated grid-cols-2 across paren and bare query:\n{sheet_css}"
+    );
+    assert!(
+        sheet_css.contains("gap: 12px;"),
+        "expected gap: 12px inside normalized @media (min-width: 300px):\n{sheet_css}"
+    );
+    assert!(
+        sheet_css.contains("@media (min-width: 300px) and (max-width: 800px) {"),
+        "expected compound @media query:\n{sheet_css}"
+    );
+    assert!(
+        sheet_css.contains("@media print {"),
+        "expected @media print:\n{sheet_css}"
+    );
+
+    // None of the rejected injection payloads may appear in the CSS.
+    for forbidden in [
+        "opacity: 0.1;",
+        "opacity: 0.2;",
+        "opacity: 0.3;",
+        "opacity: 0.4;",
+        "opacity: 0.6;",
+        "opacity: 0.7;",
+        "opacity: 0.8;",
+        "opacity: 0.11;",
+        "opacity: 0.22;",
+        "opacity: 0.33;",
+        "opacity: 0.44;",
+        "opacity: 0.55;",
+        "</style>",
+        "<script>",
+        "color: red",
+    ] {
+        assert!(
+            !sheet_css.contains(forbidden),
+            "injection payload `{forbidden}` leaked into CSS:\n{sheet_css}"
+        );
+    }
+
+    // Separate token_layer with only attr/media rules still wraps them in @layer components.
+    let only_start = out.find("ONLY_BEGIN\n").expect("ONLY_BEGIN") + "ONLY_BEGIN\n".len();
+    let only_end = out.find("\nONLY_END").expect("ONLY_END");
+    let only_css = &out[only_start..only_end];
+    assert!(
+        !only_css.contains("@layer theme"),
+        "no tokens should omit @layer theme:\n{only_css}"
+    );
+    assert!(
+        only_css.contains("@layer components {"),
+        "attr/media rules must be wrapped in @layer components:\n{only_css}"
+    );
+    assert!(
+        only_css.contains("[open] { cursor: pointer; }"),
+        "only_css:\n{only_css}"
+    );
+    assert!(
+        only_css.contains("@media (min-width: 420px) {"),
+        "only_css:\n{only_css}"
+    );
+}
+
 
