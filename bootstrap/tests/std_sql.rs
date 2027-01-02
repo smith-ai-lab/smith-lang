@@ -8845,7 +8845,23 @@ fn main() <Console, Alloc> {
         }
       }
 
-      // 4. Rejects non-SELECT, write/DDL/pragma, stacked statements, write CTEs, empty, unterminated
+      // 3b. Valid array subscript arr[1] and dollar-quoted string literals containing write keywords
+      match check_ro_frag(sql.fragment("SELECT arr[1] AS label, 1 AS cnt FROM items")) {
+        .ok(_) { print("arr_sub:ok") }
+        .err(e) { print("arr_sub:err:{e}") }
+      }
+      match check_ro_frag(sql.fragment("SELECT $$DELETE$$ AS label, 1 AS cnt")) {
+        .ok(_) { print("dollar_lit:ok") }
+        .err(e) { print("dollar_lit:err:{e}") }
+      }
+      match check_ro_frag(sql.fragment("SELECT $tag$DELETE; DROP TABLE x$tag$ AS label, 1 AS cnt")) {
+        .ok(_) { print("dollar_tag_lit:ok") }
+        .err(e) { print("dollar_tag_lit:err:{e}") }
+      }
+
+      // 4. Rejects non-SELECT, write/DDL/pragma, stacked statements, write CTEs, empty, unterminated,
+      //    and parser-differential bypasses (dollar-quoting, E'...' escapes, nested block comments,
+      //    bracket-quoted delimiters, SELECT INTO, SELECTIVE, double semicolon)
       expect_rejected("insert", sql.fragment("INSERT INTO users (id) VALUES (1)"))
       expect_rejected("update", sql.fragment("UPDATE users SET name = 'bad'"))
       expect_rejected("delete", sql.fragment("DELETE FROM users WHERE id = 1"))
@@ -8854,14 +8870,25 @@ fn main() <Console, Alloc> {
       expect_rejected("pragma", sql.fragment("PRAGMA journal_mode = WAL"))
       expect_rejected("stacked_del", sql.fragment("SELECT 1; DELETE FROM users"))
       expect_rejected("stacked_sel", sql.fragment("SELECT 1; SELECT 2"))
+      expect_rejected("double_semi", sql.fragment("SELECT 1; ;"))
       expect_rejected("cte_del", sql.fragment("WITH x AS (DELETE FROM users RETURNING *) SELECT * FROM x"))
       expect_rejected("cte_ins", sql.fragment("WITH x AS (INSERT INTO users VALUES (1) RETURNING *) SELECT * FROM x"))
       expect_rejected("empty", sql.fragment("   -- only a comment\n"))
       expect_rejected("unterm_str", sql.fragment("SELECT 'unterminated"))
       expect_rejected("unterm_cmt", sql.fragment("SELECT /* unterminated"))
+      expect_rejected("dollar_bypass", sql.fragment("SELECT $$'$$; DROP TABLE users -- '"))
+      expect_rejected("dollar_tag_bypass", sql.fragment("SELECT $t$'$t$; DROP TABLE users -- '"))
+      expect_rejected("dollar_unterm", sql.fragment("SELECT $$unterminated"))
+      expect_rejected("pg_escape_bypass", sql.fragment("SELECT E'foo\\' , ' ; DROP TABLE users -- '"))
+      expect_rejected("pg_escape_lower", sql.fragment("SELECT e'foo\\' , ' ; DROP TABLE users -- '"))
+      expect_rejected("nested_cmt_bypass", sql.fragment("SELECT /* /* */ ' */ ; DROP TABLE users -- '"))
+      expect_rejected("bracket_quote_bypass", sql.fragment("SELECT [a'b]; DROP TABLE users -- '"))
+      expect_rejected("bracket_unterm", sql.fragment("SELECT arr[1"))
+      expect_rejected("select_into", sql.fragment("SELECT * INTO new_table FROM users"))
+      expect_rejected("selective", sql.fragment("SELECTIVE FROM users"))
     },
   )
-  // Only the 3 valid queries should have reached the SqlRo handler; all 13 rejected ones must not!
+  // Only the 6 valid queries should have reached the SqlRo handler; all 24 rejected ones must not!
   print("calls:{calls}")
 
   // 5. Works under sql.memory + sql.read_only (validation rejects write before reaching engine,
@@ -8884,7 +8911,10 @@ fn main() <Console, Alloc> {
     assert_eq!(lines[0], "agg:ok:1:2");
     assert_eq!(lines[1], "cte:ok:1:1");
     assert_eq!(lines[2], "ro_bridge:ok:1:2");
-    for (idx, tag) in [
+    assert_eq!(lines[3], "arr_sub:ok");
+    assert_eq!(lines[4], "dollar_lit:ok");
+    assert_eq!(lines[5], "dollar_tag_lit:ok");
+    let rejected_tags = [
         "insert",
         "update",
         "delete",
@@ -8893,31 +8923,41 @@ fn main() <Console, Alloc> {
         "pragma",
         "stacked_del",
         "stacked_sel",
+        "double_semi",
         "cte_del",
         "cte_ins",
         "empty",
         "unterm_str",
         "unterm_cmt",
-    ]
-    .iter()
-    .enumerate()
-    {
+        "dollar_bypass",
+        "dollar_tag_bypass",
+        "dollar_unterm",
+        "pg_escape_bypass",
+        "pg_escape_lower",
+        "nested_cmt_bypass",
+        "bracket_quote_bypass",
+        "bracket_unterm",
+        "select_into",
+        "selective",
+    ];
+    for (idx, tag) in rejected_tags.iter().enumerate() {
         assert_eq!(
-            lines[3 + idx],
+            lines[6 + idx],
             format!("{tag}:rejected"),
             "case `{tag}` was not rejected"
         );
     }
-    assert_eq!(lines[16], "calls:3");
+    let after_rejected = 6 + rejected_tags.len();
+    assert_eq!(lines[after_rejected], "calls:6");
     assert!(
-        lines[17].contains("SELECT or WITH"),
+        lines[after_rejected + 1].contains("SELECT or WITH"),
         "expected read-only validation error before engine, got: {}",
-        lines[17]
+        lines[after_rejected + 1]
     );
     assert!(
-        lines[18].starts_with("mem_sel:err:"),
+        lines[after_rejected + 2].starts_with("mem_sel:err:"),
         "expected built-in engine error for valid raw SELECT fragment, got: {}",
-        lines[18]
+        lines[after_rejected + 2]
     );
 }
 

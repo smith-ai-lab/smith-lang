@@ -1398,13 +1398,60 @@ fn sql_word_eq(bytes: Slice[Byte], start: Nat, end: Nat, kw: str) -> bool {
   true
 }
 
+fn sql_dollar_tag_char(b: Byte) -> bool {
+  sql_is_ident_start(b) or (b >= '0' and b <= '9')
+}
+
+fn sql_dollar_tag_end(bytes: Slice[Byte], start: Nat) -> Option[Nat] {
+  n = bytes.size
+  if start >= n or bytes[start] != '$' {
+    return .none
+  }
+  if start + 1 >= n {
+    return .none
+  }
+  if bytes[start + 1] == '$' {
+    return .some(start + 2)
+  }
+  if not sql_is_ident_start(bytes[start + 1]) {
+    return .none
+  }
+  mut j = start + 2
+  loop _t in 0..n {
+    if j >= n {
+      return .none
+    }
+    if bytes[j] == '$' {
+      return .some(j + 1)
+    }
+    if not sql_dollar_tag_char(bytes[j]) {
+      return .none
+    }
+    j = j + 1
+  }
+  .none
+}
+
+fn sql_slice_eq(bytes: Slice[Byte], a: Nat, b: Nat, len: Nat) -> bool {
+  n = bytes.size
+  if a > n or b > n or len > n - a or len > n - b {
+    return false
+  }
+  loop k in 0..len {
+    if bytes[a + k] != bytes[b + k] {
+      return false
+    }
+  }
+  true
+}
+
 fn is_forbidden_ro_keyword(bytes: Slice[Byte], start: Nat, end: Nat) -> bool {
   if end < start {
     return false
   }
   len = end - start
   if len == 4 {
-    return sql_word_eq(bytes, start, end, "DROP") or sql_word_eq(bytes, start, end, "COPY") or sql_word_eq(bytes, start, end, "CALL") or sql_word_eq(bytes, start, end, "EXEC")
+    return sql_word_eq(bytes, start, end, "DROP") or sql_word_eq(bytes, start, end, "INTO") or sql_word_eq(bytes, start, end, "COPY") or sql_word_eq(bytes, start, end, "CALL") or sql_word_eq(bytes, start, end, "EXEC")
   }
   if len == 5 {
     return sql_word_eq(bytes, start, end, "MERGE") or sql_word_eq(bytes, start, end, "ALTER") or sql_word_eq(bytes, start, end, "BEGIN") or sql_word_eq(bytes, start, end, "GRANT")
@@ -1444,6 +1491,7 @@ fn validate_readonly_sql(sql: str) -> Result[(), Error] {
   mut i: Nat = 0
   mut saw_first = false
   mut saw_semi = false
+  mut bracket_depth: Nat = 0
   loop _step in 0..n {
     if i >= n {
       break
@@ -1452,6 +1500,9 @@ fn validate_readonly_sql(sql: str) -> Result[(), Error] {
     if sql_is_space(b) {
       i = i + 1
     } else if b == '-' and i + 1 < n and bytes[i + 1] == '-' {
+      if bracket_depth > 0 {
+        return .err(.query("read-only SQL fragment cannot contain quotes, comments, or semicolons inside [...]"))
+      }
       i = i + 2
       loop _c in 0..n {
         if i >= n {
@@ -1464,11 +1515,17 @@ fn validate_readonly_sql(sql: str) -> Result[(), Error] {
         }
       }
     } else if b == '/' and i + 1 < n and bytes[i + 1] == '*' {
+      if bracket_depth > 0 {
+        return .err(.query("read-only SQL fragment cannot contain quotes, comments, or semicolons inside [...]"))
+      }
       i = i + 2
       mut closed = false
       loop _c in 0..n {
         if i >= n {
           break
+        }
+        if bytes[i] == '/' and i + 1 < n and bytes[i + 1] == '*' {
+          return .err(.query("read-only SQL fragment cannot contain nested block comments"))
         }
         if bytes[i] == '*' and i + 1 < n and bytes[i + 1] == '/' {
           i = i + 2
@@ -1487,6 +1544,9 @@ fn validate_readonly_sql(sql: str) -> Result[(), Error] {
       if b == '\'' or b == '"' or b == '`' {
         if not saw_first {
           return .err(.query("read-only SQL fragment must start with SELECT or WITH"))
+        }
+        if bracket_depth > 0 {
+          return .err(.query("read-only SQL fragment cannot contain quotes, comments, or semicolons inside [...]"))
         }
         quote = b
         i = i + 1
@@ -1510,9 +1570,63 @@ fn validate_readonly_sql(sql: str) -> Result[(), Error] {
         if not closed {
           return .err(.query("read-only SQL fragment has an unterminated quoted literal or identifier"))
         }
+      } else if b == '$' {
+        if not saw_first {
+          return .err(.query("read-only SQL fragment must start with SELECT or WITH"))
+        }
+        match sql_dollar_tag_end(bytes, i) {
+          .some(tag_end) {
+            if bracket_depth > 0 {
+              return .err(.query("read-only SQL fragment cannot contain quotes, comments, or semicolons inside [...]"))
+            }
+            tag_start = i
+            if tag_end < tag_start or tag_end > n {
+              return .err(.query("read-only SQL fragment has an invalid dollar-quoted string"))
+            }
+            tag_len: Nat = tag_end - tag_start
+            i = tag_end
+            mut closed = false
+            loop _dq in 0..n {
+              if i >= n {
+                break
+              }
+              if i <= n - tag_len and bytes[i] == '$' and sql_slice_eq(bytes, tag_start, i, tag_len) {
+                i = i + tag_len
+                closed = true
+                break
+              }
+              i = i + 1
+            }
+            if not closed {
+              return .err(.query("read-only SQL fragment has an unterminated dollar-quoted string"))
+            }
+          }
+          .none {
+            i = i + 1
+          }
+        }
+      } else if b == '[' {
+        if not saw_first {
+          return .err(.query("read-only SQL fragment must start with SELECT or WITH"))
+        }
+        if bracket_depth < n {
+          bracket_depth = bracket_depth + 1
+        }
+        i = i + 1
+      } else if b == ']' {
+        if not saw_first {
+          return .err(.query("read-only SQL fragment must start with SELECT or WITH"))
+        }
+        if bracket_depth > 0 {
+          bracket_depth = bracket_depth - 1
+        }
+        i = i + 1
       } else if b == ';' {
         if not saw_first {
           return .err(.query("read-only SQL fragment must start with SELECT or WITH"))
+        }
+        if bracket_depth > 0 {
+          return .err(.query("read-only SQL fragment cannot contain quotes, comments, or semicolons inside [...]"))
         }
         saw_semi = true
         i = i + 1
@@ -1533,6 +1647,34 @@ fn validate_readonly_sql(sql: str) -> Result[(), Error] {
           }
         } else if is_forbidden_ro_keyword(bytes, start, end) {
           return .err(.query("read-only SQL fragment cannot contain write, DDL, transaction, or pragma statements"))
+        } else if end - start == 1 and (b == 'E' or b == 'e') and i < n and bytes[i] == '\'' {
+          if bracket_depth > 0 {
+            return .err(.query("read-only SQL fragment cannot contain quotes, comments, or semicolons inside [...]"))
+          }
+          i = i + 1
+          mut closed = false
+          loop _eq in 0..n {
+            if i >= n {
+              break
+            }
+            if bytes[i] == '\\' {
+              return .err(.query("read-only SQL fragment cannot use backslash escapes in E'...' string literals"))
+            }
+            if bytes[i] == '\'' {
+              if i + 1 < n and bytes[i + 1] == '\'' {
+                i = i + 2
+              } else {
+                i = i + 1
+                closed = true
+                break
+              }
+            } else {
+              i = i + 1
+            }
+          }
+          if not closed {
+            return .err(.query("read-only SQL fragment has an unterminated quoted literal or identifier"))
+          }
         }
       } else {
         if not saw_first {
@@ -1544,6 +1686,9 @@ fn validate_readonly_sql(sql: str) -> Result[(), Error] {
   }
   if not saw_first {
     return .err(.query("read-only SQL fragment must not be empty"))
+  }
+  if bracket_depth > 0 {
+    return .err(.query("read-only SQL fragment has an unterminated bracket expression"))
   }
   .ok(())
 }
