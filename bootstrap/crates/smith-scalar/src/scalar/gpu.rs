@@ -18,9 +18,47 @@
 //!   and exits with status `1`.
 
 use super::{Binary, Bits, Builder, Compare, Function, Op, Raw, Stream, System, Type, Value};
-use crate::target::gpu_runtime::{
-    BINDING_RESIDENT, BINDING_RESIDENT_OFFSET, OUT_RESIDENT, OUT_WORKSPACE,
+
+/// GPU binding mode flags shared between scalar IR runtime helpers and the host runtime.
+pub const BINDING_RESIDENT: u32 = 1;
+pub const BINDING_RESIDENT_OFFSET: u32 = 2;
+
+/// GPU output mode flags shared between scalar IR runtime helpers and the host runtime.
+pub const OUT_RESIDENT: u32 = 1;
+pub const OUT_WORKSPACE: u32 = 2;
+
+/// Built-in MSL compute kernel that converts a GPU-resident `[h, w, 3]f32`
+/// row-major RGB buffer directly into a 2D `RGBA8Unorm` `MTLTexture` with
+/// NaN-safe `[0.0, 1.0]` clamping and exact CPU-matching quantization.
+pub const BLIT_RGB_F32_TO_RGBA8_MSL_SOURCE: &str = r#"#include <metal_stdlib>
+using namespace metal;
+struct SmithBlitDims {
+  uint width;
+  uint height;
 };
+static inline float smith_clamp01(float c) {
+  if ((as_type<uint>(c) & 0x7FFFFFFFu) > 0x7F800000u) return 0.0f;
+  return (c > 0.0f) ? ((c < 1.0f) ? c : 1.0f) : 0.0f;
+}
+kernel void smith_blit_rgb_f32_to_rgba8(
+  device const float *src [[buffer(0)]],
+  constant SmithBlitDims &dims [[buffer(1)]],
+  texture2d<float, access::write> dst [[texture(0)]],
+  uint2 gid [[thread_position_in_grid]]
+) {
+  if (gid.x >= dims.width || gid.y >= dims.height) {
+    return;
+  }
+  uint base = (gid.y * dims.width + gid.x) * 3u;
+  float r = smith_clamp01(src[base + 0u]);
+  float g = smith_clamp01(src[base + 1u]);
+  float b = smith_clamp01(src[base + 2u]);
+  float qr = floor(r * 255.0f + 0.5f) / 255.0f;
+  float qg = floor(g * 255.0f + 0.5f) / 255.0f;
+  float qb = floor(b * 255.0f + 0.5f) / 255.0f;
+  dst.write(float4(qr, qg, qb, 1.0f), gid);
+}
+"#;
 
 const ADDR: Type = Type::Address;
 const U64: Type = Type::Int(Bits::B64);
@@ -4024,7 +4062,7 @@ pub(super) fn blit_shared_surface(
     let sel_rel_i = load_off(&mut b, U64, ctx, OFF_SEL_RELEASE);
 
     let pool_i = call_c(&mut b, arg_buf, ar_push_i, &[]);
-    let msl_bytes = crate::target::metal::BLIT_RGB_F32_TO_RGBA8_MSL_SOURCE.as_bytes();
+    let msl_bytes = BLIT_RGB_F32_TO_RGBA8_MSL_SOURCE.as_bytes();
     let msl_frame_len = ((msl_bytes.len() as u64) + 15) & !15;
     let msl_buf = frame(&mut b, msl_frame_len);
     store_bytes(&mut b, msl_buf, msl_bytes);
@@ -4706,7 +4744,7 @@ pub(super) fn blit_shared_surface(
     let sid64 = b.widen(false, surf_id, Bits::B64);
     let kind_shifted = b.int(
         Bits::B64,
-        u64::from(crate::target::window_runtime::SHARED_SURFACE_IOSURFACE) << 32,
+        u64::from(super::window::SHARED_SURFACE_IOSURFACE) << 32,
     );
     let packed = b.binary(Binary::Or, kind_shifted, sid64);
     b.ret(vec![packed]);

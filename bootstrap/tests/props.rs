@@ -1267,7 +1267,11 @@ fn nothing_before_the_target_seam_names_a_system_or_machine() {
 }
 
 fn only_smith_run_starts_another_program() {
-    for (file, text) in sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src")) {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (file, text) in sources(&manifest_dir.join("src"))
+        .into_iter()
+        .chain(sources(&manifest_dir.join("crates")))
+    {
         if !file.ends_with("src/main.rs") {
             assert!(
                 // `GetCommandLineW` is a Windows API function and Vulkan/Metal `CommandBuffer`/

@@ -22,31 +22,13 @@ use super::window::{
     NativeWindow, PointerButton, WindowConfig, WindowEvent, WindowFrame, WindowKey,
 };
 
-/// File descriptor used on Unix to connect a native Smith executable to the
-/// windowing & presentation server started by `smith run` (only touched when
-/// `SMITH_WINDOW_FD=1` is set in the child environment).
-pub const WINDOW_FD: i32 = 101;
-
-/// Binary protocol opcodes (little-endian `u32`).
-pub const OP_WIN_CREATE: u32 = 1;
-pub const OP_WIN_CLOSE: u32 = 2;
-pub const OP_WIN_NEXT_EVENT: u32 = 3;
-pub const OP_WIN_REQUEST_REDRAW: u32 = 4;
-pub const OP_WIN_BEGIN_FRAME: u32 = 5;
-pub const OP_WIN_END_FRAME: u32 = 6;
-pub const OP_WIN_UPLOAD_MESH: u32 = 7;
-pub const OP_WIN_REGISTER_PIPELINE: u32 = 8;
-pub const OP_WIN_DRAW: u32 = 9;
-pub const OP_WIN_CLEAR: u32 = 10;
-pub const OP_WIN_UPLOAD_TEXTURE: u32 = 11;
-pub const OP_WIN_UPDATE_TEXTURE: u32 = 12;
-pub const OP_WIN_DRAW_TEXTURE: u32 = 13;
-pub const OP_WIN_BLIT_BUFFER_TO_TEXTURE: u32 = 14;
-pub const OP_WIN_BLIT_SHARED_SURFACE: u32 = 15;
-pub const OP_WIN_FREE_MESH: u32 = 16;
-
-/// Shared GPU surface kinds for `OP_WIN_BLIT_SHARED_SURFACE`.
-pub const SHARED_SURFACE_IOSURFACE: u32 = 1;
+pub use crate::scalar::window::{
+    OP_WIN_BEGIN_FRAME, OP_WIN_BLIT_BUFFER_TO_TEXTURE, OP_WIN_BLIT_SHARED_SURFACE, OP_WIN_CLEAR,
+    OP_WIN_CLOSE, OP_WIN_CREATE, OP_WIN_DRAW, OP_WIN_DRAW_TEXTURE, OP_WIN_END_FRAME,
+    OP_WIN_FREE_MESH, OP_WIN_NEXT_EVENT, OP_WIN_REGISTER_PIPELINE, OP_WIN_REQUEST_REDRAW,
+    OP_WIN_UPDATE_TEXTURE, OP_WIN_UPLOAD_MESH, OP_WIN_UPLOAD_TEXTURE, SHARED_SURFACE_IOSURFACE,
+    WINDOW_FD,
+};
 
 /// Shader payload kind embedded inside a compiled native executable for
 /// `OP_WIN_REGISTER_PIPELINE`.

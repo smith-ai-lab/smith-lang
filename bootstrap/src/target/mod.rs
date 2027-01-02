@@ -31,7 +31,7 @@ pub use wasm_component::{
 };
 mod wasm_host;
 mod wasm_module;
-mod wasm_structure;
+use smith_scalar::structure as wasm_structure;
 pub mod window;
 pub mod window_runtime;
 mod windows_arm64;

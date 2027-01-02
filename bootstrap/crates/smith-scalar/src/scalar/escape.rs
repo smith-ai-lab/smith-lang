@@ -2521,7 +2521,7 @@ pub struct UnboundedLoop {
     /// Block index of the loop header in the function's scalar IR.
     pub header: usize,
     /// Source position of the `loop` keyword.
-    pub pos: crate::diag::Pos,
+    pub pos: smith_syntax::diag::Pos,
     /// For each parameter of `header`, the Smith source binding name (if any)
     /// that produced that parameter.
     pub param_names: Vec<Option<String>>,
@@ -2551,7 +2551,7 @@ pub fn diagnose_unbounded_loops(
     carry: &[CarryRing],
     carry_skips: &[(usize, usize, CarrySkipReason)],
     rounds: &Rounds,
-) -> Vec<crate::diag::Error> {
+) -> Vec<smith_syntax::diag::Error> {
     let f = &ctx.program.functions[k];
     if unbounded.is_empty() || ctx.forced[k] || f.name == "<gpu_init>" || f.blocks.is_empty() {
         return Vec::new();
@@ -2954,7 +2954,7 @@ pub fn diagnose_unbounded_loops(
                         )
                     };
 
-                    diagnostics.push(crate::diag::Error::new(ul.pos, message).with_fix(fix));
+                    diagnostics.push(smith_syntax::diag::Error::new(ul.pos, message).with_fix(fix));
                     break 'scan_loop;
                 }
             }

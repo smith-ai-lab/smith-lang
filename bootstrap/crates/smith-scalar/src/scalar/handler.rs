@@ -142,7 +142,7 @@ pub fn install_tasks_diagnosed(
     mut program: Program,
     roots: &[(usize, u64)],
     unbounded_loops: &[Vec<UnboundedLoop>],
-) -> (Program, Vec<crate::diag::Error>) {
+) -> (Program, Vec<smith_syntax::diag::Error>) {
     // The poll of a task runs to a wait and is run again, and what the task made
     // before the wait is read after it, so everything a poll builds is built in
     // the stack for results, which its caller goes on with, and a call of a poll

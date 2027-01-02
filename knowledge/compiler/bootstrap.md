@@ -25,7 +25,7 @@ The compiler is being rewritten in Smith in `compiler/`, one stage at a time, be
 
 ## Where each feature's code is
 
-The syntax front-end (`lexer`, `parser`, `ast`, `diag` positions and error rendering, `comments`, and the binary `ast_codec`) lives in the standalone zero-dependency workspace crate `bootstrap/crates/smith-syntax/` and is re-exported by `bootstrap/src/`. Type-checking, lowering, and targets stay in `bootstrap/src/`.
+The syntax front-end (`lexer`, `parser`, `ast`, `diag` positions and error rendering, `comments`, and the binary `ast_codec`) lives in the standalone zero-dependency workspace crate `bootstrap/crates/smith-syntax/`, and the scalar IR, optimizer passes, evaluator, structured-control-flow analysis, work counters, fast hasher, and binary `scalar_codec` live in the standalone workspace crate `bootstrap/crates/smith-scalar/` (depending only on `smith-syntax`). Both are re-exported by `bootstrap/src/`. Type-checking, lowering, and targets stay in `bootstrap/src/`.
 
 Across `bootstrap/crates/smith-syntax/src/` and `bootstrap/src/`, a feature of the language has a file of its own in each of the three stages that every feature changes, so work on it does not meet work on another. Whatever several features use stays in `parser.rs`, `check.rs`, and `check/to_scalar.rs`: the syntax tree's other nodes, type parameters and their scopes, the checker's `Defs`, `Checker`, and `Body`, and the lowering's `Out`, `Lowering`, and the lowering of expressions. A feature is moved just before work on it is due, so a feature not in the table is still in those three. Moving code changes nothing the compiler does.
 
