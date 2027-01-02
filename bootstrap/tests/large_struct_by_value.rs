@@ -255,22 +255,6 @@ fn main() <Alloc> {
   _ = Box(items: sl)
 }
 "#,
-        // Fixed-size array passed to a `take List[str]` parameter.
-        r#"
-fn take_list(xs: take List[str]) -> List[str] { xs }
-fn main() <Alloc> {
-  arr = ["a", "b"]
-  _ = take_list(arr)
-}
-"#,
-        // Text passed to a `take List[u8]` parameter.
-        r#"
-fn take_bytes(xs: take List[u8]) -> List[u8] { xs }
-fn main() {
-  t = "abc"
-  _ = take_bytes(t)
-}
-"#,
     ];
     for src in bad_cases {
         let res = check(src.as_bytes());
@@ -280,7 +264,63 @@ fn main() {
         );
     }
 
-    // Lent `List[str]` parameter still accepts a fixed-size `[2]str` array.
+    let take_list_bad_cases = [
+        // Fixed-size `Copy` array `[2]i32` passed to a `take List[i32]` parameter.
+        (
+            r#"
+fn take_ints(xs: take List[i32]) -> List[i32] { xs }
+fn main() {
+  arr = [1, 2]
+  _ = take_ints(arr)
+}
+"#,
+            "takes a list, which it may grow, and this is an array, which has a fixed size",
+        ),
+        // Fixed-size array `[2]str` passed to a `take List[str]` parameter.
+        (
+            r#"
+fn take_list(xs: take List[str]) -> List[str] { xs }
+fn main() <Alloc> {
+  arr = ["a", "b"]
+  _ = take_list(arr)
+}
+"#,
+            "takes a list, which it may grow, and this is an array, which has a fixed size",
+        ),
+        // Slice passed to a `take List[i32]` parameter.
+        (
+            r#"
+fn take_ints(xs: take List[i32]) -> List[i32] { xs }
+fn main() {
+  sl: Slice[i32] = [1, 2]
+  _ = take_ints(sl)
+}
+"#,
+            "takes a list, which it may grow, and this is a slice, which cannot change",
+        ),
+        // Text passed to a `take List[u8]` parameter.
+        (
+            r#"
+fn take_bytes(xs: take List[u8]) -> List[u8] { xs }
+fn main() {
+  t = "abc"
+  _ = take_bytes(t)
+}
+"#,
+            "takes a list, which it may grow, and this is a text, which cannot change",
+        ),
+    ];
+    for (src, expected_msg) in take_list_bad_cases {
+        let errs = check(src.as_bytes()).expect_err(&format!(
+            "expected compile-time refusal for:\n{src}"
+        ));
+        assert!(
+            errs.iter().any(|e| e.message.contains(expected_msg)),
+            "expected error containing {expected_msg:?} for:\n{src}\ngot: {errs:?}"
+        );
+    }
+
+    // Lent `List[str]` accepts a fixed-size `[2]str` array, and lent `List[u8]` accepts `str`.
     let ok_lent = r#"
 use std.console (Console, print)
 
@@ -290,12 +330,17 @@ fn show_first(xs: List[str]) <Console> {
   }
 }
 
+fn show_len(xs: List[u8]) <Console, Alloc> {
+  print("{xs.size}")
+}
+
 fn main() <Console, Alloc> {
   arr = ["ok-a", "ok-b"]
   show_first(arr)
+  show_len("abc")
 }
 "#;
-    assert_eq!(run_poisoned(ok_lent), says(&["ok-a"]));
+    assert_eq!(run_poisoned(ok_lent), says(&["ok-a", "3"]));
 }
 
 fn unboxed_large_owned_struct_by_value_on_runnable_targets() {
