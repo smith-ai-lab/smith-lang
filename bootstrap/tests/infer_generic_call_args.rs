@@ -40,6 +40,10 @@ pub const ONCE: &[Test] = &[
         "mismatched_expected_type_on_return_only_trait_call_reports_error_without_ice",
         mismatched_expected_type_on_return_only_trait_call_reports_error_without_ice,
     ),
+    (
+        "unconstrained_user_free_generic_return_only_reports_error_without_ice",
+        unconstrained_user_free_generic_return_only_reports_error_without_ice,
+    ),
 ];
 
 fn errors(source: &str) -> Vec<Error> {
@@ -267,3 +271,67 @@ fn main() <Alloc> {
         "expected error naming `table`, got {found:?}"
     );
 }
+
+/// An unconstrained call to a user-defined free generic function whose type
+/// parameter appears only in its return type (both with and without a
+/// `requires` bound) must report a diagnostic and never panic in lowering.
+fn unconstrained_user_free_generic_return_only_reports_error_without_ice() {
+    let with_bound = r#"
+struct Box[T] {
+  tag: str
+  marker: Option[T]
+}
+
+trait Make[T] {
+  fn make(tag: str) -> Box[T]
+}
+
+impl[T] Make[T] {
+  fn make(tag: str) -> Box[T] {
+    Box(tag: tag, marker: .none)
+  }
+}
+
+fn make_box[T](tag: str) -> Box[T]
+  requires Make[T]
+{
+  Make.make(tag)
+}
+
+fn main() {
+  _ = make_box("a")
+}
+"#;
+    let bound_errors = errors(with_bound);
+    assert!(
+        !bound_errors.is_empty(),
+        "expected error for unconstrained bounded free generic call"
+    );
+    assert!(
+        bound_errors.iter().any(|e| e.message.contains("make_box")),
+        "expected error naming `make_box`, got {bound_errors:?}"
+    );
+    assert!(lower(with_bound.as_bytes()).is_err());
+
+    let without_bound = r#"
+struct Box[T] {
+  tag: str
+  marker: Option[T]
+}
+
+fn make_box[T](tag: str) -> Box[T] {
+  Box(tag: tag, marker: .none)
+}
+
+fn main() {
+  _ = make_box("a")
+}
+"#;
+    let plain_errors = errors(without_bound);
+    assert!(
+        !plain_errors.is_empty(),
+        "expected error for unconstrained unbounded free generic call"
+    );
+    assert!(lower(without_bound.as_bytes()).is_err());
+}
+

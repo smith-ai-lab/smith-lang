@@ -2081,7 +2081,9 @@ impl<'a> Checker<'a> {
                     Found::Yes(..) | Found::Unknown => {}
                 }
             }
-            if self.errors.len() == refused_errors {
+            if self.errors.len() == refused_errors
+                && !(matches!(want, Want::Ty(Ty::Unknown)) && !self.errors.is_empty())
+            {
                 let generics = &defs.file.functions[f].generics;
                 let mut missing = false;
                 for (p, g) in generics.iter().enumerate() {
@@ -2092,15 +2094,14 @@ impl<'a> Checker<'a> {
                                 .zip(&defs.outs[r.of])
                                 .any(|(t, out)| *out && t.mentions(p))
                         });
-                    let std_return_only = of_std(defs.file.functions[f].pos)
-                        && !is_splice_call
+                    let return_only = !is_splice_call
                         && !code::is_code_fn(defs, &defs.signatures[f])
                         && sig.gives.mentions(p);
                     if sol[p].is_none()
                         && !sig.scope.invalid[p]
                         && !sig.params.iter().any(|(_, t)| t.mentions(p))
                         && !generics[..p].iter().any(|h| h.name == g.name)
-                        && (only_in_out_requires || std_return_only)
+                        && (only_in_out_requires || return_only)
                     {
                         self.errors.push(Error::new(
                             call.pos,
@@ -2555,7 +2556,11 @@ impl<'a> Checker<'a> {
     }
 
     fn call_needs_expected_depth(&self, body: &Body<'a>, call: &Call, depth: u8) -> bool {
-        if depth >= 4 || call.through.is_some() || call.base().is_some() {
+        if depth >= 4
+            || !call.type_args.is_empty()
+            || call.through.is_some()
+            || call.base().is_some()
+        {
             return false;
         }
         let name = call.callee.as_str();
@@ -2566,7 +2571,7 @@ impl<'a> Checker<'a> {
         }
         let defs = self.defs;
         let has_return_only = |sig: &Signature, outs: Option<&[bool]>| -> bool {
-            if !call.type_args.is_empty() || sig.scope.names.is_empty() {
+            if sig.scope.names.is_empty() {
                 return false;
             }
             (0..sig.scope.names.len()).any(|p| {
