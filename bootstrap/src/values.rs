@@ -178,6 +178,10 @@ struct State {
     /// template, so they are skipped unless an importer actually imports a template
     /// from them.
     unneeded: std::collections::HashSet<String>,
+    /// Modules whose own non-template code (or a transitive dependency's
+    /// non-template code) references a template, so skipping them on warm runs
+    /// would miss loading a required template-using dependency.
+    transitive_own_base: std::collections::HashSet<String>,
     /// Memoized names of value-parameterized templates defined directly by each module.
     template_names: HashMap<String, std::collections::HashSet<String>>,
     /// The place of the file that the module with a number among those read
@@ -1972,16 +1976,19 @@ fn source_mentions_any(body: &str, names: &std::collections::HashSet<String>) ->
 }
 
 /// Visits every `use` line of a file, ensuring any imported module that needs
-/// template expansion is loaded into `state`, and returns `true` iff this file
-/// itself imports at least one value-parameterized template (either by listed
-/// name or by module qualifier when the importer mentions a template name).
+/// template expansion is loaded into `state`, and returns `(uses_template, dep_needs_own_base)`:
+/// - `uses_template`: this file imports at least one value-parameterized template
+///   (by listed name, or by module qualifier when the importer mentions a template name).
+/// - `dep_needs_own_base`: at least one visited dependency (or its transitive
+///   dependencies) has non-template code that references a template.
 fn visit_use_lines(
     state: &mut State,
     library: &Library,
     lines: &[UseLine],
     importer: Importer<'_>,
-) -> bool {
+) -> (bool, bool) {
     let mut uses_template = false;
+    let mut dep_needs_own_base = false;
     for line in lines {
         if line.list.is_some() && line.alias.is_none() && line.module == "std" {
             for (name, ..) in &line.names {
@@ -1990,6 +1997,9 @@ fn visit_use_lines(
                 let loaded = module_file(state, library, &dep, mentions);
                 if mentions && loaded.is_some() {
                     uses_template = true;
+                }
+                if state.transitive_own_base.contains(&dep) {
+                    dep_needs_own_base = true;
                 }
             }
         } else if line.list.is_some() && line.alias.is_none() {
@@ -2004,6 +2014,9 @@ fn visit_use_lines(
                 if imports_template && loaded.is_some() {
                     uses_template = true;
                 }
+                if state.transitive_own_base.contains(&line.module) {
+                    dep_needs_own_base = true;
+                }
             } else {
                 for (name, ..) in &line.names {
                     let dep = format!("{}.{name}", line.module);
@@ -2012,6 +2025,9 @@ fn visit_use_lines(
                     let loaded = module_file(state, library, &dep, mentions);
                     if mentions && loaded.is_some() {
                         uses_template = true;
+                    }
+                    if state.transitive_own_base.contains(&dep) {
+                        dep_needs_own_base = true;
                     }
                 }
             }
@@ -2029,9 +2045,12 @@ fn visit_use_lines(
             if imports_template && loaded.is_some() {
                 uses_template = true;
             }
+            if state.transitive_own_base.contains(&line.module) {
+                dep_needs_own_base = true;
+            }
         }
     }
-    uses_template
+    (uses_template, dep_needs_own_base)
 }
 
 /// Returns `true` if any non-`use` token in `base` could reference a template
@@ -2148,11 +2167,15 @@ fn module_file(
     // here the module is taken for one that has nothing until it is done.
     state.visiting.insert(name.to_string());
     let uses = leading_use_lines(&text);
-    let uses_template = visit_use_lines(state, library, &uses, Importer::Source(&text));
+    let (uses_template, dep_needs_own_base) =
+        visit_use_lines(state, library, &uses, Importer::Source(&text));
     state.visiting.remove(name);
 
     let has_own_templates = !module_template_names(state, library, name).is_empty();
     if !uses_template && !has_own_templates {
+        if dep_needs_own_base {
+            state.transitive_own_base.insert(name.to_string());
+        }
         state.plain.insert(name.to_string());
         return None;
     }
@@ -2176,15 +2199,20 @@ fn module_file(
         &state.files[file].qualifiers,
         &state.files,
     );
+    let transitive_needs = self_uses || dep_needs_own_base;
+    if transitive_needs {
+        state.transitive_own_base.insert(name.to_string());
+    }
     if !needed_by_importer {
         if let Some(std_idx) = cacheable_std {
-            crate::check::record_std_base_uses_template(std_idx, self_uses);
+            crate::check::record_std_base_uses_template(std_idx, transitive_needs);
         }
         if !self_uses {
             state.files.pop();
-            let all_speculative = state.files[saved_files_len..]
-                .iter()
-                .all(|f| !f.needed_by_own_base);
+            let all_speculative = !dep_needs_own_base
+                && state.files[saved_files_len..]
+                    .iter()
+                    .all(|f| !f.needed_by_own_base);
             if all_speculative {
                 state.files.truncate(saved_files_len);
                 state

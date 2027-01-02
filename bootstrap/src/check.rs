@@ -394,33 +394,24 @@ fn flush_prelude_disk() -> bool {
         .unwrap_or_default();
 
     let declarations = PARSED
-        .disk_declarations
+        .declarations
         .get()
-        .cloned()
-        .or_else(|| {
-            PARSED
-                .declarations
-                .get()
-                .map(crate::cache::ast_codec::encode_file_bytes)
-        })
+        .map(crate::cache::ast_codec::encode_file_bytes)
+        .or_else(|| PARSED.disk_declarations.get().cloned())
         .or_else(|| existing.and_then(|d| d.declarations));
 
     for i in 0..PRELUDE_NUMERIC.len() {
-        if let Some(raw) = PARSED.disk_numeric[i].get() {
+        if let Some(file) = PARSED.numeric[i].get() {
+            existing_numeric.insert(i, crate::cache::ast_codec::encode_file_bytes(file));
+        } else if let Some(raw) = PARSED.disk_numeric[i].get() {
             existing_numeric.entry(i).or_insert_with(|| raw.clone());
-        } else if let Some(file) = PARSED.numeric[i].get() {
-            existing_numeric
-                .entry(i)
-                .or_insert_with(|| crate::cache::ast_codec::encode_file_bytes(file));
         }
     }
     for i in 0..PRELUDE_IMPLS.len() {
-        if let Some(raw) = PARSED.disk_impls[i].get() {
+        if let Some(im) = PARSED.impls[i].get() {
+            existing_impls.insert(i, crate::cache::ast_codec::encode_impl_bytes(im));
+        } else if let Some(raw) = PARSED.disk_impls[i].get() {
             existing_impls.entry(i).or_insert_with(|| raw.clone());
-        } else if let Some(im) = PARSED.impls[i].get() {
-            existing_impls
-                .entry(i)
-                .or_insert_with(|| crate::cache::ast_codec::encode_impl_bytes(im));
         }
     }
 
@@ -747,12 +738,13 @@ impl CachedStdModule {
             .map(|d| d.parsed.iter().cloned().collect())
             .unwrap_or_default();
         for at in 0..self.pieces.len() {
-            if let Some(raw) = self.disk_items[at].get() {
+            if let Some(Some(piece)) = self.items[at].get() {
+                merged.insert(
+                    at,
+                    crate::cache::ast_codec::encode_file_bytes(&piece.to_file()),
+                );
+            } else if let Some(raw) = self.disk_items[at].get() {
                 merged.entry(at).or_insert_with(|| raw.clone());
-            } else if let Some(Some(piece)) = self.items[at].get() {
-                merged.entry(at).or_insert_with(|| {
-                    crate::cache::ast_codec::encode_file_bytes(&piece.to_file())
-                });
             }
         }
         let base_uses_template = self

@@ -1070,6 +1070,3 @@ fn main() <Console, Alloc> {
         "9\n"
     );
 }
-
-
-
