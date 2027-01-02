@@ -3009,6 +3009,39 @@ class MiniEl {
   assert.strictEqual(submits[1][1].arg, "raw-tag");
   assert.deepStrictEqual(submits[1][1].fields, [{ name: "k", value: "v" }]);
   assert.strictEqual(submits[1][1].query, "k=v");
+
+  // Malformed JSON data-smith-arg falls back to { arg: rawArg, fields, query }
+  const formBadJson = root2.appendChild(new MiniEl("form", {
+    "data-smith-submit": "bad_json_form",
+    "data-smith-arg": "{not valid json",
+  }));
+  const bjIn = formBadJson.appendChild(new MiniEl("input", { name: "x" }));
+  bjIn.value = "1";
+  root2.fire("submit", { target: formBadJson, preventDefault() {} });
+  assert.strictEqual(submits[2][0], "bad_json_form");
+  assert.strictEqual(submits[2][1].arg, "{not valid json");
+  assert.deepStrictEqual(submits[2][1].fields, [{ name: "x", value: "1" }]);
+  assert.strictEqual(submits[2][1].query, "x=1");
+
+  // Prototype pollution guard for __proto__, constructor, prototype in data-smith-arg and form fields
+  const formProto = root2.appendChild(new MiniEl("form", {
+    "data-smith-submit": "proto_form",
+    "data-smith-arg": '{"__proto__":{"polluted":true},"constructor":"bad","prototype":"bad","safe":7}',
+  }));
+  const protoIn = formProto.appendChild(new MiniEl("input", { name: "__proto__" }));
+  protoIn.value = "evil";
+  const ctorIn = formProto.appendChild(new MiniEl("input", { name: "constructor" }));
+  ctorIn.value = "evil2";
+  const okIn = formProto.appendChild(new MiniEl("input", { name: "ok" }));
+  okIn.value = "yes";
+  root2.fire("submit", { target: formProto, preventDefault() {} });
+  assert.strictEqual(Object.prototype.polluted, undefined, "Object.prototype must not be polluted");
+  assert.strictEqual(submits[3][0], "proto_form");
+  assert.strictEqual(submits[3][1].safe, 7);
+  assert.strictEqual(submits[3][1].ok, "yes");
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(submits[3][1], "__proto__"), false);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(submits[3][1], "constructor"), false);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(submits[3][1], "prototype"), false);
   rt2.dispose();
 
   // 3. attachRuntime().dispose() removes all listeners, disconnects observer, clears timers/rAF idempotently
@@ -3094,6 +3127,11 @@ class MiniEl {
   assert.strictEqual(coreBytes[4], 0x01, "extracted bytes must be a core Wasm module");
   assert.strictEqual(SmithUi.extractCoreModule(coreBytes), coreBytes, "core bytes pass through unchanged");
   assert.throws(() => SmithUi.extractCoreModule(new Uint8Array([1, 2, 3, 4])));
+  const compHdr = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+  assert.throws(() => SmithUi.extractCoreModule(new Uint8Array([...compHdr, 0x01])), /truncated LEB128/);
+  assert.throws(() => SmithUi.extractCoreModule(new Uint8Array([...compHdr, 0x01, 0x80])), /truncated LEB128/);
+  assert.throws(() => SmithUi.extractCoreModule(new Uint8Array([...compHdr, 0x01, 0x80, 0x80, 0x80, 0x80, 0x70])), /invalid LEB128/);
+  assert.throws(() => SmithUi.extractCoreModule(new Uint8Array([...compHdr, 0x01, 0x10, 0x00])), /truncated WebAssembly component section/);
 
   const mountTimers = new Map();
   let mtSeq = 1;
@@ -3138,6 +3176,3 @@ class MiniEl {
         "ALL_BROWSER_ERGONOMICS_OK"
     );
 }
-
-
-
