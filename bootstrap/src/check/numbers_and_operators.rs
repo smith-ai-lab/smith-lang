@@ -460,7 +460,7 @@ pub(super) fn expr_is_wide_character(expr: &Expr, magnitude: u128) -> bool {
 
 /// The exact range of `left op right`, when a type holds it: from the least
 /// to the greatest value the operation gives over the numbers of both.
-fn exact(op: ArithOp, left: Int, right: Int) -> Option<Int> {
+pub(super) fn exact(op: ArithOp, left: Int, right: Int) -> Option<Int> {
     // A range of more than 127 bits has no `i128` for its greatest number, and
     // a quotient of one is worked out where it is built.
     let (low, high) = match op {

@@ -16,6 +16,7 @@ built:
   - "and a refutation proof for every fact `arith` decides, checked by the kernel in `bootstrap/src/kernel/arith.rs` by replaying positive linear combinations, integer division rounding, fresh variable definitions, disjunction splits, and integer case splits to a contradiction"
   - "and the predicate of `try expect { P }` (or the `.ok` arm of a `match` on `expect { P }`), for any comparison or `and`/`or`/`not` predicate `arith` decides, until a `mut` mentioned in it is assigned or passed `mut`"
   - "and top-level whole-number constants, both within their defining module and imported via `pub`, from their declared or inferred range and pure constant initializers"
+  - "and path-sensitive range narrowing of whole-number bindings (and `loop` counters whose bounds are narrowed) from `if` conditions, `else` branches, early-exit (`return`/`break`) fallthrough paths including compound `or`/`and`/`not` guards, `requires`, and `try expect`, allowing interval bounds on products such as `n * n` and `a * b` to be checked until a `mut` is reassigned or passed `mut`"
   - "not the facts of a `match` block, or a proof held in a value"
 ---
 
