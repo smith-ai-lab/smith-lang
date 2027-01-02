@@ -1449,7 +1449,8 @@ fn main() <Console, Alloc> {
     // 3. Mixed mut param + newly-owned arm.
     m = mixed_mut_param(mut b, cond)
     acc = wrapping_add(acc, m)
-    // 4. 3-branch mixed if / else if / else passed to lending callee.
+    // 4. 3-branch mixed if / else if / else passed to lending callee, plus a
+    //    non-tail `if` inside a mixed arm before a nested mixed `if / else`.
     mode = i % 3
     acc = wrapping_add(acc, sum_with_churn(if mode == 0 {
       a
@@ -1457,6 +1458,12 @@ fn main() <Console, Alloc> {
       make_big(1)
     } else {
       b
+    }))
+    acc = wrapping_add(acc, sum_with_churn(if mode == 0 {
+      a
+    } else {
+      seed = if cond { 10 } else { 20 }
+      if mode == 1 { make_big(seed) } else { b }
     }))
     // 5. 2-level nested field projections over a temporary if/else struct.
     v = (if cond { make_outer(1) } else { make_outer(2) }).inner.x
