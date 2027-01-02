@@ -1232,6 +1232,20 @@ impl<'a> Lowering<'a> {
             )[0];
             return (typed.type_of(expr, env), vec![val]);
         }
+        if call.callee == "__f64_to_bits" {
+            let bits = out.emit(
+                form::Op::FloatBits(args[0]),
+                vec![form::Type::Int(form::Bits::B64)],
+            )[0];
+            return (typed.type_of(expr, env), vec![bits]);
+        }
+        if call.callee == "__f64_from_bits" {
+            let val = out.emit(
+                form::Op::FloatFromBits(args[0]),
+                vec![form::Type::Float(form::FloatBits::F64)],
+            )[0];
+            return (typed.type_of(expr, env), vec![val]);
+        }
         if float && call.callee == "__float_text" {
             return (typed.type_of(expr, env), self.float_text(out, args[0]));
         }

@@ -741,6 +741,17 @@ impl<'a> Lowering<'a> {
                 let name = if signed { "signed" } else { "unsigned" };
                 self.writer_call(out, w, name, to, vec![vec![n]])
             }
+            Ty::Float(f) => {
+                let v = if *f == Float::F64 {
+                    values[0]
+                } else {
+                    out.emit(
+                        form::Op::FloatResize(values[0]),
+                        vec![form::Type::Float(form::FloatBits::F64)],
+                    )[0]
+                };
+                self.writer_call(out, w, "floating", to, vec![vec![v]])
+            }
             Ty::Text => self.writer_call(out, w, "text", to, vec![values.to_vec()]),
             Ty::Nothing => self.writer_call(out, w, "nothing", to, Vec::new()),
             Ty::Tuple(of) => {

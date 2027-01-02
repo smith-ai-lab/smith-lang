@@ -2360,7 +2360,7 @@ impl<'a> Defs<'a> {
         if self.serialize == Some(k) {
             let taken = |d: Def| self.withouts.contains(&(k, d));
             return match &types[0] {
-                Ty::Text | Ty::Nothing | Ty::Int(_) => Some(Vec::new()),
+                Ty::Text | Ty::Nothing | Ty::Int(_) | Ty::Float(_) => Some(Vec::new()),
                 Ty::List(of) => Some(vec![of[0].clone()]),
                 Ty::Struct(s, args) if !taken(Def::Struct(*s)) => Some(self.data_types(*s, args)),
                 Ty::Enum(e, args) if !taken(Def::Enum(*e)) => (self.cases[*e].iter().flatten())
@@ -2570,6 +2570,7 @@ impl<'a> Defs<'a> {
         let names: &[&str] = match t {
             Ty::Int(i) if i.signed() => &["signed"],
             Ty::Int(_) => &["unsigned"],
+            Ty::Float(_) => &["floating"],
             Ty::Text => &["text"],
             Ty::Nothing => &["nothing"],
             Ty::Tuple(_) => &["tuple", "end_tuple"],

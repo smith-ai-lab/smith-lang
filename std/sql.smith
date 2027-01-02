@@ -1,6 +1,7 @@
 use std.bits (bit_and, bit_or, bit_xor, shift_right)
 use std.deserialize (Deserialize, Problem, ReadError, Reader, read)
 use std.fetch (Fetch, FetchError, Reply, Request, Upload, Url, send as fetch_send)
+use std.float (is_finite, is_nan)
 use std.fs (Error as FsError, Fs, WriteFile, close_write, create_file, read_all, write as fs_write, write_all)
 use std.int (checked_add, checked_div, checked_mul, checked_sub, narrow, wrapping_mul, wrapping_shift_left)
 use std.json (describe as describe_json, encode as encode_json, from_json)
@@ -41,6 +42,7 @@ pub enum Value {
   boolean: bool
   integer: Int
   unsigned: u64
+  real: f64
   text: str
 }
 
@@ -1558,6 +1560,14 @@ fn lower_operand_multi(
       u: Code[u64] = __code_cast(expr)
       return code { lit_uint(run(u)) }
     }
+    if tk == "f64" {
+      f: Code[f64] = __code_cast(expr)
+      return code { lit_real(run(f)) }
+    }
+    if tk == "f32" {
+      f: Code[f32] = __code_cast(expr)
+      return code { lit_real_f32(run(f)) }
+    }
     return __code_error("this expression cannot be lowered to SQL inside `{fn_name}`")
   }
   if kind == "call" {
@@ -1692,6 +1702,14 @@ fn lower_param_or_operand_multi(
     if tk == "uint" {
       u: Code[u64] = __code_cast(expr)
       return code { param_expr(run(u)) }
+    }
+    if tk == "f64" {
+      f: Code[f64] = __code_cast(expr)
+      return code { param_expr(run(f)) }
+    }
+    if tk == "f32" {
+      f: Code[f32] = __code_cast(expr)
+      return code { param_expr(run(f)) }
     }
   }
   if kind == "make" and (label == "true" or label == "false") {
@@ -2089,6 +2107,14 @@ fn lower_assign_expr(
     if tk == "uint" {
       u: Code[u64] = __code_cast(expr)
       return code { lit_uint(run(u)) }
+    }
+    if tk == "f64" {
+      f: Code[f64] = __code_cast(expr)
+      return code { lit_real(run(f)) }
+    }
+    if tk == "f32" {
+      f: Code[f32] = __code_cast(expr)
+      return code { lit_real_f32(run(f)) }
     }
     return __code_error("this expression cannot be lowered to SQL inside `{fn_name}`")
   }
@@ -2832,6 +2858,14 @@ fn lit_uint(v: u64) -> Expr {
   .literal(.unsigned(v))
 }
 
+fn lit_real(v: f64) -> Expr {
+  .literal(.real(v))
+}
+
+fn lit_real_f32(v: f32) -> Expr <Alloc> {
+  .literal(to_value(v))
+}
+
 fn lit_text(v: str) -> Expr {
   .literal(.text(v))
 }
@@ -2930,6 +2964,9 @@ impl Writer[ScalarWriter] {
   fn unsigned(w: mut ScalarWriter, value: u64) <Alloc> {
     w.value = .unsigned(value)
   }
+  fn floating(w: mut ScalarWriter, value: f64) <Alloc> {
+    w.value = .real(value)
+  }
   fn text(w: mut ScalarWriter, value: str) <Alloc> {
     w.value = .text(value)
   }
@@ -2983,6 +3020,9 @@ impl Writer[RowWriter] {
   }
   fn unsigned(w: mut RowWriter, value: u64) <Alloc> {
     push_col(mut w, .unsigned(value))
+  }
+  fn floating(w: mut RowWriter, value: f64) <Alloc> {
+    push_col(mut w, .real(value))
   }
   fn text(w: mut RowWriter, value: str) <Alloc> {
     push_col(mut w, .text(value))
@@ -3046,6 +3086,7 @@ fn value_kind(v: Value) -> str {
     .boolean(_) { "bool" }
     .integer(_) { "Int" }
     .unsigned(_) { "u64" }
+    .real(_) { "f64" }
     .text(_) { "str" }
   }
 }
@@ -3106,6 +3147,7 @@ impl Reader[RowReader] {
       .some(c) {
         r.has_current = false
         match c.value {
+          .real(f) { .ok(f) }
           .integer(n) { .ok(float(n)) }
           .unsigned(u) { .ok(float(u)) }
           other { .err(reader_err(c.name, .shape(("f64", value_kind(other))))) }
@@ -3315,6 +3357,26 @@ fn render_literal(r: mut Renderer, v: Value) <Alloc> {
     }
     .integer(n) { append(mut r.buf, "{n}") }
     .unsigned(u) { append(mut r.buf, "{u}") }
+    .real(f) {
+      if is_finite(f) {
+        append(mut r.buf, "{f}")
+      } else if is_nan(f) {
+        match r.dialect {
+          .sqlite { append(mut r.buf, "NULL") }
+          .postgres { append(mut r.buf, "'NaN'::double precision") }
+        }
+      } else if f > 0.0 {
+        match r.dialect {
+          .sqlite { append(mut r.buf, "9e999") }
+          .postgres { append(mut r.buf, "'Infinity'::double precision") }
+        }
+      } else {
+        match r.dialect {
+          .sqlite { append(mut r.buf, "-9e999") }
+          .postgres { append(mut r.buf, "'-Infinity'::double precision") }
+        }
+      }
+    }
     .text(s) { append_literal_text(mut r, s) }
   }
 }
@@ -4040,7 +4102,58 @@ fn value_rank(v: Value) -> Nat {
     .boolean(_) { 1 }
     .integer(_) { 2 }
     .unsigned(_) { 2 }
+    .real(_) { 2 }
     .text(_) { 3 }
+  }
+}
+
+fn compare_f64_total(x: f64, y: f64) -> Order {
+  x_nan = is_nan(x)
+  y_nan = is_nan(y)
+  if x_nan and y_nan {
+    .equal
+  } else if x_nan {
+    .greater
+  } else if y_nan {
+    .less
+  } else if x < y {
+    .less
+  } else if x > y {
+    .greater
+  } else {
+    .equal
+  }
+}
+
+fn flip_order(o: Order) -> Order {
+  match o {
+    .less { .greater }
+    .equal { .equal }
+    .greater { .less }
+  }
+}
+
+fn compare_real_int(x: f64, y: Int) -> Order {
+  if is_nan(x) {
+    .greater
+  } else if x < -9223372036854775808.0 {
+    .less
+  } else if x >= 9223372036854775808.0 {
+    .greater
+  } else {
+    compare_f64_total(x, float(y))
+  }
+}
+
+fn compare_real_uint(x: f64, y: u64) -> Order {
+  if is_nan(x) {
+    .greater
+  } else if x < 0.0 {
+    .less
+  } else if x >= 18446744073709551616.0 {
+    .greater
+  } else {
+    compare_f64_total(x, float(y))
   }
 }
 
@@ -4052,6 +4165,7 @@ fn compare_values(a: Value, b: Value) -> Order {
     (.boolean(x), .boolean(y)) { Ord.compare(x, y) }
     (.integer(x), .integer(y)) { Ord.compare(x, y) }
     (.unsigned(x), .unsigned(y)) { Ord.compare(x, y) }
+    (.real(x), .real(y)) { compare_f64_total(x, y) }
     (.integer(x), .unsigned(y)) {
       if x < 0 {
         .less
@@ -4068,6 +4182,10 @@ fn compare_values(a: Value, b: Value) -> Order {
         Ord.compare(x, yu)
       }
     }
+    (.real(x), .integer(y)) { compare_real_int(x, y) }
+    (.integer(x), .real(y)) { flip_order(compare_real_int(y, x)) }
+    (.real(x), .unsigned(y)) { compare_real_uint(x, y) }
+    (.unsigned(x), .real(y)) { flip_order(compare_real_uint(y, x)) }
     (.text(x), .text(y)) { Ord.compare(x, y) }
     _ { Ord.compare(value_rank(a), value_rank(b)) }
   }
@@ -5007,10 +5125,30 @@ fn eval_arith_uint(op: ArithOp, a: u64, b: u64) -> Value {
   }
 }
 
+fn eval_arith_real(op: ArithOp, a: f64, b: f64) -> Value {
+  match op {
+    .add { .real(a + b) }
+    .sub { .real(a - b) }
+    .mul { .real(a * b) }
+    .div {
+      if b == 0.0 {
+        .null
+      } else {
+        .real(a / b)
+      }
+    }
+  }
+}
+
 fn eval_arith_values(op: ArithOp, lv: Value, rv: Value) -> Value {
   match (lv, rv) {
     (.integer(a), .integer(b)) { eval_arith_int(op, a, b) }
     (.unsigned(a), .unsigned(b)) { eval_arith_uint(op, a, b) }
+    (.real(a), .real(b)) { eval_arith_real(op, a, b) }
+    (.real(a), .integer(b)) { eval_arith_real(op, a, float(b)) }
+    (.integer(a), .real(b)) { eval_arith_real(op, float(a), b) }
+    (.real(a), .unsigned(b)) { eval_arith_real(op, a, float(b)) }
+    (.unsigned(a), .real(b)) { eval_arith_real(op, float(a), b) }
     (.integer(a), .unsigned(b)) {
       bi_opt: Option[Int] = narrow(b)
       match bi_opt {
@@ -6077,6 +6215,10 @@ fn push_value(buf: mut List[Byte], v: Value) <Alloc> {
       push(mut buf, 4)
       push_str(mut buf, s)
     }
+    .real(f) {
+      push(mut buf, 5)
+      push_u64_le(mut buf, __f64_to_bits(f))
+    }
   }
 }
 
@@ -6538,6 +6680,12 @@ fn read_value(d: mut ByteDecoder) -> Result[Value, Error] <Alloc> {
         match s_res {
           .err(e) { .err(e) }
           .ok(s) { .ok(.text(s)) }
+        }
+      } else if tag == 5 {
+        bits_res = read_u64_le(mut d)
+        match bits_res {
+          .err(e) { .err(e) }
+          .ok(bits) { .ok(.real(__f64_from_bits(bits))) }
         }
       } else {
         .err(.storage("unknown value tag in database file"))
@@ -8312,17 +8460,36 @@ fn engine_append_wal(
 fn sum_column_rows(rows: List[RowData], column: str) -> Result[Value, Error] {
   mut has_val = false
   mut is_unsigned = false
+  mut is_real = false
   mut acc_int: Int = 0
   mut acc_uint: u64 = 0
+  mut acc_real: f64 = 0.0
   loop i in 0..rows.size {
     v = lookup_column(rows[i], column)
     match v {
       .null {}
+      .real(f) {
+        if not has_val {
+          has_val = true
+          is_real = true
+          acc_real = f
+        } else if is_real {
+          acc_real = acc_real + f
+        } else if is_unsigned {
+          is_real = true
+          acc_real = float(acc_uint) + f
+        } else {
+          is_real = true
+          acc_real = float(acc_int) + f
+        }
+      }
       .integer(n) {
         if not has_val {
           has_val = true
           is_unsigned = false
           acc_int = n
+        } else if is_real {
+          acc_real = acc_real + float(n)
         } else if not is_unsigned {
           match checked_add(acc_int, n) {
             .some(s) { acc_int = s }
@@ -8362,6 +8529,8 @@ fn sum_column_rows(rows: List[RowData], column: str) -> Result[Value, Error] {
           has_val = true
           is_unsigned = true
           acc_uint = u
+        } else if is_real {
+          acc_real = acc_real + float(u)
         } else if is_unsigned {
           match checked_add(acc_uint, u) {
             .some(s) { acc_uint = s }
@@ -8391,6 +8560,8 @@ fn sum_column_rows(rows: List[RowData], column: str) -> Result[Value, Error] {
   }
   if not has_val {
     .ok(.null)
+  } else if is_real {
+    .ok(.real(acc_real))
   } else if is_unsigned {
     .ok(.unsigned(acc_uint))
   } else {

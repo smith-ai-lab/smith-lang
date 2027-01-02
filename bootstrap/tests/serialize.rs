@@ -108,6 +108,7 @@ const FUNCTIONS: &[(&str, &str)] = &[
     ("boolean", "value: bool"),
     ("signed", "value: Int"),
     ("unsigned", "value: u64"),
+    ("floating", "value: f64"),
     ("text", "value: str"),
     ("nothing", ""),
     ("absent", ""),

@@ -9,6 +9,7 @@ use smith::{check, lower};
 
 use crate::Test;
 use crate::arguments::output_of;
+use crate::cli::{folder, smith, stderr};
 use crate::generate::{self, Gen};
 use crate::targets;
 
@@ -237,6 +238,10 @@ pub const ONCE: &[Test] = &[
         "sql_update_case_when_coalesce_arith_and_col_refs",
         sql_update_case_when_coalesce_arith_and_col_refs,
     ),
+    (
+        "sql_real_f64_end_to_end_wal_rendering_and_option_columns",
+        sql_real_f64_end_to_end_wal_rendering_and_option_columns,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -263,6 +268,11 @@ pub const MACHINE: &[Test] = &[
     (
         "sql_first_and_update_exprs_native",
         sql_first_and_update_exprs_native,
+    ),
+    ("sql_real_f64_native", sql_real_f64_native),
+    (
+        "smith_test_runs_ten_plus_sql_memory_blocks",
+        smith_test_runs_ten_plus_sql_memory_blocks,
     ),
 ];
 
@@ -8348,6 +8358,392 @@ fn sql_first_and_update_exprs_native() {
         assert_eq!(stdout, SQL_FIRST_AND_UPDATE_EXPRS_EXPECTED);
     }
 }
+
+const SQL_REAL_F64_SOURCE: &str = r#"use std.console (Console, print)
+use std.deserialize (ReadError)
+use std.fs (Fs, memory as fs_memory)
+use std.json (encode, from_json)
+use std.sql
+use std.sql (Sql)
+
+struct LabResult {
+  id: Int
+  name: str
+  score: f64
+  value_numeric: Option[f64]
+  ref_low: Option[f64]
+  ref_high: Option[f64]
+}
+
+fn fmt_opt_f64(v: Option[f64]) -> str <Alloc> {
+  match v {
+    .some(x) { "{x}" }
+    .none { "none" }
+  }
+}
+
+fn fmt_opt_opt_f64(v: Option[Option[f64]]) -> str <Alloc> {
+  match v {
+    .some(inner) { fmt_opt_f64(inner) }
+    .none { "none" }
+  }
+}
+
+fn run_mem() -> Result[(), sql.Error] <Sql, Console, Alloc> {
+  labs: sql.Table[LabResult] = sql.table("lab_results")
+  try sql.create_primary_index(labs, "pk_labs") { r -> r.id }
+  try sql.create_index(labs, "idx_score") { r -> r.score }
+
+  try sql.insert(labs, LabResult(id: 1, name: "Glucose", score: 2.5, value_numeric: .some(95.5), ref_low: .some(70.0), ref_high: .some(99.0)))
+  try sql.insert(labs, LabResult(id: 2, name: "TSH", score: -1.25, value_numeric: .some(2.1), ref_low: .some(0.4), ref_high: .some(4.0)))
+  try sql.insert(labs, LabResult(id: 3, name: "NoteOnly", score: 0.0, value_numeric: .none, ref_low: .none, ref_high: .none))
+
+  // WHERE with float literal, outer f64 param, and Option[f64] != .none
+  hi: f64 = 3.0
+  filtered = try (sql.from(labs)
+    |> sql.where { r -> r.score >= -1.5 and r.score <= hi and r.value_numeric != .none }
+    |> sql.order_by(.asc) { r -> r.score }
+    |> sql.all())
+  if filtered.size == 2 {
+    print("filtered:{filtered.size}:{filtered[0].name}:{fmt_opt_f64(filtered[0].value_numeric)}:{filtered[1].name}:{fmt_opt_f64(filtered[1].value_numeric)}")
+  }
+
+  // Aggregates: SUM, MIN, MAX over f64 and Option[f64]
+  s_score = try (sql.from(labs) |> sql.sum { r -> r.score })
+  mn_score = try (sql.from(labs) |> sql.min { r -> r.score })
+  mx_score = try (sql.from(labs) |> sql.max { r -> r.score })
+  s_val = try (sql.from(labs) |> sql.sum { r -> r.value_numeric })
+  print("agg:{fmt_opt_f64(s_score)}:{fmt_opt_f64(mn_score)}:{fmt_opt_f64(mx_score)}:{fmt_opt_opt_f64(s_val)}")
+
+  // UPDATE with float arithmetic, COALESCE, and .some(f64)
+  _ = try (sql.from(labs)
+    |> sql.where { r -> r.id == 3 }
+    |> sql.update { r -> LabResult(..r, score: r.score + 1.5, value_numeric: .some(98.6), ref_low: sql.coalesce(r.ref_low, 70.0)) })
+  got3 = try (sql.from(labs) |> sql.where { r -> r.id == 3 } |> sql.one())
+  print("upd:{got3.score}:{fmt_opt_f64(got3.value_numeric)}:{fmt_opt_f64(got3.ref_low)}:{fmt_opt_f64(got3.ref_high)}")
+
+  // UPSERT with DO UPDATE returning Option[f64]
+  up = try (sql.upsert(labs, LabResult(id: 2, name: "TSH", score: 0.5, value_numeric: .some(1.75), ref_low: .some(0.4), ref_high: .some(4.0)), on_conflict: { r -> r.id })
+    |> sql.do_update { e, i -> LabResult(..e, score: i.score, value_numeric: i.value_numeric) }
+    |> sql.returning())
+  if up.size == 1 {
+    print("ups:{up.size}:{up[0].score}:{fmt_opt_f64(up[0].value_numeric)}")
+  }
+  .ok(())
+}
+
+fn run_disk_write() -> Result[(), sql.Error] <Sql, Alloc> {
+  labs: sql.Table[LabResult] = sql.table("lab_results")
+  try sql.insert(labs, LabResult(id: 1, name: "A1C", score: 5.4, value_numeric: .some(5.4), ref_low: .some(4.0), ref_high: .some(5.6)))
+  try sql.insert(labs, LabResult(id: 2, name: "Blank", score: -0.5, value_numeric: .none, ref_low: .none, ref_high: .none))
+  _ = try (sql.from(labs)
+    |> sql.where { r -> r.id == 1 }
+    |> sql.update { r -> LabResult(..r, value_numeric: .some(5.75)) })
+  .ok(())
+}
+
+fn run_disk_read(tag: str) -> Result[(), sql.Error] <Sql, Console, Alloc> {
+  labs: sql.Table[LabResult] = sql.table("lab_results")
+  rows = try (sql.from(labs) |> sql.order_by(.asc) { r -> r.id } |> sql.all())
+  if rows.size == 2 {
+    print("{tag}:{rows.size}:{rows[0].score}:{fmt_opt_f64(rows[0].value_numeric)}:{rows[1].score}:{fmt_opt_f64(rows[1].value_numeric)}")
+  }
+  .ok(())
+}
+
+fn main() <Console, Alloc> {
+  // 1. to_value & JSON wire round-trip (sql.host)
+  v_real = sql.to_value(98.6)
+  none_f: Option[f64] = .none
+  v_null = sql.to_value(none_f)
+  is_real = match v_real {
+    .real(x) { x == 98.6 }
+    _ { false }
+  }
+  is_null = match v_null {
+    .null { true }
+    _ { false }
+  }
+  encoded = encode(v_real)
+  decoded: Result[sql.Value, ReadError] = from_json(encoded)
+  json_ok = match decoded {
+    .ok(.real(x)) { x == 98.6 }
+    _ { false }
+  }
+  print("val:{is_real}:{is_null}:{json_ok}")
+
+  // 2. In-memory query execution
+  mem_res = sql.memory { run_mem() }
+  match mem_res {
+    .ok(_) {}
+    .err(e) { print("mem_err:{e}") }
+  }
+
+  // 3. WAL + checkpoint persistence round-trip
+  fs_memory([]) {
+    w_res = sql.open("labs.smdb") { run_disk_write() }
+    match w_res {
+      .ok(.ok(_)) {}
+      _ { print("disk_write_err") }
+    }
+    r1_res = sql.open("labs.smdb") { run_disk_read("wal") }
+    match r1_res {
+      .ok(.ok(_)) {}
+      _ { print("disk_wal_err") }
+    }
+    ck_res = sql.checkpoint("labs.smdb")
+    match ck_res {
+      .ok(_) {}
+      .err(e) { print("ckpt_err:{e}") }
+    }
+    r2_res = sql.open("labs.smdb") { run_disk_read("ckpt") }
+    match r2_res {
+      .ok(.ok(_)) {}
+      _ { print("disk_ckpt_err") }
+    }
+  }
+
+  // 4. SQLite & PostgreSQL rendering (finite, NaN, +Inf, -Inf, and params)
+  labs: sql.Table[LabResult] = sql.table("lab_results")
+  lim: f64 = 100.5
+  q = sql.from(labs) |> sql.where { r -> r.score >= 1.25 and r.score <= lim }
+  rq_s = sql.render_query_sqlite(q)
+  rq_p = sql.render_query_postgres(q)
+  print("rs:{rq_s.sql}|{rq_s.params.size}")
+  print("rp:{rq_p.sql}|{rq_p.params.size}")
+
+  nan_v: f64 = 0.0 / 0.0
+  pinf_v: f64 = 1.0 / 0.0
+  ninf_v: f64 = -1.0 / 0.0
+  s_nan = sql.Statement.select(sql.SelectPlan(
+    table: "t",
+    columns: [],
+    distinct: false,
+    filters: [
+      sql.Expr.compare(sql.CompareExpr(op: .eq, left: .column("a"), right: .literal(.real(nan_v)))),
+      sql.Expr.compare(sql.CompareExpr(op: .lt, left: .column("b"), right: .literal(.real(pinf_v)))),
+      sql.Expr.compare(sql.CompareExpr(op: .gt, left: .column("c"), right: .literal(.real(ninf_v)))),
+    ],
+    orders: [],
+    limit: .none,
+    offset: .none,
+  ))
+  rn_s = sql.render_sqlite(s_nan)
+  rn_p = sql.render_postgres(s_nan)
+  print("spec_s:{rn_s.sql}")
+  print("spec_p:{rn_p.sql}")
+}
+"#;
+
+const SQL_REAL_F64_EXPECTED: &str = "\
+val:true:true:true
+filtered:2:TSH:2.1:Glucose:95.5
+agg:1.25:-1.25:2.5:97.6
+upd:1.5:98.6:70.0:none
+ups:1:0.5:1.75
+wal:2:5.4:5.75:-0.5:none
+ckpt:2:5.4:5.75:-0.5:none
+rs:SELECT * FROM \"lab_results\" WHERE (\"score\" >= 1.25 AND \"score\" <= ?)|1
+rp:SELECT * FROM \"lab_results\" WHERE (\"score\" >= 1.25 AND \"score\" <= $1)|1
+spec_s:SELECT * FROM \"t\" WHERE \"a\" = NULL AND \"b\" < 9e999 AND \"c\" > -9e999
+spec_p:SELECT * FROM \"t\" WHERE \"a\" = 'NaN'::double precision AND \"b\" < 'Infinity'::double precision AND \"c\" > '-Infinity'::double precision
+";
+
+fn sql_real_f64_end_to_end_wal_rendering_and_option_columns() {
+    let out = run_eval(SQL_REAL_F64_SOURCE);
+    assert_eq!(out, SQL_REAL_F64_EXPECTED);
+}
+
+fn sql_real_f64_native() {
+    let runnable: Vec<Target> = targets::runnable();
+    for target in runnable {
+        let bytes = targets::build(SQL_REAL_F64_SOURCE.as_bytes(), target)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        targets::record(target, &[&bytes]);
+        if targets::fingerprinting() {
+            continue;
+        }
+        let out = output_of(&bytes, &[]);
+        assert!(
+            out.status.success(),
+            "{} ended with {} and said {:?}",
+            target.name(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(stdout, SQL_REAL_F64_EXPECTED);
+    }
+}
+
+fn smith_test_runs_ten_plus_sql_memory_blocks() {
+    let dir = folder("sql_many_memory_blocks");
+    std::fs::write(
+        dir.join("many_memory_test.smith"),
+        r#"use std.sql
+use std.test (Failed, expect, expect_ok)
+
+struct Lab {
+  id: Int
+  name: str
+  value_numeric: Option[f64]
+  ref_low: Option[f64]
+  ref_high: Option[f64]
+}
+
+fn test_mem_01() -> Result[(), Failed] <Alloc> {
+  sql.memory {
+    t: sql.Table[Lab] = sql.table("labs")
+    _ = try expect_ok(sql.insert(t, Lab(id: 1, name: "Glucose", value_numeric: .some(95.5), ref_low: .some(70.0), ref_high: .some(99.0))))
+    rows = try expect_ok(sql.from(t) |> sql.where { r -> r.id == 1 } |> sql.all())
+    try expect { rows.size == 1 }
+    .ok(())
+  }
+}
+
+fn test_mem_02() -> Result[(), Failed] <Alloc> {
+  sql.memory {
+    t: sql.Table[Lab] = sql.table("labs")
+    _ = try expect_ok(sql.insert(t, Lab(id: 2, name: "LDL", value_numeric: .some(110.2), ref_low: .none, ref_high: .some(100.0))))
+    rows = try expect_ok(sql.from(t) |> sql.where { r -> r.id == 2 } |> sql.all())
+    try expect { rows.size == 1 }
+    .ok(())
+  }
+}
+
+fn test_mem_03() -> Result[(), Failed] <Alloc> {
+  sql.memory {
+    t: sql.Table[Lab] = sql.table("labs")
+    _ = try expect_ok(sql.insert(t, Lab(id: 3, name: "HDL", value_numeric: .some(60.0), ref_low: .some(40.0), ref_high: .none)))
+    n = try expect_ok(sql.from(t) |> sql.where { r -> r.id == 3 } |> sql.delete())
+    try expect { n == 1 }
+    .ok(())
+  }
+}
+
+fn test_mem_04() -> Result[(), Failed] <Alloc> {
+  sql.memory {
+    t: sql.Table[Lab] = sql.table("labs")
+    _ = try expect_ok(sql.insert(t, Lab(id: 4, name: "A1C", value_numeric: .some(5.4), ref_low: .some(4.0), ref_high: .some(5.6))))
+    _ = try expect_ok(sql.from(t) |> sql.where { r -> r.id == 4 } |> sql.update { r -> Lab(..r, value_numeric: .some(5.5)) })
+    got = try expect_ok(sql.from(t) |> sql.where { r -> r.id == 4 } |> sql.one())
+    ok = match got.value_numeric {
+      .some(v) { v == 5.5 }
+      .none { false }
+    }
+    try expect { ok }
+    .ok(())
+  }
+}
+
+fn test_mem_05() -> Result[(), Failed] <Alloc> {
+  sql.memory {
+    t: sql.Table[Lab] = sql.table("labs")
+    _ = try expect_ok(sql.insert(t, Lab(id: 5, name: "TSH", value_numeric: .some(2.1), ref_low: .some(0.4), ref_high: .some(4.0))))
+    got = try expect_ok(sql.from(t) |> sql.where { r -> r.id == 5 } |> sql.first())
+    found = match got {
+      .some(_) { true }
+      .none { false }
+    }
+    try expect { found }
+    .ok(())
+  }
+}
+
+fn test_mem_06() -> Result[(), Failed] <Alloc> {
+  sql.memory {
+    t: sql.Table[Lab] = sql.table("labs")
+    _ = try expect_ok(sql.insert(t, Lab(id: 6, name: "B12", value_numeric: .some(500.0), ref_low: .some(200.0), ref_high: .some(900.0))))
+    c = try expect_ok(sql.from(t) |> sql.count())
+    try expect { c == 1 }
+    .ok(())
+  }
+}
+
+fn test_mem_07() -> Result[(), Failed] <Alloc> {
+  sql.memory {
+    t: sql.Table[Lab] = sql.table("labs")
+    _ = try expect_ok(sql.insert(t, Lab(id: 7, name: "VitD", value_numeric: .some(45.5), ref_low: .some(30.0), ref_high: .some(100.0))))
+    rows = try expect_ok(sql.from(t) |> sql.where { r -> r.name == "VitD" } |> sql.all())
+    try expect { rows.size == 1 }
+    .ok(())
+  }
+}
+
+fn test_mem_08() -> Result[(), Failed] <Alloc> {
+  sql.memory {
+    t: sql.Table[Lab] = sql.table("labs")
+    _ = try expect_ok(sql.insert(t, Lab(id: 8, name: "Ferritin", value_numeric: .some(80.0), ref_low: .some(30.0), ref_high: .some(400.0))))
+    rows = try expect_ok(sql.from(t) |> sql.where { r -> r.name == "Ferritin" } |> sql.all())
+    try expect { rows.size == 1 }
+    .ok(())
+  }
+}
+
+fn test_mem_09() -> Result[(), Failed] <Alloc> {
+  sql.memory {
+    t: sql.Table[Lab] = sql.table("labs")
+    _ = try expect_ok(sql.insert(t, Lab(id: 9, name: "Iron", value_numeric: .some(100.0), ref_low: .some(60.0), ref_high: .some(170.0))))
+    rows = try expect_ok(sql.from(t) |> sql.where { r -> r.name == "Iron" } |> sql.all())
+    try expect { rows.size == 1 }
+    .ok(())
+  }
+}
+
+fn test_mem_10() -> Result[(), Failed] <Alloc> {
+  sql.memory {
+    t: sql.Table[Lab] = sql.table("labs")
+    _ = try expect_ok(sql.insert(t, Lab(id: 10, name: "CRP", value_numeric: .none, ref_low: .none, ref_high: .some(3.0))))
+    rows = try expect_ok(sql.from(t) |> sql.where { r -> r.value_numeric == .none } |> sql.all())
+    try expect { rows.size == 1 }
+    .ok(())
+  }
+}
+
+fn test_mem_11_sequential() -> Result[(), Failed] <Alloc> {
+  t: sql.Table[Lab] = sql.table("labs")
+  r1: Result[(), Failed] = sql.memory {
+    _ = try expect_ok(sql.insert(t, Lab(id: 11, name: "Na", value_numeric: .some(140.0), ref_low: .none, ref_high: .none)))
+    c = try expect_ok(sql.from(t) |> sql.count())
+    try expect { c == 1 }
+    .ok(())
+  }
+  try r1
+  r2: Result[(), Failed] = sql.memory {
+    _ = try expect_ok(sql.insert(t, Lab(id: 12, name: "K", value_numeric: .some(4.2), ref_low: .none, ref_high: .none)))
+    c = try expect_ok(sql.from(t) |> sql.count())
+    try expect { c == 1 }
+    .ok(())
+  }
+  try r2
+  r3: Result[(), Failed] = sql.memory {
+    _ = try expect_ok(sql.insert(t, Lab(id: 13, name: "Cl", value_numeric: .some(102.0), ref_low: .none, ref_high: .none)))
+    c = try expect_ok(sql.from(t) |> sql.count())
+    try expect { c == 1 }
+    .ok(())
+  }
+  try r3
+  .ok(())
+}
+"#,
+    )
+    .unwrap();
+
+    let ran = smith(&dir, &["test"]);
+    assert!(
+        ran.status.success(),
+        "smith test with 13 sql.memory blocks failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        ran.status,
+        String::from_utf8_lossy(&ran.stdout),
+        stderr(&ran)
+    );
+    let out = String::from_utf8_lossy(&ran.stdout);
+    assert!(
+        out.contains("11 passed, 0 failed"),
+        "expected all 11 tests to pass, got:\n{out}"
+    );
+}
+
 
 
 
