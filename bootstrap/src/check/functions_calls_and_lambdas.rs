@@ -2562,7 +2562,16 @@ impl<'a> Checker<'a> {
             }
             (0..sig.scope.names.len()).any(|p| {
                 let is_out = outs.and_then(|o| o.get(p).copied()).unwrap_or(false);
-                !is_out && sig.gives.mentions(p) && !sig.params.iter().any(|(_, t)| t.mentions(p))
+                let in_out_bound = sig.scope.requires.iter().any(|r| {
+                    r.types
+                        .iter()
+                        .zip(&defs.outs[r.of])
+                        .any(|(t, out)| *out && t.mentions(p))
+                });
+                !is_out
+                    && !in_out_bound
+                    && sig.gives.mentions(p)
+                    && !sig.params.iter().any(|(_, t)| t.mentions(p))
             })
         };
         let arg_needs_expected = || {
