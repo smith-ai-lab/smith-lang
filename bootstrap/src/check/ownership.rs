@@ -833,10 +833,10 @@ struct Walk<'a> {
     marking: HashMap<usize, usize>,
     /// Active `for` loops' consumed `SplitKeys` places: `(place_path, slot_name, lambda_depth)`.
     for_split_keys: Vec<Vec<(Path, String, usize)>>,
-    /// Whether the `Expr::Match` being evaluated is nested as the tail of a
-    /// mixed-ownership outer `Expr::Match` arm (so its owned flag propagates up
-    /// instead of dropping here).
-    propagating_mixed: bool,
+    /// Address of the tail `Expr::Match` nested inside a mixed-ownership outer
+    /// `Expr::Match` arm (so its owned flag propagates up instead of dropping
+    /// here, without being stolen by any non-tail `if`/`match` in the same arm).
+    propagating_mixed_expr: Option<usize>,
 }
 
 /// The places of the expressions of `f` that give back a value a parameter
@@ -925,7 +925,7 @@ pub(super) fn check(
         unmarked: Vec::new(),
         marking: HashMap::new(),
         for_split_keys: Vec::new(),
-        propagating_mixed: false,
+        propagating_mixed_expr: None,
     };
     let flow = if f.result.is_some() || crate::parser::value_name(&f.name).is_some() {
         Flow::Returned
@@ -1926,7 +1926,10 @@ impl<'a> Walk<'a> {
                 }
             }
             Expr::Match(m) => {
-                let propagate = std::mem::take(&mut self.propagating_mixed);
+                let propagate = self.propagating_mixed_expr == Some(addr(e));
+                if propagate {
+                    self.propagating_mixed_expr = None;
+                }
                 let kind = if matches!(flow, Flow::Lend)
                     && self.value_type(e).is_some_and(|ty| self.holds(ty))
                 {
@@ -2664,17 +2667,21 @@ impl<'a> Walk<'a> {
         let mut borrows = Vec::new();
         let mut ends: Vec<(&Arm, State)> = Vec::new();
         for arm in &m.arms {
-            let (arm_flow, arm_is_owned, arm_is_mixed) = match &mixed_owned {
-                Some((_, true)) => (Flow::Bind, true, false),
+            let (arm_flow, arm_is_owned, arm_mixed_tail) = match &mixed_owned {
+                Some((_, true)) => (Flow::Bind, true, None),
                 Some((_, false)) => match arm.body.last() {
                     Some(Stmt::Expr(tail)) => match self.classify_expr_ownership(tail) {
-                        Some(MatchOwnership::AllOwned) => (Flow::Bind, true, false),
-                        Some(MatchOwnership::Mixed) => (Flow::Lend, false, true),
-                        _ => (Flow::Lend, false, false),
+                        Some(MatchOwnership::AllOwned) => (Flow::Bind, true, None),
+                        Some(MatchOwnership::Mixed) => (
+                            Flow::Lend,
+                            false,
+                            matches!(tail, Expr::Match(_)).then(|| addr(tail)),
+                        ),
+                        _ => (Flow::Lend, false, None),
                     },
-                    _ => (Flow::Lend, false, false),
+                    _ => (Flow::Lend, false, None),
                 },
-                None => (flow, false, false),
+                None => (flow, false, None),
             };
             let mut arm_st = start.clone();
             self.depth += 1;
@@ -2686,9 +2693,9 @@ impl<'a> Walk<'a> {
                 }
                 self.borrow_pattern(&mut arm_st, &arm.pattern, &ty, &scrutinee_res.borrows);
             }
-            let prev_prop = std::mem::replace(&mut self.propagating_mixed, arm_is_mixed);
+            let prev_prop = std::mem::replace(&mut self.propagating_mixed_expr, arm_mixed_tail);
             let arm_res = self.block(&mut arm_st, &arm.body, arm_flow);
-            self.propagating_mixed = prev_prop;
+            self.propagating_mixed_expr = prev_prop;
             if let Some((owned_arms, _)) = mixed_owned.as_mut()
                 && arm_is_owned
                 && arm_res.lent.is_none()
