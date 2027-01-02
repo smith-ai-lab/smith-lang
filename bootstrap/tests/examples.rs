@@ -408,6 +408,11 @@ fn example_code_synth() {
         "passed code_synth_test.smith test_parallel_k_step_unmasking",
         "passed code_synth_test.smith test_infill_span_preserves_surrounding_code",
         "passed code_synth_test.smith test_training_decreases_masked_cross_entropy_loss",
+        "passed code_synth_test.smith test_corpus_deterministic_split_and_bpb_reduction",
+        "passed code_synth_test.smith test_safetensors_checkpoint_bit_exact_roundtrip",
+        "passed code_synth_test.smith test_diagnostic_parsing_span_mapping_and_inplace_repair",
+        "passed code_synth_test.smith test_compiler_verifier_end_to_end_when_available",
+        "passed code_synth_test.smith test_scoreboard_row_json_encoding_and_cli_flags",
     ] {
         assert!(
             test_out.contains(expected),
@@ -428,6 +433,8 @@ fn example_code_synth() {
             stdout.contains("code_synth |")
                 && stdout.contains("loss0=")
                 && stdout.contains("loss1=")
+                && stdout.contains("bpb=")
+                && stdout.contains("tok/s=")
                 && stdout.contains("deq=")
                 && stdout.contains("sample=")
                 && stdout.contains("infill="),

@@ -1,3 +1,17 @@
+use bench (
+  ScoreboardRow,
+  encode_scoreboard_row,
+  model_param_count,
+  smith_bench_tasks,
+)
+use checkpoint (flow_head_l1_diff, load_checkpoint, save_checkpoint)
+use corpus (
+  builtin_corpus,
+  ce_to_bpb,
+  eval_split_bpb,
+  split_sources,
+)
+use main (parse_args)
 use model (
   embed_tokens,
   eval_loss,
@@ -12,9 +26,22 @@ use model (
   update_memory,
   vec16_l1_diff,
 )
-use std.float (is_finite)
+use std.float (abs, is_finite, ln)
+use std.fs (Fs, memory)
+use std.list (push)
+use std.process (Process)
 use std.random (seeded, split)
-use std.test (Failed, expect)
+use std.test (Failed, expect, expect_ok)
+use verifier (
+  apply_diagnostic_repair_step,
+  compute_synth_score,
+  is_parse_error_diag,
+  line_to_token_span,
+  parse_error_line,
+  parse_tests_passed,
+  resolve_smith_bin,
+  verify_candidate,
+)
 use vocab (
   TokenId,
   bos_token,
@@ -26,6 +53,29 @@ use vocab (
   pad_token,
   prepend_continuous_prefix,
 )
+
+fn str_contains(haystack: str, needle: str) -> bool {
+  if needle.size == 0 {
+    return true
+  }
+  if needle.size > haystack.size {
+    return false
+  }
+  limit: Nat = haystack.size - needle.size + 1
+  loop i in 0..limit {
+    mut ok = true
+    loop j in 0..needle.size {
+      if haystack[i + j] != needle[j] {
+        ok = false
+        break
+      }
+    }
+    if ok {
+      return true
+    }
+  }
+  false
+}
 
 fn test_vocab_roundtrip_and_token_seq_prefix() -> Result[(), Failed] <Alloc> {
   snippet = "fn sq(x: f32) -> f32 \{ x * x \}"
@@ -183,4 +233,196 @@ fn test_training_decreases_masked_cross_entropy_loss() -> Result[(), Failed] {
 
   try expect { is_finite(loss_start) and is_finite(loss_end) }
   expect { loss_end < loss_start }
+}
+
+fn test_corpus_deterministic_split_and_bpb_reduction() -> Result[(), Failed] <Alloc> {
+  srcs = builtin_corpus()
+  s1 = split_sources(srcs)
+  s2 = split_sources(srcs)
+
+  try expect { s1.file_count == 5 }
+  try expect { s1.train.size > 0 and s1.val.size > 0 }
+  try expect { s1.train.size == s2.train.size and s1.val.size == s2.val.size }
+  try expect { abs(ce_to_bpb(ln(2.0)) - 1.0) < 0.0001 }
+
+  // Verify zero train/val leakage across file-level split.
+  mut leaked = false
+  loop v in 0..s1.val.size {
+    loop t in 0..s1.train.size {
+      mut same = true
+      loop k in 0..32 {
+        if s1.val[v][k] != s1.train[t][k] {
+          same = false
+          break
+        }
+      }
+      if same {
+        leaked = true
+      }
+    }
+  }
+  try expect { not leaked }
+
+  // Verify corpus training measurably reduces BPB on Smith corpus windows.
+  mut m = init_model(53)
+  mut opt = init_optimizer(m, lr: 0.05, weight_decay: 0.0)
+  bpb_start = eval_split_bpb(m, s1.train, 9001, max_windows: 2)
+  mut key = seeded(9002)
+  loop step in 0..3 {
+    (step_key, next_key) = split(take key)
+    key = next_key
+    idx = step % 2
+    if idx < s1.train.size {
+      res = train_step(m, opt, s1.train[idx], 0.5, take step_key)
+      m = res.model
+      opt = res.opt
+    }
+  }
+  bpb_end = eval_split_bpb(m, s1.train, 9001, max_windows: 2)
+  try expect { is_finite(bpb_start) and is_finite(bpb_end) }
+  expect { bpb_end < bpb_start }
+}
+
+fn test_safetensors_checkpoint_bit_exact_roundtrip() -> Result[(), Failed] <Alloc> {
+  m = init_model(77)
+  base = init_model(99)
+  clean = encode_text("fn sq(x: f32) -> f32 \{ x * x \}")
+  loss_before = eval_loss(m, clean, 0.5, seeded(321))
+
+  with memory([])
+  try expect_ok(save_checkpoint("code_synth.safetensors", m))
+  loaded = try expect_ok(load_checkpoint("code_synth.safetensors", base))
+
+  try expect { flow_head_l1_diff(m.head, loaded.head) == 0.0 }
+  reinstalled = try expect_ok(load_checkpoint("code_synth.safetensors", m))
+  loss_after = eval_loss(reinstalled, clean, 0.5, seeded(321))
+  expect { loss_before == loss_after }
+}
+
+fn test_diagnostic_parsing_span_mapping_and_inplace_repair() -> Result[(), Failed] {
+  d_parse = "/tmp/cand.smith:2:14: expected an expression, found `\}`"
+  d_range = "/tmp/cand.smith:11:3: cannot prove that `x * x <= 100`"
+  try expect { parse_error_line(d_parse) == .some(2) }
+  try expect { parse_error_line(d_range) == .some(11) }
+  try expect { parse_error_line("no error here") == .none }
+  try expect { is_parse_error_diag(d_parse) }
+  try expect { not is_parse_error_diag(d_range) }
+
+  t_out = "passed cand_test.smith test_a\npassed cand_test.smith test_b\n2 passed, 0 failed\n"
+  try expect { parse_tests_passed(t_out) == 2 }
+
+  // Graded score monotonicity + MDL brevity bonus.
+  s_bad = compute_synth_score(false, false, 0, 3, 20, .some(1))
+  s_parse = compute_synth_score(true, false, 0, 3, 20, .some(2))
+  s_ver = compute_synth_score(true, true, 0, 3, 20, .none)
+  s_part = compute_synth_score(true, true, 1, 3, 20, .none)
+  s_long = compute_synth_score(true, true, 3, 3, 120, .none)
+  s_short = compute_synth_score(true, true, 3, 3, 30, .none)
+  try expect { s_bad.score < s_parse.score }
+  try expect { s_parse.score < s_ver.score }
+  try expect { s_ver.score < s_part.score }
+  try expect { s_part.score < s_long.score }
+  try expect { s_long.score < s_short.score }
+
+  // Map diagnostic line 2 back to exact token span and verify in-place repair
+  // preserves lines 1 and 3 verbatim while unmasking line 2.
+  src = "fn f() \{\n  x +\n\}\n"
+  tokens = encode_text(src)
+  (ms, me) = line_to_token_span(tokens, 2)
+  // "fn f() {\n" is 9 bytes -> tokens 1..10; "  x +" is tokens 10..15.
+  try expect { ms == 10 and me == 15 }
+
+  m = init_model(61)
+  repaired = apply_diagnostic_repair_step(m, tokens, .some(2), 4, seeded(808))
+  mut untouched = true
+  mut filled = true
+  loop i in 0..32 {
+    if i < ms or i >= me {
+      if repaired.tokens[i] != tokens[i] {
+        untouched = false
+      }
+    } else if repaired.tokens[i] == mask_token() or repaired.tokens[i] < 4 {
+      filled = false
+    }
+  }
+  try expect { untouched }
+  expect { filled }
+}
+
+fn test_compiler_verifier_end_to_end_when_available() -> Result[(), Failed] <Fs, Process, Alloc> {
+  tasks = smith_bench_tasks()
+  try expect { tasks.size == 4 }
+  match resolve_smith_bin("") {
+    .none { .ok(()) }
+    .some(smith_bin) {
+      t0 = tasks[0]
+      ref_score = verify_candidate(
+        smith_bin,
+        t0.reference,
+        t0.tests_source,
+        t0.tests_total,
+        tag: 901,
+      )
+      bad_score = verify_candidate(
+        smith_bin,
+        t0.broken,
+        t0.tests_source,
+        t0.tests_total,
+        tag: 902,
+      )
+      try expect { ref_score.parsed and ref_score.verified }
+      try expect { ref_score.tests_passed == 3 and ref_score.tests_total == 3 }
+      try expect { ref_score.score > 0.9 }
+      try expect { not bad_score.verified }
+      try expect { bad_score.score < ref_score.score }
+      match bad_score.error_line {
+        .some(line) { expect { line >= 1 } }
+        .none { expect { false } }
+      }
+    }
+  }
+}
+
+fn test_scoreboard_row_json_encoding_and_cli_flags() -> Result[(), Failed] <Alloc> {
+  row = ScoreboardRow(
+    commit: "abc1234",
+    params: model_param_count(),
+    config: "D=16,L=1x4deq,T=32,DFM",
+    steps: 10,
+    elapsed_ms: 420,
+    heldout_bpb: 4.25,
+    parse_pct: 75.0,
+    verify_pct: 50.0,
+    pass_at_1: 25.0,
+    repair_at_3: 50.0,
+    tokens_per_sec: 760.0,
+    verified_progs_per_sec: 12.5,
+  )
+  encoded = encode_scoreboard_row(row)
+  try expect { str_contains(encoded, "\"commit\":\"abc1234\"") }
+  try expect { str_contains(encoded, "\"params\":13044") }
+  try expect { str_contains(encoded, "\"heldout_bpb\":") }
+  try expect { str_contains(encoded, "\"parse_pct\":") }
+  try expect { str_contains(encoded, "\"verify_pct\":") }
+  try expect { str_contains(encoded, "\"pass_at_1\":") }
+  try expect { str_contains(encoded, "\"repair_at_3\":") }
+  try expect { str_contains(encoded, "\"tokens_per_sec\":") }
+  try expect { str_contains(encoded, "\"verified_progs_per_sec\":") }
+
+  mut argv: List[str] = []
+  push(mut argv, "--corpus")
+  push(mut argv, "std")
+  push(mut argv, "--steps")
+  push(mut argv, "12")
+  push(mut argv, "--save")
+  push(mut argv, "ckpt.safetensors")
+  push(mut argv, "--bench")
+  push(mut argv, "--smith")
+  push(mut argv, "/usr/bin/smith")
+  parsed = try expect_ok(parse_args(argv))
+  try expect { parsed.corpus == "std" }
+  try expect { parsed.steps == 12 }
+  try expect { parsed.save == "ckpt.safetensors" }
+  try expect { parsed.bench }
+  expect { parsed.smith == "/usr/bin/smith" }
 }

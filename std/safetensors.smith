@@ -95,7 +95,7 @@ fn save_push_f32(buf: take List[Byte], x: f32) -> List[Byte] <Alloc> {
   dst
 }
 
-fn save_write(path: str, buf: take List[Byte]) -> Result[(), SafetensorsError] <fs.Fs> {
+fn save_write(path: str, buf: List[Byte]) -> Result[(), SafetensorsError] <fs.Fs> {
   match fs.write_all(path, buf) {
     .ok(_) { .ok(()) }
     .err(e) { .err(.io(e)) }
@@ -697,13 +697,18 @@ enum StBind {
   tuple: (List[str], Code[()])
 }
 
+enum SaveItem {
+  scalar: Code[()]
+  nd: (Code[()], List[Nat])
+}
+
 struct SaveGen {
   next_tmp: Nat
   binds: List[StBind]
   header: str
   tensor_count: Nat
   byte_offset: Nat
-  elems: List[Code[()]]
+  items: List[SaveItem]
 }
 
 fn st_fresh(next_tmp: mut Nat, _ctx: Code[()]) -> str {
@@ -711,7 +716,15 @@ fn st_fresh(next_tmp: mut Nat, _ctx: Code[()]) -> str {
   if id < 1000000000 {
     next_tmp = id + 1
   }
-  "__st_t{id}"
+  "__st_l{id}"
+}
+
+fn st_fresh_save(next_tmp: mut Nat, _ctx: Code[()]) -> str {
+  id = next_tmp
+  if id < 1000000000 {
+    next_tmp = id + 1
+  }
+  "__st_s{id}"
 }
 
 fn st_wrap_binds(binds: List[StBind], body: Code[()]) -> Code[()] {
@@ -775,34 +788,44 @@ fn dims_product(dims: List[Nat]) -> Nat {
   p
 }
 
-fn emit_push_f32(gen: mut SaveGen, elem: Code[()]) {
-  push(mut gen.elems, elem)
-}
-
-fn emit_save_nd(
-  gen: mut SaveGen,
+fn emit_save_item_loops(
+  buf_name: str,
   val: Code[()],
   dims: List[Nat],
   axis: Nat,
   prefix_idxs: List[Code[()]],
+  next_tmp: mut Nat,
+  rest: Code[()],
   fuel: Nat,
-)
+) -> Code[()]
   decreases fuel
 {
-  if fuel == 0 { return }
-  if axis >= dims.size {
-    emit_push_f32(mut gen, __code_index(val, prefix_idxs))
-    return
+  if fuel == 0 or axis >= dims.size {
+    elem = __code_index(val, prefix_idxs)
+    mut push_args: List[Code[()]] = []
+    push(mut push_args, __code_var(buf_name))
+    push(mut push_args, elem)
+    pushed = __code_call(__code_cast(code { save_push_f32 }), push_args)
+    return __code_assign(buf_name, pushed, rest)
   }
-  n = dims[axis]
-  loop i in 0..n {
-    mut idxs: List[Code[()]] = []
-    loop k in 0..prefix_idxs.size {
-      push(mut idxs, prefix_idxs[k])
-    }
-    push(mut idxs, __code_lit_int(i))
-    emit_save_nd(mut gen, val, dims, axis + 1, idxs, fuel - 1)
+  idx_name = st_fresh_save(mut next_tmp, val)
+  mut next_idxs: List[Code[()]] = []
+  loop k in 0..prefix_idxs.size {
+    push(mut next_idxs, prefix_idxs[k])
   }
+  push(mut next_idxs, __code_var(idx_name))
+  unit_code: Code[()] = __code_cast(code { () })
+  inner = emit_save_item_loops(
+    buf_name,
+    val,
+    dims,
+    axis + 1,
+    next_idxs,
+    mut next_tmp,
+    unit_code,
+    fuel - 1,
+  )
+  __code_loop(idx_name, dims[axis], inner, rest)
 }
 
 fn build_save_ty(
@@ -821,7 +844,7 @@ fn build_save_ty(
   if kind == "f32" {
     empty_dims: List[Nat] = []
     append_header_entry(mut gen, tensor_name(prefix), empty_dims, 4, val)
-    emit_push_f32(mut gen, val)
+    push(mut gen.items, .scalar(val))
     return .none
   }
   if kind == "array" or kind == "matrix" {
@@ -830,8 +853,7 @@ fn build_save_ty(
     if __code_type_kind(elem_ty) == "f32" {
       count = dims_product(dims)
       append_header_entry(mut gen, tensor_name(prefix), dims, comptime_mul(count, 4), val)
-      empty_idxs: List[Code[()]] = []
-      emit_save_nd(mut gen, val, dims, 0, empty_idxs, 16)
+      push(mut gen.items, .nd((val, dims)))
       return .none
     }
     if dims.size == 1 {
@@ -868,7 +890,7 @@ fn build_save_ty(
     fields = __code_type_fields(ty)
     mut tnames: List[str] = []
     loop _ in 0..fields.size {
-      tn = st_fresh(mut gen.next_tmp, val)
+      tn = st_fresh_save(mut gen.next_tmp, val)
       push(mut tnames, tn)
     }
     mut tbind: List[str] = []
@@ -898,15 +920,16 @@ pub fn save[M](path: Code[str], model: Code[M]) -> Code[Result[(), SafetensorsEr
   mc = __code_cast(model)
   ty = __code_type(mc)
   mut next_tmp: Nat = 0
-  pname = st_fresh(mut next_tmp, pc)
-  mname = st_fresh(mut next_tmp, mc)
+  pname = st_fresh_save(mut next_tmp, pc)
+  mname = st_fresh_save(mut next_tmp, mc)
+  buf_name = st_fresh_save(mut next_tmp, pc)
   mut gen = SaveGen(
     next_tmp: next_tmp,
     binds: [],
     header: "\{",
     tensor_count: 0,
     byte_offset: 0,
-    elems: [],
+    items: [],
   )
   save_err = build_save_ty(ty, "", __code_var(mname), mut gen, 64)
   match save_err {
@@ -917,21 +940,38 @@ pub fn save[M](path: Code[str], model: Code[M]) -> Code[Result[(), SafetensorsEr
   mut init_args: List[Code[()]] = []
   push(mut init_args, __code_lit_str(header_str))
   push(mut init_args, __code_lit_int(gen.byte_offset))
-  mut buf_expr = __code_call(__code_cast(code { save_init }), init_args)
-  loop i in 0..gen.elems.size {
-    mut push_args: List[Code[()]] = []
-    push(mut push_args, buf_expr)
-    push(mut push_args, gen.elems[i])
-    buf_expr = __code_call(__code_cast(code { save_push_f32 }), push_args)
-  }
+  init_call = __code_call(__code_cast(code { save_init }), init_args)
+  buf_ty = __code_type(__code_cast(code { save_init("", 0) }))
+
   mut write_args: List[Code[()]] = []
   push(mut write_args, __code_var(pname))
-  push(mut write_args, buf_expr)
-  final_call = __code_call(__code_cast(code { save_write }), write_args)
+  push(mut write_args, __code_var(buf_name))
+  mut body: Code[()] = __code_call(__code_cast(code { save_write }), write_args)
+  n_items = gen.items.size
+  loop k in 0..n_items {
+    if k < n_items {
+      idx: Nat = n_items - 1 - k
+      body = match gen.items[idx] {
+        .scalar(el) {
+          mut push_args: List[Code[()]] = []
+          push(mut push_args, __code_var(buf_name))
+          push(mut push_args, el)
+          pushed = __code_call(__code_cast(code { save_push_f32 }), push_args)
+          __code_assign(buf_name, pushed, body)
+        }
+        .nd((arr, dims)) {
+          empty_idxs: List[Code[()]] = []
+          looped = emit_save_item_loops(buf_name, arr, dims, 0, empty_idxs, mut gen.next_tmp, body, 16)
+          looped
+        }
+      }
+    }
+  }
+  with_buf = __code_bind_mut(buf_name, buf_ty, init_call, body)
   mut prefix_binds: List[StBind] = []
   push(mut prefix_binds, .single((pname, pc)))
   push(mut prefix_binds, .single((mname, mc)))
-  inner = st_wrap_binds(gen.binds, final_call)
+  inner = st_wrap_binds(gen.binds, with_buf)
   __code_cast(st_wrap_binds(prefix_binds, inner))
 }
 

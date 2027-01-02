@@ -1,0 +1,296 @@
+use model (CodeSynthModel, eval_loss)
+use std.alloc (arena)
+use std.float (ln)
+use std.fs (Fs, read_text)
+use std.int (saturating_add)
+use std.list (push)
+use std.process (Process, run)
+use std.random (seeded, split)
+use std.text (append, append_ascii, finish, from_utf8, new)
+use vocab (TokenId, bos_token, eos_token, pad_token)
+
+// Deterministic train and strictly held-out validation token windows sliced
+// from a corpus of `.smith` source files.
+pub struct CorpusSplit {
+  pub train: List[[32]TokenId]
+  pub val: List[[32]TokenId]
+  pub file_count: Nat
+  pub total_bytes: Nat
+}
+
+fn is_whitespace_byte(b: Byte) -> bool {
+  b == ' ' or b == '\t' or b == '\n' or b == 13
+}
+
+// Encodes a byte slice `src[start..end]` (up to 30 bytes) into `[32]TokenId`
+// matching `vocab.encode_text` (`[BOS, bytes..., EOS, PAD...]`).
+fn encode_window(src: str, start: Nat, end: Nat) -> [32]TokenId {
+  raw_len: Nat = if end > start { end - start } else { 0 }
+  content_len: 0..31 = if raw_len < 30 { raw_len } else { 30 }
+  mut tokens: [32]TokenId = for _ { pad_token() }
+  tokens[0] = bos_token()
+  loop j in 0..content_len {
+    idx = saturating_add(start, j)
+    if idx < src.size {
+      b: Byte = src[idx]
+      tokens[j + 1] = b + 4
+    }
+  }
+  tokens[content_len + 1] = eos_token()
+  tokens
+}
+
+// Returns true when `src[start..end]` contains at least 4 non-whitespace bytes.
+fn has_code_content(src: str, start: Nat, end: Nat) -> bool {
+  mut non_ws: Nat = 0
+  if start < end and end <= src.size {
+    loop i in start..end {
+      if not is_whitespace_byte(src[i]) {
+        if non_ws < 4 {
+          non_ws = non_ws + 1
+        }
+      }
+    }
+  }
+  non_ws >= 4
+}
+
+// Slices a single `.smith` source string into up to `max_windows` fixed-width
+// 32-token windows advancing by `stride` bytes.
+pub fn slice_source_windows(
+  src: str;
+  max_windows: Nat = 8,
+  stride: Pos = 24,
+) -> List[[32]TokenId] <Alloc> {
+  mut windows: List[[32]TokenId] = []
+  if src.size == 0 or max_windows == 0 {
+    return windows
+  }
+  mut pos: Nat = 0
+  loop _ in 0..src.size {
+    if pos >= src.size or windows.size >= max_windows {
+      break
+    }
+    rem: Nat = src.size - pos
+    end: Nat = if rem < 30 { src.size } else { pos + 30 }
+    if has_code_content(src, pos, end) {
+      push(mut windows, encode_window(src, pos, end))
+    }
+    if rem <= stride {
+      break
+    }
+    pos = pos + stride
+  }
+  windows
+}
+
+// Deterministically splits a list of `.smith` source texts into train and
+// strictly held-out validation windows (80/20 split by file index so no file
+// leaks between train and val whenever 2 or more files are provided).
+pub fn split_sources(
+  sources: List[str];
+  max_windows_per_file: Nat = 8,
+  stride: Pos = 24,
+) -> CorpusSplit <Alloc> {
+  mut train: List[[32]TokenId] = []
+  mut val: List[[32]TokenId] = []
+  mut total_bytes: Nat = 0
+  n = sources.size
+
+  if n == 1 {
+    src = sources[0]
+    total_bytes = src.size
+    wins = slice_source_windows(src, max_windows: max_windows_per_file, stride: stride)
+    val_start: Nat = if wins.size >= 2 { (wins.size * 4) / 5 } else { wins.size }
+    loop j in 0..wins.size {
+      if j >= val_start {
+        push(mut val, wins[j])
+      } else {
+        push(mut train, wins[j])
+      }
+    }
+    return CorpusSplit(train: train, val: val, file_count: 1, total_bytes: total_bytes)
+  }
+
+  loop i in 0..n {
+    src = sources[i]
+    if total_bytes <= 1000000000000 - src.size {
+      total_bytes = total_bytes + src.size
+    }
+    is_val = if n < 5 {
+      i + 1 == n
+    } else {
+      i % 5 == 4
+    }
+    wins = slice_source_windows(src, max_windows: max_windows_per_file, stride: stride)
+    loop j in 0..wins.size {
+      if is_val {
+        push(mut val, wins[j])
+      } else {
+        push(mut train, wins[j])
+      }
+    }
+  }
+
+  CorpusSplit(train: train, val: val, file_count: n, total_bytes: total_bytes)
+}
+
+// Built-in deterministic mini corpus of valid Smith snippets used when no
+// external `--corpus` directory is supplied (keeps default smoke runs fast and
+// self-contained).
+pub fn builtin_corpus() -> List[str] <Alloc> {
+  mut files: List[str] = []
+  push(mut files, "fn sq(x: f32) -> f32 \{ x * x \}\nfn add(a: f32, b: f32) -> f32 \{ a + b \}\n")
+  push(mut files, "fn abs_i(x: -100..100) -> 0..101 \{\n  if x < 0 \{ 0 - x \} else \{ x \}\n\}\n")
+  push(mut files, "fn clamp_u(x: -100..100) -> 0..101 \{\n  if x < 0 \{ 0 \} else if x > 100 \{ 100 \} else \{ x \}\n\}\n")
+  push(mut files, "fn sum_n(n: 0..16) -> 0..256 \{\n  mut acc: 0..256 = 0\n  loop i in 0..n \{ acc = acc + i \}\n  acc\n\}\n")
+  push(mut files, "enum Sign \{ neg\n  zero\n  pos \}\nfn sign(x: -10..10) -> Sign \{\n  if x < 0 \{ .neg \} else if x == 0 \{ .zero \} else \{ .pos \}\n\}\n")
+  files
+}
+
+fn shell_quote(s: str) -> str <Alloc> {
+  mut buf = new()
+  append_ascii(mut buf, 39)
+  loop i in 0..s.size {
+    b = s[i]
+    if b == 39 {
+      append(mut buf, "'\\''")
+    } else if b < 128 {
+      append_ascii(mut buf, b)
+    } else {
+      match from_utf8(s.bytes[i..i + 1]) {
+        .ok(ch) { append(mut buf, ch) }
+        .err(_) { }
+      }
+    }
+  }
+  append_ascii(mut buf, 39)
+  finish(take buf)
+}
+
+fn split_nonempty_lines(text: str) -> List[str] <Alloc> {
+  mut lines: List[str] = []
+  mut start: Nat = 0
+  loop i in 0..text.size {
+    if text[i] == '\n' {
+      mut end: Nat = i
+      if end > start and text[end - 1] == 13 {
+        end = end - 1
+      }
+      if end > start and start <= end and end <= text.bytes.size {
+        match from_utf8(text.bytes[start..end]) {
+          .ok(line) { push(mut lines, line) }
+          .err(_) { }
+        }
+      }
+      start = i + 1
+    }
+  }
+  if start < text.size and start <= text.bytes.size {
+    mut end: Nat = text.size
+    if end > start and text[end - 1] == 13 {
+      end = end - 1
+    }
+    if end > start {
+      match from_utf8(text.bytes[start..end]) {
+        .ok(line) { push(mut lines, line) }
+        .err(_) { }
+      }
+    }
+  }
+  lines
+}
+
+// Discovers and loads real `.smith` source files from `dir` in deterministic
+// lexicographical order, then splits them 80/20 by file index into train and
+// strictly held-out validation windows.
+pub fn load_corpus_dir(
+  dir: str;
+  max_files: Nat = 32,
+  max_windows_per_file: Nat = 8,
+  stride: Pos = 24,
+) -> Result[CorpusSplit, str] <Fs, Process, Alloc> {
+  if dir.size == 0 {
+    return .ok(split_sources(builtin_corpus(), max_windows_per_file: max_windows_per_file, stride: stride))
+  }
+  list_path = "/tmp/smith_code_synth_corpus_files.txt"
+  qdir = shell_quote(dir)
+  qlist = shell_quote(list_path)
+  cmd = "find {qdir} -maxdepth 2 -type f -name '*.smith' | LC_ALL=C sort > {qlist}"
+  code = match run("/bin/sh", ["-c", cmd]) {
+    .ok(c) { c }
+    .err(e) { return .err("failed to scan corpus dir `{dir}`: {e}") }
+  }
+  if code != 0 {
+    _ = run("/bin/rm", ["-f", list_path])
+    return .err("corpus directory `{dir}` could not be scanned (exit {code})")
+  }
+  manifest = match read_text(list_path) {
+    .ok(t) { t }
+    .err(e) {
+      _ = run("/bin/rm", ["-f", list_path])
+      return .err("failed to read corpus manifest: {e}")
+    }
+  }
+  _ = run("/bin/rm", ["-f", list_path])
+
+  paths = split_nonempty_lines(manifest)
+  limit: Nat = if paths.size < max_files { paths.size } else { max_files }
+  mut sources: List[str] = []
+  loop i in 0..limit {
+    if i < paths.size {
+      with arena()
+      path = paths[i]
+      match read_text(path) {
+        .ok(src) { push(mut sources, src) }
+        .err(_) { }
+      }
+    }
+  }
+  if sources.size == 0 {
+    return .err("no `.smith` files found in `{dir}`")
+  }
+  .ok(split_sources(sources, max_windows_per_file: max_windows_per_file, stride: stride))
+}
+
+// Converts natural-log masked cross-entropy (nats per UTF-8 byte token) to
+// bits-per-byte (`BPB = ce / ln(2)`).
+pub fn ce_to_bpb(ce: f32) -> f32 {
+  ce / ln(2.0)
+}
+
+// Evaluates mean masked cross-entropy (nats) over up to `max_windows` windows
+// using deterministic Threefry masks.
+pub fn eval_split_ce(
+  model: CodeSynthModel,
+  windows: List[[32]TokenId],
+  seed: u64;
+  t: f32 = 0.5,
+  max_windows: Nat = 16,
+) -> f32 {
+  if windows.size == 0 or max_windows == 0 {
+    return 0.0
+  }
+  count: Nat = if windows.size < max_windows { windows.size } else { max_windows }
+  mut key = seeded(seed)
+  mut total: f32 = 0.0
+  loop i in 0..count {
+    if i < windows.size {
+      (win_key, next_key) = split(take key)
+      key = next_key
+      total = total + eval_loss(model, windows[i], t, take win_key)
+    }
+  }
+  total / float(count)
+}
+
+// Evaluates held-out bits-per-byte (BPB) on a validation split.
+pub fn eval_split_bpb(
+  model: CodeSynthModel,
+  windows: List[[32]TokenId],
+  seed: u64;
+  t: f32 = 0.5,
+  max_windows: Nat = 16,
+) -> f32 {
+  ce_to_bpb(eval_split_ce(model, windows, seed, t: t, max_windows: max_windows))
+}

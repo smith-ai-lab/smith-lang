@@ -3624,6 +3624,10 @@ impl<'a> Evaluator<'a> {
                 }
                 Some(mk(String::new(), pargs, false))
             }
+            Ty::List(of) => {
+                let inner = self.ty_to_parser_type(of.first()?, pos)?;
+                Some(mk("List".to_string(), vec![inner], false))
+            }
             Ty::Array(of, n) => {
                 let inner = self.ty_to_parser_type(of.first()?, pos)?;
                 let mut t = mk(String::new(), vec![inner], false);
@@ -5372,9 +5376,22 @@ impl<'a> Evaluator<'a> {
                         cloned
                     }
                     Some(Expr::Name { name, pos: npos }) => {
-                        let callee = self
-                            .defs
-                            .function(*npos, name)
+                        let fn_id = self.defs.function(*npos, name);
+                        if let Some(f) = fn_id {
+                            for (arg, param) in
+                                args.iter_mut().zip(&self.defs.file.functions[f].params)
+                            {
+                                if param.mutable && matches!(arg.value, Expr::Name { .. }) {
+                                    arg.mutable = Some(pos);
+                                } else if param.take
+                                    && !param.mutable
+                                    && matches!(arg.value, Expr::Name { .. })
+                                {
+                                    arg.take = Some(pos);
+                                }
+                            }
+                        }
+                        let callee = fn_id
                             .map(|f| self.defs.file.functions[f].name.clone())
                             .unwrap_or_else(|| name.clone());
                         Call {
