@@ -4,8 +4,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::cache::Sha256;
 use crate::scalar::Datum;
+use crate::sha256::Sha256;
 
 /// A defined global function symbol in a relocatable object file's primary
 /// `.text` / `__text` section (used for module-specific C-ABI export thunks).

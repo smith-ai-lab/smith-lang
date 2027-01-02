@@ -22,7 +22,7 @@ mod pe;
 mod shrink_wrap;
 pub mod spirv;
 pub mod vulkan;
-pub(crate) mod wasm;
+pub mod wasm;
 pub use wasm::check_modules_with;
 mod wasm_code;
 pub mod wasm_component;

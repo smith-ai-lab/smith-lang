@@ -17,7 +17,7 @@ pub use smith_syntax::lexer;
 pub use smith_syntax::parser;
 pub mod project;
 pub use smith_scalar::scalar;
-pub mod target;
+pub use smith_target::target;
 pub mod testing;
 pub mod timings;
 mod values;

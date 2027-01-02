@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 #[path = "src/divide.rs"]
 mod divide;
-#[path = "src/cache/sha256.rs"]
+#[path = "crates/smith-scalar/src/sha256.rs"]
 mod sha256;
 
 /// The groups, as the constant a file declares and the function that gives

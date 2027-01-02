@@ -8,6 +8,7 @@
 pub mod hash;
 pub mod scalar;
 pub mod scalar_codec;
+pub mod sha256;
 pub mod structure;
 pub mod work;
 
