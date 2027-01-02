@@ -1181,6 +1181,23 @@ impl<'a> Lowering<'a> {
                 return self.call_runtime(out, kind, args, vec![BYTE])[0];
             }
             Ty::List(of) | Ty::Slice(of) => return self.equal_elements(out, &of[0], a, b),
+            Ty::Array(of, n) => {
+                if self.is_boxed_array(ty) {
+                    let len = out.int(form::Bits::B64, i128::from(*n));
+                    return self.equal_elements(out, &of[0], &[a[0], len], &[b[0], len]);
+                }
+                let size = self.size(&of[0]);
+                let pairs: Vec<_> = (0..*n as usize)
+                    .map(|k| {
+                        (
+                            &of[0],
+                            a[k * size..(k + 1) * size].to_vec(),
+                            b[k * size..(k + 1) * size].to_vec(),
+                        )
+                    })
+                    .collect();
+                return self.all_equal(out, &pairs);
+            }
             Ty::Enum(e, args) => {
                 let layout = self.layout(*e, args);
                 let bool_types = self.scalars(&defs.bool_ty());
