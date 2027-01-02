@@ -1418,9 +1418,15 @@ struct Out<'a> {
     field_homes: HashMap<(String, Vec<String>), Home>,
     /// Deferred temporary drops scoped to each enclosing statement, so a
     /// temporary list passed to a lending call or operator stays alive until
-    /// after the statement finishes using it.
-    temp_drops: Vec<Vec<(Ty, Vec<form::Value>)>>,
+    /// after the statement finishes using it. The optional `B8` flag guards
+    /// drops for mixed-ownership `if`/`match` joins (drop only when non-zero).
+    temp_drops: Vec<Vec<TempDrop>>,
+    /// Propagated `B8` owned flag from a nested mixed-ownership `match`/`if`.
+    last_mixed_flag: Option<form::Value>,
 }
+
+/// A deferred temporary drop: `(type, scalar_values, optional_b8_guard)`.
+type TempDrop = (Ty, Vec<form::Value>, Option<form::Value>);
 
 /// The kind of pure elementwise array producer deferred for fusion.
 #[derive(Clone)]
@@ -1791,6 +1797,7 @@ impl<'a> Out<'a> {
             fused_scalars: HashMap::new(),
             field_homes: HashMap::new(),
             temp_drops: Vec::new(),
+            last_mixed_flag: None,
         };
         out.new_block();
         out
@@ -3571,10 +3578,33 @@ impl<'a> Lowering<'a> {
         out.join(&[], vec![(free_end, Vec::new()), (skip_end, Vec::new())]);
     }
 
+    /// Drops a deferred temporary value, guarded by `owned_flag != 0` when
+    /// `owned_flag` is `Some`.
+    pub(super) fn drop_temp_entry(
+        &mut self,
+        out: &mut Out<'a>,
+        ty: &Ty,
+        values: &[form::Value],
+        owned_flag: Option<form::Value>,
+    ) {
+        if let Some(cond) = owned_flag {
+            let arms = out.switch(cond, 2);
+            let (skip_block, drop_block) = (arms[0], arms[1]);
+            out.current = drop_block;
+            self.drop_value(out, ty, values);
+            let drop_end = out.current;
+            out.current = skip_block;
+            let skip_end = out.current;
+            out.join(&[], vec![(skip_end, Vec::new()), (drop_end, Vec::new())]);
+        } else {
+            self.drop_value(out, ty, values);
+        }
+    }
+
     /// Drops a list of deferred temporary values in reverse order of creation.
-    fn drain_temps(&mut self, out: &mut Out<'a>, temps: Vec<(Ty, Vec<form::Value>)>) {
-        for (ty, values) in temps.into_iter().rev() {
-            self.drop_value(out, &ty, &values);
+    fn drain_temps(&mut self, out: &mut Out<'a>, temps: Vec<TempDrop>) {
+        for (ty, values, cond) in temps.into_iter().rev() {
+            self.drop_temp_entry(out, &ty, &values, cond);
         }
     }
 
@@ -3582,7 +3612,7 @@ impl<'a> Lowering<'a> {
     /// via `return` or `break`) without popping the outer scopes so sibling
     /// control-flow paths and enclosing statements still see their own scopes.
     pub(super) fn drop_active_temps(&mut self, out: &mut Out<'a>, from_depth: usize) {
-        let all: Vec<(Ty, Vec<form::Value>)> = out
+        let all: Vec<TempDrop> = out
             .temp_drops
             .get(from_depth..)
             .unwrap_or_default()
@@ -3590,8 +3620,8 @@ impl<'a> Lowering<'a> {
             .rev()
             .flat_map(|scope| scope.iter().rev().cloned())
             .collect();
-        for (ty, values) in all {
-            self.drop_value(out, &ty, &values);
+        for (ty, values, cond) in all {
+            self.drop_temp_entry(out, &ty, &values, cond);
         }
     }
 
@@ -4688,7 +4718,7 @@ impl<'a> Lowering<'a> {
         // enclosing statement finishes using it.
         if self.typed.drops.temps.contains(&addr(expr)) && !self.holds_none(&ty) {
             if let Some(scope) = out.temp_drops.last_mut() {
-                scope.push((ty.clone(), values.clone()));
+                scope.push((ty.clone(), values.clone(), None));
             } else {
                 self.drop_value(out, &ty, &values);
             }

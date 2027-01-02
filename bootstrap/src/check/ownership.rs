@@ -328,6 +328,21 @@ pub(super) struct Drops {
     /// The struct update calls whose base expression is consumed (moved or
     /// temporary), so overridden non-`Copy` fields of the base must be dropped.
     pub(super) consumed_updates: HashSet<usize>,
+    /// Mixed-ownership `match`/`if` expressions under `Flow::Lend` (where some
+    /// arms borrow an outer place and others yield a newly-owned value): maps
+    /// `addr(m)` to `(owned_arm_addrs, drop_here)`.
+    pub(super) mixed_match_temps: HashMap<usize, (HashSet<usize>, bool)>,
+}
+
+/// Ownership classification of non-diverging arms of a `match`/`if` under `Flow::Lend`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MatchOwnership {
+    /// Every non-diverging arm borrows an outer place.
+    Borrowed,
+    /// Every non-diverging arm yields a newly-owned value.
+    AllOwned,
+    /// Some non-diverging arms borrow an outer place and others yield a newly-owned value.
+    Mixed,
 }
 
 /// The name a loop over a value that is not a name keeps it in.
@@ -818,6 +833,10 @@ struct Walk<'a> {
     marking: HashMap<usize, usize>,
     /// Active `for` loops' consumed `SplitKeys` places: `(place_path, slot_name, lambda_depth)`.
     for_split_keys: Vec<Vec<(Path, String, usize)>>,
+    /// Whether the `Expr::Match` being evaluated is nested as the tail of a
+    /// mixed-ownership outer `Expr::Match` arm (so its owned flag propagates up
+    /// instead of dropping here).
+    propagating_mixed: bool,
 }
 
 /// The places of the expressions of `f` that give back a value a parameter
@@ -906,6 +925,7 @@ pub(super) fn check(
         unmarked: Vec::new(),
         marking: HashMap::new(),
         for_split_keys: Vec::new(),
+        propagating_mixed: false,
     };
     let flow = if f.result.is_some() || crate::parser::value_name(&f.name).is_some() {
         Flow::Returned
@@ -1178,10 +1198,14 @@ impl<'a> Walk<'a> {
     }
 
     /// Whether a value that is read by fields is made where it is read, as
-    /// the result of a call, and so is bound to no name.
-    fn made_root(e: &Expr) -> bool {
+    /// the result of a call or an owned `if`/`match`, and so is bound to no name.
+    fn made_root(&self, e: &Expr) -> bool {
         match e {
-            Expr::Field { of, .. } => Self::made_root(of),
+            Expr::Field { of, .. } => self.made_root(of),
+            Expr::Match(m) => matches!(
+                self.classify_match_ownership(m),
+                Some(MatchOwnership::AllOwned | MatchOwnership::Mixed)
+            ),
             e => matches!(
                 e,
                 Expr::Call(_) | Expr::Tuple { .. } | Expr::List { .. } | Expr::Case { .. }
@@ -1189,35 +1213,77 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// Whether any arm of `m` yields a newly-owned value (a made expression or
-    /// a binding introduced inside the arm) rather than only lending an outer
-    /// place.
-    fn match_produces_owned(&self, m: &Match) -> bool {
-        m.arms.iter().any(|arm| {
-            matches!(
-                arm.body.last(),
-                Some(Stmt::Expr(tail)) if self.expr_produces_owned(tail)
-            )
-        })
+    /// Classifies whether the non-diverging arms of `m` borrow outer places,
+    /// all yield newly-owned values, or mix both. Returns `None` when every arm
+    /// diverges.
+    fn classify_match_ownership(&self, m: &Match) -> Option<MatchOwnership> {
+        let mut has_owned = false;
+        let mut has_borrowed = false;
+        for arm in &m.arms {
+            match arm.body.last() {
+                Some(Stmt::Expr(tail)) => match self.classify_expr_ownership(tail) {
+                    None => {}
+                    Some(MatchOwnership::AllOwned) => has_owned = true,
+                    Some(MatchOwnership::Borrowed) => has_borrowed = true,
+                    Some(MatchOwnership::Mixed) => {
+                        has_owned = true;
+                        has_borrowed = true;
+                    }
+                },
+                _ => has_borrowed = true,
+            }
+        }
+        match (has_owned, has_borrowed) {
+            (false, false) => None,
+            (true, false) => Some(MatchOwnership::AllOwned),
+            (false, true) => Some(MatchOwnership::Borrowed),
+            (true, true) => Some(MatchOwnership::Mixed),
+        }
     }
 
-    fn expr_produces_owned(&self, e: &Expr) -> bool {
+    fn classify_expr_ownership(&self, e: &Expr) -> Option<MatchOwnership> {
         match e {
-            Expr::Match(inner) => self.match_produces_owned(inner),
-            Expr::Call(_) | Expr::Tuple { .. } | Expr::List { .. } | Expr::Case { .. } => true,
+            Expr::Return { .. } | Expr::Break { .. } => None,
+            Expr::Match(inner) => self.classify_match_ownership(inner),
+            Expr::Call(_) | Expr::Tuple { .. } | Expr::List { .. } | Expr::Case { .. } => {
+                Some(MatchOwnership::AllOwned)
+            }
             Expr::Field { of, .. } => {
                 if let Some((root, _)) = self.place(e) {
-                    !self.visible.iter().any(|(n, _)| *n == root)
-                        && !self.f.params.iter().any(|p| p.name == root)
+                    if self.visible.iter().any(|(n, _)| *n == root)
+                        || self.f.params.iter().any(|p| p.name == root)
+                    {
+                        Some(MatchOwnership::Borrowed)
+                    } else {
+                        Some(MatchOwnership::AllOwned)
+                    }
                 } else {
-                    self.expr_produces_owned(of)
+                    self.classify_expr_ownership(of)
                 }
             }
-            Expr::Name { .. } => self.place(e).is_some_and(|(root, _)| {
-                !self.visible.iter().any(|(n, _)| *n == root)
+            Expr::Name { .. } => {
+                if let Some((root, _)) = self.place(e)
+                    && !self.visible.iter().any(|(n, _)| *n == root)
                     && !self.f.params.iter().any(|p| p.name == root)
-            }),
-            _ => false,
+                {
+                    Some(MatchOwnership::AllOwned)
+                } else {
+                    Some(MatchOwnership::Borrowed)
+                }
+            }
+            _ => Some(MatchOwnership::Borrowed),
+        }
+    }
+
+    fn check_temp_discard(&mut self, e: &Expr) {
+        if let Some(ty) = self.value_type(e)
+            && let Some(cause) = undiscardable(self.defs, self.scope, ty)
+        {
+            let (why, fix) = why_dropped(self.defs, self.scope, ty, cause);
+            let message = format!("this value is dropped, as nothing takes it{why}");
+            if let Some(error) = self.error(e.pos(), message) {
+                error.fix = Some(fix);
+            }
         }
     }
 
@@ -1783,8 +1849,7 @@ impl<'a> Walk<'a> {
             }
             Expr::Name { .. } => Eval::none(),
             Expr::Field { of, name, .. } => {
-                let made = Self::made_root(of)
-                    || matches!(&**of, Expr::Match(m) if self.match_produces_owned(m));
+                let made = self.made_root(of);
                 let is_list_size =
                     name == "size" && matches!(self.types.get(&addr(&**of)), Some(Ty::List(_)));
                 let read_only = is_list_size
@@ -1861,24 +1926,50 @@ impl<'a> Walk<'a> {
                 }
             }
             Expr::Match(m) => {
-                let owns_result = matches!(flow, Flow::Lend)
+                let propagate = std::mem::take(&mut self.propagating_mixed);
+                let kind = if matches!(flow, Flow::Lend)
                     && self.value_type(e).is_some_and(|ty| self.holds(ty))
-                    && self.match_produces_owned(m);
-                let arm_flow = if owns_result { Flow::Bind } else { flow };
-                let out = self.matching(st, m, arm_flow);
-                if owns_result && !projected && out.lent.is_none() {
-                    if let Some(ty) = self.value_type(e)
-                        && let Some(cause) = undiscardable(self.defs, self.scope, ty)
-                    {
-                        let (why, fix) = why_dropped(self.defs, self.scope, ty, cause);
-                        let message = format!("this value is dropped, as nothing takes it{why}");
-                        if let Some(error) = self.error(e.pos(), message) {
-                            error.fix = Some(fix);
+                {
+                    self.classify_match_ownership(m)
+                } else {
+                    None
+                };
+                match kind {
+                    Some(MatchOwnership::AllOwned) => {
+                        let mut owned_arms = HashSet::new();
+                        let out = self.matching(st, m, Flow::Bind, Some((&mut owned_arms, true)));
+                        if !projected {
+                            if out.lent.is_none() {
+                                if !propagate {
+                                    self.check_temp_discard(e);
+                                    self.drops.temps.insert(addr(e));
+                                }
+                            } else if !owned_arms.is_empty() {
+                                if !propagate {
+                                    self.check_temp_discard(e);
+                                }
+                                self.drops
+                                    .mixed_match_temps
+                                    .insert(addr(m), (owned_arms, !propagate));
+                            }
                         }
+                        out
                     }
-                    self.drops.temps.insert(addr(e));
+                    Some(MatchOwnership::Mixed) => {
+                        let mut owned_arms = HashSet::new();
+                        let out = self.matching(st, m, Flow::Lend, Some((&mut owned_arms, false)));
+                        if !projected {
+                            if !propagate {
+                                self.check_temp_discard(e);
+                            }
+                            self.drops
+                                .mixed_match_temps
+                                .insert(addr(m), (owned_arms, !propagate));
+                        }
+                        out
+                    }
+                    _ => self.matching(st, m, flow, None),
                 }
-                out
             }
             Expr::Arith { left, right, .. } => {
                 self.eval(st, left, Flow::Lend);
@@ -2527,7 +2618,13 @@ impl<'a> Walk<'a> {
         }
     }
 
-    fn matching(&mut self, st: &mut State, m: &Match, flow: Flow) -> Eval {
+    fn matching(
+        &mut self,
+        st: &mut State,
+        m: &Match,
+        flow: Flow,
+        mut mixed_owned: Option<(&mut HashSet<usize>, bool)>,
+    ) -> Eval {
         let part = !matches!(m.form, Form::Is)
             && (self.types.get(&addr(&m.of))).is_some_and(|ty| {
                 let ty = ty.clone();
@@ -2567,6 +2664,18 @@ impl<'a> Walk<'a> {
         let mut borrows = Vec::new();
         let mut ends: Vec<(&Arm, State)> = Vec::new();
         for arm in &m.arms {
+            let (arm_flow, arm_is_owned, arm_is_mixed) = match &mixed_owned {
+                Some((_, true)) => (Flow::Bind, true, false),
+                Some((_, false)) => match arm.body.last() {
+                    Some(Stmt::Expr(tail)) => match self.classify_expr_ownership(tail) {
+                        Some(MatchOwnership::AllOwned) => (Flow::Bind, true, false),
+                        Some(MatchOwnership::Mixed) => (Flow::Lend, false, true),
+                        _ => (Flow::Lend, false, false),
+                    },
+                    _ => (Flow::Lend, false, false),
+                },
+                None => (flow, false, false),
+            };
             let mut arm_st = start.clone();
             self.depth += 1;
             self.bind_pattern(&mut arm_st, &arm.pattern, &scrutinee_res.lent);
@@ -2577,7 +2686,16 @@ impl<'a> Walk<'a> {
                 }
                 self.borrow_pattern(&mut arm_st, &arm.pattern, &ty, &scrutinee_res.borrows);
             }
-            let arm_res = self.block(&mut arm_st, &arm.body, flow);
+            let prev_prop = std::mem::replace(&mut self.propagating_mixed, arm_is_mixed);
+            let arm_res = self.block(&mut arm_st, &arm.body, arm_flow);
+            self.propagating_mixed = prev_prop;
+            if let Some((owned_arms, _)) = mixed_owned.as_mut()
+                && arm_is_owned
+                && arm_res.lent.is_none()
+                && arm_st.is_some()
+            {
+                owned_arms.insert(addr(arm));
+            }
             lent = lent.or(arm_res.lent);
             merge_borrows(&mut borrows, arm_res.borrows);
             // What the pattern bound ends with the arm.
