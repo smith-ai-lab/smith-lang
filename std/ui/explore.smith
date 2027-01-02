@@ -1,0 +1,2202 @@
+use std.float (exp, fixed, ln)
+use std.int (wrapping_add)
+use std.json (encode)
+use std.list (copy, push)
+use std.random (Words, threefry)
+use std.style (Color as StyleColor, Rgba, resolve_color)
+use std.test (Failed, choice_tape, draw_u64)
+use std.text (Text, append, encode as encode_char, finish, from_utf8, new as new_text)
+use std.ui (
+  FormField,
+  IdbDeleteOp,
+  IdbGetOp,
+  IdbListOp,
+  IdbSetOp,
+  InputEvent,
+  PopstateEvent,
+  Rect as UiRect,
+  RequestAnimationFrameOp,
+  SetAttrOp,
+  SetCheckedOp,
+  SetTimeoutOp,
+  SetValueOp,
+  StorageSetOp,
+  SubmitEvent,
+  SwapMode as UiSwapMode,
+  SwapOp,
+  Ui,
+  UiOp,
+  WebAuthnOp,
+)
+use std.view (
+  Attr,
+  Color as ViewColor,
+  Element,
+  LayoutBox,
+  Node,
+  SwapMode as ViewSwapMode,
+  element_attr,
+  layout as view_layout,
+  parse as view_parse,
+  patch_node,
+  set_node_attr,
+)
+
+// ============================================================================
+// Interactive element types & extractors
+// ============================================================================
+
+// An interactive `<a>` element extracted from a `std.view.Node` tree.
+pub struct LinkInfo {
+  pub id: str
+  pub href: str
+  pub text: str
+  pub action: str
+  pub arg: str
+  pub disabled: bool
+}
+
+// An interactive button element extracted from a `std.view.Node` tree.
+pub struct ButtonInfo {
+  pub id: str
+  pub text: str
+  pub action: str
+  pub arg: str
+  pub button_type: str
+  pub disabled: bool
+}
+
+// An interactive `<input>`, `<textarea>`, or `<select>` element extracted from
+// a `std.view.Node` tree.
+pub struct InputInfo {
+  pub id: str
+  pub name: str
+  pub input_type: str
+  pub value: str
+  pub checked: bool
+  pub disabled: bool
+  pub input_action: str
+  pub change_action: str
+  pub arg: str
+}
+
+// An interactive `<form>` element extracted from a `std.view.Node` tree.
+pub struct FormInfo {
+  pub id: str
+  pub action_url: str
+  pub submit_action: str
+  pub arg: str
+  pub fields: List[str]
+}
+
+// A single autonomous UI action discovered from a `UiState` and replayed
+// during exploration and trace shrinking.
+pub enum UiAction {
+  click_button: (str, str, str)
+  click_link: (str, str, str)
+  input_text: (str, str, str, str)
+  toggle_check: (str, str, str, bool)
+  submit_form: (str, str, str)
+  navigate: str
+}
+
+impl Repr[UiAction] {
+  fn repr(value: UiAction) -> str <Alloc> {
+    match value {
+      .click_button(info) {
+        (label, action, _payload) = info
+        if label.size > 0 {
+          "click_button(\"{label}\", \"{action}\")"
+        } else {
+          "click_button(\"{action}\")"
+        }
+      }
+      .click_link(info) {
+        (href, action, _payload) = info
+        if action.size > 0 {
+          "click_link(\"{href}\", \"{action}\")"
+        } else {
+          "click_link(\"{href}\")"
+        }
+      }
+      .input_text(info) {
+        (target, _name, _action, val) = info
+        "input_text(\"{target}\", \"{val}\")"
+      }
+      .toggle_check(info) {
+        (target, _name, _action, next_val) = info
+        "toggle_check(\"{target}\", {next_val})"
+      }
+      .submit_form(info) {
+        (form_id, action, _payload) = info
+        if form_id.size > 0 {
+          "submit_form(\"{form_id}\", \"{action}\")"
+        } else {
+          "submit_form(\"{action}\")"
+        }
+      }
+      .navigate(url) {
+        "navigate(\"{url}\")"
+      }
+    }
+  }
+}
+
+// Snapshot of the in-memory UI state at one step of an exploration trace.
+pub struct UiState {
+  pub step: Nat
+  pub location: str
+  pub viewport_width: f32
+  pub viewport_height: f32
+  pub root: Node
+  pub layout: LayoutBox
+  pub links: List[LinkInfo]
+  pub buttons: List[ButtonInfo]
+  pub forms: List[FormInfo]
+  pub inputs: List[InputInfo]
+  pub values: List[(str, str)]
+  pub checked: List[(str, bool)]
+  pub ops: List[UiOp]
+}
+
+// --- Case-insensitive ASCII helpers ---
+
+fn lower_byte(b: Byte) -> Byte {
+  if b >= 'A' and b <= 'Z' { b + 32 } else { b }
+}
+
+fn eq_ci(a: str, lower_b: str) -> bool {
+  ab = a.bytes
+  bb = lower_b.bytes
+  if ab.size != bb.size {
+    false
+  } else {
+    mut same = true
+    loop i in 0..ab.size {
+      if lower_byte(ab[i]) != bb[i] {
+        same = false
+        break
+      }
+    }
+    same
+  }
+}
+
+fn is_ws(b: Byte) -> bool {
+  b == ' ' or b == '\t' or b == '\n' or b == 13
+}
+
+fn has_non_ws(s: str) -> bool {
+  loop i in 0..s.size {
+    if not is_ws(s[i]) {
+      return true
+    }
+  }
+  false
+}
+
+fn attr_or(el: Element, name: str, fallback: str) -> str {
+  match element_attr(el, name) {
+    .some(v) { v }
+    .none { fallback }
+  }
+}
+
+fn has_attr(el: Element, name: str) -> bool {
+  match element_attr(el, name) {
+    .some(_) { true }
+    .none { false }
+  }
+}
+
+fn is_disabled_el(el: Element) -> bool {
+  match element_attr(el, "disabled") {
+    .some(v) { not eq_ci(v, "false") }
+    .none {
+      match element_attr(el, "aria-disabled") {
+        .some(v) { eq_ci(v, "true") }
+        .none { false }
+      }
+    }
+  }
+}
+
+fn collect_text_rec(node: Node, buf: mut Text, depth: Nat) <Alloc>
+  decreases depth
+{
+  if depth == 0 { return }
+  match node {
+    .text(t) {
+      if has_non_ws(t) {
+        append(mut buf, t)
+      }
+    }
+    .element(el) {
+      loop i in 0..el.children.size {
+        collect_text_rec(el.children[i], mut buf, depth - 1)
+      }
+    }
+  }
+}
+
+fn element_text(el: Element) -> str <Alloc> {
+  mut buf = new_text()
+  loop i in 0..el.children.size {
+    collect_text_rec(el.children[i], mut buf, 64)
+  }
+  finish(take buf)
+}
+
+fn clone_attrs(attrs: List[Attr]) -> List[Attr] <Alloc> {
+  mut acc: List[Attr] = []
+  loop i in 0..attrs.size {
+    push(mut acc, Attr(name: attrs[i].name, value: attrs[i].value))
+  }
+  acc
+}
+
+fn clone_node_rec(node: Node, depth: Nat) -> Node <Alloc>
+  decreases depth
+{
+  if depth == 0 {
+    return .text("")
+  }
+  match node {
+    .text(t) { .text(t) }
+    .element(el) {
+      mut kids: List[Node] = []
+      loop i in 0..el.children.size {
+        push(mut kids, clone_node_rec(el.children[i], depth - 1))
+      }
+      .element(Element(tag: el.tag, attrs: clone_attrs(el.attrs), children: kids))
+    }
+  }
+}
+
+fn clone_node(node: Node) -> Node <Alloc> {
+  clone_node_rec(node, 128)
+}
+
+fn strip_hash(sel: str) -> str {
+  if sel.size > 0 and sel[0] == '#' {
+    match from_utf8(sel.bytes[1..sel.size]) {
+      .ok(rest) { rest }
+      .err(_) { "" }
+    }
+  } else {
+    sel
+  }
+}
+
+fn lookup_str(entries: List[(str, str)], key: str) -> Option[str] {
+  mut found: Option[str] = .none
+  loop i in 0..entries.size {
+    (k, v) = entries[i]
+    if k == key or strip_hash(k) == strip_hash(key) {
+      found = .some(v)
+    }
+  }
+  found
+}
+
+fn lookup_bool(entries: List[(str, bool)], key: str) -> Option[bool] {
+  mut found: Option[bool] = .none
+  loop i in 0..entries.size {
+    (k, v) = entries[i]
+    if k == key or strip_hash(k) == strip_hash(key) {
+      found = .some(v)
+    }
+  }
+  found
+}
+
+fn extract_links_rec(node: Node, acc: mut List[LinkInfo], depth: Nat) <Alloc>
+  decreases depth
+{
+  if depth == 0 { return }
+  match node {
+    .text(_) { }
+    .element(el) {
+      if eq_ci(el.tag, "a") {
+        href = attr_or(el, "href", "")
+        action = match element_attr(el, "data-smith-click") {
+          .some(v) { v }
+          .none { attr_or(el, "data-on-click", "") }
+        }
+        if href.size > 0 or action.size > 0 {
+          push(mut acc, LinkInfo(
+            id: attr_or(el, "id", ""),
+            href: href,
+            text: element_text(el),
+            action: action,
+            arg: attr_or(el, "data-smith-arg", ""),
+            disabled: is_disabled_el(el),
+          ))
+        }
+      }
+      loop i in 0..el.children.size {
+        extract_links_rec(el.children[i], mut acc, depth - 1)
+      }
+    }
+  }
+}
+
+// Extracts all interactive `<a>` links from `root`.
+pub fn extract_links(root: Node) -> List[LinkInfo] <Alloc> {
+  mut acc: List[LinkInfo] = []
+  extract_links_rec(root, mut acc, 128)
+  acc
+}
+
+fn extract_buttons_rec(node: Node, acc: mut List[ButtonInfo], depth: Nat) <Alloc>
+  decreases depth
+{
+  if depth == 0 { return }
+  match node {
+    .text(_) { }
+    .element(el) {
+      is_btn_tag = eq_ci(el.tag, "button")
+      is_input_btn = eq_ci(el.tag, "input") and (
+        eq_ci(attr_or(el, "type", ""), "button") or eq_ci(attr_or(el, "type", ""), "submit")
+      )
+      is_role_btn = eq_ci(attr_or(el, "role", ""), "button")
+      action = match element_attr(el, "data-smith-click") {
+        .some(v) { v }
+        .none { attr_or(el, "data-on-click", "") }
+      }
+      is_clickable_other = (not eq_ci(el.tag, "a")) and action.size > 0
+      if is_btn_tag or is_input_btn or is_role_btn or is_clickable_other {
+        label = if is_input_btn {
+          attr_or(el, "value", "")
+        } else {
+          element_text(el)
+        }
+        push(mut acc, ButtonInfo(
+          id: attr_or(el, "id", ""),
+          text: label,
+          action: action,
+          arg: attr_or(el, "data-smith-arg", ""),
+          button_type: attr_or(el, "type", if is_btn_tag { "submit" } else { "button" }),
+          disabled: is_disabled_el(el),
+        ))
+      }
+      loop i in 0..el.children.size {
+        extract_buttons_rec(el.children[i], mut acc, depth - 1)
+      }
+    }
+  }
+}
+
+// Extracts all interactive buttons and clickable elements from `root`.
+pub fn extract_buttons(root: Node) -> List[ButtonInfo] <Alloc> {
+  mut acc: List[ButtonInfo] = []
+  extract_buttons_rec(root, mut acc, 128)
+  acc
+}
+
+fn collect_form_fields_rec(node: Node, fields: mut List[str], depth: Nat) <Alloc>
+  decreases depth
+{
+  if depth == 0 { return }
+  match node {
+    .text(_) { }
+    .element(el) {
+      if eq_ci(el.tag, "input") or eq_ci(el.tag, "textarea") or eq_ci(el.tag, "select") {
+        name = attr_or(el, "name", "")
+        if name.size > 0 {
+          push(mut fields, name)
+        }
+      }
+      loop i in 0..el.children.size {
+        collect_form_fields_rec(el.children[i], mut fields, depth - 1)
+      }
+    }
+  }
+}
+
+fn extract_forms_rec(node: Node, acc: mut List[FormInfo], depth: Nat) <Alloc>
+  decreases depth
+{
+  if depth == 0 { return }
+  match node {
+    .text(_) { }
+    .element(el) {
+      if eq_ci(el.tag, "form") {
+        submit_action = match element_attr(el, "data-smith-submit") {
+          .some(v) { v }
+          .none { attr_or(el, "data-on-submit", "") }
+        }
+        mut fields: List[str] = []
+        loop i in 0..el.children.size {
+          collect_form_fields_rec(el.children[i], mut fields, depth - 1)
+        }
+        push(mut acc, FormInfo(
+          id: attr_or(el, "id", ""),
+          action_url: attr_or(el, "action", ""),
+          submit_action: submit_action,
+          arg: attr_or(el, "data-smith-arg", ""),
+          fields: fields,
+        ))
+      }
+      loop i in 0..el.children.size {
+        extract_forms_rec(el.children[i], mut acc, depth - 1)
+      }
+    }
+  }
+}
+
+// Extracts all `<form>` elements and their descendant field names from `root`.
+pub fn extract_forms(root: Node) -> List[FormInfo] <Alloc> {
+  mut acc: List[FormInfo] = []
+  extract_forms_rec(root, mut acc, 128)
+  acc
+}
+
+fn extract_inputs_with_state(
+  node: Node,
+  values: List[(str, str)],
+  checked: List[(str, bool)],
+  acc: mut List[InputInfo],
+  depth: Nat,
+) <Alloc>
+  decreases depth
+{
+  if depth == 0 { return }
+  match node {
+    .text(_) { }
+    .element(el) {
+      is_input = eq_ci(el.tag, "input")
+      is_textarea = eq_ci(el.tag, "textarea")
+      is_select = eq_ci(el.tag, "select")
+      if is_input or is_textarea or is_select {
+        input_type = if is_input {
+          attr_or(el, "type", "text")
+        } else if is_textarea {
+          "textarea"
+        } else {
+          "select"
+        }
+        if not eq_ci(input_type, "hidden") and not eq_ci(input_type, "submit") and not eq_ci(input_type, "button") {
+          id = attr_or(el, "id", "")
+          name = attr_or(el, "name", "")
+          key = if id.size > 0 { id } else { name }
+          attr_val = if is_textarea { element_text(el) } else { attr_or(el, "value", "") }
+          live_val = if key.size > 0 {
+            match lookup_str(values, key) {
+              .some(v) { v }
+              .none { attr_val }
+            }
+          } else {
+            attr_val
+          }
+          attr_chk = match element_attr(el, "checked") {
+            .some(v) { not eq_ci(v, "false") }
+            .none { false }
+          }
+          live_chk = if key.size > 0 {
+            match lookup_bool(checked, key) {
+              .some(c) { c }
+              .none { attr_chk }
+            }
+          } else {
+            attr_chk
+          }
+          push(mut acc, InputInfo(
+            id: id,
+            name: name,
+            input_type: input_type,
+            value: live_val,
+            checked: live_chk,
+            disabled: is_disabled_el(el),
+            input_action: attr_or(el, "data-smith-input", ""),
+            change_action: attr_or(el, "data-smith-change", ""),
+            arg: attr_or(el, "data-smith-arg", ""),
+          ))
+        }
+      }
+      loop i in 0..el.children.size {
+        extract_inputs_with_state(el.children[i], values, checked, mut acc, depth - 1)
+      }
+    }
+  }
+}
+
+// Extracts all interactive `<input>`, `<textarea>`, and `<select>` controls from `root`.
+pub fn extract_inputs(root: Node) -> List[InputInfo] <Alloc> {
+  mut acc: List[InputInfo] = []
+  extract_inputs_with_state(root, [], [], mut acc, 128)
+  acc
+}
+
+fn find_popstate_action_rec(node: Node, depth: Nat) -> Option[str] <Alloc>
+  decreases depth
+{
+  if depth == 0 { return .none }
+  match node {
+    .text(_) { .none }
+    .element(el) {
+      match element_attr(el, "data-smith-popstate") {
+        .some(a) {
+          if a.size > 0 { return .some(a) }
+        }
+        .none { }
+      }
+      loop i in 0..el.children.size {
+        match find_popstate_action_rec(el.children[i], depth - 1) {
+          .some(a) { return .some(a) }
+          .none { }
+        }
+      }
+      .none
+    }
+  }
+}
+
+// Discovers all interactive actions currently enabled in `state`.
+pub fn extract_actions(state: UiState) -> List[UiAction] <Alloc> {
+  mut actions: List[UiAction] = []
+  loop i in 0..state.buttons.size {
+    b = state.buttons[i]
+    if not b.disabled and b.action.size > 0 {
+      label = if b.id.size > 0 { b.id } else { b.text }
+      push(mut actions, .click_button((label, b.action, b.arg)))
+    }
+  }
+  loop i in 0..state.links.size {
+    l = state.links[i]
+    if not l.disabled and (l.action.size > 0 or l.href.size > 0) {
+      push(mut actions, .click_link((l.href, l.action, l.arg)))
+    }
+  }
+  loop i in 0..state.inputs.size {
+    inp = state.inputs[i]
+    if not inp.disabled {
+      target = if inp.id.size > 0 { "#{inp.id}" } else { inp.name }
+      if eq_ci(inp.input_type, "checkbox") or eq_ci(inp.input_type, "radio") {
+        act = if inp.change_action.size > 0 { inp.change_action } else { inp.input_action }
+        push(mut actions, .toggle_check((target, inp.name, act, not inp.checked)))
+      } else {
+        act = if inp.input_action.size > 0 { inp.input_action } else { inp.change_action }
+        push(mut actions, .input_text((target, inp.name, act, inp.value)))
+      }
+    }
+  }
+  loop i in 0..state.forms.size {
+    f = state.forms[i]
+    if f.submit_action.size > 0 {
+      push(mut actions, .submit_form((f.id, f.submit_action, f.arg)))
+    }
+  }
+  actions
+}
+
+// ============================================================================
+// Built-in structural invariants: horizontal overflow, ARIA/a11y, WCAG contrast
+// ============================================================================
+
+fn check_overflow_rec(box: LayoutBox, viewport_w: f32, tol: f32, depth: Nat) -> Option[str] <Alloc>
+  decreases depth
+{
+  if depth == 0 { return .none }
+  right = box.rect.x + box.rect.width
+  if box.rect.x < -tol or right > viewport_w + tol {
+    id_part = if box.id.size > 0 { "#{box.id}" } else { "" }
+    tag_part = if box.tag.size > 0 { box.tag } else { "text" }
+    return .some("horizontal overflow on <{tag_part}>{id_part}: [{fixed(box.rect.x, 1)}, {fixed(right, 1)}] exceeds viewport width {fixed(viewport_w, 1)}")
+  }
+  loop i in 0..box.children.size {
+    match check_overflow_rec(box.children[i], viewport_w, tol, depth - 1) {
+      .some(msg) { return .some(msg) }
+      .none { }
+    }
+  }
+  .none
+}
+
+// Checks that no laid-out box overflows `[0, viewport_width]` horizontally
+// beyond `tolerance` pixels.
+pub fn check_horizontal_overflow(
+  layout: LayoutBox,
+  viewport_width: f32;
+  tolerance: f32 = 0.5,
+) -> Option[str] <Alloc> {
+  check_overflow_rec(layout, viewport_width, tolerance, 128)
+}
+
+// --- Basic ARIA / landmark / list / label checks ---
+
+struct A11yIndex {
+  ids: List[str]
+  label_fors: List[str]
+  duplicate_id: Option[str]
+  main_count: Nat
+}
+
+fn contains_str(xs: List[str], target: str) -> bool {
+  loop i in 0..xs.size {
+    if xs[i] == target {
+      return true
+    }
+  }
+  false
+}
+
+fn index_a11y_rec(node: Node, idx: mut A11yIndex, depth: Nat) <Alloc>
+  decreases depth
+{
+  if depth == 0 { return }
+  match node {
+    .text(_) { }
+    .element(el) {
+      id = attr_or(el, "id", "")
+      if id.size > 0 {
+        if contains_str(idx.ids, id) {
+          match idx.duplicate_id {
+            .none { idx.duplicate_id = .some(id) }
+            .some(_) { }
+          }
+        } else {
+          push(mut idx.ids, id)
+        }
+      }
+      if eq_ci(el.tag, "label") {
+        for_id = attr_or(el, "for", "")
+        if for_id.size > 0 {
+          push(mut idx.label_fors, for_id)
+        }
+      }
+      if eq_ci(el.tag, "main") or eq_ci(attr_or(el, "role", ""), "main") {
+        idx.main_count = wrapping_add(idx.main_count, 1)
+      }
+      loop i in 0..el.children.size {
+        index_a11y_rec(el.children[i], mut idx, depth - 1)
+      }
+    }
+  }
+}
+
+fn has_descendant_img_alt_rec(node: Node, depth: Nat) -> bool <Alloc>
+  decreases depth
+{
+  if depth == 0 { return false }
+  match node {
+    .text(_) { false }
+    .element(el) {
+      if eq_ci(el.tag, "img") {
+        match element_attr(el, "alt") {
+          .some(v) {
+            if has_non_ws(v) { return true }
+          }
+          .none { }
+        }
+      }
+      loop i in 0..el.children.size {
+        if has_descendant_img_alt_rec(el.children[i], depth - 1) {
+          return true
+        }
+      }
+      false
+    }
+  }
+}
+
+fn has_accessible_name(el: Element) -> bool <Alloc> {
+  if has_non_ws(attr_or(el, "aria-label", "")) {
+    return true
+  }
+  if has_non_ws(attr_or(el, "aria-labelledby", "")) {
+    return true
+  }
+  if has_non_ws(attr_or(el, "title", "")) {
+    return true
+  }
+  if has_non_ws(element_text(el)) {
+    return true
+  }
+  loop i in 0..el.children.size {
+    if has_descendant_img_alt_rec(el.children[i], 32) {
+      return true
+    }
+  }
+  false
+}
+
+fn check_a11y_rec(
+  node: Node,
+  parent_tag: str,
+  parent_role: str,
+  in_label: bool,
+  idx: A11yIndex,
+  depth: Nat,
+) -> Option[str] <Alloc>
+  decreases depth
+{
+  if depth == 0 { return .none }
+  match node {
+    .text(_) { .none }
+    .element(el) {
+      role = attr_or(el, "role", "")
+      id = attr_or(el, "id", "")
+      id_part = if id.size > 0 { "#{id}" } else { "" }
+
+      // `aria-labelledby` must reference an existing element id.
+      labelled_by = attr_or(el, "aria-labelledby", "")
+      if labelled_by.size > 0 and not contains_str(idx.ids, labelled_by) {
+        return .some("a11y: <{el.tag}>{id_part} has aria-labelledby=\"{labelled_by}\" referencing missing id")
+      }
+
+      // `<li>` must be a direct child of `<ul>`, `<ol>`, `<menu>`, or `role="list"`.
+      if eq_ci(el.tag, "li") {
+        valid_parent = eq_ci(parent_tag, "ul") or eq_ci(parent_tag, "ol") or eq_ci(parent_tag, "menu") or eq_ci(parent_role, "list")
+        if not valid_parent {
+          return .some("a11y: <li>{id_part} must be a direct child of <ul>, <ol>, or role=\"list\"")
+        }
+      }
+
+      // `<ul>` / `<ol>` direct element children must be `<li>` (or `<script>`/`<template>`).
+      if eq_ci(el.tag, "ul") or eq_ci(el.tag, "ol") {
+        loop i in 0..el.children.size {
+          match el.children[i] {
+            .element(child) {
+              if not eq_ci(child.tag, "li") and not eq_ci(child.tag, "script") and not eq_ci(child.tag, "template") {
+                return .some("a11y: <{el.tag}>{id_part} contains invalid direct child <{child.tag}> (expected <li>)")
+              }
+            }
+            .text(_) { }
+          }
+        }
+      }
+
+      // `<button>` must have an accessible name.
+      if eq_ci(el.tag, "button") {
+        if not has_accessible_name(el) {
+          return .some("a11y: <button>{id_part} has no accessible name")
+        }
+      }
+
+      // `<a href>` must have an accessible name.
+      if eq_ci(el.tag, "a") and has_attr(el, "href") {
+        if not has_accessible_name(el) {
+          return .some("a11y: <a>{id_part} has no accessible name")
+        }
+      }
+
+      // `<img>` must have an `alt` attribute unless decorative/hidden.
+      if eq_ci(el.tag, "img") {
+        decorative = eq_ci(role, "presentation") or eq_ci(role, "none") or eq_ci(attr_or(el, "aria-hidden", ""), "true")
+        if not decorative and not has_attr(el, "alt") {
+          return .some("a11y: <img>{id_part} is missing an alt attribute")
+        }
+      }
+
+      // Form inputs must have a label (`<label for>`, wrapping `<label>`, `aria-label`, or `aria-labelledby`).
+      if eq_ci(el.tag, "input") or eq_ci(el.tag, "textarea") or eq_ci(el.tag, "select") {
+        itype = if eq_ci(el.tag, "input") { attr_or(el, "type", "text") } else { el.tag }
+        needs_label = not (
+          eq_ci(itype, "hidden") or eq_ci(itype, "submit") or eq_ci(itype, "button") or eq_ci(itype, "reset")
+        )
+        if needs_label {
+          has_lbl = in_label or
+            has_non_ws(attr_or(el, "aria-label", "")) or
+            has_non_ws(labelled_by) or
+            (id.size > 0 and contains_str(idx.label_fors, id))
+          if not has_lbl {
+            return .some("a11y: <{el.tag}>{id_part} has no associated label or aria-label")
+          }
+        }
+      }
+
+      next_in_label = in_label or eq_ci(el.tag, "label")
+      loop i in 0..el.children.size {
+        match check_a11y_rec(el.children[i], el.tag, role, next_in_label, idx, depth - 1) {
+          .some(msg) { return .some(msg) }
+          .none { }
+        }
+      }
+      .none
+    }
+  }
+}
+
+// Checks structural accessibility invariants over `root`:
+// - no duplicate `id` attributes
+// - at most one `<main>` / `role="main"` landmark
+// - valid `<ul>`/`<ol>`/`<li>` list nesting
+// - non-empty accessible names on `<button>` and `<a href>`
+// - `alt` attribute on non-decorative `<img>`
+// - labels on interactive `<input>`, `<textarea>`, and `<select>` controls
+// - valid `aria-labelledby` target ids
+pub fn check_a11y(root: Node) -> Option[str] <Alloc> {
+  mut idx = A11yIndex(ids: [], label_fors: [], duplicate_id: .none, main_count: 0)
+  index_a11y_rec(root, mut idx, 128)
+  match idx.duplicate_id {
+    .some(dup) { return .some("a11y: duplicate id \"{dup}\"") }
+    .none { }
+  }
+  if idx.main_count > 1 {
+    return .some("a11y: document has {idx.main_count} <main> landmarks (at most 1 allowed)")
+  }
+  check_a11y_rec(root, "", "", false, idx, 128)
+}
+
+// --- WCAG 2.1 contrast ratio checks using `std.style` color tokens & `std.view` ---
+
+fn linearize_channel(byte: Byte) -> f64 {
+  c: f64 = float(byte) / 255.0
+  if c <= 0.04045 {
+    c / 12.92
+  } else {
+    base = (c + 0.055) / 1.055
+    exp(2.4 * ln(base))
+  }
+}
+
+fn blend_rgba(fg: Rgba, bg: Rgba) -> Rgba {
+  if fg.a == 255 {
+    return fg
+  }
+  if fg.a == 0 {
+    return bg
+  }
+  fa = fg.a
+  inv = 255 - fa
+  r_v = (fg.r * fa + bg.r * inv + 127) / 255
+  g_v = (fg.g * fa + bg.g * inv + 127) / 255
+  b_v = (fg.b * fa + bg.b * inv + 127) / 255
+  r_b: Byte = if r_v <= 255 { r_v } else { 255 }
+  g_b: Byte = if g_v <= 255 { g_v } else { 255 }
+  b_b: Byte = if b_v <= 255 { b_v } else { 255 }
+  Rgba(r: r_b, g: g_b, b: b_b, a: 255)
+}
+
+// Computes the WCAG 2.1 relative luminance (`0.0` to `1.0`) of an sRGB `Rgba` color.
+pub fn relative_luminance(c: Rgba) -> f64 {
+  r = linearize_channel(c.r)
+  g = linearize_channel(c.g)
+  b = linearize_channel(c.b)
+  0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+// Computes the WCAG 2.1 contrast ratio (`1.0` to `21.0`) between two concrete `Rgba` colors,
+// alpha-compositing `fg` over `bg` when `fg.a < 255`.
+pub fn rgba_contrast_ratio(fg: Rgba, bg: Rgba) -> f64 {
+  eff_fg = blend_rgba(fg, bg)
+  l1 = relative_luminance(eff_fg)
+  l2 = relative_luminance(bg)
+  lighter = if l1 >= l2 { l1 } else { l2 }
+  darker = if l1 >= l2 { l2 } else { l1 }
+  (lighter + 0.05) / (darker + 0.05)
+}
+
+// Computes the WCAG 2.1 contrast ratio (`1.0` to `21.0`) between two `std.style.Color`
+// values or CSS custom property tokens, resolved for light (`dark: false`) or dark
+// (`dark: true`) mode.
+pub fn contrast_ratio(fg: StyleColor, bg: StyleColor; dark: bool = false) -> f64 {
+  fg_rgba = resolve_color(fg, dark: dark)
+  bg_rgba = resolve_color(bg, dark: dark)
+  rgba_contrast_ratio(fg_rgba, bg_rgba)
+}
+
+// A named foreground/background `std.style.Color` token pair and its required
+// minimum WCAG contrast ratio (for example `4.5` for AA normal text, `3.0` for
+// AA large text / UI components, or `7.0` for AAA).
+pub struct ContrastPair {
+  pub name: str
+  pub fg: StyleColor
+  pub bg: StyleColor
+  pub min_ratio: f64
+}
+
+// Checks every `ContrastPair` in `pairs` against its `min_ratio` in light or dark mode.
+pub fn check_token_contrast(pairs: List[ContrastPair]; dark: bool = false) -> Option[str] <Alloc> {
+  loop i in 0..pairs.size {
+    p = pairs[i]
+    ratio = contrast_ratio(p.fg, p.bg, dark: dark)
+    if ratio < p.min_ratio {
+      mode_name = if dark { "dark" } else { "light" }
+      return .some("WCAG contrast violation on \"{p.name}\" ({mode_name}): ratio {fixed(ratio, 2)} < {fixed(p.min_ratio, 2)}")
+    }
+  }
+  .none
+}
+
+fn view_to_rgba(c: ViewColor) -> Rgba {
+  Rgba(r: c.r, g: c.g, b: c.b, a: c.a)
+}
+
+fn check_view_contrast_rec(
+  box: LayoutBox,
+  inherited_fg: Rgba,
+  inherited_bg: Rgba,
+  min_ratio: f64,
+  depth: Nat,
+) -> Option[str] <Alloc>
+  decreases depth
+{
+  if depth == 0 { return .none }
+  cur_bg = match box.style.background {
+    .some(vc) { blend_rgba(view_to_rgba(vc), inherited_bg) }
+    .none { inherited_bg }
+  }
+  cur_fg = match box.style.color {
+    .some(vc) { blend_rgba(view_to_rgba(vc), cur_bg) }
+    .none { inherited_fg }
+  }
+  if has_non_ws(box.text) {
+    ratio = rgba_contrast_ratio(cur_fg, cur_bg)
+    if ratio < min_ratio {
+      id_part = if box.id.size > 0 { "#{box.id}" } else { "" }
+      tag_part = if box.tag.size > 0 { box.tag } else { "text" }
+      return .some("WCAG contrast violation on <{tag_part}>{id_part}: ratio {fixed(ratio, 2)} < {fixed(min_ratio, 2)}")
+    }
+  }
+  loop i in 0..box.children.size {
+    match check_view_contrast_rec(box.children[i], cur_fg, cur_bg, min_ratio, depth - 1) {
+      .some(msg) { return .some(msg) }
+      .none { }
+    }
+  }
+  .none
+}
+
+// Walks a `std.view.LayoutBox` tree, tracks inherited foreground `color` and
+// effective `background`, and verifies that every visible text node meets
+// `min_ratio` (default WCAG AA `4.5`).
+pub fn check_view_contrast(
+  layout: LayoutBox;
+  min_ratio: f64 = 4.5,
+  default_fg: Rgba = Rgba(r: 0, g: 0, b: 0, a: 255),
+  default_bg: Rgba = Rgba(r: 255, g: 255, b: 255, a: 255),
+) -> Option[str] <Alloc> {
+  check_view_contrast_rec(layout, default_fg, default_bg, min_ratio, 128)
+}
+
+// ============================================================================
+// Linear Temporal Logic (LTL) combinators over finite UI state traces
+// ============================================================================
+
+// Result of evaluating an LTL `Formula` at a position in a `UiState` trace.
+pub enum EvalOutcome {
+  passed
+  failed: (Nat, str)
+}
+
+// A temporal logic formula evaluated over a finite `List[UiState]` trace.
+pub trait Formula[F] {
+  fn eval_at(f: F, trace: List[UiState], pos: Nat) -> EvalOutcome <Alloc>
+  fn describe(f: F) -> str <Alloc>
+}
+
+// Evaluates `formula` starting at step `0` of `trace`.
+pub fn eval_formula[F: Formula[F]](formula: F, trace: List[UiState]) -> EvalOutcome <Alloc> {
+  if trace.size == 0 {
+    return .failed((0, "empty trace"))
+  }
+  Formula.eval_at(formula, trace, 0)
+}
+
+// Atomic boolean predicate over a single `UiState`.
+pub struct StateProp {
+  pub name: str
+  pub check: fn(UiState) -> bool
+}
+
+impl Formula[StateProp] {
+  fn eval_at(f: StateProp, trace: List[UiState], pos: Nat) -> EvalOutcome <Alloc> {
+    if pos >= trace.size {
+      return .failed((pos, "{f.name} (out of trace bounds)"))
+    }
+    if f.check(trace[pos]) {
+      .passed
+    } else {
+      .failed((pos, f.name))
+    }
+  }
+
+  fn describe(f: StateProp) -> str <Alloc> {
+    f.name
+  }
+}
+
+// Builds an atomic state predicate evaluated at the current trace position.
+pub fn prop(name: str, check: fn(UiState) -> bool) -> StateProp {
+  StateProp(name: name, check: check)
+}
+
+// Atomic diagnostic predicate returning `.none` on pass or `.some(message)` on failure.
+pub struct DiagnosticProp {
+  pub name: str
+  pub check: fn(UiState) -> Option[str]
+}
+
+impl Formula[DiagnosticProp] {
+  fn eval_at(f: DiagnosticProp, trace: List[UiState], pos: Nat) -> EvalOutcome <Alloc> {
+    if pos >= trace.size {
+      return .failed((pos, "{f.name} (out of trace bounds)"))
+    }
+    match f.check(trace[pos]) {
+      .none { .passed }
+      .some(msg) { .failed((pos, msg)) }
+    }
+  }
+
+  fn describe(f: DiagnosticProp) -> str <Alloc> {
+    f.name
+  }
+}
+
+// Builds an atomic diagnostic predicate returning `.none` on pass or `.some(reason)` on failure.
+pub fn check_state(name: str, check: fn(UiState) -> Option[str]) -> DiagnosticProp {
+  DiagnosticProp(name: name, check: check)
+}
+
+// Built-in atomic formula: zero horizontal overflow on the current state's `std.view` layout.
+pub struct OverflowProp {
+  pub tolerance: f32
+}
+
+impl Formula[OverflowProp] {
+  fn eval_at(f: OverflowProp, trace: List[UiState], pos: Nat) -> EvalOutcome <Alloc> {
+    if pos >= trace.size {
+      return .failed((pos, "no_horizontal_overflow"))
+    }
+    st = trace[pos]
+    match check_horizontal_overflow(st.layout, st.viewport_width, tolerance: f.tolerance) {
+      .none { .passed }
+      .some(msg) { .failed((pos, msg)) }
+    }
+  }
+
+  fn describe(f: OverflowProp) -> str <Alloc> {
+    _ = f
+    "no_horizontal_overflow"
+  }
+}
+
+// Formula asserting that no laid-out box overflows the viewport horizontally.
+pub fn no_horizontal_overflow(; tolerance: f32 = 0.5) -> OverflowProp {
+  OverflowProp(tolerance: tolerance)
+}
+
+// Built-in atomic formula: structural ARIA, landmark, list, and label checks.
+pub struct A11yProp {}
+
+impl Formula[A11yProp] {
+  fn eval_at(f: A11yProp, trace: List[UiState], pos: Nat) -> EvalOutcome <Alloc> {
+    _ = f
+    if pos >= trace.size {
+      return .failed((pos, "valid_a11y"))
+    }
+    match check_a11y(trace[pos].root) {
+      .none { .passed }
+      .some(msg) { .failed((pos, msg)) }
+    }
+  }
+
+  fn describe(f: A11yProp) -> str <Alloc> {
+    _ = f
+    "valid_a11y"
+  }
+}
+
+// Formula asserting structural ARIA, landmark, list, and label invariants.
+pub fn valid_a11y() -> A11yProp {
+  A11yProp()
+}
+
+// Built-in atomic formula: WCAG contrast ratio over laid-out `std.view` text boxes.
+pub struct ViewContrastProp {
+  pub min_ratio: f64
+}
+
+impl Formula[ViewContrastProp] {
+  fn eval_at(f: ViewContrastProp, trace: List[UiState], pos: Nat) -> EvalOutcome <Alloc> {
+    if pos >= trace.size {
+      return .failed((pos, "wcag_contrast"))
+    }
+    match check_view_contrast(trace[pos].layout, min_ratio: f.min_ratio) {
+      .none { .passed }
+      .some(msg) { .failed((pos, msg)) }
+    }
+  }
+
+  fn describe(f: ViewContrastProp) -> str <Alloc> {
+    _ = f
+    "wcag_contrast"
+  }
+}
+
+// Formula asserting that all laid-out text boxes meet WCAG `min_ratio` (default `4.5`).
+pub fn wcag_contrast(; min_ratio: f64 = 4.5) -> ViewContrastProp {
+  ViewContrastProp(min_ratio: min_ratio)
+}
+
+// Built-in atomic formula: WCAG contrast ratio over `std.style` color token pairs.
+pub struct TokenContrastProp {
+  pub pairs: List[ContrastPair]
+  pub dark: bool
+}
+
+impl Formula[TokenContrastProp] {
+  fn eval_at(f: TokenContrastProp, trace: List[UiState], pos: Nat) -> EvalOutcome <Alloc> {
+    if pos >= trace.size {
+      return .failed((pos, "wcag_token_contrast"))
+    }
+    match check_token_contrast(f.pairs, dark: f.dark) {
+      .none { .passed }
+      .some(msg) { .failed((pos, msg)) }
+    }
+  }
+
+  fn describe(f: TokenContrastProp) -> str <Alloc> {
+    _ = f
+    "wcag_token_contrast"
+  }
+}
+
+// Formula asserting that all `std.style` color token `pairs` meet their WCAG contrast ratios.
+pub fn wcag_token_contrast(pairs: take List[ContrastPair]; dark: bool = false) -> TokenContrastProp {
+  TokenContrastProp(pairs: pairs, dark: dark)
+}
+
+// LTL `G φ` (`always`): holds at `pos` iff `inner` holds at every `i` in `pos..trace.size`.
+pub struct Always[F] {
+  inner: F
+}
+
+impl[F: Formula[F]] Formula[Always[F]] {
+  fn eval_at(f: Always[F], trace: List[UiState], pos: Nat) -> EvalOutcome <Alloc> {
+    if pos >= trace.size {
+      return .passed
+    }
+    loop i in pos..trace.size {
+      match Formula.eval_at(f.inner, trace, i) {
+        .passed { }
+        .failed(err) { return .failed(err) }
+      }
+    }
+    .passed
+  }
+
+  fn describe(f: Always[F]) -> str <Alloc> {
+    "always({Formula.describe(f.inner)})"
+  }
+}
+
+// LTL globally (`G`): `inner` must hold at the current state and every subsequent state.
+pub fn always[F: Formula[F]](inner: take F) -> Always[F] {
+  Always(inner: inner)
+}
+
+// LTL `F φ` (`eventually`): holds at `pos` iff `inner` holds at some `i` in `pos..trace.size`.
+pub struct Eventually[F] {
+  inner: F
+}
+
+impl[F: Formula[F]] Formula[Eventually[F]] {
+  fn eval_at(f: Eventually[F], trace: List[UiState], pos: Nat) -> EvalOutcome <Alloc> {
+    if pos >= trace.size {
+      return .failed((pos, "eventually({Formula.describe(f.inner)}) was never satisfied"))
+    }
+    loop i in pos..trace.size {
+      match Formula.eval_at(f.inner, trace, i) {
+        .passed { return .passed }
+        .failed(_) { }
+      }
+    }
+    .failed((pos, "eventually({Formula.describe(f.inner)}) was never satisfied from step {pos}"))
+  }
+
+  fn describe(f: Eventually[F]) -> str <Alloc> {
+    "eventually({Formula.describe(f.inner)})"
+  }
+}
+
+// LTL finally (`F`): `inner` must hold at the current state or some later state in the trace.
+pub fn eventually[F: Formula[F]](inner: take F) -> Eventually[F] {
+  Eventually(inner: inner)
+}
+
+// LTL strong next (`X φ`): holds at `pos` iff `pos + 1 < trace.size` and `inner` holds at `pos + 1`.
+pub struct Next[F] {
+  inner: F
+}
+
+impl[F: Formula[F]] Formula[Next[F]] {
+  fn eval_at(f: Next[F], trace: List[UiState], pos: Nat) -> EvalOutcome <Alloc> {
+    next_pos = wrapping_add(pos, 1)
+    if next_pos >= trace.size {
+      return .failed((pos, "next({Formula.describe(f.inner)}) has no next state at step {pos}"))
+    }
+    Formula.eval_at(f.inner, trace, next_pos)
+  }
+
+  fn describe(f: Next[F]) -> str <Alloc> {
+    "next({Formula.describe(f.inner)})"
+  }
+}
+
+// LTL strong next (`X`): a next state must exist and satisfy `inner`.
+pub fn next[F: Formula[F]](inner: take F) -> Next[F] {
+  Next(inner: inner)
+}
+
+// LTL implication (`A -> B`): holds at `pos` iff `premise` fails or `conclusion` holds.
+pub struct Implies[A, B] {
+  premise: A
+  conclusion: B
+}
+
+impl[A: Formula[A], B: Formula[B]] Formula[Implies[A, B]] {
+  fn eval_at(f: Implies[A, B], trace: List[UiState], pos: Nat) -> EvalOutcome <Alloc> {
+    match Formula.eval_at(f.premise, trace, pos) {
+      .failed(_) { .passed }
+      .passed { Formula.eval_at(f.conclusion, trace, pos) }
+    }
+  }
+
+  fn describe(f: Implies[A, B]) -> str <Alloc> {
+    "implies({Formula.describe(f.premise)}, {Formula.describe(f.conclusion)})"
+  }
+}
+
+// LTL implication: whenever `premise` holds at a position, `conclusion` must also hold there.
+pub fn implies[A: Formula[A], B: Formula[B]](premise: take A, conclusion: take B) -> Implies[A, B] {
+  Implies(premise: premise, conclusion: conclusion)
+}
+
+// LTL conjunction (`A ∧ B`, named `both` because `and` is a keyword in Smith).
+pub struct Both[A, B] {
+  left: A
+  right: B
+}
+
+impl[A: Formula[A], B: Formula[B]] Formula[Both[A, B]] {
+  fn eval_at(f: Both[A, B], trace: List[UiState], pos: Nat) -> EvalOutcome <Alloc> {
+    match Formula.eval_at(f.left, trace, pos) {
+      .passed { Formula.eval_at(f.right, trace, pos) }
+      .failed(err) { .failed(err) }
+    }
+  }
+
+  fn describe(f: Both[A, B]) -> str <Alloc> {
+    "both({Formula.describe(f.left)}, {Formula.describe(f.right)})"
+  }
+}
+
+// LTL logical AND: both `left` and `right` must hold.
+pub fn both[A: Formula[A], B: Formula[B]](left: take A, right: take B) -> Both[A, B] {
+  Both(left: left, right: right)
+}
+
+// LTL disjunction (`A ∨ B`, named `either` because `or` is a keyword in Smith).
+pub struct Either[A, B] {
+  left: A
+  right: B
+}
+
+impl[A: Formula[A], B: Formula[B]] Formula[Either[A, B]] {
+  fn eval_at(f: Either[A, B], trace: List[UiState], pos: Nat) -> EvalOutcome <Alloc> {
+    match Formula.eval_at(f.left, trace, pos) {
+      .passed { .passed }
+      .failed(err1) {
+        match Formula.eval_at(f.right, trace, pos) {
+          .passed { .passed }
+          .failed(err2) {
+            (_, m1) = err1
+            (_, m2) = err2
+            .failed((pos, "either failed: ({m1}) and ({m2})"))
+          }
+        }
+      }
+    }
+  }
+
+  fn describe(f: Either[A, B]) -> str <Alloc> {
+    "either({Formula.describe(f.left)}, {Formula.describe(f.right)})"
+  }
+}
+
+// LTL logical OR: at least one of `left` or `right` must hold.
+pub fn either[A: Formula[A], B: Formula[B]](left: take A, right: take B) -> Either[A, B] {
+  Either(left: left, right: right)
+}
+
+// LTL negation (`¬φ`, named `negate` because `not` is a keyword in Smith).
+pub struct Negate[F] {
+  inner: F
+}
+
+impl[F: Formula[F]] Formula[Negate[F]] {
+  fn eval_at(f: Negate[F], trace: List[UiState], pos: Nat) -> EvalOutcome <Alloc> {
+    match Formula.eval_at(f.inner, trace, pos) {
+      .passed { .failed((pos, "negate({Formula.describe(f.inner)}) violated at step {pos}")) }
+      .failed(_) { .passed }
+    }
+  }
+
+  fn describe(f: Negate[F]) -> str <Alloc> {
+    "negate({Formula.describe(f.inner)})"
+  }
+}
+
+// LTL logical NOT: `inner` must not hold at the current position.
+pub fn negate[F: Formula[F]](inner: take F) -> Negate[F] {
+  Negate(inner: inner)
+}
+
+// ============================================================================
+// In-memory Ui / std.view runtime & autonomous temporal explorer
+// ============================================================================
+
+// A stateful UI application driven by the temporal explorer.
+// `init` mounts the initial view through `Ui` and returns the app's model;
+// `on_event` handles a dispatched `(action, payload)` event through `Ui`.
+pub trait UiApp[A, out Model] {
+  fn init(app: A) -> Model <Ui, Alloc>
+  fn on_event(app: A, model: mut Model, action: str, payload: str) <Ui, Alloc>
+}
+
+struct UiSession {
+  root: Node
+  location: str
+  values: List[(str, str)]
+  checked: List[(str, bool)]
+  storage: List[(str, Option[str])]
+  online: bool
+  viewport_width: f32
+  viewport_height: f32
+  next_timer_id: u32
+  next_raf_id: u32
+}
+
+fn new_session(viewport_w: f32, viewport_h: f32, initial_location: str) -> UiSession {
+  UiSession(
+    root: .element(Element(tag: "div", attrs: [], children: [])),
+    location: initial_location,
+    values: [],
+    checked: [],
+    storage: [],
+    online: true,
+    viewport_width: viewport_w,
+    viewport_height: viewport_h,
+    next_timer_id: 1,
+    next_raf_id: 1,
+  )
+}
+
+fn to_view_swap_mode(mode: UiSwapMode) -> ViewSwapMode {
+  match mode {
+    .inner { .inner_html }
+    .outer { .outer_html }
+    .before_end { .before_end }
+    .after_begin { .after_begin }
+    .delete { .delete }
+    .morph { .morph }
+    .outer_morph { .outer_morph }
+  }
+}
+
+fn find_box_rect_by_id(box: LayoutBox, target_id: str, depth: Nat) -> Option[UiRect] <Alloc>
+  decreases depth
+{
+  if box.id == target_id {
+    return .some(UiRect(x: box.rect.x, y: box.rect.y, width: box.rect.width, height: box.rect.height))
+  }
+  if depth == 0 { return .none }
+  loop i in 0..box.children.size {
+    match find_box_rect_by_id(box.children[i], target_id, depth - 1) {
+      .some(r) { return .some(r) }
+      .none { }
+    }
+  }
+  .none
+}
+
+fn find_node_attr_by_id(node: Node, target_id: str, name: str, depth: Nat) -> Option[str] <Alloc>
+  decreases depth
+{
+  if depth == 0 { return .none }
+  match node {
+    .text(_) { .none }
+    .element(el) {
+      if attr_or(el, "id", "") == target_id {
+        return element_attr(el, name)
+      }
+      loop i in 0..el.children.size {
+        match find_node_attr_by_id(el.children[i], target_id, name, depth - 1) {
+          .some(v) { return .some(v) }
+          .none { }
+        }
+      }
+      .none
+    }
+  }
+}
+
+fn run_in_session[R](
+  initial_session: take UiSession,
+  body: fn() -> R <Ui, Alloc>,
+) -> (UiSession, R, List[UiOp]) <Alloc> {
+  mut session = initial_session
+  mut ops: List[UiOp] = []
+  res = Ui(
+    render: fn(html) {
+      push(mut ops, .render(html))
+      match view_parse(html) {
+        .ok(doc) { session.root = doc }
+        .err(_) { }
+      }
+    },
+    swap: fn(target, mode, html) {
+      push(mut ops, .swap(SwapOp(target: target, mode: mode, html: html)))
+      match patch_node(session.root, target, to_view_swap_mode(mode), html) {
+        .ok(doc) { session.root = doc }
+        .err(_) { }
+      }
+    },
+    set_attr: fn(target, name, value) {
+      push(mut ops, .set_attr(SetAttrOp(target: target, name: name, value: value)))
+      session.root = set_node_attr(session.root, target, name, value)
+    },
+    measure: fn(target) {
+      push(mut ops, .measure(target))
+      tid = strip_hash(target)
+      if tid.size == 0 {
+        return UiRect(x: 0.0, y: 0.0, width: 0.0, height: 0.0)
+      }
+      laid = view_layout(session.root, session.viewport_width, session.viewport_height)
+      match find_box_rect_by_id(laid, tid, 128) {
+        .some(r) { r }
+        .none { UiRect(x: 0.0, y: 0.0, width: 0.0, height: 0.0) }
+      }
+    },
+    get_value: fn(target) {
+      push(mut ops, .get_value(target))
+      match lookup_str(session.values, target) {
+        .some(v) { v }
+        .none {
+          tid = strip_hash(target)
+          if tid.size > 0 {
+            match find_node_attr_by_id(session.root, tid, "value", 128) {
+              .some(v) { v }
+              .none { "" }
+            }
+          } else {
+            ""
+          }
+        }
+      }
+    },
+    set_value: fn(target, value) {
+      push(mut ops, .set_value(SetValueOp(target: target, value: value)))
+      push(mut session.values, (target, value))
+      session.root = set_node_attr(session.root, target, "value", value)
+    },
+    get_checked: fn(target) {
+      push(mut ops, .get_checked(target))
+      match lookup_bool(session.checked, target) {
+        .some(c) { c }
+        .none {
+          tid = strip_hash(target)
+          if tid.size > 0 {
+            match find_node_attr_by_id(session.root, tid, "checked", 128) {
+              .some(v) { not eq_ci(v, "false") }
+              .none { false }
+            }
+          } else {
+            false
+          }
+        }
+      }
+    },
+    set_checked: fn(target, flag) {
+      push(mut ops, .set_checked(SetCheckedOp(target: target, checked: flag)))
+      push(mut session.checked, (target, flag))
+      session.root = set_node_attr(session.root, target, "checked", if flag { "true" } else { "false" })
+    },
+    push_url: fn(url) {
+      push(mut ops, .push_url(url))
+      session.location = url
+    },
+    replace_url: fn(url) {
+      push(mut ops, .replace_url(url))
+      session.location = url
+    },
+    location: {
+      push(mut ops, .location)
+      session.location
+    },
+    focus: fn(target) {
+      push(mut ops, .focus(target))
+    },
+    blur: fn(target) {
+      push(mut ops, .blur(target))
+    },
+    scroll_into_view: fn(target) {
+      push(mut ops, .scroll_into_view(target))
+    },
+    show_modal: fn(target) {
+      push(mut ops, .show_modal(target))
+      session.root = set_node_attr(session.root, target, "open", "")
+    },
+    close_dialog: fn(target) {
+      push(mut ops, .close_dialog(target))
+      session.root = set_node_attr(session.root, target, "open", "false")
+    },
+    show_popover: fn(target) {
+      push(mut ops, .show_popover(target))
+      session.root = set_node_attr(session.root, target, "data-popover-open", "true")
+    },
+    hide_popover: fn(target) {
+      push(mut ops, .hide_popover(target))
+      session.root = set_node_attr(session.root, target, "data-popover-open", "false")
+    },
+    toggle_popover: fn(target) {
+      push(mut ops, .toggle_popover(target))
+    },
+    set_timeout: fn(ms, action, payload) {
+      push(mut ops, .set_timeout(SetTimeoutOp(ms: ms, action: action, payload: payload)))
+      id = session.next_timer_id
+      if id < 4294967295 {
+        session.next_timer_id = id + 1
+      }
+      id
+    },
+    clear_timeout: fn(id) {
+      push(mut ops, .clear_timeout(id))
+    },
+    request_animation_frame: fn(action, payload) {
+      push(mut ops, .request_animation_frame(RequestAnimationFrameOp(action: action, payload: payload)))
+      id = session.next_raf_id
+      if id < 4294967295 {
+        session.next_raf_id = id + 1
+      }
+      id
+    },
+    cancel_animation_frame: fn(id) {
+      push(mut ops, .cancel_animation_frame(id))
+    },
+    storage_get: fn(key) {
+      push(mut ops, .storage_get(key))
+      mut found: Option[str] = .none
+      loop i in 0..session.storage.size {
+        (k, v) = session.storage[i]
+        if k == key {
+          found = v
+        }
+      }
+      found
+    },
+    storage_set: fn(key, value) {
+      push(mut ops, .storage_set(StorageSetOp(key: key, value: value)))
+      push(mut session.storage, (key, .some(value)))
+    },
+    storage_remove: fn(key) {
+      push(mut ops, .storage_remove(key))
+      push(mut session.storage, (key, .none))
+    },
+    idb_get: fn(store, key, on_result) {
+      push(mut ops, .idb_get(IdbGetOp(store: store, key: key, on_result: on_result)))
+    },
+    idb_set: fn(store, key, value, on_result) {
+      push(mut ops, .idb_set(IdbSetOp(store: store, key: key, value: value, on_result: on_result)))
+    },
+    idb_delete: fn(store, key, on_result) {
+      push(mut ops, .idb_delete(IdbDeleteOp(store: store, key: key, on_result: on_result)))
+    },
+    idb_list: fn(store, on_result) {
+      push(mut ops, .idb_list(IdbListOp(store: store, on_result: on_result)))
+    },
+    webauthn_create: fn(options_json, on_result) {
+      push(mut ops, .webauthn_create(WebAuthnOp(options_json: options_json, on_result: on_result)))
+    },
+    webauthn_get: fn(options_json, on_result) {
+      push(mut ops, .webauthn_get(WebAuthnOp(options_json: options_json, on_result: on_result)))
+    },
+    clipboard_write: fn(text) {
+      push(mut ops, .clipboard_write(text))
+    },
+    is_online: {
+      push(mut ops, .is_online)
+      session.online
+    },
+    body: body,
+  )
+  (session, res, ops)
+}
+
+fn snapshot_session(session: UiSession, step: Nat, ops: take List[UiOp]) -> UiState <Alloc> {
+  root_copy = clone_node(session.root)
+  laid = view_layout(root_copy, session.viewport_width, session.viewport_height)
+  links = extract_links(root_copy)
+  buttons = extract_buttons(root_copy)
+  forms = extract_forms(root_copy)
+  mut inputs: List[InputInfo] = []
+  extract_inputs_with_state(root_copy, session.values, session.checked, mut inputs, 128)
+  UiState(
+    step: step,
+    location: session.location,
+    viewport_width: session.viewport_width,
+    viewport_height: session.viewport_height,
+    root: root_copy,
+    layout: laid,
+    links: links,
+    buttons: buttons,
+    forms: forms,
+    inputs: inputs,
+    values: copy(session.values),
+    checked: copy(session.checked),
+    ops: ops,
+  )
+}
+
+fn build_submit_payload(state: UiState, form_id: str, static_arg: str) -> str <Alloc> {
+  mut fields: List[FormField] = []
+  mut query_buf = new_text()
+  mut found_form = false
+  loop fi in 0..state.forms.size {
+    f = state.forms[fi]
+    if f.id == form_id and not found_form {
+      found_form = true
+      loop ni in 0..f.fields.size {
+        fname = f.fields[ni]
+        mut fval = ""
+        loop ii in 0..state.inputs.size {
+          if state.inputs[ii].name == fname {
+            fval = state.inputs[ii].value
+          }
+        }
+        push(mut fields, FormField(name: fname, value: fval))
+        if ni > 0 {
+          append(mut query_buf, "&")
+        }
+        append(mut query_buf, fname)
+        append(mut query_buf, "=")
+        append(mut query_buf, fval)
+      }
+    }
+  }
+  if not found_form and static_arg.size > 0 {
+    return static_arg
+  }
+  q = finish(take query_buf)
+  encode(SubmitEvent(fields: fields, query: q))
+}
+
+fn apply_action[A: UiApp[A, Model], Model](
+  app: A,
+  initial_model: take Model,
+  initial_session: take UiSession,
+  cur_state: UiState,
+  action: UiAction,
+) -> (Model, UiSession, List[UiOp]) <Alloc>
+  requires Discard[Model]
+{
+  mut model = initial_model
+  mut session = initial_session
+  match action {
+    .click_button(info) {
+      (_, act, payload) = info
+      if act.size > 0 {
+        (next_s, _, ops) = run_in_session(take session) {
+          UiApp.on_event(app, mut model, act, payload)
+        }
+        (model, next_s, ops)
+      } else {
+        (model, session, [])
+      }
+    }
+    .click_link(info) {
+      (href, act, payload) = info
+      if act.size > 0 {
+        (next_s, _, ops) = run_in_session(take session) {
+          UiApp.on_event(app, mut model, act, payload)
+        }
+        (model, next_s, ops)
+      } else if href.size > 0 {
+        session.location = href
+        match find_popstate_action_rec(session.root, 128) {
+          .some(pop_act) {
+            ev_json = encode(PopstateEvent(url: href))
+            (next_s, _, ops) = run_in_session(take session) {
+              UiApp.on_event(app, mut model, pop_act, ev_json)
+            }
+            (model, next_s, ops)
+          }
+          .none { (model, session, []) }
+        }
+      } else {
+        (model, session, [])
+      }
+    }
+    .input_text(info) {
+      (target, name, act, val) = info
+      push(mut session.values, (target, val))
+      if target.size > 0 {
+        session.root = set_node_attr(session.root, target, "value", val)
+      }
+      if act.size > 0 {
+        ev_json = encode(InputEvent(value: val, checked: false, name: name))
+        (next_s, _, ops) = run_in_session(take session) {
+          UiApp.on_event(app, mut model, act, ev_json)
+        }
+        (model, next_s, ops)
+      } else {
+        (model, session, [])
+      }
+    }
+    .toggle_check(info) {
+      (target, name, act, next_val) = info
+      push(mut session.checked, (target, next_val))
+      if target.size > 0 {
+        session.root = set_node_attr(session.root, target, "checked", if next_val { "true" } else { "false" })
+      }
+      if act.size > 0 {
+        ev_json = encode(InputEvent(value: "", checked: next_val, name: name))
+        (next_s, _, ops) = run_in_session(take session) {
+          UiApp.on_event(app, mut model, act, ev_json)
+        }
+        (model, next_s, ops)
+      } else {
+        (model, session, [])
+      }
+    }
+    .submit_form(info) {
+      (form_id, act, static_arg) = info
+      if act.size > 0 {
+        payload = build_submit_payload(cur_state, form_id, static_arg)
+        (next_s, _, ops) = run_in_session(take session) {
+          UiApp.on_event(app, mut model, act, payload)
+        }
+        (model, next_s, ops)
+      } else {
+        (model, session, [])
+      }
+    }
+    .navigate(url) {
+      session.location = url
+      match find_popstate_action_rec(session.root, 128) {
+        .some(pop_act) {
+          ev_json = encode(PopstateEvent(url: url))
+          (next_s, _, ops) = run_in_session(take session) {
+            UiApp.on_event(app, mut model, pop_act, ev_json)
+          }
+          (model, next_s, ops)
+        }
+        .none { (model, session, []) }
+      }
+    }
+  }
+}
+
+// --- Seeded step choice tape & deterministic trace shrinking ---
+
+struct StepChoice {
+  action_idx: u64
+  text_choices: List[u64]
+}
+
+fn copy_step_choice(sc: StepChoice) -> StepChoice <Alloc> {
+  StepChoice(action_idx: sc.action_idx, text_choices: copy(sc.text_choices))
+}
+
+fn delete_step_choices(xs: List[StepChoice], from: Nat, to: Nat) -> List[StepChoice] <Alloc> {
+  mut acc: List[StepChoice] = []
+  loop i in 0..xs.size {
+    if i < from or i >= to {
+      push(mut acc, copy_step_choice(xs[i]))
+    }
+  }
+  acc
+}
+
+fn truncate_step_choices(xs: List[StepChoice], len: Nat) -> List[StepChoice] <Alloc> {
+  mut acc: List[StepChoice] = []
+  limit = if len < xs.size { len } else { xs.size }
+  loop i in 0..limit {
+    if i < xs.size {
+      push(mut acc, copy_step_choice(xs[i]))
+    }
+  }
+  acc
+}
+
+fn with_action_idx(xs: List[StepChoice], idx: Nat, next_idx: u64) -> List[StepChoice] <Alloc> {
+  mut acc: List[StepChoice] = []
+  loop i in 0..xs.size {
+    if i == idx {
+      push(mut acc, StepChoice(action_idx: next_idx, text_choices: copy(xs[i].text_choices)))
+    } else {
+      push(mut acc, copy_step_choice(xs[i]))
+    }
+  }
+  acc
+}
+
+fn with_text_choices(xs: List[StepChoice], idx: Nat, next_text: List[u64]) -> List[StepChoice] <Alloc> {
+  mut acc: List[StepChoice] = []
+  loop i in 0..xs.size {
+    if i == idx {
+      push(mut acc, StepChoice(action_idx: xs[i].action_idx, text_choices: copy(next_text)))
+    } else {
+      push(mut acc, copy_step_choice(xs[i]))
+    }
+  }
+  acc
+}
+
+fn generate_text_from_choices(choices: List[u64]) -> str <Alloc> {
+  mut buf = new_text()
+  loop i in 0..choices.size {
+    c: Byte = 32 + (choices[i] % 95)
+    match encode_char(c) {
+      .some(ch) { append(mut buf, ch) }
+      .none { }
+    }
+  }
+  finish(take buf)
+}
+
+fn draw_text_choices(seed_a: u64, seed_b: u64) -> List[u64] <Alloc> {
+  mut tape = choice_tape(seed_a)
+  _ = seed_b
+  len: Nat = draw_u64(mut tape, 6)
+  mut acc: List[u64] = []
+  loop _ in 0..len {
+    ch = draw_u64(mut tape, 94)
+    push(mut acc, ch)
+  }
+  acc
+}
+
+fn pick_action_for_choice(avail: List[UiAction], sc: StepChoice) -> Option[UiAction] <Alloc> {
+  if avail.size == 0 { return .none }
+  if sc.action_idx >= avail.size { return .none }
+  idx: Nat = sc.action_idx
+  match avail[idx] {
+    .input_text(info) {
+      (target, name, act, _old_val) = info
+      txt = generate_text_from_choices(sc.text_choices)
+      .some(.input_text((target, name, act, txt)))
+    }
+    .click_button(info) { .some(.click_button(info)) }
+    .click_link(info) { .some(.click_link(info)) }
+    .toggle_check(info) { .some(.toggle_check(info)) }
+    .submit_form(info) { .some(.submit_form(info)) }
+    .navigate(url) { .some(.navigate(url)) }
+  }
+}
+
+struct ReplayResult {
+  steps: List[StepChoice]
+  fail_step: Nat
+  reason: str
+}
+
+fn replay_candidate[A: UiApp[A, Model], Model, F: Formula[F]](
+  app: A,
+  spec: F,
+  candidate: List[StepChoice],
+  viewport_w: f32,
+  viewport_h: f32,
+  initial_location: str,
+) -> Option[ReplayResult] <Alloc>
+  requires Discard[Model]
+{
+  (init_sess, init_model, init_ops) = run_in_session(new_session(viewport_w, viewport_h, initial_location)) {
+    UiApp.init(app)
+  }
+  mut session = init_sess
+  mut model = init_model
+  mut states: List[UiState] = []
+  push(mut states, snapshot_session(session, 0, take init_ops))
+  mut executed: List[StepChoice] = []
+
+  loop i in 0..candidate.size {
+    if states.size == 0 { return .none }
+    cur_idx = states.size - 1
+    avail = extract_actions(states[cur_idx])
+    match pick_action_for_choice(avail, candidate[i]) {
+      .none { return .none }
+      .some(act) {
+        (next_m, next_s, ops) = apply_action(app, take model, take session, states[cur_idx], act)
+        model = next_m
+        session = next_s
+        push(mut executed, copy_step_choice(candidate[i]))
+        push(mut states, snapshot_session(session, wrapping_add(i, 1), take ops))
+      }
+    }
+  }
+
+  match eval_formula(spec, states) {
+    .passed { .none }
+    .failed(err) {
+      (fail_step, reason) = err
+      .some(ReplayResult(steps: executed, fail_step: fail_step, reason: reason))
+    }
+  }
+}
+
+fn materialize_ui_trace[A: UiApp[A, Model], Model](
+  app: A,
+  steps: List[StepChoice],
+  viewport_w: f32,
+  viewport_h: f32,
+  initial_location: str,
+) -> str <Alloc>
+  requires Discard[Model]
+{
+  (init_sess, init_model, init_ops) = run_in_session(new_session(viewport_w, viewport_h, initial_location)) {
+    UiApp.init(app)
+  }
+  mut session = init_sess
+  mut model = init_model
+  mut cur_state = snapshot_session(session, 0, take init_ops)
+  mut buf = new_text()
+  append(mut buf, "[")
+  loop i in 0..steps.size {
+    avail = extract_actions(cur_state)
+    match pick_action_for_choice(avail, steps[i]) {
+      .none { break }
+      .some(act) {
+        if i > 0 {
+          append(mut buf, ", ")
+        }
+        append(mut buf, Repr.repr(act))
+        (next_m, next_s, ops) = apply_action(app, take model, take session, cur_state, act)
+        model = next_m
+        session = next_s
+        cur_state = snapshot_session(session, wrapping_add(i, 1), take ops)
+      }
+    }
+  }
+  append(mut buf, "]")
+  finish(take buf)
+}
+
+fn explore_app_inner[A: UiApp[A, Model], Model, F: Formula[F]](
+  app: A,
+  spec: F,
+  viewport_w: f32,
+  viewport_h: f32,
+  trials: Nat,
+  max_steps: Nat,
+  seed: u64,
+  initial_location: str,
+) -> Result[(), Failed] <Alloc>
+  requires Discard[Model]
+{
+  base = threefry(Words(first: 17, second: 0), Words(first: seed, second: 0))
+  mut found = false
+  mut failed_trial: Nat = 0
+  mut best_steps: List[StepChoice] = []
+  mut best_fail_step: Nat = 0
+  mut best_reason = ""
+
+  loop t in 0..trials {
+    tw = threefry(Words(first: 19, second: t), base)
+    (init_sess, init_model, init_ops) = run_in_session(new_session(viewport_w, viewport_h, initial_location)) {
+      UiApp.init(app)
+    }
+    mut session = init_sess
+    mut model = init_model
+    mut states: List[UiState] = []
+    push(mut states, snapshot_session(session, 0, take init_ops))
+    mut trace: List[StepChoice] = []
+
+    loop s in 0..max_steps {
+      if states.size == 0 { break }
+      cur_idx = states.size - 1
+      avail = extract_actions(states[cur_idx])
+      if avail.size == 0 { break }
+      sw = threefry(Words(first: s, second: 0), tw)
+      act_idx: u64 = sw.first % avail.size
+      txt_choices = match avail[act_idx] {
+        .input_text(_) { draw_text_choices(sw.second, sw.first) }
+        _ { [] }
+      }
+      sc = StepChoice(action_idx: act_idx, text_choices: txt_choices)
+      match pick_action_for_choice(avail, sc) {
+        .none { break }
+        .some(act) {
+          (next_m, next_s, ops) = apply_action(app, take model, take session, states[cur_idx], act)
+          model = next_m
+          session = next_s
+          push(mut trace, take sc)
+          push(mut states, snapshot_session(session, wrapping_add(s, 1), take ops))
+        }
+      }
+    }
+
+    match eval_formula(spec, states) {
+      .passed { }
+      .failed(err) {
+        (fail_step, reason) = err
+        found = true
+        failed_trial = wrapping_add(t, 1)
+        best_steps = trace
+        best_fail_step = fail_step
+        best_reason = reason
+        break
+      }
+    }
+  }
+
+  if not found {
+    return .ok(())
+  }
+
+  // Deterministic trace shrinking under a bounded evaluation budget.
+  mut shrinks: Nat = 0
+  mut evals: Nat = 0
+  max_evals: Nat = 256
+
+  // Pass 0: try truncating trailing steps after `best_fail_step`.
+  if best_fail_step < best_steps.size and evals < max_evals {
+    evals = wrapping_add(evals, 1)
+    trunc = truncate_step_choices(best_steps, best_fail_step)
+    match replay_candidate(app, spec, trunc, viewport_w, viewport_h, initial_location) {
+      .some(hit) {
+        best_steps = hit.steps
+        best_fail_step = hit.fail_step
+        best_reason = hit.reason
+        shrinks = wrapping_add(shrinks, 1)
+      }
+      .none { }
+    }
+  }
+
+  loop _round in 0..8 {
+    if evals >= max_evals { break }
+    mut progressed = false
+
+    // Pass 1: ddmin-style step deletion (chunks from half down to 1).
+    if best_steps.size > 0 and evals < max_evals {
+      mut chunk: Nat = best_steps.size / 2
+      if chunk == 0 { chunk = 1 }
+      loop _step in 0..16 {
+        if best_steps.size == 0 or evals >= max_evals { break }
+        mut idx: Nat = 0
+        loop _walk in 0..128 {
+          if idx >= best_steps.size or evals >= max_evals { break }
+          cand = delete_step_choices(best_steps, idx, wrapping_add(idx, chunk))
+          if cand.size < best_steps.size {
+            evals = wrapping_add(evals, 1)
+            match replay_candidate(app, spec, cand, viewport_w, viewport_h, initial_location) {
+              .some(hit) {
+                best_steps = hit.steps
+                best_fail_step = hit.fail_step
+                best_reason = hit.reason
+                shrinks = wrapping_add(shrinks, 1)
+                progressed = true
+              }
+              .none {
+                idx = wrapping_add(idx, chunk)
+              }
+            }
+          } else {
+            idx = wrapping_add(idx, chunk)
+          }
+        }
+        if chunk <= 1 { break }
+        chunk = chunk / 2
+      }
+    }
+
+    // Pass 2: shrink typed text inputs toward empty/shorter strings and action indices toward 0.
+    mut si: Nat = 0
+    loop _si in 0..64 {
+      if si >= best_steps.size or evals >= max_evals { break }
+      if best_steps[si].text_choices.size > 0 and evals < max_evals {
+        evals = wrapping_add(evals, 1)
+        empty_cand = with_text_choices(best_steps, si, [])
+        match replay_candidate(app, spec, empty_cand, viewport_w, viewport_h, initial_location) {
+          .some(hit) {
+            best_steps = hit.steps
+            best_fail_step = hit.fail_step
+            best_reason = hit.reason
+            shrinks = wrapping_add(shrinks, 1)
+            progressed = true
+          }
+          .none {
+            // Try shrinking text to 1 character.
+            if si < best_steps.size and evals < max_evals {
+              tc = best_steps[si].text_choices
+              if tc.size > 1 {
+                evals = wrapping_add(evals, 1)
+                one_cand = with_text_choices(best_steps, si, [tc[0]])
+                match replay_candidate(app, spec, one_cand, viewport_w, viewport_h, initial_location) {
+                  .some(hit) {
+                    best_steps = hit.steps
+                    best_fail_step = hit.fail_step
+                    best_reason = hit.reason
+                    shrinks = wrapping_add(shrinks, 1)
+                    progressed = true
+                  }
+                  .none { }
+                }
+              }
+            }
+          }
+        }
+      }
+      if si < best_steps.size and best_steps[si].action_idx > 0 and evals < max_evals {
+        evals = wrapping_add(evals, 1)
+        z_cand = with_action_idx(best_steps, si, 0)
+        match replay_candidate(app, spec, z_cand, viewport_w, viewport_h, initial_location) {
+          .some(hit) {
+            best_steps = hit.steps
+            best_fail_step = hit.fail_step
+            best_reason = hit.reason
+            shrinks = wrapping_add(shrinks, 1)
+            progressed = true
+          }
+          .none { }
+        }
+      }
+      si = wrapping_add(si, 1)
+    }
+
+    if not progressed { break }
+  }
+
+  trace_str = materialize_ui_trace(app, best_steps, viewport_w, viewport_h, initial_location)
+  .err(Failed(
+    path: "",
+    line: 0,
+    column: 0,
+    check: "{best_reason} (seed: {seed}, trial: {failed_trial}, step: {best_fail_step}, steps: {best_steps.size}, shrinks: {shrinks}, trace: {trace_str})",
+    sides: .none,
+  ))
+}
+
+// Autonomously explores `app` over an in-memory `Ui` / `std.view` runtime for
+// up to `trials` seeded traces of up to `max_steps` UI actions each, checking
+// the LTL `spec` on every trace and deterministically shrinking any failing
+// trace to a minimal reproducible action sequence.
+pub fn explore[A: UiApp[A, Model], Model, F: Formula[F]](
+  app: A,
+  spec: F;
+  viewport_width: f32 = 1280.0,
+  viewport_height: f32 = 720.0,
+  trials: Nat = 40,
+  max_steps: Nat = 20,
+  seed: u64 = 1,
+  initial_location: str = "/",
+) -> Result[(), Failed]
+  requires Discard[Model]
+{
+  Alloc {
+    explore_app_inner(
+      app,
+      spec,
+      viewport_width,
+      viewport_height,
+      trials,
+      max_steps,
+      seed,
+      initial_location,
+    )
+  }
+}
