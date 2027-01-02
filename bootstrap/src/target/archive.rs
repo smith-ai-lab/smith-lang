@@ -269,6 +269,10 @@ pub fn build_object_module(
     let mut shared_data: Vec<SharedDataUnit> = Vec::new();
     let mut seen_data: HashSet<String> = HashSet::new();
     for d in data {
+        assert!(
+            d.addresses.is_empty(),
+            "relocatable object data must not hold datum address patches"
+        );
         let mut h = Sha256::new();
         h.update(b"smith_rodata_v1\0");
         h.update_len_prefixed(&d.bytes);
