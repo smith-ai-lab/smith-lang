@@ -1,0 +1,1378 @@
+use std.base64 (decode as base64_decode)
+use std.bits (bit_and, bit_or, bit_xor, shift_right)
+use std.deserialize (ReadError)
+use std.fs (Error as FsError, Fs, write_all)
+use std.http1 (ResponseHead, body_of, chunk as read_http_chunk, response_head)
+use std.int (narrow, wrapping_add, wrapping_mul, wrapping_shift_left)
+use std.json (
+  Json,
+  RawJson,
+  from_json_as,
+  raw_text,
+  string as json_string,
+)
+use std.list (append, copy, freeze, push)
+use std.net (Connection, Net, NetError, close, connect_to, read, write)
+use std.random (Words, threefry)
+use std.test (Failed, choice_tape, draw_u64)
+use std.text (append as append_text, encode as encode_char, finish, from_utf8, new as new_text)
+use std.ui.explore (
+  Formula,
+  InputInfo,
+  UiAction,
+  UiState,
+  eval_formula,
+  extract_actions,
+  extract_buttons,
+  extract_forms,
+  extract_inputs,
+  extract_links,
+)
+use std.view (
+  Color as ViewColor,
+  Edges,
+  Element,
+  LayoutBox,
+  Rect as ViewRect,
+  Style as ViewStyle,
+  layout as view_layout,
+  parse as view_parse,
+)
+
+// ============================================================================
+// Errors, configuration, and outcome types
+// ============================================================================
+
+// Why a Chrome DevTools Protocol (CDP) operation failed.
+pub enum CdpError {
+  connect_failed: str
+  http_error: str
+  websocket_error: str
+  protocol_error: str
+  invalid_url: str
+  target_not_found: str
+  screenshot_error: str
+}
+
+impl Fmt[CdpError] {
+  fn fmt(value: CdpError) -> str <Alloc> {
+    match value {
+      .connect_failed(msg) { "cdp connect failed: {msg}" }
+      .http_error(msg) { "cdp http error: {msg}" }
+      .websocket_error(msg) { "cdp websocket error: {msg}" }
+      .protocol_error(msg) { "cdp protocol error: {msg}" }
+      .invalid_url(msg) { "cdp invalid url: {msg}" }
+      .target_not_found(msg) { "cdp target not found: {msg}" }
+      .screenshot_error(msg) { "cdp screenshot error: {msg}" }
+    }
+  }
+}
+
+// Parsed components of a `ws://host:port/path` WebSocket endpoint URL.
+pub struct WsEndpoint {
+  pub host: str
+  pub port: 1..65536
+  pub path: str
+}
+
+// Configuration for running a `std.ui.explore` temporal specification against
+// a live browser over Chrome DevTools Protocol (CDP).
+pub struct CdpConfig {
+  pub host: str
+  pub port: 1..65536
+  pub ws_path: str
+  pub url: str
+  pub viewport_width: f32
+  pub viewport_height: f32
+  pub trials: Nat
+  pub max_steps: Nat
+  pub seed: u64
+  pub capture_screenshot: bool
+}
+
+// Builds a `CdpConfig` with standard defaults for a local headless Chromium
+// remote-debugging endpoint (`127.0.0.1:9222`). Leave `ws_path` empty to
+// auto-discover the first page target via `GET /json`.
+pub fn cdp_config(
+  url: str;
+  host: str = "127.0.0.1",
+  port: 1..65536 = 9222,
+  ws_path: str = "",
+  viewport_width: f32 = 1280.0,
+  viewport_height: f32 = 720.0,
+  trials: Nat = 10,
+  max_steps: Nat = 20,
+  seed: u64 = 1,
+  capture_screenshot: bool = true,
+) -> CdpConfig {
+  CdpConfig(
+    host: host,
+    port: port,
+    ws_path: ws_path,
+    url: url,
+    viewport_width: viewport_width,
+    viewport_height: viewport_height,
+    trials: trials,
+    max_steps: max_steps,
+    seed: seed,
+    capture_screenshot: capture_screenshot,
+  )
+}
+
+// Structured failure report captured when a temporal specification fails under CDP.
+pub struct CdpFailure {
+  pub reason: str
+  pub seed: u64
+  pub trial: Nat
+  pub fail_step: Nat
+  pub actions: List[UiAction]
+  pub trace: str
+  pub screenshot_png: Option[List[Byte]]
+}
+
+// Result of `explore_cdp_report`: either every trial satisfied the formula,
+// or a trial failed with its recorded action trace and optional PNG screenshot.
+pub enum CdpOutcome {
+  passed
+  failed: CdpFailure
+}
+
+// Builds command-line arguments for launching headless Chromium with a remote
+// debugging port suitable for `std.ui.cdp`.
+pub fn chromium_args(
+  url: str;
+  port: 1..65536 = 9222,
+  headless: bool = true,
+  no_sandbox: bool = false,
+) -> List[str] <Alloc> {
+  mut args: List[str] = []
+  if headless {
+    push(mut args, "--headless=new")
+  }
+  push(mut args, "--remote-debugging-port={port}")
+  push(mut args, "--disable-gpu")
+  push(mut args, "--no-first-run")
+  push(mut args, "--no-default-browser-check")
+  push(mut args, "--disable-background-networking")
+  if no_sandbox {
+    push(mut args, "--no-sandbox")
+  }
+  if url.size > 0 {
+    push(mut args, url)
+  }
+  args
+}
+
+// Writes decoded PNG screenshot bytes from a `CdpFailure` to `path`.
+pub fn save_screenshot(path: str, png_bytes: List[Byte]) -> Result[(), FsError] <Fs> {
+  write_all(path, png_bytes)
+}
+
+// ============================================================================
+// URL & byte helpers
+// ============================================================================
+
+fn parse_port_str(s: str) -> Option[1..65536] {
+  if s.size == 0 or s.size > 5 {
+    return .none
+  }
+  mut acc: Nat = 0
+  loop i in 0..s.size {
+    b = s[i]
+    if b < '0' or b > '9' {
+      return .none
+    }
+    digit: Nat = b - '0'
+    acc = wrapping_add(wrapping_mul(acc, 10), digit)
+  }
+  narrow(acc)
+}
+
+fn slice_str(s: str, from: Nat, to: Nat) -> str {
+  if from >= to or to > s.size {
+    return ""
+  }
+  match from_utf8(s.bytes[from..to]) {
+    .ok(part) { part }
+    .err(_) { "" }
+  }
+}
+
+// Parses a `ws://host[:port][/path]` URL into its host, port, and path.
+pub fn parse_ws_url(url: str) -> Result[WsEndpoint, CdpError] <Alloc> {
+  prefix = "ws://"
+  if url.size < prefix.size {
+    return .err(.invalid_url("expected ws:// scheme in \"{url}\""))
+  }
+  loop i in 0..prefix.size {
+    if url[i] != prefix[i] {
+      return .err(.invalid_url("expected ws:// scheme in \"{url}\""))
+    }
+  }
+  rest_start = prefix.size
+  mut slash_pos = url.size
+  loop i in rest_start..url.size {
+    if url[i] == '/' {
+      slash_pos = i
+      break
+    }
+  }
+  authority = slice_str(url, rest_start, slash_pos)
+  path = if slash_pos < url.size { slice_str(url, slash_pos, url.size) } else { "/" }
+  if authority.size == 0 {
+    return .err(.invalid_url("missing host in \"{url}\""))
+  }
+  mut colon_pos = authority.size
+  loop i in 0..authority.size {
+    if authority[i] == ':' {
+      colon_pos = i
+    }
+  }
+  if colon_pos < authority.size {
+    host = slice_str(authority, 0, colon_pos)
+    port_s = slice_str(authority, wrapping_add(colon_pos, 1), authority.size)
+    if host.size == 0 {
+      return .err(.invalid_url("missing host in \"{url}\""))
+    }
+    match parse_port_str(port_s) {
+      .some(p) { .ok(WsEndpoint(host: host, port: p, path: path)) }
+      .none { .err(.invalid_url("invalid port \"{port_s}\" in \"{url}\"")) }
+    }
+  } else {
+    .ok(WsEndpoint(host: authority, port: 80, path: path))
+  }
+}
+
+fn find_header_end(buf: List[Byte]) -> Option[Nat] {
+  if buf.size < 4 {
+    return .none
+  }
+  limit = buf.size - 3
+  loop i in 0..limit {
+    if buf[i] == 13 and buf[i + 1] == 10 and buf[i + 2] == 13 and buf[i + 3] == 10 {
+      return .some(i + 4)
+    }
+  }
+  .none
+}
+
+fn drop_prefix_bytes(buf: List[Byte], n: Nat) -> List[Byte] <Alloc> {
+  if n >= buf.size {
+    return []
+  }
+  mut acc: List[Byte] = []
+  loop i in n..buf.size {
+    push(mut acc, buf[i])
+  }
+  acc
+}
+
+fn slice_bytes(buf: List[Byte], from: Nat, to: Nat) -> List[Byte] <Alloc> {
+  if from >= to or to > buf.size {
+    return []
+  }
+  mut acc: List[Byte] = []
+  loop i in from..to {
+    push(mut acc, buf[i])
+  }
+  acc
+}
+
+fn str_to_bytes(s: str) -> List[Byte] <Alloc> {
+  mut acc: List[Byte] = []
+  loop i in 0..s.size {
+    push(mut acc, s[i])
+  }
+  acc
+}
+
+fn write_all_bytes(conn: Connection, bytes: List[Byte]) -> Result[(), NetError] <Net, Alloc> {
+  write(conn, freeze(copy(bytes)))
+}
+
+fn read_http_response(conn: Connection, buf: mut List[Byte], max_reads: Nat) -> Result[(), NetError] <Net, Alloc> {
+  loop _ in 0..max_reads {
+    match find_header_end(buf) {
+      .some(head_end) {
+        hdr = slice_bytes(buf, 0, head_end)
+        match response_head(freeze(take hdr)) {
+          .complete((head, consumed)) {
+            match body_of(head.headers) {
+              .ok(.length(n)) {
+                if buf.size >= wrapping_add(consumed, n) {
+                  return .ok(())
+                }
+              }
+              _ { }
+            }
+          }
+          .refused(_) { return .ok(()) }
+          .incomplete { }
+        }
+      }
+      .none { }
+    }
+    match read(conn, 16384) {
+      .ok(.bytes(ch)) {
+        append(mut buf, ch.bytes)
+      }
+      .ok(.ended) {
+        return .ok(())
+      }
+      .err(e) {
+        return .err(e)
+      }
+    }
+  }
+  .ok(())
+}
+
+// ============================================================================
+// HTTP `/json` target discovery
+// ============================================================================
+
+struct CdpTarget {
+  type: str = ""
+  web_socket_debugger_url: str = ""
+  url: str = ""
+}
+
+fn cdp_json_settings() -> Json {
+  Json(cases: .key, names: .camel)
+}
+
+fn decode_http_body(head: ResponseHead, raw_body: take List[Byte]) -> Result[str, CdpError] <Alloc> {
+  match body_of(head.headers) {
+    .err(msg) { .err(.http_error(msg)) }
+    .ok(.none) {
+      match from_utf8(freeze(take raw_body)) {
+        .ok(s) { .ok(s) }
+        .err(_) { .err(.http_error("non-utf8 HTTP response body")) }
+      }
+    }
+    .ok(.length(n)) {
+      body_bytes = if n <= raw_body.size { slice_bytes(raw_body, 0, n) } else { copy(raw_body) }
+      match from_utf8(freeze(take body_bytes)) {
+        .ok(s) { .ok(s) }
+        .err(_) { .err(.http_error("non-utf8 HTTP response body")) }
+      }
+    }
+    .ok(.chunked) {
+      mut acc: List[Byte] = []
+      mut pos: Nat = 0
+      frozen = freeze(take raw_body)
+      loop _ in 0..1024 {
+        if pos >= frozen.size { break }
+        match read_http_chunk(frozen[pos..frozen.size]) {
+          .incomplete { break }
+          .refused(msg) { return .err(.http_error("bad chunked response: {msg}")) }
+          .complete((piece, consumed)) {
+            pos = wrapping_add(pos, consumed)
+            if piece.size == 0 { break }
+            loop j in 0..piece.size {
+              push(mut acc, piece[j])
+            }
+          }
+        }
+      }
+      match from_utf8(freeze(take acc)) {
+        .ok(s) { .ok(s) }
+        .err(_) { .err(.http_error("non-utf8 chunked HTTP response body")) }
+      }
+    }
+  }
+}
+
+// Discovers a page target's WebSocket debugger URL from `http://{host}:{port}/json`.
+pub fn discover_ws_url(host: str, port: 1..65536) -> Result[str, CdpError] <Net, Alloc> {
+  conn = match connect_to(host, port) {
+    .ok(c) { c }
+    .err(e) { return .err(.connect_failed("{e}")) }
+  }
+  req = "GET /json HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+  match write_all_bytes(conn, str_to_bytes(req)) {
+    .ok(()) { }
+    .err(e) {
+      close(take conn)
+      return .err(.http_error("failed to send /json request: {e}"))
+    }
+  }
+  mut buf: List[Byte] = []
+  read_res = read_http_response(conn, mut buf, 256)
+  match read_res {
+    .ok(()) { }
+    .err(e) {
+      close(take conn)
+      return .err(.http_error("failed to read /json response: {e}"))
+    }
+  }
+  close(take conn)
+
+  head_end = match find_header_end(buf) {
+    .some(pos) { pos }
+    .none { return .err(.http_error("incomplete HTTP response from /json")) }
+  }
+  hdr = slice_bytes(buf, 0, head_end)
+  match response_head(freeze(take hdr)) {
+    .incomplete { .err(.http_error("incomplete HTTP response from /json")) }
+    .refused(msg) { .err(.http_error("invalid HTTP response from /json: {msg}")) }
+    .complete((head, consumed)) {
+      if head.status != 200 {
+        return .err(.http_error("/json returned HTTP status {head.status}"))
+      }
+      raw_body = drop_prefix_bytes(buf, consumed)
+      body_text = match decode_http_body(head, take raw_body) {
+        .ok(s) { s }
+        .err(e) { return .err(e) }
+      }
+      parsed: Result[List[CdpTarget], ReadError] = from_json_as(
+        body_text,
+        json: cdp_json_settings(),
+        unknown: .ignore,
+      )
+      match parsed {
+        .err(e) { .err(.http_error("failed to parse /json targets: {e}")) }
+        .ok(targets) {
+          mut fallback = ""
+          loop i in 0..targets.size {
+            t = targets[i]
+            if t.web_socket_debugger_url.size > 0 {
+              if t.type == "page" {
+                return .ok(t.web_socket_debugger_url)
+              }
+              if fallback.size == 0 {
+                fallback = t.web_socket_debugger_url
+              }
+            }
+          }
+          if fallback.size > 0 {
+            .ok(fallback)
+          } else {
+            .err(.target_not_found("no CDP target with webSocketDebuggerUrl at http://{host}:{port}/json"))
+          }
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// RFC 6455 WebSocket session & CDP JSON-RPC transport
+// ============================================================================
+
+// An active Chrome DevTools Protocol WebSocket session.
+pub struct CdpSession {
+  conn: Connection
+  next_id: u64
+  read_buf: List[Byte]
+}
+
+without Copy for CdpSession
+without Discard for CdpSession
+
+// Closes a `CdpSession`, sending a best-effort WebSocket close frame before
+// releasing the underlying TCP connection.
+pub fn close_session(session: take CdpSession) <Net, Alloc> {
+  // Masked RFC 6455 close frame (FIN=1, opcode=8, MASK=1, len=0, mask=0).
+  mut close_frame: List[Byte] = [136, 128, 0, 0, 0, 0]
+  _ = write(session.conn, freeze(take close_frame))
+  close(take session.conn)
+}
+
+// Opens a CDP WebSocket session directly to `ws://{host}:{port}{ws_path}`.
+pub fn connect(host: str, port: 1..65536, ws_path: str) -> Result[CdpSession, CdpError] <Net, Alloc> {
+  path = if ws_path.size > 0 { ws_path } else { "/" }
+  conn = match connect_to(host, port) {
+    .ok(c) { c }
+    .err(e) { return .err(.connect_failed("{e}")) }
+  }
+  handshake = "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+  match write_all_bytes(conn, str_to_bytes(handshake)) {
+    .ok(()) { }
+    .err(e) {
+      close(take conn)
+      return .err(.websocket_error("failed to send WebSocket handshake: {e}"))
+    }
+  }
+  mut buf: List[Byte] = []
+  mut head_end: Option[Nat] = .none
+  loop _ in 0..128 {
+    match find_header_end(buf) {
+      .some(pos) {
+        head_end = .some(pos)
+        break
+      }
+      .none { }
+    }
+    match read(conn, 4096) {
+      .ok(.bytes(ch)) {
+        append(mut buf, ch.bytes)
+      }
+      .ok(.ended) { break }
+      .err(e) {
+        close(take conn)
+        return .err(.websocket_error("failed reading WebSocket handshake: {e}"))
+      }
+    }
+  }
+  end_pos = match head_end {
+    .none {
+      close(take conn)
+      return .err(.websocket_error("incomplete WebSocket upgrade response"))
+    }
+    .some(pos) { pos }
+  }
+  hdr = slice_bytes(buf, 0, end_pos)
+  match response_head(freeze(take hdr)) {
+    .incomplete {
+      close(take conn)
+      .err(.websocket_error("incomplete WebSocket upgrade headers"))
+    }
+    .refused(msg) {
+      close(take conn)
+      .err(.websocket_error("invalid WebSocket upgrade response: {msg}"))
+    }
+    .complete((head, consumed)) {
+      if head.status != 101 {
+        close(take conn)
+        return .err(.websocket_error("WebSocket upgrade failed with HTTP status {head.status}"))
+      }
+      rest = drop_prefix_bytes(buf, consumed)
+      .ok(CdpSession(conn: conn, next_id: 1, read_buf: rest))
+    }
+  }
+}
+
+fn ws_encode_client_frame(opcode: Byte, payload: List[Byte], mask_seed: u64) -> List[Byte] <Alloc> {
+  mut frame: List[Byte] = []
+  first: Byte = bit_or(128, bit_and(opcode, 15))
+  push(mut frame, first)
+  plen = payload.size
+  if plen < 126 {
+    lb: Byte = plen
+    push(mut frame, bit_or(128, lb))
+  } else if plen < 65536 {
+    push(mut frame, 254)
+    push(mut frame, bit_and(shift_right(plen, 8), 255))
+    push(mut frame, bit_and(plen, 255))
+  } else {
+    push(mut frame, 255)
+    push(mut frame, bit_and(shift_right(plen, 56), 255))
+    push(mut frame, bit_and(shift_right(plen, 48), 255))
+    push(mut frame, bit_and(shift_right(plen, 40), 255))
+    push(mut frame, bit_and(shift_right(plen, 32), 255))
+    push(mut frame, bit_and(shift_right(plen, 24), 255))
+    push(mut frame, bit_and(shift_right(plen, 16), 255))
+    push(mut frame, bit_and(shift_right(plen, 8), 255))
+    push(mut frame, bit_and(plen, 255))
+  }
+  m0: Byte = bit_or(bit_and(mask_seed, 255), 1)
+  m1: Byte = bit_or(bit_and(shift_right(mask_seed, 8), 255), 3)
+  m2: Byte = bit_or(bit_and(shift_right(mask_seed, 16), 255), 5)
+  m3: Byte = bit_or(bit_and(shift_right(mask_seed, 24), 255), 7)
+  push(mut frame, m0)
+  push(mut frame, m1)
+  push(mut frame, m2)
+  push(mut frame, m3)
+  loop i in 0..plen {
+    rem = i % 4
+    mk: Byte = if rem == 0 {
+      m0
+    } else if rem == 1 {
+      m1
+    } else if rem == 2 {
+      m2
+    } else {
+      m3
+    }
+    push(mut frame, bit_xor(payload[i], mk))
+  }
+  frame
+}
+
+fn ensure_bytes(session: mut CdpSession, need: Nat) -> Result[(), CdpError] <Net, Alloc> {
+  loop _ in 0..1024 {
+    if session.read_buf.size >= need {
+      return .ok(())
+    }
+    match read(session.conn, 16384) {
+      .ok(.bytes(ch)) {
+        append(mut session.read_buf, ch.bytes)
+      }
+      .ok(.ended) {
+        return .err(.websocket_error("WebSocket connection closed unexpectedly"))
+      }
+      .err(e) {
+        return .err(.websocket_error("WebSocket read error: {e}"))
+      }
+    }
+  }
+  if session.read_buf.size >= need {
+    .ok(())
+  } else {
+    .err(.websocket_error("WebSocket frame read exceeded limit"))
+  }
+}
+
+struct WsFrame {
+  fin: bool
+  opcode: Byte
+  payload: List[Byte]
+}
+
+fn read_ws_frame(session: mut CdpSession) -> Result[WsFrame, CdpError] <Net, Alloc> {
+  try ensure_bytes(mut session, 2)
+  if session.read_buf.size < 2 {
+    return .err(.websocket_error("truncated WebSocket frame header"))
+  }
+  b0 = session.read_buf[0]
+  b1 = session.read_buf[1]
+  fin = bit_and(b0, 128) != 0
+  opcode: Byte = bit_and(b0, 15)
+  masked = bit_and(b1, 128) != 0
+  len7: Nat = bit_and(b1, 127)
+  mut header_len: Nat = 2
+  mut payload_len: Nat = len7
+  if len7 == 126 {
+    try ensure_bytes(mut session, 4)
+    if session.read_buf.size < 4 {
+      return .err(.websocket_error("truncated WebSocket 16-bit length"))
+    }
+    hi: Nat = session.read_buf[2]
+    lo: Nat = session.read_buf[3]
+    payload_len = bit_or(wrapping_shift_left(hi, 8), lo)
+    header_len = 4
+  } else if len7 == 127 {
+    try ensure_bytes(mut session, 10)
+    if session.read_buf.size < 10 {
+      return .err(.websocket_error("truncated WebSocket 64-bit length"))
+    }
+    mut n: u64 = 0
+    loop k in 0..8 {
+      idx: Nat = 2 + k
+      byte_val: u64 = session.read_buf[idx]
+      n = bit_or(wrapping_shift_left(n, 8), byte_val)
+    }
+    payload_len = n
+    header_len = 10
+  }
+  mask_offset = header_len
+  if masked {
+    header_len = wrapping_add(header_len, 4)
+  }
+  total = wrapping_add(header_len, payload_len)
+  try ensure_bytes(mut session, total)
+  mut payload = slice_bytes(session.read_buf, header_len, total)
+  if masked {
+    if mask_offset + 4 > session.read_buf.size {
+      return .err(.websocket_error("truncated WebSocket mask key"))
+    }
+    m0 = session.read_buf[mask_offset]
+    m1 = session.read_buf[mask_offset + 1]
+    m2 = session.read_buf[mask_offset + 2]
+    m3 = session.read_buf[mask_offset + 3]
+    mut unmasked: List[Byte] = []
+    loop i in 0..payload.size {
+      rem = i % 4
+      mk: Byte = if rem == 0 {
+        m0
+      } else if rem == 1 {
+        m1
+      } else if rem == 2 {
+        m2
+      } else {
+        m3
+      }
+      push(mut unmasked, bit_xor(payload[i], mk))
+    }
+    payload = unmasked
+  }
+  session.read_buf = drop_prefix_bytes(session.read_buf, total)
+  .ok(WsFrame(fin: fin, opcode: opcode, payload: payload))
+}
+
+fn ws_recv_text(session: mut CdpSession) -> Result[str, CdpError] <Net, Alloc> {
+  mut msg_bytes: List[Byte] = []
+  mut in_msg = false
+  loop _ in 0..256 {
+    frame = try read_ws_frame(mut session)
+    if frame.opcode == 8 {
+      return .err(.websocket_error("WebSocket closed by server"))
+    } else if frame.opcode == 9 {
+      // Reply to ping with pong carrying the same payload.
+      pong = ws_encode_client_frame(10, frame.payload, session.next_id)
+      _ = write(session.conn, freeze(take pong))
+    } else if frame.opcode == 10 {
+      // Ignore unsolicited pong frames.
+    } else if frame.opcode == 1 or (frame.opcode == 0 and in_msg) {
+      in_msg = true
+      append(mut msg_bytes, frame.payload)
+      if frame.fin {
+        match from_utf8(freeze(take msg_bytes)) {
+          .ok(text) { return .ok(text) }
+          .err(_) { return .err(.websocket_error("WebSocket text frame is not valid UTF-8")) }
+        }
+      }
+    }
+  }
+  .err(.websocket_error("exceeded WebSocket frame limit waiting for text message"))
+}
+
+struct CdpRpcError {
+  code: i64 = 0
+  message: str = ""
+}
+
+struct CdpRpcEnvelope {
+  id: Option[u64]
+  result: Option[RawJson]
+  error: Option[CdpRpcError]
+}
+
+// Sends a CDP JSON-RPC command (`method` with JSON object `params_json`) and
+// returns the raw JSON of its `"result"` field, skipping unsolicited CDP events.
+pub fn send_command(
+  session: mut CdpSession,
+  method: str,
+  params_json: str,
+) -> Result[str, CdpError] <Net, Alloc> {
+  req_id = session.next_id
+  session.next_id = wrapping_add(req_id, 1)
+  params_part = if params_json.size > 0 { params_json } else { ##"{}"## }
+  req_text = "\{\"id\":{req_id},\"method\":{json_string(method)},\"params\":{params_part}\}"
+  frame = ws_encode_client_frame(1, str_to_bytes(req_text), req_id)
+  match write(session.conn, freeze(take frame)) {
+    .ok(()) { }
+    .err(e) { return .err(.websocket_error("failed to send CDP command {method}: {e}")) }
+  }
+  loop _ in 0..512 {
+    msg = try ws_recv_text(mut session)
+    parsed: Result[CdpRpcEnvelope, ReadError] = from_json_as(
+      msg,
+      json: Json(cases: .key, names: .written),
+      unknown: .ignore,
+    )
+    match parsed {
+      .err(_) { }
+      .ok(env) {
+        match env.id {
+          .some(got_id) {
+            if got_id == req_id {
+              match env.error {
+                .some(err) {
+                  return .err(.protocol_error("{method} failed ({err.code}): {err.message}"))
+                }
+                .none {
+                  match env.result {
+                    .some(raw) { return .ok(raw_text(raw)) }
+                    .none { return .ok("\{\}") }
+                  }
+                }
+              }
+            }
+          }
+          .none {
+            // Unsolicited CDP event notification; keep reading for our response id.
+          }
+        }
+      }
+    }
+  }
+  .err(.protocol_error("timed out waiting for CDP response to {method}"))
+}
+
+// ============================================================================
+// High-level CDP commands: navigate, viewport, evaluate, screenshot, snapshot
+// ============================================================================
+
+// Navigates the active CDP page to `url` via `Page.navigate`.
+pub fn navigate(session: mut CdpSession, url: str) -> Result[(), CdpError] <Net, Alloc> {
+  _ = try send_command(mut session, "Page.navigate", "\{\"url\":{json_string(url)}\}")
+  .ok(())
+}
+
+// Sets the browser viewport dimensions via `Emulation.setDeviceMetricsOverride`.
+pub fn set_viewport(
+  session: mut CdpSession,
+  width: f32,
+  height: f32,
+) -> Result[(), CdpError] <Net, Alloc> {
+  w_int: i64 = trunc_f32_to_i64(width)
+  h_int: i64 = trunc_f32_to_i64(height)
+  w_use = if w_int > 0 { w_int } else { 1280 }
+  h_use = if h_int > 0 { h_int } else { 720 }
+  params = "\{\"width\":{w_use},\"height\":{h_use},\"deviceScaleFactor\":1,\"mobile\":false\}"
+  _ = try send_command(mut session, "Emulation.setDeviceMetricsOverride", params)
+  .ok(())
+}
+
+fn trunc_f32_to_i64(v: f32) -> i64 {
+  if v <= 0.0 {
+    return 0
+  }
+  mut acc: i64 = 0
+  mut rem: f32 = v
+  loop _ in 0..8192 {
+    if rem < 1.0 { break }
+    if rem >= 100.0 {
+      acc = wrapping_add(acc, 100)
+      rem = rem - 100.0
+    } else if rem >= 10.0 {
+      acc = wrapping_add(acc, 10)
+      rem = rem - 10.0
+    } else {
+      acc = wrapping_add(acc, 1)
+      rem = rem - 1.0
+    }
+  }
+  acc
+}
+
+struct RuntimeRemoteObject {
+  value: Option[str]
+}
+
+struct RuntimeExceptionDetails {
+  text: str = ""
+}
+
+struct RuntimeEvalResponse {
+  result: Option[RuntimeRemoteObject]
+  exception_details: Option[RuntimeExceptionDetails]
+}
+
+// Evaluates a JavaScript `expression` in the page via `Runtime.evaluate`
+// (with `returnByValue: true` and `awaitPromise: true`) and returns its string value.
+pub fn evaluate(session: mut CdpSession, expression: str) -> Result[str, CdpError] <Net, Alloc> {
+  params = "\{\"expression\":{json_string(expression)},\"returnByValue\":true,\"awaitPromise\":true\}"
+  raw = try send_command(mut session, "Runtime.evaluate", params)
+  parsed: Result[RuntimeEvalResponse, ReadError] = from_json_as(
+    raw,
+    json: cdp_json_settings(),
+    unknown: .ignore,
+  )
+  match parsed {
+    .err(e) { .err(.protocol_error("failed to parse Runtime.evaluate result: {e}")) }
+    .ok(resp) {
+      match resp.exception_details {
+        .some(ex) { return .err(.protocol_error("JS exception: {ex.text}")) }
+        .none { }
+      }
+      match resp.result {
+        .some(obj) {
+          match obj.value {
+            .some(v) { .ok(v) }
+            .none { .ok("") }
+          }
+        }
+        .none { .ok("") }
+      }
+    }
+  }
+}
+
+struct ScreenshotResponse {
+  data: str = ""
+}
+
+// Captures a PNG screenshot of the current page via `Page.captureScreenshot`
+// and returns the base64-decoded PNG bytes.
+pub fn capture_screenshot(session: mut CdpSession) -> Result[List[Byte], CdpError] <Net, Alloc> {
+  raw = try send_command(mut session, "Page.captureScreenshot", "\{\"format\":\"png\"\}")
+  parsed: Result[ScreenshotResponse, ReadError] = from_json_as(
+    raw,
+    json: Json(cases: .key, names: .written),
+    unknown: .ignore,
+  )
+  match parsed {
+    .err(e) { .err(.screenshot_error("failed to parse captureScreenshot response: {e}")) }
+    .ok(resp) {
+      if resp.data.size == 0 {
+        return .err(.screenshot_error("empty screenshot data"))
+      }
+      match base64_decode(resp.data) {
+        .some(bytes) { .ok(bytes) }
+        .none { .err(.screenshot_error("invalid base64 screenshot payload")) }
+      }
+    }
+  }
+}
+
+// --- DOM snapshot -> UiState ---
+
+struct DomColor {
+  r: Byte
+  g: Byte
+  b: Byte
+  a: Byte
+}
+
+struct DomBox {
+  tag: str = ""
+  text: str = ""
+  id: str = ""
+  x: f32 = 0.0
+  y: f32 = 0.0
+  width: f32 = 0.0
+  height: f32 = 0.0
+  fg: Option[DomColor]
+  bg: Option[DomColor]
+}
+
+struct DomSnapshot {
+  location: str = "/"
+  html: str = ""
+  values: List[(str, str)] = []
+  checked: List[(str, bool)] = []
+  boxes: List[DomBox] = []
+}
+
+fn default_view_style(fg: Option[ViewColor], bg: Option[ViewColor]) -> ViewStyle {
+  zero_edges = Edges(top: 0.0, right: 0.0, bottom: 0.0, left: 0.0)
+  ViewStyle(
+    display: .block,
+    flex_direction: .row,
+    justify_content: .start,
+    align_items: .stretch,
+    flex_grow: 0.0,
+    flex_shrink: 1.0,
+    gap: 0.0,
+    width: .none,
+    height: .none,
+    min_width: .none,
+    min_height: .none,
+    max_width: .none,
+    max_height: .none,
+    padding: zero_edges,
+    margin: zero_edges,
+    color: fg,
+    background: bg,
+    border_width: 0.0,
+    border_color: .none,
+    font_size: 16.0,
+    opacity: 1.0,
+  )
+}
+
+fn to_view_color(opt: Option[DomColor]) -> Option[ViewColor] {
+  match opt {
+    .some(c) { .some(ViewColor(r: c.r, g: c.g, b: c.b, a: c.a)) }
+    .none { .none }
+  }
+}
+
+fn build_cdp_layout(boxes: List[DomBox], viewport_w: f32, viewport_h: f32) -> LayoutBox <Alloc> {
+  mut kids: List[LayoutBox] = []
+  loop i in 0..boxes.size {
+    b = boxes[i]
+    push(mut kids, LayoutBox(
+      tag: b.tag,
+      text: b.text,
+      id: b.id,
+      attrs: [],
+      style: default_view_style(to_view_color(b.fg), to_view_color(b.bg)),
+      rect: ViewRect(
+        x: b.x,
+        y: b.y,
+        width: b.width,
+        height: b.height,
+      ),
+      children: [],
+    ))
+  }
+  LayoutBox(
+    tag: "body",
+    text: "",
+    id: "",
+    attrs: [],
+    style: default_view_style(.none, .none),
+    rect: ViewRect(x: 0.0, y: 0.0, width: viewport_w, height: viewport_h),
+    children: kids,
+  )
+}
+
+fn snapshot_js() -> str {
+  ##"(() => { const p = (s) => { if (!s) return null; const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/); if (!m) return null; return { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 255 : Math.round(+m[4] * 255) }; }; const effBg = (el) => { let cur = el; while (cur && cur.nodeType === 1) { const c = p(getComputedStyle(cur).backgroundColor); if (c && c.a > 0) return c; cur = cur.parentElement; } return { r: 255, g: 255, b: 255, a: 255 }; }; const vals = []; const chks = []; document.querySelectorAll('input,textarea,select').forEach((el) => { const k = el.id ? ('#' + el.id) : (el.name || ''); if (!k) return; if (el.type === 'checkbox' || el.type === 'radio') chks.push([k, !!el.checked]); else vals.push([k, el.value || '']); }); const boxes = []; const root = document.body; if (root) { root.querySelectorAll('*').forEach((el) => { const st = getComputedStyle(el); if (st.display === 'none' || st.visibility === 'hidden') return; const r = el.getBoundingClientRect(); let txt = ''; for (const n of el.childNodes) { if (n.nodeType === 3) txt += n.nodeValue; } boxes.push({ tag: el.tagName.toLowerCase(), text: txt.trim(), id: el.id || '', x: r.x, y: r.y, width: r.width, height: r.height, fg: p(st.color), bg: effBg(el) }); }); } return JSON.stringify({ location: window.location.pathname + window.location.search, html: root ? root.innerHTML : '', values: vals, checked: chks, boxes: boxes }); })()"##
+}
+
+fn overlay_input_state(
+  inputs: List[InputInfo],
+  values: List[(str, str)],
+  checked: List[(str, bool)],
+) -> List[InputInfo] <Alloc> {
+  mut acc: List[InputInfo] = []
+  loop i in 0..inputs.size {
+    inp = inputs[i]
+    key_hash = if inp.id.size > 0 { "#{inp.id}" } else { inp.name }
+    mut val = inp.value
+    mut chk = inp.checked
+    loop j in 0..values.size {
+      (k, v) = values[j]
+      if k == key_hash or k == inp.id or (inp.name.size > 0 and k == inp.name) {
+        val = v
+      }
+    }
+    loop j in 0..checked.size {
+      (k, c) = checked[j]
+      if k == key_hash or k == inp.id or (inp.name.size > 0 and k == inp.name) {
+        chk = c
+      }
+    }
+    push(mut acc, InputInfo(
+      id: inp.id,
+      name: inp.name,
+      input_type: inp.input_type,
+      value: val,
+      checked: chk,
+      disabled: inp.disabled,
+      input_action: inp.input_action,
+      change_action: inp.change_action,
+      arg: inp.arg,
+    ))
+  }
+  acc
+}
+
+// Captures the live browser DOM, location, form values, and computed layout
+// into the exact `std.ui.explore.UiState` representation used by `Formula[F]`.
+pub fn snapshot_state(
+  session: mut CdpSession,
+  step: Nat,
+  viewport_width: f32,
+  viewport_height: f32,
+) -> Result[UiState, CdpError] <Net, Alloc> {
+  raw_json = try evaluate(mut session, snapshot_js())
+  parsed: Result[DomSnapshot, ReadError] = from_json_as(
+    raw_json,
+    json: Json(cases: .key, names: .written),
+    unknown: .ignore,
+  )
+  snap = match parsed {
+    .ok(s) { s }
+    .err(e) { return .err(.protocol_error("failed to parse DOM snapshot: {e}")) }
+  }
+  root = match view_parse(snap.html) {
+    .ok(node) { node }
+    .err(_) { .element(Element(tag: "div", attrs: [], children: [])) }
+  }
+  laid = if snap.boxes.size > 0 {
+    build_cdp_layout(snap.boxes, viewport_width, viewport_height)
+  } else {
+    view_layout(root, viewport_width, viewport_height)
+  }
+  links = extract_links(root)
+  buttons = extract_buttons(root)
+  forms = extract_forms(root)
+  raw_inputs = extract_inputs(root)
+  inputs = overlay_input_state(raw_inputs, snap.values, snap.checked)
+  .ok(UiState(
+    step: step,
+    location: snap.location,
+    viewport_width: viewport_width,
+    viewport_height: viewport_height,
+    root: root,
+    layout: laid,
+    links: links,
+    buttons: buttons,
+    forms: forms,
+    inputs: inputs,
+    values: snap.values,
+    checked: snap.checked,
+    ops: [],
+  ))
+}
+
+fn build_click_button_js(label: str, act: str) -> str <Alloc> {
+  mut b = new_text()
+  append_text(mut b, ##"(() => { const id = "##)
+  append_text(mut b, json_string(label))
+  append_text(mut b, ##"; const act = "##)
+  append_text(mut b, json_string(act))
+  append_text(mut b, ##"; let el = id ? document.getElementById(id) : null; if (!el && act) el = document.querySelector('[data-smith-click=' + JSON.stringify(act) + ']'); if (!el) { for (const b of document.querySelectorAll('button,[role=button],input[type=button],input[type=submit]')) { if ((b.textContent || b.value || '').trim() === id) { el = b; break; } } } if (el) el.click(); return 'ok'; })()"##)
+  finish(take b)
+}
+
+fn build_click_link_js(href: str, act: str) -> str <Alloc> {
+  mut b = new_text()
+  append_text(mut b, ##"(() => { const href = "##)
+  append_text(mut b, json_string(href))
+  append_text(mut b, ##"; const act = "##)
+  append_text(mut b, json_string(act))
+  append_text(mut b, ##"; let el = act ? document.querySelector('a[data-smith-click=' + JSON.stringify(act) + ']') : null; if (!el && href) el = document.querySelector('a[href=' + JSON.stringify(href) + ']'); if (el) el.click(); return 'ok'; })()"##)
+  finish(take b)
+}
+
+fn build_input_text_js(target: str, name: str, val: str) -> str <Alloc> {
+  mut b = new_text()
+  append_text(mut b, ##"(() => { const t = "##)
+  append_text(mut b, json_string(target))
+  append_text(mut b, ##"; const n = "##)
+  append_text(mut b, json_string(name))
+  append_text(mut b, ##"; const v = "##)
+  append_text(mut b, json_string(val))
+  append_text(mut b, ##"; let el = t.startsWith('#') ? document.getElementById(t.slice(1)) : (t ? document.getElementById(t) : null); if (!el && n) el = document.querySelector('[name=' + JSON.stringify(n) + ']'); if (el) { el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); } return 'ok'; })()"##)
+  finish(take b)
+}
+
+fn build_toggle_check_js(target: str, name: str, next_val: bool) -> str <Alloc> {
+  mut b = new_text()
+  append_text(mut b, ##"(() => { const t = "##)
+  append_text(mut b, json_string(target))
+  append_text(mut b, ##"; const n = "##)
+  append_text(mut b, json_string(name))
+  append_text(mut b, ##"; let el = t.startsWith('#') ? document.getElementById(t.slice(1)) : (t ? document.getElementById(t) : null); if (!el && n) el = document.querySelector('[name=' + JSON.stringify(n) + ']'); if (el) { el.checked = "##)
+  append_text(mut b, if next_val { "true" } else { "false" })
+  append_text(mut b, ##"; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); } return 'ok'; })()"##)
+  finish(take b)
+}
+
+fn build_submit_form_js(form_id: str, act: str) -> str <Alloc> {
+  mut b = new_text()
+  append_text(mut b, ##"(() => { const id = "##)
+  append_text(mut b, json_string(form_id))
+  append_text(mut b, ##"; const act = "##)
+  append_text(mut b, json_string(act))
+  append_text(mut b, ##"; let f = id ? document.getElementById(id) : null; if (!f && act) f = document.querySelector('form[data-smith-submit=' + JSON.stringify(act) + ']'); if (!f) f = document.querySelector('form'); if (f) { if (f.requestSubmit) f.requestSubmit(); else f.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); } return 'ok'; })()"##)
+  finish(take b)
+}
+
+// Executes a `std.ui.explore.UiAction` against the live browser page over CDP.
+pub fn execute_action(session: mut CdpSession, action: UiAction) -> Result[(), CdpError] <Net, Alloc> {
+  match action {
+    .click_button(info) {
+      (label, act, _) = info
+      _ = try evaluate(mut session, build_click_button_js(label, act))
+      .ok(())
+    }
+    .click_link(info) {
+      (href, act, _) = info
+      _ = try evaluate(mut session, build_click_link_js(href, act))
+      .ok(())
+    }
+    .input_text(info) {
+      (target, name, _, val) = info
+      _ = try evaluate(mut session, build_input_text_js(target, name, val))
+      .ok(())
+    }
+    .toggle_check(info) {
+      (target, name, _, next_val) = info
+      _ = try evaluate(mut session, build_toggle_check_js(target, name, next_val))
+      .ok(())
+    }
+    .submit_form(info) {
+      (form_id, act, _) = info
+      _ = try evaluate(mut session, build_submit_form_js(form_id, act))
+      .ok(())
+    }
+    .navigate(url) {
+      nav_res = navigate(mut session, url)
+      nav_res
+    }
+  }
+}
+
+// ============================================================================
+// Autonomous temporal exploration over CDP
+// ============================================================================
+
+fn generate_cdp_text(seed_val: u64) -> str <Alloc> {
+  mut tape = choice_tape(seed_val)
+  len: Nat = draw_u64(mut tape, 6)
+  mut buf = new_text()
+  loop _ in 0..len {
+    ch = draw_u64(mut tape, 94)
+    c: Byte = 32 + (ch % 95)
+    match encode_char(c) {
+      .some(s) { append_text(mut buf, s) }
+      .none { }
+    }
+  }
+  finish(take buf)
+}
+
+fn format_action_trace(actions: List[UiAction]) -> str <Alloc> {
+  mut buf = new_text()
+  append_text(mut buf, "[")
+  loop i in 0..actions.size {
+    if i > 0 {
+      append_text(mut buf, ", ")
+    }
+    append_text(mut buf, Repr.repr(actions[i]))
+  }
+  append_text(mut buf, "]")
+  finish(take buf)
+}
+
+fn resolve_endpoint(config: CdpConfig) -> Result[WsEndpoint, CdpError] <Net, Alloc> {
+  if config.ws_path.size > 0 {
+    .ok(WsEndpoint(host: config.host, port: config.port, path: config.ws_path))
+  } else {
+    ws_url = try discover_ws_url(config.host, config.port)
+    parse_ws_url(ws_url)
+  }
+}
+
+fn run_cdp_exploration[F: Formula[F]](
+  session: mut CdpSession,
+  config: CdpConfig,
+  spec: F,
+) -> Result[CdpOutcome, CdpError] <Net, Alloc> {
+  try set_viewport(mut session, config.viewport_width, config.viewport_height)
+  base = threefry(Words(first: 17, second: 0), Words(first: config.seed, second: 0))
+
+  loop t in 0..config.trials {
+    tw = threefry(Words(first: 19, second: t), base)
+    try navigate(mut session, config.url)
+    // Wait until document.readyState === 'complete' in real browsers; mock servers answer immediately.
+    _ = try evaluate(
+      mut session,
+      ##"new Promise((r) => document.readyState === 'complete' ? r('ok') : window.addEventListener('load', () => r('ok'), { once: true }))"##,
+    )
+
+    mut states: List[UiState] = []
+    mut actions: List[UiAction] = []
+    s0 = try snapshot_state(mut session, 0, config.viewport_width, config.viewport_height)
+    push(mut states, take s0)
+
+    loop s in 0..config.max_steps {
+      if states.size == 0 { break }
+      cur_idx = states.size - 1
+      avail = extract_actions(states[cur_idx])
+      if avail.size == 0 { break }
+      sw = threefry(Words(first: s, second: 0), tw)
+      act_idx: Nat = sw.first % avail.size
+      chosen = match avail[act_idx] {
+        .input_text(info) {
+          (target, name, act, _) = info
+          txt = generate_cdp_text(sw.second)
+          UiAction.input_text((target, name, act, txt))
+        }
+        other { other }
+      }
+      try execute_action(mut session, chosen)
+      push(mut actions, chosen)
+      next_state = try snapshot_state(
+        mut session,
+        wrapping_add(s, 1),
+        config.viewport_width,
+        config.viewport_height,
+      )
+      push(mut states, take next_state)
+    }
+
+    match eval_formula(spec, states) {
+      .passed { }
+      .failed(err) {
+        (fail_step, reason) = err
+        // Prefix-truncate to the failing step when trailing actions are unnecessary.
+        mut reported_actions = copy(actions)
+        mut reported_step = fail_step
+        mut reported_reason = reason
+        if fail_step < actions.size {
+          try navigate(mut session, config.url)
+          _ = try evaluate(
+            mut session,
+            ##"new Promise((r) => document.readyState === 'complete' ? r('ok') : window.addEventListener('load', () => r('ok'), { once: true }))"##,
+          )
+          mut trunc_states: List[UiState] = []
+          mut trunc_actions: List[UiAction] = []
+          ts0 = try snapshot_state(mut session, 0, config.viewport_width, config.viewport_height)
+          push(mut trunc_states, take ts0)
+          loop k in 0..fail_step {
+            if k < actions.size {
+              act = actions[k]
+              try execute_action(mut session, act)
+              push(mut trunc_actions, act)
+              ts = try snapshot_state(
+                mut session,
+                wrapping_add(k, 1),
+                config.viewport_width,
+                config.viewport_height,
+              )
+              push(mut trunc_states, take ts)
+            }
+          }
+          match eval_formula(spec, trunc_states) {
+            .passed { }
+            .failed(terr) {
+              (tstep, treason) = terr
+              reported_actions = trunc_actions
+              reported_step = tstep
+              reported_reason = treason
+            }
+          }
+        }
+        screenshot: Option[List[Byte]] = if config.capture_screenshot {
+          shot_res = capture_screenshot(mut session)
+          match shot_res {
+            .ok(png) { .some(png) }
+            .err(_) { .none }
+          }
+        } else {
+          .none
+        }
+        trace_str = format_action_trace(reported_actions)
+        return .ok(.failed(CdpFailure(
+          reason: reported_reason,
+          seed: config.seed,
+          trial: wrapping_add(t, 1),
+          fail_step: reported_step,
+          actions: reported_actions,
+          trace: trace_str,
+          screenshot_png: screenshot,
+        )))
+      }
+    }
+  }
+
+  .ok(.passed)
+}
+
+// Runs the exact same `std.ui.explore.Formula[F]` specification against a live
+// browser over Chrome DevTools Protocol (CDP), returning a structured
+// `CdpOutcome` containing the failing action trace and decoded PNG screenshot
+// bytes on violation.
+pub fn explore_cdp_report[F: Formula[F]](
+  config: CdpConfig,
+  spec: F,
+) -> Result[CdpOutcome, CdpError] <Net, Alloc> {
+  ep = try resolve_endpoint(config)
+  mut session = try connect(ep.host, ep.port, ep.path)
+  res = run_cdp_exploration(mut session, config, spec)
+  close_session(take session)
+  res
+}
+
+// Runs a `std.ui.explore.Formula[F]` specification against a live browser over
+// Chrome DevTools Protocol (CDP), returning `Result[(), Failed]` matching
+// `std.ui.explore.explore`.
+pub fn explore_cdp[F: Formula[F]](
+  config: CdpConfig,
+  spec: F,
+) -> Result[(), Failed] <Net, Alloc> {
+  match explore_cdp_report(config, spec) {
+    .ok(.passed) { .ok(()) }
+    .ok(.failed(f)) {
+      shot_len: Nat = match f.screenshot_png {
+        .some(bytes) { bytes.size }
+        .none { 0 }
+      }
+      .err(Failed(
+        path: "",
+        line: 0,
+        column: 0,
+        check: "{f.reason} (seed: {f.seed}, trial: {f.trial}, step: {f.fail_step}, steps: {f.actions.size}, screenshot_bytes: {shot_len}, trace: {f.trace})",
+        sides: .none,
+      ))
+    }
+    .err(e) {
+      .err(Failed(
+        path: "",
+        line: 0,
+        column: 0,
+        check: "{e}",
+        sides: .none,
+      ))
+    }
+  }
+}
