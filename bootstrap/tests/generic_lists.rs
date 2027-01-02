@@ -336,7 +336,7 @@ fn a_text_given_where_a_function_lends_a_list_is_a_list_of_bytes() {
         let f = function(c.shape, "f", &format!("[T{}]", c.bound), "T", "T", false);
         let args = |a: &str, b: &str| match c.shape {
             0 if a == "xs" => format!("take {a}, {b}"),
-            0 => format!("{a}, {b}"),
+            0 => format!("copy({a}), {b}"),
             1 => a.to_string(),
             _ => format!("{a}, {}", c.y),
         };
