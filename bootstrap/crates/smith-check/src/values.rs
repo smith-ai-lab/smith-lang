@@ -2387,7 +2387,7 @@ pub(crate) fn exported_items(name: &str) -> Vec<String> {
 /// The tokens of a module read by itself, with no program that uses it: the items
 /// with whole number parameters are left out, as no copy of them is asked for,
 /// and the names they have are those it exports. None when it has none.
-pub(crate) fn module_alone(text: &str, at: usize) -> Option<(Vec<Token>, Vec<Error>, Vec<String>)> {
+pub fn module_alone(text: &str, at: usize) -> Option<(Vec<Token>, Vec<Error>, Vec<String>)> {
     if !defines_templates(text) {
         return None;
     }
@@ -2426,7 +2426,7 @@ pub(crate) fn module_tokens(name: &str, at: usize) -> Option<(Vec<Token>, Vec<Er
 /// it that are not built say, which the checker reports with its other errors.
 /// The modules the file takes from are looked for in `library`, and those that
 /// have items with whole number parameters get their copies as the file does.
-pub(crate) fn run(
+pub fn run(
     tokens: Vec<Token>,
     library: &Library,
     timings: &mut Timings,
@@ -2517,7 +2517,7 @@ pub(crate) fn run(
 
 /// Expands whole-number type parameters across a standalone module and its
 /// imports before running `f` (used by `check_module` on unreached files).
-pub(crate) fn run_module(
+pub fn run_module(
     name: &str,
     library: &Library,
     mut f: impl FnMut() -> Result<Vec<Error>, Vec<Error>>,

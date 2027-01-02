@@ -27,7 +27,7 @@ pub(crate) mod scalar_codec;
 pub(crate) use smith_scalar::sha256;
 
 pub(crate) use ast_codec::{CachedPreludeDisk, CachedStdDisk, CachedUserModule};
-pub(crate) use sha256::Sha256;
+pub use sha256::Sha256;
 
 /// On-disk envelope magic + format version. Bump whenever the wire format
 /// changes incompatibly.
@@ -43,16 +43,31 @@ const TOUCH_THRESHOLD: Duration = Duration::from_secs(60);
 /// Orphaned `.tmp-*` files older than this are swept during eviction.
 const STALE_TMP_AGE: Duration = Duration::from_secs(600);
 
-/// Compile-time SHA-256 fingerprint of all compiler and `std/` sources.
-pub(crate) const BUILD_ID: &str = env!("SMITH_BUILD_ID");
+/// Default compile-time SHA-256 fingerprint of `smith-check`, `smith-syntax`,
+/// `smith-scalar`, and `std/` sources.
+const DEFAULT_BUILD_ID: &str = env!("SMITH_CHECK_BUILD_ID");
 
-/// First 16 hex characters of `BUILD_ID`, embedded in cache filenames so
+static OVERRIDE_BUILD_ID: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Registers the outer compiler's full `SMITH_BUILD_ID` (no-op if already set).
+#[inline]
+pub fn set_build_id(id: &'static str) {
+    let _ = OVERRIDE_BUILD_ID.set(id);
+}
+
+/// Active SHA-256 build fingerprint embedded in cache keys and filenames.
+#[inline]
+pub fn build_id() -> &'static str {
+    OVERRIDE_BUILD_ID.get().copied().unwrap_or(DEFAULT_BUILD_ID)
+}
+
+/// First 16 hex characters of `build_id()`, embedded in cache filenames so
 /// entries from older compiler builds are identified without opening them.
 #[inline]
 pub(crate) fn build_id_short() -> &'static str {
-    let bytes = BUILD_ID.as_bytes();
-    let end = bytes.len().min(16);
-    &BUILD_ID[..end]
+    let id = build_id();
+    let end = id.len().min(16);
+    &id[..end]
 }
 
 /// Process-wide cache telemetry counters, used by tests to verify cache hits

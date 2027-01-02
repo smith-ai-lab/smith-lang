@@ -80,6 +80,8 @@ jobs:
         run: cargo test -p smith-syntax --locked
       - name: Test scalar crate
         run: cargo test -p smith-scalar --locked
+      - name: Test check crate
+        run: cargo test -p smith-check --locked
       - name: Test target crate
         run: cargo test -p smith-target --locked
       - name: Test

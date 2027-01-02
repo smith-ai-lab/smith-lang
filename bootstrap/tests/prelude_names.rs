@@ -37,7 +37,10 @@ const SECOND: &str = "Zp";
 /// compiler holds as text, and every module of `std/`.
 fn sources() -> Vec<String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut paths = vec![root.join("src/check.rs"), root.join("src/check/traits.rs")];
+    let mut paths = vec![
+        root.join("crates/smith-check/src/check.rs"),
+        root.join("crates/smith-check/src/check/traits.rs"),
+    ];
     paths.extend(crate::shared::std_modules(true).into_iter().map(|(_, p)| p));
     paths.iter().map(|p| std::fs::read_to_string(p).unwrap()).collect()
 }

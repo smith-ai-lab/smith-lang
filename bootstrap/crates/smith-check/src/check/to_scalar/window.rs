@@ -4,7 +4,7 @@
 //! `window_clear`, `window_draw`).
 
 use super::*;
-use crate::target::spirv::ShaderField;
+use crate::gpu::ShaderField;
 
 fn jump_to(out: &mut Out<'_>, block: usize, args: Vec<form::Value>) {
     out.blocks[out.current].end = form::End::Jump(form::Jump { block, args });

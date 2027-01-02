@@ -8,16 +8,14 @@
 
 use super::functions_calls_and_lambdas::used_names;
 use super::*;
+use crate::gpu::{
+    BINDING_INLINE, BINDING_RESIDENT, BINDING_RESIDENT_OFFSET, BufferBinding, DEFAULT_LOCAL_SIZE,
+    ElementType, GEMM_TILE, GemmSpec, KernelSpec, OUT_INLINE, OUT_RESIDENT, OUT_WORKSPACE,
+    ReductionKind,
+};
 use crate::parser::{ArithOp, Expr, For, Stmt};
 use crate::scalar::runtime::Runtime;
 use crate::scalar::workspace::{GPU_WORKSPACE_ALIGN, WorkspaceAlloc, plan_workspace};
-use crate::target::gpu_runtime::{
-    BINDING_INLINE, BINDING_RESIDENT, BINDING_RESIDENT_OFFSET, OUT_INLINE, OUT_RESIDENT,
-    OUT_WORKSPACE,
-};
-use crate::target::spirv::{
-    BufferBinding, DEFAULT_LOCAL_SIZE, ElementType, GEMM_TILE, GemmSpec, KernelSpec, ReductionKind,
-};
 
 /// Upper bound on worker threads passed to `System::ParallelFor`.
 const MAX_PARALLEL_THREADS: u64 = 64;

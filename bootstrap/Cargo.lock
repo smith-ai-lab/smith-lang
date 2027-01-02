@@ -6,9 +6,18 @@ version = 4
 name = "smith"
 version = "0.0.0"
 dependencies = [
+ "smith-check",
  "smith-scalar",
  "smith-syntax",
  "smith-target",
+]
+
+[[package]]
+name = "smith-check"
+version = "0.0.0"
+dependencies = [
+ "smith-scalar",
+ "smith-syntax",
 ]
 
 [[package]]
