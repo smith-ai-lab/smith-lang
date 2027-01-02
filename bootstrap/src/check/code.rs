@@ -665,7 +665,18 @@ fn classify_expr(expr: &Expr, defs: &Defs, value_calls: &Set<usize>) -> (&'stati
         Expr::Arith { op, .. } => ("call", op.symbol().to_string()),
         Expr::Index { .. } => ("call", "[]".to_string()),
         Expr::Slice { .. } => ("call", "slice".to_string()),
-        Expr::Field { name, .. } => ("field", name.clone()),
+        Expr::Field { of, name, .. } => {
+            if let Expr::Name {
+                name: enum_name,
+                pos,
+            } = of.as_ref()
+                && defs.enum_with_args_at(*pos, enum_name).is_some()
+            {
+                ("make", format!(".{name}"))
+            } else {
+                ("field", name.clone())
+            }
+        }
         Expr::Case { name, .. } => ("make", format!(".{name}")),
         Expr::Tuple { .. } => ("make", "tuple".to_string()),
         Expr::List { .. } => ("make", "list".to_string()),

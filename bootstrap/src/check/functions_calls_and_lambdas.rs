@@ -2631,6 +2631,38 @@ impl<'a> Checker<'a> {
         false
     }
 
+    /// Whether `expr` is an enum shorthand (`.none`, `.some(x)`) or a
+    /// qualified generic enum case (`Option.none`, `Option.some(x)`,
+    /// `Result.ok(x)`) whose enum type or generic arguments can be inferred
+    /// from the peer operand of a comparison.
+    fn enum_operand_needs_expected(&self, body: &Body<'a>, expr: &Expr) -> bool {
+        let has_unfixed_generics = |e: usize, alias_args: Option<Vec<Ty>>| -> bool {
+            let n = self.defs.file.enums[e].generics.len();
+            n > 0
+                && alias_args
+                    .as_ref()
+                    .is_none_or(|args| args.len() < n || args.iter().any(Ty::unknown))
+        };
+        match expr {
+            Expr::Case { .. } => true,
+            Expr::Field { of, .. } => self
+                .defs
+                .qualified_case(of, &body.names)
+                .is_some_and(|(e, alias_args)| has_unfixed_generics(e, alias_args)),
+            Expr::Call(inner)
+                if inner.through.is_none()
+                    && inner.type_args.is_empty()
+                    && let Some((q, at)) = &inner.qualifier
+                    && !body.names.iter().any(|(n, _)| n == q) =>
+            {
+                self.defs
+                    .enum_with_args_at(*at, q)
+                    .is_some_and(|(e, alias_args)| has_unfixed_generics(e, alias_args))
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn arguments(
         &mut self,
         body: &mut Body<'a>,
@@ -2736,10 +2768,8 @@ impl<'a> Checker<'a> {
         // An argument that needs the type the others say is checked after them,
         // so a call that waits would be checked after it.
         let needs_others = (call.args.iter()).any(|a| {
-            matches!(
-                a.value,
-                Expr::Lambda(_) | Expr::Case { .. } | Expr::List { .. }
-            )
+            matches!(a.value, Expr::Lambda(_) | Expr::List { .. })
+                || self.enum_operand_needs_expected(body, &a.value)
         });
         // How many parameters take an argument by position, and how many of
         // them a block after the call leaves to arguments written in the
@@ -3026,6 +3056,17 @@ impl<'a> Checker<'a> {
                 deferred.push((i, &arg.value, arg_is_mut));
                 continue;
             }
+            // An enum shorthand (`.none`, `.some(x)`) or unannotated generic
+            // enum case (`Option.none`, `Option.some(x)`, `Result.ok(x)`) on
+            // either side of a comparison waits so the other operand's enum
+            // type and type arguments propagate bidirectionally.
+            if comparing
+                && let (Some(i), Want::Any) = (param, &wanted)
+                && self.enum_operand_needs_expected(body, &arg.value)
+            {
+                deferred.push((i, &arg.value, arg_is_mut));
+                continue;
+            }
             // A tuple of float literals whose element types are not settled yet.
             if let (Some(i), Expr::Tuple { items, .. }, Want::Ty(t)) = (param, &arg.value, &wanted)
                 && *t != Ty::Unknown
@@ -3191,10 +3232,20 @@ impl<'a> Checker<'a> {
         } else {
             let mut independent_calls = Vec::new();
             let mut dependent_calls = Vec::new();
+            let mut enum_cases = Vec::new();
             let mut numbers = Vec::new();
             for item in deferred {
                 match item.1 {
-                    Expr::Call(inner) if self.call_needs_expected(body, inner) => {
+                    Expr::Case { .. } => enum_cases.push(item),
+                    Expr::Field { .. }
+                        if comparing && self.enum_operand_needs_expected(body, item.1) =>
+                    {
+                        enum_cases.push(item);
+                    }
+                    Expr::Call(inner)
+                        if self.call_needs_expected(body, inner)
+                            || (comparing && self.enum_operand_needs_expected(body, item.1)) =>
+                    {
                         dependent_calls.push(item);
                     }
                     Expr::Call(_) => independent_calls.push(item),
@@ -3205,6 +3256,7 @@ impl<'a> Checker<'a> {
                 .into_iter()
                 .chain(numbers)
                 .chain(dependent_calls)
+                .chain(enum_cases)
                 .collect()
         };
         for (i, value, arg_is_mut) in ordered {
