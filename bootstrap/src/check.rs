@@ -12157,7 +12157,11 @@ impl<'a> Checker<'a> {
                 // What is needed is said as it is before the types are matched,
                 // and only when they do not match.
                 let before = sol.to_vec();
-                let read = as_read(given, pattern);
+                let read = if self.settled {
+                    given.clone()
+                } else {
+                    as_read(given, pattern)
+                };
                 if !unify(pattern, &read, sol) {
                     if !self.comparing
                         && let Ty::Enum(e, args) = pattern.partial(&before)
