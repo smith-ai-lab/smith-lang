@@ -512,7 +512,8 @@ fn uses(g: &mut Gen) -> Uses {
     };
     let mut modules: Vec<&Module> = library().iter().collect();
     // The names listed so far: a name that two modules have is refused when
-    // it is listed from both, so each is listed from one.
+    // it is listed from both, and a name this file defines is refused in any
+    // `use`, so each is listed at most once.
     let mut listed: Vec<&str> = Vec::new();
     for _ in 0..1 + g.below(3) {
         if modules.is_empty() {
@@ -562,6 +563,7 @@ fn uses(g: &mut Gen) -> Uses {
             }
             5 if !definable.is_empty() => {
                 let own = *g.pick(&definable);
+                listed.push(own);
                 file.push(&format!("use {m} ("));
                 file.mistake(own, "this file defines it");
                 file.push(")\n");
