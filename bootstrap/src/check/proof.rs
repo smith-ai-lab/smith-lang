@@ -270,6 +270,11 @@ pub(super) struct Facts {
     /// Non-`mut` local bindings (by index in `body.names`) holding a `Result`
     /// whose `.ok(...)` case establishes an `arith` formula.
     ok_names: Vec<(usize, Formula)>,
+    /// Path-sensitive narrowed ranges for bindings (by index in `body.names`),
+    /// learned from `if` conditions, early-exit guards, `requires`, loop ranges,
+    /// and bindings. `None` invalidates any earlier narrowing (e.g. when a `mut`
+    /// is assigned). The newest entry for a place is the one that counts.
+    narrowed: Vec<(usize, Option<Int>)>,
 }
 
 /// Snapshot of a call whose callee returns an enum with an `ensures match`.
@@ -315,6 +320,7 @@ pub(super) struct Mark {
     literals: usize,
     enum_names: usize,
     ok_names: usize,
+    narrowed: usize,
     versions: HashMap<usize, usize>,
 }
 
@@ -331,6 +337,7 @@ impl Facts {
             literals: self.literals.len(),
             enum_names: self.enum_names.len(),
             ok_names: self.ok_names.len(),
+            narrowed: self.narrowed.len(),
             versions: self.versions.clone(),
         }
     }
@@ -346,7 +353,164 @@ impl Facts {
         self.literals.truncate(mark.literals);
         self.enum_names.truncate(mark.enum_names);
         self.ok_names.truncate(mark.ok_names);
+        self.narrowed.truncate(mark.narrowed);
         self.versions.clone_from(&mark.versions);
+    }
+
+    /// The current path-sensitive narrowed range for binding `at`, if any.
+    pub(super) fn narrowed_range(&self, at: usize) -> Option<Int> {
+        self.narrowed
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == at)
+            .and_then(|(_, r)| *r)
+    }
+
+    /// Extracts single-variable range bounds (including De Morgan negations
+    /// and `!=` / open-interval exclusions) from `formula` and intersects them
+    /// with each affected binding's current range.
+    pub(super) fn narrow_from_formula(&mut self, body: &Body, formula: &Formula) {
+        fn collect_conjuncts<'f>(f: &'f Formula, out: &mut Vec<&'f Formula>) {
+            match f {
+                Formula::And(items) => {
+                    for item in items {
+                        collect_conjuncts(item, out);
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        fn single_var_bound(lin: &Lin) -> Option<(usize, bool, i128)> {
+            if lin.terms.len() != 1 {
+                return None;
+            }
+            let (&id, &coeff) = lin.terms.iter().next()?;
+            if coeff > 0 {
+                let rhs = lin.constant.checked_neg()?;
+                let q = rhs.div_euclid(coeff);
+                let r = rhs.rem_euclid(coeff);
+                let lo = if r == 0 { q } else { q.checked_add(1)? };
+                Some((id, true, lo))
+            } else if coeff < 0 {
+                let d = coeff.checked_neg()?;
+                let hi = lin.constant.div_euclid(d);
+                Some((id, false, hi))
+            } else {
+                None
+            }
+        }
+
+        #[derive(Default)]
+        struct VarBounds {
+            lo: Option<i128>,
+            hi: Option<i128>,
+            exclusions: Vec<(i128, i128)>,
+        }
+
+        let mut conjuncts = Vec::new();
+        collect_conjuncts(formula, &mut conjuncts);
+        let mut by_id: BTreeMap<usize, VarBounds> = BTreeMap::new();
+        for c in conjuncts {
+            match c {
+                Formula::Ge(lin) => {
+                    if let Some((id, is_lo, val)) = single_var_bound(lin) {
+                        let entry = by_id.entry(id).or_default();
+                        if is_lo {
+                            entry.lo = Some(entry.lo.map_or(val, |prev| prev.max(val)));
+                        } else {
+                            entry.hi = Some(entry.hi.map_or(val, |prev| prev.min(val)));
+                        }
+                    }
+                }
+                Formula::Or(items) if items.len() == 2 => {
+                    if let (Formula::Ge(l0), Formula::Ge(l1)) = (&items[0], &items[1])
+                        && let (Some((id0, is_lo0, v0)), Some((id1, is_lo1, v1))) =
+                            (single_var_bound(l0), single_var_bound(l1))
+                        && id0 == id1
+                        && is_lo0 != is_lo1
+                    {
+                        let (upper, lower) = if is_lo0 { (v1, v0) } else { (v0, v1) };
+                        by_id
+                            .entry(id0)
+                            .or_default()
+                            .exclusions
+                            .push((upper, lower));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (
+            id,
+            VarBounds {
+                lo: lo_bound,
+                hi: hi_bound,
+                exclusions,
+            },
+        ) in by_id
+        {
+            let mut targets = Vec::new();
+            if let Some(&Key::Name(at, _, _)) = self.keys.get(id)
+                && at < body.names.len()
+                && !body.vars.contains(&body.names[at].0)
+            {
+                targets.push(at);
+            }
+            for (at, (name, ty)) in body.names.iter().enumerate() {
+                if matches!(ty, Ty::Int(_))
+                    && body.vars.contains(name)
+                    && let Some(Some(lin)) = self.holds(at)
+                    && lin.constant == 0
+                    && lin.terms.len() == 1
+                    && lin.terms.get(&id) == Some(&1)
+                {
+                    targets.push(at);
+                }
+            }
+            for at in targets {
+                let Ty::Int(declared) = body.names[at].1 else {
+                    continue;
+                };
+                let current = self.narrowed_range(at).unwrap_or(declared);
+                // Preserve >127-bit `u128` upper bounds unless an explicit `i128` upper bound is given.
+                if current.ends().is_none() && hi_bound.is_none() {
+                    continue;
+                }
+                let mut lo = current.min();
+                let mut hi = if current.ends().is_some() {
+                    current.max()
+                } else {
+                    i128::MAX
+                };
+                if let Some(b) = lo_bound {
+                    lo = lo.max(b);
+                }
+                if let Some(b) = hi_bound {
+                    hi = hi.min(b);
+                }
+                let mut progress = true;
+                while progress && lo <= hi {
+                    progress = false;
+                    for &(upper, lower) in &exclusions {
+                        if lo > upper && lower > lo {
+                            lo = lower;
+                            progress = true;
+                        }
+                        if hi < lower && upper < hi {
+                            hi = upper;
+                            progress = true;
+                        }
+                    }
+                }
+                if lo <= hi
+                    && let Some(narrow) = Int::between(lo, hi)
+                    && narrow != current
+                    && current.holds(narrow)
+                {
+                    self.narrowed.push((at, Some(narrow)));
+                }
+            }
+        }
     }
 
     /// The bytes a text was written with, by its path, when it was written out.
@@ -359,6 +523,7 @@ impl Facts {
     /// The `mut` at `at` may hold another value: nothing known of its
     /// fields so far is known of what it holds now.
     fn bump(&mut self, at: usize) {
+        self.narrowed.push((at, None));
         if self.solving {
             self.steps.push((at, None));
         }
@@ -2105,6 +2270,76 @@ impl<'a> Checker<'a> {
         })
     }
 
+    /// The path-sensitive effective range of `expr`, falling back to `fallback`.
+    pub(super) fn effective_range(&self, body: &Body<'a>, expr: &Expr, fallback: Int) -> Int {
+        match expr {
+            Expr::Name { name, .. } => {
+                if let Some(at) = body.names.iter().rposition(|(n, _)| n == name)
+                    && let Some(narrow) = body.facts.narrowed_range(at)
+                    && fallback.holds(narrow)
+                {
+                    return narrow;
+                }
+                fallback
+            }
+            Expr::Arith {
+                op, left, right, ..
+            } => {
+                if let (Some(a), Some(b)) = (
+                    self.expr_type(addr(left.as_ref()))
+                        .and_then(|t| match t.strip_unit() {
+                            Ty::Int(i) => Some(*i),
+                            _ => None,
+                        }),
+                    self.expr_type(addr(right.as_ref()))
+                        .and_then(|t| match t.strip_unit() {
+                            Ty::Int(i) => Some(*i),
+                            _ => None,
+                        }),
+                ) {
+                    let eff_a = self.effective_range(body, left, a);
+                    let eff_b = self.effective_range(body, right, b);
+                    if let Some(narrow) = super::numbers_and_operators::exact(*op, eff_a, eff_b)
+                        && fallback.holds(narrow)
+                    {
+                        return narrow;
+                    }
+                }
+                fallback
+            }
+            _ => fallback,
+        }
+    }
+
+    /// Computes the path-sensitive effective range of `expr` even before
+    /// `self.types` has an entry for `expr` itself (e.g. inside `would_fit`).
+    fn effective_range_of(&self, body: &Body<'a>, expr: &Expr) -> Option<Int> {
+        match expr {
+            Expr::Arith {
+                op, left, right, ..
+            } => {
+                let a = match self.expr_type(addr(left.as_ref()))?.strip_unit() {
+                    Ty::Int(i) => *i,
+                    _ => return None,
+                };
+                let b = match self.expr_type(addr(right.as_ref()))?.strip_unit() {
+                    Ty::Int(i) => *i,
+                    _ => return None,
+                };
+                let eff_a = self.effective_range(body, left, a);
+                let eff_b = self.effective_range(body, right, b);
+                super::numbers_and_operators::exact(*op, eff_a, eff_b)
+            }
+            _ => {
+                let fallback = match self.expr_type(addr(expr))?.strip_unit() {
+                    Ty::Int(i) => *i,
+                    _ => return None,
+                };
+                Some(self.effective_range(body, expr, fallback))
+            }
+        }
+    }
+
     /// Notes that `cond` is so, or not so, in the block that follows.
     pub(super) fn assume(&mut self, body: &mut Body<'a>, cond: &Expr, holds: bool) {
         if !Self::decided(body) {
@@ -2112,6 +2347,7 @@ impl<'a> Checker<'a> {
         }
         let mut facts = std::mem::take(&mut body.facts);
         if let Some(said) = self.said(body, &mut facts, cond, holds) {
+            facts.narrow_from_formula(body, &said);
             facts.known.push(said);
         }
         body.facts = facts;
@@ -2228,6 +2464,10 @@ impl<'a> Checker<'a> {
             }));
         }
         body.facts = facts;
+        let eff = self.effective_range(body, value, t);
+        if eff != t && t.holds(eff) {
+            body.facts.narrowed.push((at, Some(eff)));
+        }
     }
 
     /// Notes the ends of the `Range` the name defined last was given, when it
@@ -2422,6 +2662,26 @@ impl<'a> Checker<'a> {
             facts.known.push(said);
         }
         body.facts = facts;
+        if let (Some(Ty::Int(from_ty)), Some(Ty::Int(to_ty))) = (
+            self.expr_type(addr(&r.from)).cloned(),
+            self.expr_type(addr(&r.to)).cloned(),
+        ) {
+            let eff_from = self.effective_range(body, &r.from, from_ty);
+            let eff_to = self.effective_range(body, &r.to, to_ty);
+            if eff_to.ends().is_some()
+                && let Some(hi) = eff_to.max().checked_sub(1)
+            {
+                let lo = eff_from.min().max(t.min());
+                let hi = hi.min(t.max());
+                if lo <= hi
+                    && let Some(narrow) = Int::between(lo, hi)
+                    && narrow != t
+                    && t.holds(narrow)
+                {
+                    body.facts.narrowed.push((at, Some(narrow)));
+                }
+            }
+        }
     }
 
     /// Notes that the name defined last, an index of a `for` over a runtime
@@ -2953,6 +3213,7 @@ impl<'a> Checker<'a> {
         let used = background(&facts, goals.iter());
         body.facts = facts;
         goals.iter().all(|g| proves(&used, g))
+            || self.effective_range_of(body, e).is_some_and(|r| t.holds(r))
     }
 
     pub(super) fn fits(&mut self, body: &mut Body<'a>, e: &Expr, t: Int) {
@@ -2997,6 +3258,9 @@ impl<'a> Checker<'a> {
         body.facts = facts;
         for (text, goal) in goals {
             if !proves(&used, &goal) {
+                if self.effective_range_of(body, e).is_some_and(|r| t.holds(r)) {
+                    return;
+                }
                 let written = written_expr(e);
                 self.errors.push(
                     Error::new(
@@ -3168,14 +3432,17 @@ impl<'a> Checker<'a> {
         }
         let used = background(&facts, goals.iter().filter_map(|(_, g)| g.as_ref()));
         body.facts = facts;
-        let value = written_expr(value);
+        let written_val = written_expr(value);
         for (text, goal) in goals {
             if !goal.as_ref().is_some_and(|g| proves(&used, g)) {
+                if to.holds(self.effective_range(body, value, from)) {
+                    return;
+                }
                 self.errors.push(
                     Error::new(
                         pos,
                         format!(
-                            "cannot prove that `{value} {text}`, so `{written}` may not fit `{}`",
+                            "cannot prove that `{written_val} {text}`, so `{written}` may not fit `{}`",
                             self.defs.spelling(to)
                         ),
                     )
@@ -5140,7 +5407,10 @@ impl<'a> Checker<'a> {
             _ => None,
         };
         if let Some(f) = formula {
-            body.facts.known.push(f);
+            let mut facts = std::mem::take(&mut body.facts);
+            facts.narrow_from_formula(body, &f);
+            facts.known.push(f);
+            body.facts = facts;
         }
     }
 }
@@ -5254,6 +5524,8 @@ pub(super) struct Path {
     held: Vec<(usize, Option<Lin>)>,
     /// Version at the end of the arm for each assigned `List`/`Slice`/`Text` `mut`.
     versions: Vec<(usize, usize)>,
+    /// Path-sensitive narrowed ranges learned during the arm.
+    narrowed: Vec<(usize, Option<Int>)>,
 }
 
 /// Whether a block never reaches its end, because it ends with a `break` or
@@ -5725,10 +5997,13 @@ impl<'a> Checker<'a> {
         }
         match body.names[at].1 {
             Ty::Int(t) => {
+                let eff = self.effective_range(body, value, t);
+                let narrowed = (eff != t && t.holds(eff)).then_some(eff);
                 let sum = self
                     .value_of(body, value)
                     .or_else(|| body.facts.fresh_int(t));
                 body.facts.held.push((at, sum));
+                body.facts.narrowed.push((at, narrowed));
             }
             Ty::List(_) | Ty::Slice(_) | Ty::Text => self.give_list(body, at, value),
             _ => body.facts.bump(at),
@@ -5797,10 +6072,15 @@ impl<'a> Checker<'a> {
             Ty::List(_) | Ty::Slice(_) | Ty::Text => return self.give_list(body, at, value),
             _ => return body.facts.bump(at),
         };
+        let eff = self.effective_range(body, value, t);
+        let narrowed = (eff != t && t.holds(eff)).then_some(eff);
         let sum = self
             .value_of(body, value)
             .or_else(|| body.facts.fresh_int(t));
         body.facts.held.push((at, sum));
+        if narrowed.is_some() {
+            body.facts.narrowed.push((at, narrowed));
+        }
     }
 
     /// What an arm of an `if` or a `match` leaves known at its end, where
@@ -5818,6 +6098,7 @@ impl<'a> Checker<'a> {
                 .filter(|&&at| matches!(body.names[at].1, Ty::List(_) | Ty::Slice(_) | Ty::Text))
                 .map(|&at| (at, body.facts.versions.get(&at).copied().unwrap_or(0)))
                 .collect(),
+            narrowed: body.facts.narrowed[mark.narrowed..].to_vec(),
         }
     }
 
@@ -5842,6 +6123,51 @@ impl<'a> Checker<'a> {
             return;
         }
         let mut facts = std::mem::take(&mut body.facts);
+        if paths.len() == 1 {
+            for &(at, range) in &paths[0].narrowed {
+                if at < outer && !assigned.contains(&at) {
+                    facts.narrowed.push((at, range));
+                }
+            }
+        } else {
+            let mut seen = HashSet::new();
+            for &(at, _) in paths[0].narrowed.iter().rev() {
+                if at >= outer || assigned.contains(&at) || !seen.insert(at) {
+                    continue;
+                }
+                let mut joined: Option<Int> = None;
+                let mut all_narrow = true;
+                for path in &paths {
+                    let Some(r) = path
+                        .narrowed
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| *k == at)
+                        .and_then(|(_, r)| *r)
+                    else {
+                        all_narrow = false;
+                        break;
+                    };
+                    joined = match joined {
+                        Some(prev) => prev.hull(r),
+                        None => Some(r),
+                    };
+                    if joined.is_none() {
+                        all_narrow = false;
+                        break;
+                    }
+                }
+                if all_narrow
+                    && let Some(hull) = joined
+                    && let Ty::Int(declared) = body.names[at].1
+                {
+                    let current = facts.narrowed_range(at).unwrap_or(declared);
+                    if hull != current && current.holds(hull) {
+                        facts.narrowed.push((at, Some(hull)));
+                    }
+                }
+            }
+        }
         let mut ands: Vec<Vec<Formula>> = paths.iter().map(|p| p.facts.clone()).collect();
         let mut changed = excluded;
         for &at in assigned {
