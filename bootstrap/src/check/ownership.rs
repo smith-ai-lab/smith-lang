@@ -3269,21 +3269,39 @@ impl<'a> Walk<'a> {
             if let Some(i) = ix {
                 given.push((i, &arg.value));
             }
-            // A slice cannot change, so it is not given where a list is
-            // taken, which the callee may grow.
+            // A slice, array, or text cannot be given where a list is taken,
+            // as the callee owns and may grow or return it.
             if param.is_some_and(|p| p.take && p.ty.name == "List")
-                && matches!(self.types.get(&addr(&arg.value)), Some(Ty::Slice(_)))
-                && let Some(error) = self.error(
-                    arg.value.pos(),
-                    format!(
-                        "`{written}` takes a list, which it may grow, and this is a slice, which cannot change",
-                    ),
-                )
+                && let Some(given_ty) = self.types.get(&addr(&arg.value))
+                && matches!(given_ty, Ty::Slice(_) | Ty::Array(..) | Ty::Text)
             {
-                error.fix = Some(format!(
-                    "write `copy({})`, which is a new list",
-                    super::written_expr(&arg.value)
-                ));
+                let (kind, fix) = match given_ty {
+                    Ty::Slice(_) => (
+                        "a slice, which cannot change",
+                        format!(
+                            "write `copy({})`, which is a new list",
+                            super::written_expr(&arg.value)
+                        ),
+                    ),
+                    Ty::Array(..) => (
+                        "an array, which has a fixed size",
+                        "give the binding a `List[...]` type".to_string(),
+                    ),
+                    Ty::Text => (
+                        "a text, which cannot change",
+                        format!(
+                            "write `copy({})`, which is a new list",
+                            super::written_expr(&arg.value)
+                        ),
+                    ),
+                    _ => unreachable!(),
+                };
+                if let Some(error) = self.error(
+                    arg.value.pos(),
+                    format!("`{written}` takes a list, which it may grow, and this is {kind}"),
+                ) {
+                    error.fix = Some(fix);
+                }
             }
             let flow = match (param, value_fn) {
                 _ if constructs => Flow::Stored,

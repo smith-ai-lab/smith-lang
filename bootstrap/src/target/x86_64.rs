@@ -758,12 +758,10 @@ impl Asm {
 
     /// `call r`, for a register of the last eight or not.
     fn call_register(&mut self, r: Reg) {
-        self.writing(None, |a| {
-            if r.0 >= 8 {
-                a.bytes(&[0x41]);
-            }
-            a.bytes(&[0xff, 0xd0 | (r.0 & 7)]);
-        });
+        if r.0 >= 8 {
+            self.bytes(&[0x41]);
+        }
+        self.bytes(&[0xff, 0xd0 | (r.0 & 7)]);
     }
 
     /// `jmp r`.
