@@ -502,7 +502,7 @@ pub fn relocatable_object(machine: Machine, module: &super::archive::ObjectModul
         symtab.extend_from_slice(&value.to_le_bytes());
         symtab.extend_from_slice(&size.to_le_bytes());
         if needs_xindex {
-            symtab_xindex.push(shndx);
+            symtab_xindex.push(if shndx >= SHN_LORESERVE { shndx } else { 0 });
         }
     };
 
