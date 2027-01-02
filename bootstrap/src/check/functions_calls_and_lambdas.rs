@@ -2547,17 +2547,26 @@ impl<'a> Checker<'a> {
     }
 
     /// Whether `call` has a type parameter that only appears in its return type
-    /// (and is not given in brackets), or wraps such a call in an argument of a
-    /// generic function, so checking it before other arguments settle the
-    /// expected type cannot resolve its type arguments.
+    /// (and is not given in brackets), or wraps such a call in a single-argument
+    /// generic call, so checking it before other arguments settle the expected
+    /// type cannot resolve its type arguments.
     fn call_needs_expected(&self, body: &Body<'a>, call: &Call) -> bool {
-        if call.through.is_some() || call.base().is_some() {
+        self.call_needs_expected_depth(body, call, 0)
+    }
+
+    fn call_needs_expected_depth(&self, body: &Body<'a>, call: &Call, depth: u8) -> bool {
+        if depth >= 4 || call.through.is_some() || call.base().is_some() {
+            return false;
+        }
+        let name = call.callee.as_str();
+        // Type constructors (structs/enums) start with an uppercase letter and
+        // never have return-only function type parameters.
+        if written_name(name).starts_with(|c: char| c.is_ascii_uppercase()) {
             return false;
         }
         let defs = self.defs;
-        let name = call.callee.as_str();
         let has_return_only = |sig: &Signature, outs: Option<&[bool]>| -> bool {
-            if !call.type_args.is_empty() {
+            if !call.type_args.is_empty() || sig.scope.names.is_empty() {
                 return false;
             }
             (0..sig.scope.names.len()).any(|p| {
@@ -2574,11 +2583,14 @@ impl<'a> Checker<'a> {
                     && !sig.params.iter().any(|(_, t)| t.mentions(p))
             })
         };
-        let arg_needs_expected = || {
-            call.args.iter().any(|a| match &a.value {
-                Expr::Call(inner) => self.call_needs_expected(body, inner),
+        let single_arg_needs_expected = || {
+            matches!(
+                call.args.as_slice(),
+                [only] if matches!(&only.value, Expr::Call(_))
+            ) && match &call.args[0].value {
+                Expr::Call(inner) => self.call_needs_expected_depth(body, inner, depth + 1),
                 _ => false,
-            })
+            }
         };
         if let Some((q, at)) = &call.qualifier {
             if let Some(k) = defs.trait_at(*at, q)
@@ -2586,7 +2598,7 @@ impl<'a> Checker<'a> {
             {
                 let sig = &defs.trait_sigs[k][fi];
                 return has_return_only(sig, Some(&defs.outs[k]))
-                    || (!sig.scope.names.is_empty() && arg_needs_expected());
+                    || (!sig.scope.names.is_empty() && single_arg_needs_expected());
             }
             return false;
         }
@@ -2603,16 +2615,13 @@ impl<'a> Checker<'a> {
                 sig
             };
             return has_return_only(sig, None)
-                || (!sig.scope.names.is_empty() && arg_needs_expected());
+                || (!sig.scope.names.is_empty() && single_arg_needs_expected());
         }
-        let mut of: Vec<(usize, usize)> = defs.trait_fns_at(call.name_pos, name).collect();
-        if let [(k, _)] = of[..] {
-            of.extend(defs.rivals(k, name, call.pos));
-        }
-        if let [(k, fi)] = of[..] {
+        let mut of = defs.trait_fns_at(call.name_pos, name);
+        if let (Some((k, fi)), None) = (of.next(), of.next()) {
             let sig = &defs.trait_sigs[k][fi];
             return has_return_only(sig, Some(&defs.outs[k]))
-                || (!sig.scope.names.is_empty() && arg_needs_expected());
+                || (!sig.scope.names.is_empty() && single_arg_needs_expected());
         }
         false
     }
@@ -3172,23 +3181,28 @@ impl<'a> Checker<'a> {
         // A literal takes the type the other arguments settle. When they do
         // not, only the first of them is reported.
         let mut reported = false;
-        let mut independent_calls = Vec::new();
-        let mut dependent_calls = Vec::new();
-        let mut numbers = Vec::new();
-        for item in deferred {
-            match item.1 {
-                Expr::Call(inner) if self.call_needs_expected(body, inner) => {
-                    dependent_calls.push(item);
+        let ordered: Vec<_> = if deferred.len() <= 1 {
+            deferred
+        } else {
+            let mut independent_calls = Vec::new();
+            let mut dependent_calls = Vec::new();
+            let mut numbers = Vec::new();
+            for item in deferred {
+                match item.1 {
+                    Expr::Call(inner) if self.call_needs_expected(body, inner) => {
+                        dependent_calls.push(item);
+                    }
+                    Expr::Call(_) => independent_calls.push(item),
+                    _ => numbers.push(item),
                 }
-                Expr::Call(_) => independent_calls.push(item),
-                _ => numbers.push(item),
             }
-        }
-        for (i, value, arg_is_mut) in independent_calls
-            .into_iter()
-            .chain(numbers)
-            .chain(dependent_calls)
-        {
+            independent_calls
+                .into_iter()
+                .chain(numbers)
+                .chain(dependent_calls)
+                .collect()
+        };
+        for (i, value, arg_is_mut) in ordered {
             let pattern = &signature.params[i].1;
             let wanted = match pattern.partial(&sol) {
                 // A list written out for a parameter that nothing else settles
