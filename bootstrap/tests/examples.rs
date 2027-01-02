@@ -1,6 +1,6 @@
 //! CI verification of every project under `examples/`:
 //! `web`, `triangle`, `linear-regression`, `cli`, `os`, `mcp`, `continual_world`,
-//! and `curriculum_agent`.
+//! and `code_synth`.
 //!
 //! Each example is copied into a scratch folder and verified with `smith check`,
 //! `smith build`, and `smith test` (plus live QEMU boot for `examples/os` when
@@ -36,8 +36,8 @@ pub const ONCE: &[Test] = &[
         example_continual_world,
     ),
     (
-        "example_curriculum_agent_checks_builds_and_passes_tests",
-        example_curriculum_agent,
+        "example_code_synth_checks_builds_and_passes_tests",
+        example_code_synth,
     ),
 ];
 
@@ -384,8 +384,8 @@ fn example_continual_world() {
     }
 }
 
-fn example_curriculum_agent() {
-    let dir = copy_example("curriculum_agent");
+fn example_code_synth() {
+    let dir = copy_example("code_synth");
     let check_out = smith(&dir, &["check"]);
     assert!(
         check_out.status.success(),
@@ -396,20 +396,18 @@ fn example_curriculum_agent() {
     let check_err = stderr(&check_out);
     assert!(
         check_err.trim().is_empty(),
-        "expected zero warnings from `smith check` on curriculum_agent, got:\n{check_err}"
+        "expected zero warnings from `smith check` on code_synth, got:\n{check_err}"
     );
 
     assert_smith_ok(&dir, &["build"]);
-    let test_out = assert_smith_ok(&dir, &["test", "agent_test.smith"]);
+    let test_out = assert_smith_ok(&dir, &["test", "code_synth_test.smith"]);
     for expected in [
-        "passed agent_test.smith test_act_key_chords_and_percept_bounds",
-        "passed agent_test.smith test_agent_cross_environment_transfer_and_online_learning",
-        "passed agent_test.smith test_deq_adaptive_depth_and_titans_surprise_updates",
-        "passed agent_test.smith test_viz_reticle_audio_heatmap_and_hud_bounds",
-        "passed agent_test.smith test_threefry_determinism_and_fovea_crop_coordinates",
-        "passed agent_test.smith test_stage1_physics_symbolic_and_rule_shift_contract",
-        "passed agent_test.smith test_curriculum_env_mastery_gate_progression_and_replay",
-        "passed agent_test.smith test_single_agent_transfers_across_all_stage1_environments",
+        "passed code_synth_test.smith test_vocab_roundtrip_and_token_seq_prefix",
+        "passed code_synth_test.smith test_threefry_forward_masking_determinism_and_prefix_lock",
+        "passed code_synth_test.smith test_deq_adaptive_depth_and_titans_memory",
+        "passed code_synth_test.smith test_parallel_k_step_unmasking",
+        "passed code_synth_test.smith test_infill_span_preserves_surrounding_code",
+        "passed code_synth_test.smith test_training_decreases_masked_cross_entropy_loss",
     ] {
         assert!(
             test_out.contains(expected),
@@ -418,26 +416,22 @@ fn example_curriculum_agent() {
     }
 
     if let Some(target) = Target::host() {
-        let exe = dir.join(target.executable_name("curriculum_agent"));
+        let exe = dir.join(target.executable_name("code_synth"));
         let ran = clock::output_within(&mut Command::new(&exe), true).unwrap();
         assert!(
             ran.status.success(),
-            "curriculum_agent binary failed: {}",
+            "code_synth binary failed: {}",
             String::from_utf8_lossy(&ran.stderr)
         );
         let stdout = String::from_utf8_lossy(&ran.stdout);
         assert!(
-            stdout.contains("curriculum_agent |")
-                && stdout.contains("1A-PHYS")
-                && stdout.contains("STAGE-1A-PHYS")
-                && stdout.contains("STAGE-1B-SYM")
-                && stdout.contains("STAGE-1C-SHIFT")
-                && stdout.contains("rss="),
+            stdout.contains("code_synth |")
+                && stdout.contains("loss0=")
+                && stdout.contains("loss1=")
+                && stdout.contains("deq=")
+                && stdout.contains("sample=")
+                && stdout.contains("infill="),
             "unexpected stdout:\n{stdout}"
         );
     }
 }
-
-
-
-

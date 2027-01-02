@@ -1,0 +1,657 @@
+use std.autodiff (grad, stop_grad)
+use std.bits (shift_right)
+use std.float (abs, clamp, cos, exp, ln, sin)
+use std.nn (l2_norm, sigmoid, silu)
+use std.nn.attention
+use std.nn.linear
+use std.nn.norm
+use std.nn.swiglu
+use std.nn.titans
+use std.optim.adam
+use std.random (Key, Words, bits, seeded, split, threefry, uniform)
+use vocab (
+  TokenId,
+  TokenSeq,
+  bos_token,
+  corrupt_tokens,
+  eos_token,
+  mask_token,
+  pad_token,
+  token_seq_from_embeddings,
+)
+
+// 3-tier HOPE-style Titans Continuum Memory (`fast`, `medium`, `slow`) with
+// strictly ordered timescales and surprise-gated online updates.
+pub struct ContinuumMemory {
+  pub fast: titans.Titans[16, 16]
+  pub medium: titans.Titans[16, 16]
+  pub slow: titans.Titans[16, 16]
+  pub tier_weights: [3]f32
+  pub fast_lr: f32
+  pub fast_momentum: f32
+  pub fast_decay: f32
+  pub medium_lr: f32
+  pub medium_momentum: f32
+  pub medium_decay: f32
+  pub slow_lr: f32
+  pub slow_momentum: f32
+  pub slow_decay: f32
+}
+
+// Unified token backbone: discrete token embedding table into `R^16` plus a
+// bidirectional RoPE Transformer block (`Attention[16, 2, 2]` + `RMSNorm` +
+// `SwiGLU[16, 32]`) iterated as a looped DEQ equilibrium solver.
+pub struct Backbone {
+  pub token_embed: [260, 16]f32
+  pub attn: attention.Attention[16, 2, 2]
+  pub norm1: norm.RMSNorm[16]
+  pub ffn: swiglu.SwiGLU[16, 32]
+  pub norm2: norm.RMSNorm[16]
+  pub norm_out: norm.RMSNorm[16]
+}
+
+derive Vector for Backbone
+
+// Differentiable Discrete Flow Matching / Masked Diffusion head conditioned on
+// continuous flow time `t in [0, 1]` and 3-tier Titans memory context.
+// Optimized end to end via `std.autodiff.grad` and `std.optim.adam.step`.
+pub struct FlowHead {
+  pub time_proj: linear.Linear[2, 16]
+  pub adapter: linear.Linear[16, 16]
+  pub lm_head: linear.Linear[16, 260]
+}
+
+derive Vector for FlowHead
+
+// Complete Code-Synth model combining unified bidirectional Transformer
+// `Backbone`, looped DEQ equilibrium config, 3-tier `std.nn.titans`
+// `ContinuumMemory`, and trainable Discrete Flow Matching `FlowHead`.
+pub struct CodeSynthModel {
+  pub backbone: Backbone
+  pub head: FlowHead
+  pub memory: ContinuumMemory
+  pub deq_alpha: f32
+  pub deq_tol: f32
+  pub max_deq_iters: Nat
+  pub baseline_loss: f32
+}
+
+// Output of looped DEQ equilibrium refinement.
+pub struct DeqOutput {
+  pub hidden: [32, 16]f32
+  pub iters: Nat
+  pub residual: f32
+}
+
+// Result of a single Discrete Flow Matching gradient training step.
+pub struct TrainStepResult {
+  pub model: CodeSynthModel
+  pub opt: adam.Adam[FlowHead, f32]
+  pub loss: f32
+  pub deq_iters: Nat
+  pub deq_residual: f32
+  pub masked_count: Nat
+}
+
+// Result of parallel K-step unmasking or surgical in-place span repair.
+pub struct SampleResult {
+  pub tokens: [32]TokenId
+  pub deq_iters: Nat
+  pub deq_residual: f32
+}
+
+fn init_continuum_memory(key: take Key) -> ContinuumMemory {
+  (k_fast, k_rest) = split(take key)
+  (k_med, k_slow) = split(take k_rest)
+  ContinuumMemory(
+    fast: titans.init(take k_fast),
+    medium: titans.init(take k_med),
+    slow: titans.init(take k_slow),
+    tier_weights: [0.65, 0.25, 0.10],
+    fast_lr: 0.08,
+    fast_momentum: 0.80,
+    fast_decay: 0.01,
+    medium_lr: 0.025,
+    medium_momentum: 0.86,
+    medium_decay: 0.0025,
+    slow_lr: 0.004,
+    slow_momentum: 0.90,
+    slow_decay: 0.0003,
+  )
+}
+
+fn init_embed_table(key: take Key) -> [260, 16]f32 {
+  u: [260, 16]f32 = uniform(take key)
+  for r, c { (u[r, c] - 0.5) * 0.25 }
+}
+
+// Deterministically initializes a `CodeSynthModel` from a seed.
+pub fn init_model(seed: u64) -> CodeSynthModel {
+  k0 = seeded(seed)
+  (k_emb, k1) = split(take k0)
+  (k_time, k2) = split(take k1)
+  (k_attn, k3) = split(take k2)
+  (k_ffn, k4) = split(take k3)
+  (k_adapt, k5) = split(take k4)
+  (k_head, k_mem) = split(take k5)
+
+  backbone = Backbone(
+    token_embed: init_embed_table(take k_emb),
+    attn: attention.init(take k_attn),
+    norm1: norm.init_rms[16](),
+    ffn: swiglu.init(take k_ffn),
+    norm2: norm.init_rms[16](),
+    norm_out: norm.init_rms[16](),
+  )
+
+  head = FlowHead(
+    time_proj: linear.init_xavier(take k_time),
+    adapter: linear.init_xavier(take k_adapt),
+    lm_head: linear.init_xavier(take k_head),
+  )
+
+  CodeSynthModel(
+    backbone: backbone,
+    head: head,
+    memory: init_continuum_memory(take k_mem),
+    deq_alpha: 0.5,
+    deq_tol: 0.02,
+    max_deq_iters: 4,
+    baseline_loss: 5.5,
+  )
+}
+
+// Initializes AdamW for `CodeSynthModel`'s differentiable `FlowHead`.
+pub fn init_optimizer(
+  model: CodeSynthModel;
+  lr: f32 = 0.05,
+  weight_decay: f32 = 0.001,
+) -> adam.Adam[FlowHead, f32] {
+  adam.init(model.head, lr: lr, weight_decay: weight_decay)
+}
+
+// Queries the 3-tier `std.nn.titans` Continuum Memory without modifying weights.
+pub fn query_memory(mem: ContinuumMemory, q: [16]f32) -> [16]f32 {
+  y_fast = titans.query(mem.fast, q)
+  y_med = titans.query(mem.medium, q)
+  y_slow = titans.query(mem.slow, q)
+  w0 = mem.tier_weights[0]
+  w1 = mem.tier_weights[1]
+  w2 = mem.tier_weights[2]
+  for c { w0 * y_fast[c] + w1 * y_med[c] + w2 * y_slow[c] }
+}
+
+// Surprise-gated online update across all 3 tiers of `ContinuumMemory`.
+pub fn update_memory(
+  mem: ContinuumMemory,
+  key_vec: [16]f32,
+  target_vec: [16]f32,
+  surprise: f32,
+) -> ContinuumMemory {
+  gate = sigmoid(clamp(surprise, -4.0, 4.0))
+  next_fast = titans.update(
+    mem.fast,
+    key_vec,
+    target_vec,
+    lr: mem.fast_lr * (0.5 + gate),
+    momentum: mem.fast_momentum,
+    decay: mem.fast_decay,
+  )
+  next_med = titans.update(
+    mem.medium,
+    key_vec,
+    target_vec,
+    lr: mem.medium_lr * gate,
+    momentum: mem.medium_momentum,
+    decay: mem.medium_decay,
+  )
+  next_slow = titans.update(
+    mem.slow,
+    key_vec,
+    target_vec,
+    lr: mem.slow_lr * gate * gate,
+    momentum: mem.slow_momentum,
+    decay: mem.slow_decay,
+  )
+  ContinuumMemory(
+    ..mem,
+    fast: next_fast,
+    medium: next_med,
+    slow: next_slow,
+  )
+}
+
+// Maps discrete token IDs into the shared `R^16` continuous `TokenSeq` space.
+pub fn embed_tokens(
+  backbone: Backbone,
+  tokens: [32]TokenId,
+) -> TokenSeq[32, 16] {
+  vecs: [32, 16]f32 = for i, c { backbone.token_embed[tokens[i], c] }
+  token_seq_from_embeddings(vecs)
+}
+
+fn time_features(t: f32) -> [2]f32 {
+  angle = 3.14159265 * clamp(t, 0.0, 1.0)
+  [sin(angle), cos(angle)]
+}
+
+fn pool_sequence(h: [32, 16]f32) -> [16]f32 {
+  for c { mean(for i { h[i, c] }) }
+}
+
+// Single bidirectional Transformer block (RMSNorm + bidirectional RoPE MHA +
+// RMSNorm + SwiGLU + post-RMSNorm).
+fn transformer_block(backbone: Backbone, h: [32, 16]f32) -> [32, 16]f32 {
+  h_n1 = norm.rms_norm(backbone.norm1, h)
+  a_out = attention.apply(backbone.attn, h_n1, causal: false)
+  h_mid = h + 0.5 * a_out
+  h_n2 = norm.rms_norm(backbone.norm2, h_mid)
+  f_out = swiglu.apply(backbone.ffn, h_n2)
+  h_pre = h_mid + 0.5 * f_out
+  norm.rms_norm(backbone.norm_out, h_pre)
+}
+
+// Krasnoselskii-Mann damped fixed-point step for looped DEQ equilibrium settling.
+fn deq_step(backbone: Backbone, h: [32, 16]f32, alpha: f32) -> [32, 16]f32 {
+  y = transformer_block(backbone, h)
+  (1.0 - alpha) * h + alpha * y
+}
+
+// Runs looped DEQ adaptive-depth forward pass over a unified `TokenSeq[32, 16]`
+// conditioned on continuous flow time `t in [0, 1]` and 3-tier Titans memory.
+pub fn deq_forward_seq(
+  backbone: Backbone,
+  head: FlowHead,
+  seq: TokenSeq[32, 16],
+  t: f32,
+  mem_ctx: [16]f32,
+  alpha: f32,
+  tol: f32,
+  max_iters: Nat,
+) -> DeqOutput {
+  t_emb = head.time_proj(time_features(t))
+  mut h: [32, 16]f32 = for i, c {
+    seq.vectors[i, c] + t_emb[c] + 0.25 * mem_ctx[c]
+  }
+  mut iters: Nat = 0
+  mut residual: f32 = 0.0
+  loop k in 0..max_iters {
+    h_next = deq_step(backbone, h, alpha)
+    res = l2_norm(h_next - h)
+    h = h_next
+    iters = k + 1
+    residual = res
+    if res < tol {
+      break
+    }
+  }
+  DeqOutput(hidden: h, iters: iters, residual: residual)
+}
+
+// Runs full forward pass from discrete token IDs to DEQ hidden states.
+pub fn forward_deq(
+  model: CodeSynthModel,
+  tokens: [32]TokenId,
+  t: f32,
+) -> DeqOutput {
+  seq = embed_tokens(model.backbone, tokens)
+  q = pool_sequence(seq.vectors)
+  mem_ctx = query_memory(model.memory, q)
+  deq_forward_seq(
+    model.backbone,
+    model.head,
+    seq,
+    t,
+    mem_ctx,
+    model.deq_alpha,
+    model.deq_tol,
+    model.max_deq_iters,
+  )
+}
+
+// Applies the time- and memory-conditioned Discrete Flow Matching head to
+// equilibrium hidden states `[32, 16]f32`, producing vocabulary logits `[32, 260]f32`.
+pub fn project_logits(
+  head: FlowHead,
+  h: [32, 16]f32,
+  t_feat: [2]f32,
+  mem_ctx: [16]f32,
+) -> [32, 260]f32 {
+  t_emb = head.time_proj(t_feat)
+  wa = head.adapter.weight
+  ba = head.adapter.bias
+  h_flow: [32, 16]f32 = for i, r {
+    pre = sum(for c { wa[r, c] * h[i, c] }) + ba[r] + t_emb[r] + 0.25 * mem_ctx[r]
+    h[i, r] + 0.5 * silu(pre)
+  }
+  w = head.lm_head.weight
+  b = head.lm_head.bias
+  for i, v { sum(for c { w[v, c] * h_flow[i, c] }) + b[v] }
+}
+
+fn row_max_2d(logits: [32, 260]f32, row: 0..32) -> f32 {
+  mut top = logits[row, 0]
+  loop v in 1..260 {
+    if logits[row, v] > top {
+      top = logits[row, v]
+    }
+  }
+  top
+}
+
+// Numerically stable 2D masked cross-entropy keeping `logits` as a single
+// symbolic `.tensor` under `std.autodiff.grad` (O(1) compile-time work).
+fn masked_ce_2d(logits: [32, 260]f32, target_w: [32, 260]f32) -> f32 {
+  tops: [32]f32 = for i { stop_grad(row_max_2d(logits, i)) }
+  lse: [32]f32 = for i {
+    tops[i] + ln(sum(for v { exp(logits[i, v] - tops[i]) }))
+  }
+  sum(for i, v { -(target_w[i, v] * (logits[i, v] - lse[i])) })
+}
+
+// Differentiable Discrete Flow Matching masked cross-entropy objective over
+// `FlowHead`, given settled DEQ hidden states `h_star`, flow-time features
+// `t_feat`, 3-tier Titans memory context `mem_ctx`, and masked targets `target_w`.
+pub fn flow_matching_loss(
+  head: FlowHead,
+  h_star: [32, 16]f32,
+  target_w: [32, 260]f32,
+  t_feat: [2]f32,
+  mem_ctx: [16]f32,
+) -> f32 {
+  logits = project_logits(head, h_star, t_feat, mem_ctx)
+  masked_ce_2d(logits, target_w)
+}
+
+// Forward-only masked cross-entropy evaluation on a deterministic Threefry
+// corruption mask (no gradient computation or parameter update).
+pub fn eval_loss(
+  model: CodeSynthModel,
+  clean: [32]TokenId,
+  t: f32,
+  key: take Key;
+  lock_prefix: Nat = 0,
+  lock_suffix_from: Nat = 32,
+) -> f32 {
+  corrupted = corrupt_tokens(
+    clean,
+    t,
+    take key,
+    lock_prefix: lock_prefix,
+    lock_suffix_from: lock_suffix_from,
+  )
+  if corrupted.masked_count == 0 {
+    return 0.0
+  }
+  seq0 = embed_tokens(model.backbone, corrupted.noisy)
+  q = pool_sequence(seq0.vectors)
+  mem_ctx = query_memory(model.memory, q)
+  deq_out = deq_forward_seq(
+    model.backbone,
+    model.head,
+    seq0,
+    t,
+    mem_ctx,
+    model.deq_alpha,
+    model.deq_tol,
+    model.max_deq_iters,
+  )
+  inv_count: f32 = 1.0 / float(corrupted.masked_count)
+  target_w: [32, 260]f32 = for i, v {
+    if v == clean[i] { corrupted.mask[i] * inv_count } else { 0.0 }
+  }
+  flow_matching_loss(
+    model.head,
+    deq_out.hidden,
+    target_w,
+    time_features(t),
+    mem_ctx,
+  )
+}
+
+// Performs one Discrete Flow Matching training step:
+// 1. Corrupts `clean` with deterministic `threefry` masking at ratio `t`.
+// 2. Queries 3-tier `ContinuumMemory` and runs looped DEQ equilibrium settling.
+// 3. Computes reverse-mode gradients via `std.autodiff.grad` and updates
+//    `FlowHead` with `std.optim.adam.step`.
+// 4. Updates 3-tier `ContinuumMemory` online with surprise gating.
+pub fn train_step(
+  model: CodeSynthModel,
+  opt: adam.Adam[FlowHead, f32],
+  clean: [32]TokenId,
+  t: f32,
+  key: take Key;
+  lock_prefix: Nat = 0,
+  lock_suffix_from: Nat = 32,
+) -> TrainStepResult {
+  corrupted = corrupt_tokens(
+    clean,
+    t,
+    take key,
+    lock_prefix: lock_prefix,
+    lock_suffix_from: lock_suffix_from,
+  )
+  seq0 = embed_tokens(model.backbone, corrupted.noisy)
+  q = pool_sequence(seq0.vectors)
+  mem_ctx = query_memory(model.memory, q)
+  deq_out = deq_forward_seq(
+    model.backbone,
+    model.head,
+    seq0,
+    t,
+    mem_ctx,
+    model.deq_alpha,
+    model.deq_tol,
+    model.max_deq_iters,
+  )
+
+  if corrupted.masked_count == 0 {
+    return TrainStepResult(
+      model: model,
+      opt: opt,
+      loss: 0.0,
+      deq_iters: deq_out.iters,
+      deq_residual: deq_out.residual,
+      masked_count: 0,
+    )
+  }
+
+  inv_count: f32 = 1.0 / float(corrupted.masked_count)
+  target_w: [32, 260]f32 = for i, v {
+    if v == clean[i] { corrupted.mask[i] * inv_count } else { 0.0 }
+  }
+  t_feat = time_features(t)
+  loss = flow_matching_loss(
+    model.head,
+    deq_out.hidden,
+    target_w,
+    t_feat,
+    mem_ctx,
+  )
+  grads = grad(flow_matching_loss)(
+    model.head,
+    deq_out.hidden,
+    target_w,
+    t_feat,
+    mem_ctx,
+  )
+  (next_opt, next_head) = adam.step(opt, model.head, grads)
+
+  target_vec = pool_sequence(deq_out.hidden)
+  surprise = loss - model.baseline_loss
+  next_mem = update_memory(model.memory, q, target_vec, surprise)
+  next_baseline = 0.9 * model.baseline_loss + 0.1 * loss
+
+  next_model = CodeSynthModel(
+    ..model,
+    head: next_head,
+    memory: next_mem,
+    baseline_loss: next_baseline,
+  )
+
+  TrainStepResult(
+    model: next_model,
+    opt: next_opt,
+    loss: loss,
+    deq_iters: deq_out.iters,
+    deq_residual: deq_out.residual,
+    masked_count: corrupted.masked_count,
+  )
+}
+
+// Finds the highest-probability valid non-MASK token in `logits_row` (tokens
+// `4..260`, never `PAD`, `BOS`, or `MASK`) and returns `(best_token, confidence)`.
+fn best_non_mask_token(logits_row: [260]f32) -> (TokenId, f32) {
+  mut top: f32 = logits_row[4]
+  mut best_id: TokenId = 4
+  loop v in 5..260 {
+    if logits_row[v] > top {
+      top = logits_row[v]
+      best_id = v
+    }
+  }
+  mut denom: f32 = 0.0
+  loop v in 4..260 {
+    denom = denom + exp(logits_row[v] - top)
+  }
+  conf = if denom > 0.0 { 1.0 / denom } else { 0.0 }
+  (best_id, conf)
+}
+
+fn tie_jitter(step: u64, pos: u64, s0: u64, s1: u64) -> f32 {
+  w = threefry(Words(first: step, second: pos), Words(first: s0, second: s1))
+  float(shift_right(w.first, 40)) / 16777216.0 * 0.000001
+}
+
+// Core parallel K-step unmasking loop: iteratively unmasks the highest-confidence
+// `MASK` positions in parallel over `steps` flow-time steps, leaving all
+// non-`MASK` positions strictly untouched.
+fn unmask_canvas(
+  model: CodeSynthModel,
+  init_tokens: [32]TokenId,
+  steps: Pos,
+  key: take Key,
+) -> SampleResult {
+  (k0, k1) = split(take key)
+  s0 = bits(take k0)
+  s1 = bits(take k1)
+
+  mut cur: [32]TokenId = init_tokens
+  mut last_iters: Nat = 0
+  mut last_res: f32 = 0.0
+
+  loop s in 0..steps {
+    mut remaining: Nat = 0
+    loop i in 0..32 {
+      if cur[i] == mask_token() {
+        if remaining < 32 {
+          remaining = remaining + 1
+        }
+      }
+    }
+    if remaining == 0 {
+      break
+    }
+
+    t: f32 = 1.0 - float(s) / float(steps)
+    seq0 = embed_tokens(model.backbone, cur)
+    q = pool_sequence(seq0.vectors)
+    mem_ctx = query_memory(model.memory, q)
+    deq_out = deq_forward_seq(
+      model.backbone,
+      model.head,
+      seq0,
+      t,
+      mem_ctx,
+      model.deq_alpha,
+      model.deq_tol,
+      model.max_deq_iters,
+    )
+    last_iters = deq_out.iters
+    last_res = deq_out.residual
+    logits = project_logits(model.head, deq_out.hidden, time_features(t), mem_ctx)
+
+    mut pred_tok: [32]TokenId = cur
+    mut pred_conf: [32]f32 = for _ { -1.0 }
+    loop i in 0..32 {
+      if cur[i] == mask_token() {
+        (tok, conf) = best_non_mask_token(logits[i])
+        pred_tok[i] = tok
+        pred_conf[i] = conf + tie_jitter(s, i, s0, s1)
+      }
+    }
+
+    steps_left: Pos = steps - s
+    to_unmask: Nat = if s + 1 == steps {
+      remaining
+    } else {
+      q_cnt = (remaining + steps_left - 1) / steps_left
+      if q_cnt < 1 { 1 } else if q_cnt > remaining { remaining } else { q_cnt }
+    }
+
+    // Unmask the `to_unmask` highest-confidence masked positions in parallel.
+    loop _ in 0..to_unmask {
+      mut best_pos: Nat = 32
+      mut best_score: f32 = -2.0
+      loop i in 0..32 {
+        if cur[i] == mask_token() and pred_conf[i] > best_score {
+          best_score = pred_conf[i]
+          best_pos = i
+        }
+      }
+      if best_pos < 32 {
+        cur[best_pos] = pred_tok[best_pos]
+        pred_conf[best_pos] = -2.0
+      }
+    }
+  }
+
+  SampleResult(tokens: cur, deq_iters: last_iters, deq_residual: last_res)
+}
+
+// Parallel K-step Discrete Flow Matching sampler starting from a `[MASK]`
+// canvas `[BOS, MASK x content_len, EOS, PAD...]`.
+pub fn sample_parallel(
+  model: CodeSynthModel,
+  content_len: 1..31,
+  steps: Pos,
+  key: take Key,
+) -> SampleResult {
+  canvas: [32]TokenId = for i {
+    if i == 0 {
+      bos_token()
+    } else if i <= content_len {
+      mask_token()
+    } else if i == content_len + 1 {
+      eos_token()
+    } else {
+      pad_token()
+    }
+  }
+  unmask_canvas(model, canvas, steps, take key)
+}
+
+// Surgical in-place span repair: masks only positions in `[mask_start, mask_end)`
+// while keeping surrounding tokens (`0..mask_start` and `mask_end..32`) strictly
+// fixed, then unmasks the target span in parallel over `steps` flow steps.
+pub fn infill_span(
+  model: CodeSynthModel,
+  tokens: [32]TokenId,
+  mask_start: Nat,
+  mask_end: Nat,
+  steps: Pos,
+  key: take Key,
+) -> SampleResult {
+  mut canvas: [32]TokenId = tokens
+  loop i in 0..32 {
+    if i >= mask_start and i < mask_end {
+      canvas[i] = mask_token()
+    }
+  }
+  unmask_canvas(model, canvas, steps, take key)
+}
+
+// Utility L1 norm of a `16`-dim vector (useful for memory delta telemetry).
+pub fn vec16_l1_diff(a: [16]f32, b: [16]f32) -> f32 {
+  sum(for c { abs(a[c] - b[c]) })
+}
