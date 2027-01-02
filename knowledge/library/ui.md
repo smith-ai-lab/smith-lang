@@ -1,13 +1,13 @@
 ---
 type: specification
 title: UI
-description: std.ui, with the client Ui effect (render, swap, set_attr, measure, get_value, set_value, get_checked, set_checked, push_url, replace_url, location, focus, blur, scroll_into_view, show_modal, close_dialog, show_popover, hide_popover, toggle_popover, set_timeout, clear_timeout, request_animation_frame, cancel_animation_frame, storage_get, storage_set, storage_remove, idb_get, idb_set, idb_delete, idb_list, webauthn_create, webauthn_get, clipboard_write, is_online), Rect, SwapMode (including morph and outer_morph), the in-memory capture handler, declarative hypermedia, OOB, and client event helpers built on std.html, typed event dispatch, and the strict-CSP browser runtime script.
+description: std.ui and std.ui.explore, with the client Ui effect (render, swap, set_attr, measure, get_value, set_value, get_checked, set_checked, push_url, replace_url, location, focus, blur, scroll_into_view, show_modal, close_dialog, show_popover, hide_popover, toggle_popover, set_timeout, clear_timeout, request_animation_frame, cancel_animation_frame, storage_get, storage_set, storage_remove, idb_get, idb_set, idb_delete, idb_list, webauthn_create, webauthn_get, clipboard_write, is_online), Rect, SwapMode (including morph and outer_morph), the in-memory capture handler, declarative hypermedia, OOB, and client event helpers built on std.html, typed event dispatch, the strict-CSP browser runtime script, and autonomous temporal UI exploration with LTL combinators, interactive extractors, and structural/a11y/WCAG contrast invariants.
 status: built
 ---
 
 # UI
 
-`std.ui` provides declarative hypermedia and client event markup helpers built on [`std.html`](html.md), alongside the client `Ui` [effect](../language/effect-declarations.md), its in-memory `capture` handler for unit tests, typed JSON event dispatch for `--target wasm_component` clients, and the strict-CSP browser runtime (`runtime_js`).
+`std.ui` provides declarative hypermedia and client event markup helpers built on [`std.html`](html.md), alongside the client `Ui` [effect](../language/effect-declarations.md), its in-memory `capture` handler for unit tests, typed JSON event dispatch for `--target wasm_component` clients, and the strict-CSP browser runtime (`runtime_js`). Its submodule `std.ui.explore` provides Bombadil-style autonomous temporal UI exploration over an in-memory `Ui` / [`std.view`](view.md) runtime with LTL combinators, interactive element extractors, structural/ARIA/WCAG contrast invariants, and deterministic trace shrinking.
 
 ## Types
 
@@ -526,6 +526,116 @@ In the browser, serve `runtime_js()` as a static script and boot a `--target was
 <script>SmithUi.mountSmithComponent("/app.wasm", document.getElementById("app"));</script>
 ```
 
+## Temporal UI exploration (`std.ui.explore`)
+
+`std.ui.explore` drives a `std.ui` application autonomously over an in-memory `Ui` / [`std.view`](view.md) runtime inside `smith test` without a browser or JavaScript. On each seeded trial, it discovers enabled interactive elements from the live `std.view.Node` tree, executes a seeded sequence of clicks, text inputs, checkbox toggles, and form submissions, evaluates a Linear Temporal Logic (LTL) specification over the recorded `List[UiState]` trace, and deterministically shrinks any failing trace to a minimal reproducible action sequence.
+
+### Exploring an application
+
+Implement `UiApp[A, out Model]` and pass an instance plus an LTL `Formula` to `explore`:
+
+```
+pub trait UiApp[A, out Model] {
+  fn init(app: A) -> Model <Ui, Alloc>
+  fn on_event(app: A, model: mut Model, action: str, payload: str) <Ui, Alloc>
+}
+
+fn explore[A: UiApp[A, Model], Model, F: Formula[F]](
+  app: A,
+  spec: F;
+  viewport_width: f32 = 1280.0,
+  viewport_height: f32 = 720.0,
+  trials: Nat = 40,
+  max_steps: Nat = 20,
+  seed: u64 = 1,
+  initial_location: str = "/",
+) -> Result[(), Failed]
+  requires Discard[Model]
+```
+
+```
+use std.test (Failed)
+use std.ui (Ui, push_url, render)
+use std.ui.explore (
+  UiApp,
+  always,
+  both,
+  eventually,
+  explore,
+  implies,
+  no_horizontal_overflow,
+  prop,
+  valid_a11y,
+  wcag_contrast,
+)
+
+struct CheckoutApp {}
+struct CheckoutModel { done: bool }
+
+impl UiApp[CheckoutApp, CheckoutModel] {
+  fn init(app: CheckoutApp) -> CheckoutModel <Ui, Alloc> {
+    _ = app
+    render("<main style=\"width: 300px; background: #ffffff; color: #111111\"><button id=\"buy\" data-smith-click=\"buy\">Buy</button></main>")
+    CheckoutModel(done: false)
+  }
+
+  fn on_event(app: CheckoutApp, model: mut CheckoutModel, action: str, payload: str) <Ui, Alloc> {
+    _ = app
+    _ = payload
+    if action == "buy" {
+      model.done = true
+      push_url("/done")
+      render("<main style=\"width: 300px; background: #ffffff; color: #111111\"><p>Confirmed</p></main>")
+    }
+  }
+}
+
+fn test_checkout_temporal() -> Result[(), Failed] {
+  spec = both(
+    always(both(no_horizontal_overflow(), both(valid_a11y(), wcag_contrast()))),
+    always(implies(
+      prop("at_root") { s -> s.location == "/" },
+      eventually(prop("confirmed") { s -> s.location == "/done" }),
+    )),
+  )
+  explore(CheckoutApp(), spec, viewport_width: 360.0, viewport_height: 640.0, trials: 10, max_steps: 5, seed: 1)
+}
+```
+
+When a trial violates `spec`, `explore` shrinks the failing `UiAction` trace deterministically (prefix truncation, ddmin-style step deletion, text-input shortening, and action-index minimization) and returns a [`Failed`](test.md) reporting the violation reason, `seed`, `trial`, failing `step`, minimal `steps` count, `shrinks`, and `trace`.
+
+### LTL combinators
+
+`Formula[F]` evaluates over a finite `List[UiState]` trace starting at step `0` via `eval_formula(formula, trace) -> EvalOutcome` (`.passed` or `.failed((step, reason))`). Logical conjunction, disjunction, and negation are named `both`, `either`, and `negate` because `and`, `or`, and `not` are keywords in Smith.
+
+| Combinator | Meaning at trace index `i` |
+| --- | --- |
+| `prop(name, fn(UiState) -> bool)` | Atomic boolean predicate checked on `trace[i]` |
+| `check_state(name, fn(UiState) -> Option[str])` | Atomic diagnostic predicate (`.none` passes, `.some(reason)` fails) |
+| `always(f)` | `f` holds at every `j` in `i..trace.size` |
+| `eventually(f)` | `f` holds at some `j` in `i..trace.size` |
+| `next(f)` | `i + 1 < trace.size` and `f` holds at `i + 1` |
+| `implies(a, b)` | Either `a` fails at `i`, or `b` holds at `i` |
+| `both(a, b)` | Both `a` and `b` hold at `i` |
+| `either(a, b)` | At least one of `a` or `b` holds at `i` |
+| `negate(f)` | `f` fails at `i` |
+
+### Interactive element extractors
+
+Each `UiState` snapshot exposes the parsed `root: view.Node`, computed `layout: view.LayoutBox`, current `location`, live `values` and `checked` state, recorded `ops: List[UiOp]`, and extracted interactive controls. The extractors are also callable directly on any `std.view.Node`:
+
+- `extract_links(root)` returns `List[LinkInfo]` for `<a>` elements with `href` or click handlers.
+- `extract_buttons(root)` returns `List[ButtonInfo]` for `<button>`, `<input type="button"|"submit">`, `role="button"`, and clickable elements.
+- `extract_forms(root)` returns `List[FormInfo]` for `<form>` elements and their descendant input names.
+- `extract_inputs(root)` returns `List[InputInfo]` for `<input>`, `<textarea>`, and `<select>` controls.
+- `extract_actions(state)` returns the `List[UiAction]` of enabled actions available in `state`.
+
+### Built-in structural, ARIA, and WCAG contrast invariants
+
+- **Horizontal overflow (`no_horizontal_overflow(; tolerance: f32 = 0.5)` / `check_horizontal_overflow(layout, viewport_width; tolerance)`)**: walks `std.view.LayoutBox` and fails if any visible box extends outside `[0, viewport_width]` beyond `tolerance` pixels.
+- **ARIA, landmark, list, and label checks (`valid_a11y()` / `check_a11y(root)`)**: verifies no duplicate `id` attributes, at most one `<main>` / `role="main"` landmark, valid `<ul>`/`<ol>`/`<li>` nesting, accessible names on `<button>` and `<a href>`, `alt` attributes on non-decorative `<img>`, labels on interactive form controls, and valid `aria-labelledby` targets.
+- **WCAG 2.1 contrast (`wcag_contrast(; min_ratio: f64 = 4.5)` / `check_view_contrast(layout; min_ratio)` and `wcag_token_contrast(pairs; dark)` / `check_token_contrast(pairs; dark)`)**: computes exact WCAG 2.1 relative luminance (`relative_luminance`), alpha-composited contrast ratios (`rgba_contrast_ratio`, `contrast_ratio(fg, bg; dark)` over [`std.style`](style.md) `Color` tokens), and checks both `ContrastPair` token lists (in light or dark mode) and inherited foreground/background colors across laid-out `std.view` text boxes.
+
 ## The forms
 
 | Written | Is |
@@ -552,3 +662,7 @@ In the browser, serve `runtime_js()` as a static script and boot a `--target was
 | `dispatch_event(payload) { arg: T -> ... }` | Decodes a JSON payload (`SubmitEvent`, `InputEvent`, `KeyEvent`, `PopstateEvent`, `ToggleEvent`, `TimerEvent`, `FrameEvent`, `IdbEvent`, `WebAuthnEvent`, `OnlineEvent`, or custom struct) and runs a handler with any effects permitted by the caller |
 | `post(url; swap, target, on)` / `get(url; swap, target, on)` / `sse(url; on, swap)` | Declarative hypermedia attributes on `Markup` |
 | `runtime_js()` | Self-contained strict-CSP browser runtime script for `std.ui` components (including `extractCoreModule` and `mountSmithComponent`) |
+| `explore(app, spec; ...)` | Autonomous seeded temporal UI explorer over an in-memory `Ui` / `std.view` runtime with deterministic trace shrinking (`std.ui.explore`) |
+| `always` / `eventually` / `next` / `implies` / `both` / `either` / `negate` / `prop` / `check_state` | LTL combinators evaluated over `List[UiState]` traces (`std.ui.explore`) |
+| `extract_links` / `extract_buttons` / `extract_forms` / `extract_inputs` / `extract_actions` | Built-in interactive element extractors over `std.view.Node` and `UiState` (`std.ui.explore`) |
+| `no_horizontal_overflow` / `valid_a11y` / `wcag_contrast` / `wcag_token_contrast` / `contrast_ratio` | Built-in structural overflow, ARIA/landmark/list, and WCAG 2.1 contrast invariants (`std.ui.explore`) |
