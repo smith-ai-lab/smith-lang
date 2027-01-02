@@ -1,0 +1,532 @@
+use model (CodeSynthModel, SampleResult, infill_span)
+use std.alloc (arena)
+use std.fs (Fs, read_text, write_all)
+use std.list (push)
+use std.process (Process, run)
+use std.random (Key, split)
+use std.text (append, append_ascii, finish, from_utf8, new)
+use vocab (TokenId, decode_tokens, eos_token)
+
+// Graded deterministic synthesis score produced by the Smith Compiler Verifier.
+pub struct SynthScore {
+  pub parsed: bool
+  pub verified: bool
+  pub tests_passed: Nat
+  pub tests_total: Nat
+  pub code_bytes: Nat
+  pub score: f32
+  pub error_line: Option[Nat]
+}
+
+// Outcome of diagnostic-guided in-place re-mask and repair (`Repair@k`).
+pub struct RepairResult {
+  pub tokens: [32]TokenId
+  pub score: SynthScore
+  pub attempts: Nat
+  pub solved: bool
+}
+
+// Computes a deterministic graded synthesis score in `[0.0, 1.0]`:
+// - 0.20 for clean parsing
+// - 0.30 for `smith check` verification (types, ranges, ownership, effects)
+// - 0.40 scaled by held-out test pass rate (when verified)
+// - up to 0.10 MDL brevity bonus when verified and all tests pass (shorter
+//   verified programs strictly outscore longer ones)
+pub fn compute_synth_score(
+  parsed: bool,
+  verified: bool,
+  tests_passed: Nat,
+  tests_total: Nat,
+  code_bytes: Nat,
+  error_line: Option[Nat],
+) -> SynthScore {
+  clamped_passed: Nat = if tests_passed > tests_total { tests_total } else { tests_passed }
+  parse_pts: f32 = if parsed { 0.2 } else { 0.0 }
+  verify_pts: f32 = if verified { 0.3 } else { 0.0 }
+  test_pts: f32 = if verified {
+    if tests_total > 0 {
+      0.4 * float(clamped_passed) / float(tests_total)
+    } else {
+      0.4
+    }
+  } else {
+    0.0
+  }
+  brevity_pts: f32 = if verified and clamped_passed == tests_total {
+    0.1 / (1.0 + float(code_bytes) / 100.0)
+  } else {
+    0.0
+  }
+  SynthScore(
+    parsed: parsed,
+    verified: verified,
+    tests_passed: clamped_passed,
+    tests_total: tests_total,
+    code_bytes: code_bytes,
+    score: parse_pts + verify_pts + test_pts + brevity_pts,
+    error_line: error_line,
+  )
+}
+
+fn contains_sub(haystack: str, needle: str) -> bool {
+  if needle.size == 0 {
+    return true
+  }
+  if needle.size > haystack.size {
+    return false
+  }
+  limit: Nat = haystack.size - needle.size + 1
+  loop i in 0..limit {
+    mut matched = true
+    loop j in 0..needle.size {
+      if haystack[i + j] != needle[j] {
+        matched = false
+        break
+      }
+    }
+    if matched {
+      return true
+    }
+  }
+  false
+}
+
+fn is_digit(b: Byte) -> bool {
+  b >= '0' and b <= '9'
+}
+
+// Parses the 1-indexed line number from the first `*.smith:<line>:<col>:`
+// compiler diagnostic in `diag`.
+pub fn parse_error_line(diag: str) -> Option[Nat] {
+  marker = ".smith:"
+  if diag.size < marker.size + 4 {
+    return .none
+  }
+  limit: Nat = diag.size - marker.size
+  loop i in 0..limit {
+    mut matched = true
+    loop j in 0..marker.size {
+      if diag[i + j] != marker[j] {
+        matched = false
+        break
+      }
+    }
+    if matched {
+      mut p: Nat = i + marker.size
+      mut line_val: Nat = 0
+      mut line_digits: Nat = 0
+      loop _ in 0..16 {
+        if p >= diag.size {
+          break
+        }
+        b = diag[p]
+        if is_digit(b) {
+          d: Nat = b - '0'
+          if line_val < 1000000 {
+            line_val = line_val * 10 + d
+          }
+          if line_digits < 16 {
+            line_digits = line_digits + 1
+          }
+          p = p + 1
+        } else {
+          break
+        }
+      }
+      if line_digits > 0 and p < diag.size and diag[p] == ':' {
+        p = p + 1
+        mut col_digits: Nat = 0
+        loop _ in 0..16 {
+          if p >= diag.size {
+            break
+          }
+          if is_digit(diag[p]) {
+            if col_digits < 16 {
+              col_digits = col_digits + 1
+            }
+            p = p + 1
+          } else {
+            break
+          }
+        }
+        if col_digits > 0 and p < diag.size and diag[p] == ':' {
+          return .some(line_val)
+        }
+      }
+    }
+  }
+  .none
+}
+
+// Classifies whether a `smith check` diagnostic is a syntax/parse error
+// rather than a post-parse type/range/ownership/effect verification error.
+pub fn is_parse_error_diag(diag: str) -> bool {
+  contains_sub(diag, "expected ") or contains_sub(diag, "unexpected ") or contains_sub(diag, "unterminated ") or contains_sub(diag, "unknown character")
+}
+
+// Counts passing test cases reported by `smith test` output (`passed ...`).
+pub fn parse_tests_passed(output: str) -> Nat {
+  mut count: Nat = 0
+  mut at_line_start = true
+  prefix = "passed "
+  loop i in 0..output.size {
+    if at_line_start and i + prefix.size <= output.size {
+      mut matched = true
+      loop j in 0..prefix.size {
+        if output[i + j] != prefix[j] {
+          matched = false
+          break
+        }
+      }
+      if matched and count < 1000000 {
+        count = count + 1
+      }
+    }
+    at_line_start = output[i] == '\n'
+  }
+  count
+}
+
+// Maps a 1-indexed compiler diagnostic `error_line` back to the exact token
+// span `(mask_start, mask_end)` in a 32-token buffer `[BOS, bytes..., EOS, PAD...]`.
+// Special tokens (`BOS` at 0, `EOS`, `PAD`) are never included in the span.
+pub fn line_to_token_span(tokens: [32]TokenId, error_line: Nat) -> (Nat, Nat) {
+  mut eos_pos: 0..32 = 31
+  loop i in 1..32 {
+    if tokens[i] == eos_token() {
+      eos_pos = i
+      break
+    }
+  }
+  if eos_pos <= 1 {
+    return (1, 1)
+  }
+
+  target_line: Nat = if error_line == 0 { 1 } else { error_line }
+  mut cur_line: Nat = 1
+  mut cur_start: Nat = 1
+  mut last_start: Nat = 1
+  mut last_end: Nat = eos_pos
+
+  loop i in 1..eos_pos {
+    if tokens[i] == 14 {
+      if cur_line == target_line {
+        end_pos: Nat = if i > cur_start { i } else { i + 1 }
+        clamped_end: Nat = if end_pos > eos_pos { eos_pos } else { end_pos }
+        return (cur_start, clamped_end)
+      }
+      if i > cur_start {
+        last_start = cur_start
+        last_end = i
+      }
+      if cur_line < 32 {
+        cur_line = cur_line + 1
+      }
+      cur_start = i + 1
+    }
+  }
+
+  if cur_line == target_line and cur_start < eos_pos {
+    return (cur_start, eos_pos)
+  }
+  if cur_start < eos_pos {
+    return (cur_start, eos_pos)
+  }
+  (last_start, last_end)
+}
+
+// Performs a single diagnostic-guided in-place repair pass: maps `error_line`
+// to its token span `(mask_start, mask_end)` and invokes `infill_span` for
+// `flow_steps` Discrete Flow Matching unmasking steps.
+pub fn apply_diagnostic_repair_step(
+  model: CodeSynthModel,
+  tokens: [32]TokenId,
+  error_line: Option[Nat],
+  flow_steps: Pos,
+  key: take Key,
+) -> SampleResult {
+  (mask_start, mask_end) = match error_line {
+    .some(line) { line_to_token_span(tokens, line) }
+    .none {
+      mut eos_pos: Nat = 31
+      loop i in 1..32 {
+        if tokens[i] == eos_token() {
+          eos_pos = i
+          break
+        }
+      }
+      start_pos: Nat = if eos_pos > 2 { 1 + (eos_pos - 1) / 2 } else { 1 }
+      (start_pos, eos_pos)
+    }
+  }
+  infill_span(model, tokens, mask_start, mask_end, flow_steps, take key)
+}
+
+fn str_to_bytes(s: str) -> List[Byte] <Alloc> {
+  mut bytes: List[Byte] = []
+  loop i in 0..s.size {
+    push(mut bytes, s[i])
+  }
+  bytes
+}
+
+fn shell_quote(s: str) -> str <Alloc> {
+  mut buf = new()
+  append_ascii(mut buf, 39)
+  loop i in 0..s.size {
+    b = s[i]
+    if b == 39 {
+      append(mut buf, "'\\''")
+    } else if b < 128 {
+      append_ascii(mut buf, b)
+    } else {
+      match from_utf8(s.bytes[i..i + 1]) {
+        .ok(ch) { append(mut buf, ch) }
+        .err(_) { }
+      }
+    }
+  }
+  append_ascii(mut buf, 39)
+  finish(take buf)
+}
+
+fn probe_smith_bin(cand: str) -> bool <Process, Alloc> {
+  with arena()
+  q = shell_quote(cand)
+  cmd = "{q} --version >/dev/null 2>&1"
+  match run("/bin/sh", ["-c", cmd]) {
+    .ok(code) { code == 0 }
+    .err(_) { false }
+  }
+}
+
+// Auto-discovers a runnable `smith` compiler binary (using `explicit` if
+// provided, else probing `PATH` and standard local build locations).
+pub fn resolve_smith_bin(explicit: str) -> Option[str] <Process, Alloc> {
+  if explicit.size > 0 {
+    return .some(explicit)
+  }
+  mut cands: List[str] = []
+  push(mut cands, "smith")
+  push(mut cands, "./bootstrap/target/debug/smith")
+  push(mut cands, "./bootstrap/target/release/smith")
+  push(mut cands, "../../bootstrap/target/debug/smith")
+  mut found: Option[str] = .none
+  loop i in 0..cands.size {
+    if i < cands.size {
+      cand = cands[i]
+      if probe_smith_bin(cand) {
+        found = Option.some(cand)
+        break
+      }
+    }
+  }
+  found
+}
+
+fn has_non_ws(s: str) -> bool {
+  loop i in 0..s.size {
+    b = s[i]
+    if b != ' ' and b != '\t' and b != '\n' and b != 13 {
+      return true
+    }
+  }
+  false
+}
+
+fn adjust_test_header_line(line_opt: Option[Nat]) -> Option[Nat] {
+  match line_opt {
+    .some(line) {
+      if line > 1 { .some(line - 1) } else { .some(1) }
+    }
+    .none { .none }
+  }
+}
+
+// Invokes the real `smith` compiler on `candidate_source` (written to a
+// temporary directory that is always removed afterwards) and returns a graded
+// deterministic `SynthScore`.
+pub fn verify_candidate(
+  smith_bin: str,
+  candidate_source: str,
+  tests_source: str,
+  tests_total: Nat;
+  tag: Nat = 0,
+) -> SynthScore <Fs, Process, Alloc> {
+  if not has_non_ws(candidate_source) {
+    return compute_synth_score(false, false, 0, tests_total, candidate_source.size, .some(1))
+  }
+  dir = "/tmp/smith_code_synth_v_{tag}"
+  _ = run("/bin/rm", ["-rf", dir])
+  _ = run("/bin/mkdir", ["-p", dir])
+
+  qsmith = shell_quote(smith_bin)
+  qdir = shell_quote(dir)
+
+  if tests_source.size > 0 and tests_total > 0 {
+    test_path = "{dir}/cand_test.smith"
+    test_out = "{dir}/test.out"
+    test_src = "use std.test (Failed, expect)\n{candidate_source}\n{tests_source}\n"
+    match write_all(test_path, str_to_bytes(test_src)) {
+      .ok(_) { }
+      .err(_) {
+        _ = run("/bin/rm", ["-rf", dir])
+        return compute_synth_score(false, false, 0, tests_total, candidate_source.size, .none)
+      }
+    }
+    qtest_out = shell_quote(test_out)
+    test_cmd = "SMITH_ABS=$(command -v {qsmith} || readlink -f {qsmith}) && cd {qdir} && \"$SMITH_ABS\" test cand_test.smith > {qtest_out} 2>&1"
+    test_code = match run("/bin/sh", ["-c", test_cmd]) {
+      .ok(c) { c }
+      .err(_) { 1 }
+    }
+    t_out = match read_text(test_out) {
+      .ok(t) { t }
+      .err(_) { "" }
+    }
+    _ = run("/bin/rm", ["-rf", dir])
+
+    ran_tests = contains_sub(t_out, "passed cand_test.smith ") or contains_sub(t_out, "failed cand_test.smith ")
+    if test_code == 0 or ran_tests {
+      passed = parse_tests_passed(t_out)
+      return compute_synth_score(true, true, passed, tests_total, candidate_source.size, .none)
+    }
+    err_line = adjust_test_header_line(parse_error_line(t_out))
+    parsed = not is_parse_error_diag(t_out)
+    return compute_synth_score(parsed, false, 0, tests_total, candidate_source.size, err_line)
+  }
+
+  cand_path = "{dir}/cand.smith"
+  check_out = "{dir}/check.out"
+  check_src = if contains_sub(candidate_source, "fn main(") {
+    candidate_source
+  } else {
+    "{candidate_source}\nfn main() \{\}\n"
+  }
+  match write_all(cand_path, str_to_bytes(check_src)) {
+    .ok(_) { }
+    .err(_) {
+      _ = run("/bin/rm", ["-rf", dir])
+      return compute_synth_score(false, false, 0, tests_total, candidate_source.size, .none)
+    }
+  }
+
+  qcand = shell_quote(cand_path)
+  qout = shell_quote(check_out)
+  check_cmd = "{qsmith} check {qcand} > {qout} 2>&1"
+  check_code = match run("/bin/sh", ["-c", check_cmd]) {
+    .ok(c) { c }
+    .err(_) { 1 }
+  }
+  diag = match read_text(check_out) {
+    .ok(t) { t }
+    .err(_) { "" }
+  }
+  _ = run("/bin/rm", ["-rf", dir])
+
+  if check_code != 0 {
+    err_line = parse_error_line(diag)
+    parsed = not is_parse_error_diag(diag)
+    return compute_synth_score(parsed, false, 0, tests_total, candidate_source.size, err_line)
+  }
+  compute_synth_score(true, true, tests_total, tests_total, candidate_source.size, .none)
+}
+
+fn repair_one_step(
+  model: CodeSynthModel,
+  cur_tokens: [32]TokenId,
+  error_line: Option[Nat],
+  smith_bin: str,
+  tests_source: str,
+  tests_total: Nat,
+  flow_steps: Pos,
+  tag: Nat,
+  key: take Key,
+) -> ([32]TokenId, SynthScore) <Fs, Process, Alloc> {
+  repaired = apply_diagnostic_repair_step(
+    model,
+    cur_tokens,
+    error_line,
+    flow_steps,
+    take key,
+  )
+  with arena()
+  score = verify_candidate(
+    smith_bin,
+    decode_tokens(repaired.tokens),
+    tests_source,
+    tests_total,
+    tag: tag,
+  )
+  (repaired.tokens, score)
+}
+
+// Runs diagnostic-guided in-place repair (`Repair@max_repairs`): evaluates
+// `init_tokens` with `verify_candidate`, then iteratively maps `error_line`
+// to a token span, re-masks it, and calls `infill_span` for `flow_steps`
+// Discrete Flow Matching steps until solved or `max_repairs` is reached.
+pub fn repair_loop(
+  model: CodeSynthModel,
+  init_tokens: [32]TokenId,
+  smith_bin: str,
+  tests_source: str,
+  tests_total: Nat,
+  key: take Key;
+  max_repairs: Nat = 3,
+  flow_steps: Pos = 6,
+  tag: Nat = 0,
+) -> RepairResult <Fs, Process, Alloc> {
+  mut cur_tokens = init_tokens
+  mut best_tokens = init_tokens
+  mut cur_score = verify_candidate(
+    smith_bin,
+    decode_tokens(cur_tokens),
+    tests_source,
+    tests_total,
+    tag: tag,
+  )
+  mut best_score = cur_score
+  if cur_score.verified and cur_score.tests_passed == cur_score.tests_total {
+    return RepairResult(
+      tokens: cur_tokens,
+      score: cur_score,
+      attempts: 0,
+      solved: true,
+    )
+  }
+
+  mut rng = key
+  mut attempts: Nat = 0
+  loop r in 0..max_repairs {
+    (step_key, next_key) = split(take rng)
+    rng = next_key
+    (next_tokens, next_score) = repair_one_step(
+      model,
+      cur_tokens,
+      cur_score.error_line,
+      smith_bin,
+      tests_source,
+      tests_total,
+      flow_steps,
+      tag,
+      take step_key,
+    )
+    cur_tokens = next_tokens
+    cur_score = next_score
+    attempts = r + 1
+    if cur_score.score > best_score.score {
+      best_score = cur_score
+      best_tokens = cur_tokens
+    }
+    if cur_score.verified and cur_score.tests_passed == cur_score.tests_total {
+      break
+    }
+  }
+
+  RepairResult(
+    tokens: best_tokens,
+    score: best_score,
+    attempts: attempts,
+    solved: best_score.verified and best_score.tests_passed == best_score.tests_total,
+  )
+}

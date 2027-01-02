@@ -1,0 +1,36 @@
+use model (CodeSynthModel, FlowHead)
+use std.float (abs)
+use std.fs (Fs)
+use std.safetensors (SafetensorsError)
+use std.safetensors
+
+// Saves the trainable Discrete Flow Matching `FlowHead` weights of
+// `CodeSynthModel` to a standard HuggingFace `.safetensors` file.
+pub fn save_checkpoint(
+  path: str,
+  model: CodeSynthModel,
+) -> Result[(), SafetensorsError] <Fs, Alloc> {
+  safetensors.save(path, model.head)
+}
+
+// Loads `FlowHead` weights from a `.safetensors` file and installs them into
+// `base`, preserving backbone, memory, and DEQ configuration.
+pub fn load_checkpoint(
+  path: str,
+  base: CodeSynthModel,
+) -> Result[CodeSynthModel, SafetensorsError] <Fs, Alloc> {
+  head = try safetensors.load[FlowHead](path)
+  .ok(CodeSynthModel(..base, head: head))
+}
+
+// Exact L1 difference across every weight and bias of two `FlowHead` structs
+// (0.0 iff every `f32` parameter round-tripped bit-for-bit).
+pub fn flow_head_l1_diff(a: FlowHead, b: FlowHead) -> f32 {
+  tw: [16, 2]f32 = for r, c { abs(a.time_proj.weight[r, c] - b.time_proj.weight[r, c]) }
+  tb: [16]f32 = for r { abs(a.time_proj.bias[r] - b.time_proj.bias[r]) }
+  aw: [16, 16]f32 = for r, c { abs(a.adapter.weight[r, c] - b.adapter.weight[r, c]) }
+  ab: [16]f32 = for r { abs(a.adapter.bias[r] - b.adapter.bias[r]) }
+  lw: [260, 16]f32 = for r, c { abs(a.lm_head.weight[r, c] - b.lm_head.weight[r, c]) }
+  lb: [260]f32 = for r { abs(a.lm_head.bias[r] - b.lm_head.bias[r]) }
+  sum(tw) + sum(tb) + sum(aw) + sum(ab) + sum(lw) + sum(lb)
+}

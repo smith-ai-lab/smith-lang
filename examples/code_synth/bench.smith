@@ -1,0 +1,219 @@
+use model (CodeSynthModel, sample_parallel)
+use std.alloc (arena)
+use std.fs (Fs)
+use std.int (saturating_add)
+use std.json (encode)
+use std.list (push)
+use std.process (Process)
+use std.random (seeded, split)
+use std.time (Time, elapsed_ms, now)
+use verifier (repair_loop, verify_candidate)
+use vocab (decode_tokens, encode_text)
+
+// A single deterministic Smith-Bench synthesis task with a verified reference
+// solution, a 1-line broken variant for `Repair@3`, and held-out I/O tests.
+pub struct BenchTask {
+  pub name: str
+  pub prompt: str
+  pub reference: str
+  pub broken: str
+  pub tests_source: str
+  pub tests_total: Nat
+}
+
+// Reproducible Hill 1 scoreboard row (serializable via `std.json.encode`).
+pub struct ScoreboardRow {
+  pub commit: str
+  pub params: Nat
+  pub config: str
+  pub steps: Nat
+  pub elapsed_ms: Nat
+  pub heldout_bpb: f32
+  pub parse_pct: f32
+  pub verify_pct: f32
+  pub pass_at_1: f32
+  pub repair_at_3: f32
+  pub tokens_per_sec: f32
+  pub verified_progs_per_sec: f32
+}
+
+// Summary of running `Smith-Bench` with the live Smith compiler verifier.
+pub struct BenchResult {
+  pub parse_pct: f32
+  pub verify_pct: f32
+  pub pass_at_1: f32
+  pub repair_at_3: f32
+  pub verified_progs_per_sec: f32
+  pub tasks_total: Nat
+  pub ref_verified: Nat
+}
+
+// Total trainable + backbone + memory scalar parameter count of `CodeSynthModel`.
+pub fn model_param_count() -> Nat {
+  // Backbone: token_embed(260*16=4160) + attn(4*16*16=1024) + 3*RMSNorm(48)
+  //         + SwiGLU(3*16*32=1536) = 6768
+  // FlowHead: time_proj(32+16=48) + adapter(256+16=272) + lm_head(4160+260=4420) = 4740
+  // ContinuumMemory: 3 * Titans[16,16] (3*512=1536)
+  13044
+}
+
+// Deterministic `Smith-Bench` Hill 1 suite of pre-kindergarten & core Smith
+// synthesis tasks (arithmetic/abs, range-verified clamp, loop sum, enum/match).
+pub fn smith_bench_tasks() -> List[BenchTask] <Alloc> {
+  mut tasks: List[BenchTask] = []
+
+  push(
+    mut tasks,
+    BenchTask(
+      name: "abs_i64",
+      prompt: "fn abs_i(x: -100..100) -> 0..101",
+      reference: "fn abs_i(x: -100..100) -> 0..101 \{\n  if x < 0 \{ 0 - x \} else \{ x \}\n\}\n",
+      broken: "fn abs_i(x: -100..100) -> 0..101 \{\n  if x < 0 \{ 0 - \}\n\}\n",
+      tests_source: "fn test_abs_1() -> Result[(), Failed] \{ expect \{ abs_i(-5) == 5 \} \}\nfn test_abs_2() -> Result[(), Failed] \{ expect \{ abs_i(0) == 0 \} \}\nfn test_abs_3() -> Result[(), Failed] \{ expect \{ abs_i(7) == 7 \} \}\n",
+      tests_total: 3,
+    ),
+  )
+
+  push(
+    mut tasks,
+    BenchTask(
+      name: "clamp_unit",
+      prompt: "fn clamp_u(x: -100..100) -> 0..101",
+      reference: "fn clamp_u(x: -100..100) -> 0..101 \{\n  if x < 0 \{ 0 \} else if x > 100 \{ 100 \} else \{ x \}\n\}\n",
+      broken: "fn clamp_u(x: -100..100) -> 0..101 \{\n  x + 1\n\}\n",
+      tests_source: "fn test_clamp_1() -> Result[(), Failed] \{ expect \{ clamp_u(-5) == 0 \} \}\nfn test_clamp_2() -> Result[(), Failed] \{ expect \{ clamp_u(42) == 42 \} \}\nfn test_clamp_3() -> Result[(), Failed] \{ expect \{ clamp_u(99) == 99 \} \}\n",
+      tests_total: 3,
+    ),
+  )
+
+  push(
+    mut tasks,
+    BenchTask(
+      name: "sum_to",
+      prompt: "fn sum_to(n: 0..20) -> 0..200",
+      reference: "fn sum_to(n: 0..20) -> 0..200 \{\n  mut acc: 0..200 = 0\n  loop i in 0..n \{\n    if acc + i < 200 \{ acc = acc + i \}\n  \}\n  acc\n\}\n",
+      broken: "fn sum_to(n: 0..20) -> 0..200 \{\n  mut acc: 0..200 = 0\n  loop i in 0..n \{ acc = acc + \}\n\}\n",
+      tests_source: "fn test_sum_1() -> Result[(), Failed] \{ expect \{ sum_to(0) == 0 \} \}\nfn test_sum_2() -> Result[(), Failed] \{ expect \{ sum_to(4) == 6 \} \}\nfn test_sum_3() -> Result[(), Failed] \{ expect \{ sum_to(10) == 45 \} \}\n",
+      tests_total: 3,
+    ),
+  )
+
+  push(
+    mut tasks,
+    BenchTask(
+      name: "sign_enum",
+      prompt: "enum Sign + fn sign_of(x: -100..100) -> Sign",
+      reference: "enum Sign \{\n  neg\n  zero\n  pos\n\}\nfn sign_of(x: -100..100) -> Sign \{\n  if x < 0 \{ .neg \} else if x == 0 \{ .zero \} else \{ .pos \}\n\}\n",
+      broken: "enum Sign \{\n  neg\n  zero\n  pos\n\}\nfn sign_of(x: -100..100) -> Sign \{\n  x\n\}\n",
+      tests_source: "fn test_sign_1() -> Result[(), Failed] \{ expect \{ sign_of(-3) == .neg \} \}\nfn test_sign_2() -> Result[(), Failed] \{ expect \{ sign_of(0) == .zero \} \}\nfn test_sign_3() -> Result[(), Failed] \{ expect \{ sign_of(5) == .pos \} \}\n",
+      tests_total: 3,
+    ),
+  )
+
+  tasks
+}
+
+// Serializes a `ScoreboardRow` as compact JSON via `std.json.encode`.
+pub fn encode_scoreboard_row(row: ScoreboardRow) -> str <Alloc> {
+  encode(row)
+}
+
+// Evaluates `model` on `Smith-Bench` using the live Smith compiler verifier:
+// - Samples a candidate per task via `sample_parallel` for `Parse%`, `Verify%`, `Pass@1`.
+// - Runs diagnostic-guided `repair_loop` (`Repair@3`) on each task's broken variant.
+// - Also verifies each task's reference solution to track verified programs/sec.
+pub fn run_smith_bench(
+  model: CodeSynthModel,
+  smith_bin: str,
+  seed: u64,
+) -> BenchResult <Fs, Process, Time, Alloc> {
+  tasks = smith_bench_tasks()
+  n = tasks.size
+  if n == 0 {
+    return BenchResult(
+      parse_pct: 0.0,
+      verify_pct: 0.0,
+      pass_at_1: 0.0,
+      repair_at_3: 0.0,
+      verified_progs_per_sec: 0.0,
+      tasks_total: 0,
+      ref_verified: 0,
+    )
+  }
+
+  t0 = now()
+  mut rng = seeded(seed)
+  mut parsed_cnt: Nat = 0
+  mut verified_cnt: Nat = 0
+  mut pass1_cnt: Nat = 0
+  mut repair3_cnt: Nat = 0
+  mut ref_verified: Nat = 0
+
+  loop i in 0..n {
+    with arena()
+    task = tasks[i]
+    (s_key, r1) = split(take rng)
+    (rep_key, r2) = split(take r1)
+    rng = r2
+
+    sampled = sample_parallel(model, 28, 6, take s_key)
+    cand_src = decode_tokens(sampled.tokens)
+    sc = verify_candidate(
+      smith_bin,
+      cand_src,
+      task.tests_source,
+      task.tests_total,
+      tag: i * 3,
+    )
+    if sc.parsed {
+      parsed_cnt = saturating_add(parsed_cnt, 1)
+    }
+    if sc.verified {
+      verified_cnt = saturating_add(verified_cnt, 1)
+    }
+    if sc.verified and sc.tests_passed == sc.tests_total {
+      pass1_cnt = saturating_add(pass1_cnt, 1)
+    }
+
+    rep = repair_loop(
+      model,
+      encode_text(task.broken),
+      smith_bin,
+      task.tests_source,
+      task.tests_total,
+      take rep_key,
+      max_repairs: 3,
+      flow_steps: 4,
+      tag: i * 3 + 1,
+    )
+    if rep.solved {
+      repair3_cnt = saturating_add(repair3_cnt, 1)
+    }
+
+    ref_sc = verify_candidate(
+      smith_bin,
+      task.reference,
+      task.tests_source,
+      task.tests_total,
+      tag: i * 3 + 2,
+    )
+    if ref_sc.verified and ref_sc.tests_passed == ref_sc.tests_total {
+      ref_verified = saturating_add(ref_verified, 1)
+    }
+  }
+
+  ms = elapsed_ms(t0)
+  secs: f32 = if ms > 0 { float(ms) / 1000.0 } else { 0.001 }
+  total_verified: Nat = saturating_add(verified_cnt, ref_verified)
+  denom: f32 = float(n)
+
+  BenchResult(
+    parse_pct: 100.0 * float(parsed_cnt) / denom,
+    verify_pct: 100.0 * float(verified_cnt) / denom,
+    pass_at_1: 100.0 * float(pass1_cnt) / denom,
+    repair_at_3: 100.0 * float(repair3_cnt) / denom,
+    verified_progs_per_sec: float(total_verified) / secs,
+    tasks_total: n,
+    ref_verified: ref_verified,
+  )
+}

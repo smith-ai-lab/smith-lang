@@ -1,3 +1,11 @@
+use bench (
+  ScoreboardRow,
+  encode_scoreboard_row,
+  model_param_count,
+  run_smith_bench,
+)
+use checkpoint (load_checkpoint, save_checkpoint)
+use corpus (eval_split_bpb, load_corpus_dir)
 use model (
   infill_span,
   init_model,
@@ -6,35 +14,94 @@ use model (
   train_step,
 )
 use std.alloc (arena)
+use std.cli
 use std.console (Console, print)
+use std.fs (Fs)
+use std.process (Process)
 use std.random (seeded, split)
+use std.time (Time, elapsed_ms, now)
+use verifier (resolve_smith_bin)
 use vocab (decode_tokens, encode_text)
 
-pub fn main() <Console, Alloc> {
-  snippet = "fn sq(x: f32) -> f32 \{ x * x \}"
-  clean = encode_text(snippet)
+// Command-line options for the Code-Synth Discrete Flow Matching trainer,
+// checkpoint runner, and Hill 1 `Smith-Bench` compiler-verified evaluator.
+pub struct CodeSynthArgs {
+  // Directory of `.smith` source files for corpus training (empty uses built-in corpus).
+  pub corpus: str = ""
+  // Number of Discrete Flow Matching optimization steps.
+  pub steps: u64 = 4
+  // Optional `.safetensors` path to save trained `FlowHead` weights.
+  pub save: str = ""
+  // Optional `.safetensors` path to load `FlowHead` weights before training/eval.
+  pub load: str = ""
+  // Run the Hill 1 `Smith-Bench` compiler-verified synthesis & Repair@3 suite.
+  pub bench: bool = false
+  // Explicit path to the `smith` compiler binary (auto-discovered if empty).
+  pub smith: str = ""
+  // Commit label recorded in the JSON scoreboard row.
+  pub commit: str = "dev"
+}
+
+pub fn parse_args(args: List[str]) -> Result[CodeSynthArgs, cli.CliError] <Alloc> {
+  cli.parse(args, program: "code_synth")
+}
+
+pub fn run_code_synth(cfg: CodeSynthArgs) -> Result[(), str] <Console, Fs, Process, Time, Alloc> {
+  split_data = try load_corpus_dir(cfg.corpus)
+  if split_data.train.size == 0 {
+    return .err("corpus produced zero training windows")
+  }
 
   mut m = init_model(42)
+  if cfg.load.size > 0 {
+    m = match load_checkpoint(cfg.load, m) {
+      .ok(loaded) { loaded }
+      .err(e) { return .err("failed to load checkpoint `{cfg.load}`: {e}") }
+    }
+  }
+
   mut opt = init_optimizer(m, lr: 0.04, weight_decay: 0.001)
   mut key = seeded(1001)
   mut loss0: f32 = 0.0
   mut loss1: f32 = 0.0
   mut last_deq: Nat = 0
+  mut total_tokens: Nat = 0
 
-  loop step in 0..10 {
+  steps_nat: Nat = cfg.steps
+  train_len = split_data.train.size
+  t0 = now()
+  loop step in 0..steps_nat {
     (step_key, next_key) = split(take key)
     key = next_key
+    idx = step % train_len
     t: f32 = 0.25 + 0.06 * float(step % 8)
-    res = train_step(m, opt, clean, t, take step_key)
+    res = train_step(m, opt, split_data.train[idx], t, take step_key)
     if step == 0 {
       loss0 = res.loss
     }
     loss1 = res.loss
     last_deq = res.deq_iters
+    if total_tokens <= 1000000000000 - 32 {
+      total_tokens = total_tokens + 32
+    }
     m = res.model
     opt = res.opt
   }
+  train_ms = elapsed_ms(t0)
+  train_secs: f32 = if train_ms > 0 { float(train_ms) / 1000.0 } else { 0.001 }
+  tok_per_sec: f32 = float(total_tokens) / train_secs
 
+  heldout_bpb = eval_split_bpb(m, split_data.val, 2027, max_windows: 2)
+
+  if cfg.save.size > 0 {
+    match save_checkpoint(cfg.save, m) {
+      .ok(_) { }
+      .err(e) { return .err("failed to save checkpoint `{cfg.save}`: {e}") }
+    }
+  }
+
+  snippet = "fn sq(x: f32) -> f32 \{ x * x \}"
+  clean = encode_text(snippet)
   (sample_key, infill_key) = split(take key)
   sampled = sample_parallel(m, 30, 8, take sample_key)
   repaired = infill_span(m, clean, 24, 29, 8, take infill_key)
@@ -43,6 +110,53 @@ pub fn main() <Console, Alloc> {
   sample_text = decode_tokens(sampled.tokens)
   infill_text = decode_tokens(repaired.tokens)
   print(
-    "code_synth | loss0={loss0} loss1={loss1} deq={last_deq} | sample={sample_text} | infill={infill_text}",
+    "code_synth | loss0={loss0} loss1={loss1} bpb={heldout_bpb} tok/s={tok_per_sec} deq={last_deq} | sample={sample_text} | infill={infill_text}",
   )
+
+  if cfg.bench {
+    smith_bin = match resolve_smith_bin(cfg.smith) {
+      .some(p) { p }
+      .none { return .err("could not locate `smith` compiler binary (pass --smith <path>)") }
+    }
+    b = run_smith_bench(m, smith_bin, 3031)
+    row = ScoreboardRow(
+      commit: cfg.commit,
+      params: model_param_count(),
+      config: "D=16,L=1x4deq,T=32,DFM",
+      steps: steps_nat,
+      elapsed_ms: train_ms,
+      heldout_bpb: heldout_bpb,
+      parse_pct: b.parse_pct,
+      verify_pct: b.verify_pct,
+      pass_at_1: b.pass_at_1,
+      repair_at_3: b.repair_at_3,
+      tokens_per_sec: tok_per_sec,
+      verified_progs_per_sec: b.verified_progs_per_sec,
+    )
+    print("scoreboard={encode_scoreboard_row(row)}")
+  }
+
+  .ok(())
+}
+
+pub fn main(args: List[str]) -> Option[()] <Console, Fs, Process, Time, Alloc> {
+  match parse_args(args) {
+    .ok(cfg) {
+      match run_code_synth(cfg) {
+        .ok(_) { .some(()) }
+        .err(msg) {
+          print("error: {msg}", to: .stderr)
+          .none
+        }
+      }
+    }
+    .err(.help(text)) {
+      print(text)
+      .some(())
+    }
+    .err(e) {
+      print("error: {e}", to: .stderr)
+      .none
+    }
+  }
 }
