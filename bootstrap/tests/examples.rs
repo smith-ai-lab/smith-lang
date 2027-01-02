@@ -1,6 +1,6 @@
 //! CI verification of every project under `examples/`:
 //! `web`, `triangle`, `linear-regression`, `cli`, `os`, `mcp`, `continual_world`,
-//! and `embodied_pc_agent`.
+//! `embodied_pc_agent`, and `curriculum_agent`.
 //!
 //! Each example is copied into a scratch folder and verified with `smith check`,
 //! `smith build`, and `smith test` (plus live QEMU boot for `examples/os` when
@@ -38,6 +38,10 @@ pub const ONCE: &[Test] = &[
     (
         "example_embodied_pc_agent_checks_builds_and_passes_tests",
         example_embodied_pc_agent,
+    ),
+    (
+        "example_curriculum_agent_checks_builds_and_passes_tests",
+        example_curriculum_agent,
     ),
 ];
 
@@ -554,6 +558,55 @@ fn example_embodied_pc_agent() {
         );
     }
 }
+
+fn example_curriculum_agent() {
+    let dir = copy_example("curriculum_agent");
+    let check_out = smith(&dir, &["check"]);
+    assert!(
+        check_out.status.success(),
+        "`smith check` in {} failed:\n{}",
+        dir.display(),
+        stderr(&check_out)
+    );
+    let check_err = stderr(&check_out);
+    assert!(
+        check_err.trim().is_empty(),
+        "expected zero warnings from `smith check` on curriculum_agent, got:\n{check_err}"
+    );
+
+    assert_smith_ok(&dir, &["build"]);
+    let test_out = assert_smith_ok(&dir, &["test", "agent_test.smith"]);
+    for expected in [
+        "passed agent_test.smith test_act_key_chords_and_percept_bounds",
+        "passed agent_test.smith test_agent_cross_environment_transfer_and_online_learning",
+        "passed agent_test.smith test_deq_adaptive_depth_and_titans_surprise_updates",
+        "passed agent_test.smith test_viz_reticle_audio_heatmap_and_hud_bounds",
+    ] {
+        assert!(
+            test_out.contains(expected),
+            "expected `{expected}` in test output:\n{test_out}"
+        );
+    }
+
+    if let Some(target) = Target::host() {
+        let exe = dir.join(target.executable_name("curriculum_agent"));
+        let ran = clock::output_within(&mut Command::new(&exe), true).unwrap();
+        assert!(
+            ran.status.success(),
+            "curriculum_agent binary failed: {}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&ran.stdout);
+        assert!(
+            stdout.contains("curriculum_agent |")
+                && stdout.contains("PROBE-1")
+                && stdout.contains("PROBE-2-SHIFT")
+                && stdout.contains("rss="),
+            "unexpected stdout:\n{stdout}"
+        );
+    }
+}
+
 
 
 

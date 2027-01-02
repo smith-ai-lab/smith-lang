@@ -1,0 +1,277 @@
+use agent (agent_step, init_agent, run_steps)
+use env (
+  Percept,
+  audio_to_stft_2d,
+  init_probe_env,
+  init_shifted_probe_env,
+  key_down,
+  mastery_score,
+  mouse_button_down,
+  observe,
+  silent_audio_2d,
+  stage_name,
+  step,
+  with_key,
+  with_mouse_button,
+  without_key,
+  zero_act,
+)
+use std.float (abs, is_finite, sin)
+use std.int (wrapping_add)
+use std.test (Failed, expect)
+use std.time (Time, now)
+use viz (
+  HudSnapshot,
+  build_hud_vertices,
+  live_rss_mb,
+  render_audio_strip_rgb,
+  render_periphery_with_reticle,
+  render_surprise_heatmap,
+  should_rebuild_hud,
+)
+
+fn percept_in_bounds(p: Percept) -> bool {
+  mut ok = is_finite(p.gaze_x) and is_finite(p.gaze_y) and p.gaze_x >= -1.0 and p.gaze_x <= 1.0 and p.gaze_y >= -1.0 and p.gaze_y <= 1.0
+  loop i in 0..4 {
+    h = p.homeostasis[i]
+    if not is_finite(h) or h < 0.0 or h > 1.0 {
+      ok = false
+    }
+  }
+  loop r in 0..48 {
+    loop c in 0..64 {
+      loop ch in 0..3 {
+        vp = p.periphery[r, c, ch]
+        vf = p.fovea[r, c, ch]
+        if not is_finite(vp) or vp < 0.0 or vp > 1.0 or not is_finite(vf) or vf < 0.0 or vf > 1.0 {
+          ok = false
+        }
+      }
+    }
+  }
+  loop r in 0..16 {
+    loop c in 0..32 {
+      va = p.audio_2d[r, c]
+      if not is_finite(va) or va < 0.0 or va > 1.0 {
+        ok = false
+      }
+    }
+  }
+  ok
+}
+
+pub fn test_act_key_chords_and_percept_bounds() -> Result[(), Failed] {
+  // 128-bit key chord bitmask across both low (0..64) and high (64..128) words.
+  a0 = zero_act()
+  try expect { not key_down(a0, 0) }
+  try expect { not key_down(a0, 65) }
+  try expect { not key_down(a0, 127) }
+
+  // Simultaneous chord: Shift (16) + 'A' (65) + Meta (120) + Left/Middle mouse.
+  a1 = with_mouse_button(with_mouse_button(with_key(with_key(with_key(a0, 16), 65), 120), 0), 2)
+  try expect { key_down(a1, 16) }
+  try expect { key_down(a1, 65) }
+  try expect { key_down(a1, 120) }
+  try expect { not key_down(a1, 17) }
+  try expect { not key_down(a1, 64) }
+  try expect { mouse_button_down(a1, 0) }
+  try expect { not mouse_button_down(a1, 1) }
+  try expect { mouse_button_down(a1, 2) }
+
+  // Releasing one key preserves the rest of the chord.
+  a2 = without_key(a1, 65)
+  try expect { key_down(a2, 16) }
+  try expect { not key_down(a2, 65) }
+  try expect { key_down(a2, 120) }
+
+  // 2D STFT helper: exact zeros on silence, bounded positive energy on tone.
+  zeros_in: [128]f32 = for _ { 0.0 }
+  stft_silent = audio_to_stft_2d(zeros_in)
+  mut silent_sum: f32 = 0.0
+  loop r in 0..16 {
+    loop c in 0..32 {
+      silent_sum = silent_sum + abs(stft_silent[r, c])
+    }
+  }
+  try expect { silent_sum == 0.0 }
+
+  tone_in: [128]f32 = for i {
+    fi: f32 = float(i)
+    0.5 * sin(fi * 0.4)
+  }
+  stft_tone = audio_to_stft_2d(tone_in)
+  mut tone_sum: f32 = 0.0
+  loop r in 0..16 {
+    loop c in 0..32 {
+      v = stft_tone[r, c]
+      try expect { is_finite(v) and v >= 0.0 and v <= 1.0 }
+      tone_sum = tone_sum + v
+    }
+  }
+  try expect { tone_sum > 1.0 }
+
+  // Both built-in probe environments produce valid bounded Percepts.
+  e1 = init_probe_env()
+  e2 = init_shifted_probe_env()
+  try expect { percept_in_bounds(observe(e1)) }
+  try expect { percept_in_bounds(observe(e2)) }
+  try expect { stage_name(e1) == "PROBE-1" }
+  try expect { stage_name(e2) == "PROBE-2-SHIFT" }
+  .ok(())
+}
+
+pub fn test_agent_cross_environment_transfer_and_online_learning() -> Result[(), Failed] {
+  mut ag = init_agent(1337)
+  mut e1 = init_probe_env()
+
+  // Phase 1: online learning on ProbeEnv.
+  mut early_err1: f32 = 0.0
+  mut late_err1: f32 = 0.0
+  mut gaze_motion: f32 = 0.0
+  loop i in 0..14 {
+    p = observe(e1)
+    res = agent_step(ag, p)
+    try expect { is_finite(res.telemetry.jepa_error) }
+    try expect { is_finite(res.telemetry.pixel_error) }
+    try expect { is_finite(res.telemetry.surprise) }
+    try expect { res.act.gaze_dx >= -1.0 and res.act.gaze_dx <= 1.0 }
+    try expect { res.act.gaze_dy >= -1.0 and res.act.gaze_dy <= 1.0 }
+    gaze_motion = gaze_motion + abs(res.act.gaze_dx) + abs(res.act.gaze_dy)
+    if i >= 1 and i <= 4 {
+      early_err1 = early_err1 + res.telemetry.jepa_error
+    }
+    if i >= 10 {
+      late_err1 = late_err1 + res.telemetry.jepa_error
+    }
+    ag = res.agent
+    e1 = step(e1, res.act)
+  }
+  try expect { gaze_motion > 0.1 }
+  try expect { late_err1 < early_err1 }
+  try expect { mastery_score(e1) >= 0.0 and mastery_score(e1) <= 1.0 }
+
+  // Phase 2: transfer the EXACT SAME `Agent` value directly to `ShiftedProbeEnv`
+  // via generic `run_steps` with zero weight or shape resets.
+  e2 = init_shifted_probe_env()
+  (e2_mid, ag_mid, t_mid) = run_steps(e2, ag, 4)
+  (e2_end, ag_end, t_end) = run_steps(e2_mid, ag_mid, 10)
+  try expect { ag_end.step_count == 28 }
+  try expect { is_finite(t_mid.jepa_error) and is_finite(t_end.jepa_error) }
+  try expect { t_end.jepa_error <= t_mid.jepa_error + 0.05 }
+  try expect { mastery_score(e2_end) >= 0.0 and mastery_score(e2_end) <= 1.0 }
+  .ok(())
+}
+
+pub fn test_deq_adaptive_depth_and_titans_surprise_updates() -> Result[(), Failed] {
+  mut ag = init_agent(99)
+  e1 = init_probe_env()
+  p_calm = observe(e1)
+
+  // Warm up on calm percepts so baseline error stabilizes.
+  mut calm_iters: Nat = 0
+  loop _ in 0..5 {
+    res = agent_step(ag, p_calm)
+    ag = res.agent
+    calm_iters = res.telemetry.deq_iters
+    try expect { res.telemetry.deq_iters >= 1 and res.telemetry.deq_iters <= ag.cortex.max_deq_iters }
+    try expect { is_finite(res.telemetry.deq_residual) }
+    try expect { res.telemetry.sensory_activity > 0.0 }
+  }
+
+  // Feed a sudden novel percept (high novelty homeostasis + inverted visual scene).
+  p_shock = Percept(
+    periphery: for r, c, ch { 1.0 - p_calm.periphery[r, c, ch] },
+    fovea: for r, c, ch { 1.0 - p_calm.fovea[r, c, ch] },
+    audio_2d: silent_audio_2d(),
+    gaze_x: 0.75,
+    gaze_y: -0.75,
+    homeostasis: [0.1, 0.9, 0.5, 1.0],
+  )
+  shock_res = agent_step(ag, p_shock)
+  try expect { shock_res.telemetry.deq_iters >= 1 and shock_res.telemetry.deq_iters <= ag.cortex.max_deq_iters }
+  try expect { shock_res.telemetry.deq_iters >= calm_iters }
+  try expect { shock_res.telemetry.surprise > 0.0 }
+  try expect { shock_res.telemetry.fast_delta > shock_res.telemetry.slow_delta }
+  try expect { shock_res.telemetry.slow_delta > 0.0 }
+  .ok(())
+}
+
+pub fn test_viz_reticle_audio_heatmap_and_hud_bounds() -> Result[(), Failed] <Time, Alloc> {
+  e1 = init_probe_env()
+  p = observe(e1)
+  ag = init_agent(7)
+  res = agent_step(ag, p)
+
+  // Periphery reticle overlay stays strictly in [0, 1] and highlights the gaze center.
+  ret = render_periphery_with_reticle(p.periphery, 0.0, 0.0)
+  mut changed: Nat = 0
+  loop r in 0..48 {
+    loop c in 0..64 {
+      loop ch in 0..3 {
+        v = ret[r, c, ch]
+        try expect { is_finite(v) and v >= 0.0 and v <= 1.0 }
+        if abs(v - p.periphery[r, c, ch]) > 0.01 {
+          changed = wrapping_add(changed, 1)
+        }
+      }
+    }
+  }
+  try expect { changed > 20 }
+
+  // Surprise heatmap is exact black (0, 0, 0) for identical frames and warm on difference.
+  hm_zero = render_surprise_heatmap(p.periphery, p.periphery)
+  try expect { hm_zero[0, 0, 0] == 0.0 and hm_zero[0, 0, 1] == 0.0 and hm_zero[0, 0, 2] == 0.0 }
+  hm_diff = render_surprise_heatmap(p.periphery, res.telemetry.dream_rgb)
+  mut hm_sum: f32 = 0.0
+  loop r in 0..48 {
+    loop c in 0..64 {
+      loop ch in 0..3 {
+        v = hm_diff[r, c, ch]
+        try expect { is_finite(v) and v >= 0.0 and v <= 1.0 }
+        hm_sum = hm_sum + v
+      }
+    }
+  }
+  try expect { hm_sum > 0.0 }
+
+  // Audio strip RGB stays in [0, 1].
+  astrip = render_audio_strip_rgb(p.audio_2d)
+  loop r in 0..16 {
+    loop c in 0..32 {
+      loop ch in 0..3 {
+        v = astrip[r, c, ch]
+        try expect { is_finite(v) and v >= 0.0 and v <= 1.0 }
+      }
+    }
+  }
+
+  // Unified HUD vertices are non-empty, finite, and bounded in NDC [-1, 1] and RGB [0, 1].
+  rss = live_rss_mb()
+  try expect { is_finite(rss) and rss >= 0.0 }
+  t0 = now()
+  try expect { should_rebuild_hud(false, false, t0, 50) }
+  try expect { should_rebuild_hud(true, true, t0, 50) }
+
+  hud = HudSnapshot(
+    stage_name: stage_name(e1),
+    mastery: mastery_score(e1),
+    deq_iters: res.telemetry.deq_iters,
+    surprise: res.telemetry.surprise,
+    jepa_error: res.telemetry.jepa_error,
+    fps: 120.0,
+    mem_mb: rss,
+    paused: false,
+    show_surprise: false,
+  )
+  verts = build_hud_vertices(hud)
+  try expect { verts.size > 100 and verts.size <= 4096 }
+  loop i in 0..verts.size {
+    v = verts[i]
+    try expect { is_finite(v.pos.x) and v.pos.x >= -1.0 and v.pos.x <= 1.0 }
+    try expect { is_finite(v.pos.y) and v.pos.y >= -1.0 and v.pos.y <= 1.0 }
+    try expect { is_finite(v.color.x) and v.color.x >= 0.0 and v.color.x <= 1.0 }
+    try expect { is_finite(v.color.y) and v.color.y >= 0.0 and v.color.y <= 1.0 }
+    try expect { is_finite(v.color.z) and v.color.z >= 0.0 and v.color.z <= 1.0 }
+  }
+  .ok(())
+}
