@@ -12,6 +12,7 @@ built:
   - "not a whole number written in place, with no name, which is the type its use decides"
   - "a float written out, with a point or an exponent, with a `-` before it, which is the `f32` or `f64` its use decides (including comparisons in either operand order, `expect { ... }`, tuple arguments, and `Convert.convert(...)` calls whose target type fixes the float type), an `f64` when nothing does, rounded once to the nearest, ties to even, and refused where it is too large for its type; not a whole number where a float is expected, and not an array of floats written in brackets with no type to say what it is"
   - "an array of nothing, `[]`, given to a name whose element type a later use in the same body settles, as [Inference](inference.md#a-list-or-an-option-that-a-later-use-settles) says"
+  - "a list literal (including `[]` and nested list literals) on either side of `==` or `!=`, in normal expressions and inside `expect { ... }`, taking the `List[T]` or fixed-size array type of the other operand"
   - "a comparison of two whole numbers that the two ranges decide, whatever the values are, which is refused in a body, a `requires`, an `ensures`, and the statement of a proof, with the fix to delete it, and a comparison that only a fact decides is not"
 ---
 
@@ -282,7 +283,7 @@ Where nothing says what type it is, an array written in brackets is an array of 
 xs = [1, 2, 3, 4]
 ```
 
-`xs` is a `[4]1..5`: four elements, each at least `1` and below `5`. It is taken wherever a `List`, a `Slice`, or an array of a wider element is needed, as a range is taken where a wider one is, so `total(xs)` compiles for a `total` that takes a `List[Nat]`. Elements that no one type holds, as `[1, "a"]`, are refused. An array of nothing, `[]`, has no element to say its type, so a later use in the same body settles it, as [Inference](inference.md#a-list-or-an-option-that-a-later-use-settles) says, and it is refused where nothing does.
+`xs` is a `[4]1..5`: four elements, each at least `1` and below `5`. It is taken wherever a `List`, a `Slice`, or an array of a wider element is needed, as a range is taken where a wider one is, so `total(xs)` compiles for a `total` that takes a `List[Nat]`. On either side of `==` or `!=` (including inside `expect { ... }`), a list literal or `[]` takes the `List` or array type of the other operand. Elements that no one type holds, as `[1, "a"]`, are refused. An array of nothing, `[]`, has no element to say its type, so a later use in the same body settles it, as [Inference](inference.md#a-list-or-an-option-that-a-later-use-settles) says, and it is refused where nothing does.
 
 ## The forms
 

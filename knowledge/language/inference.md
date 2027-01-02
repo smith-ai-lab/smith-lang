@@ -18,6 +18,7 @@ built:
   - "the parameters of a lambda bound to a name that leaves their types out, each the smallest range that holds every argument of the calls of it in the same body, joined before the lambda is checked once with it, with its result what its body gives, and an error that names the range, the calls it was inferred from, and the use that needs less"
   - "a lambda bound to a name that leaves a type out, with no call of it in the same body to give the types, or called with what its own calls give so that the range grows with each look, refused with where to write them"
   - "a float literal (including unary `-`) in a comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) in either operand order, both in normal code and inside `expect { ... }`, or inside a tuple or `Convert.convert` argument whose expected type or matching `impl` fixes the float type, taking that float type (`f32` or `f64`) without implicit widening between `f32` and `f64`"
+  - "a list literal (including `[]` and nested list literals) on either side of `==` or `!=`, both in normal code and inside `expect { ... }`, taking the `List[T]` or fixed-size array type of the other operand"
 ---
 
 # Inference

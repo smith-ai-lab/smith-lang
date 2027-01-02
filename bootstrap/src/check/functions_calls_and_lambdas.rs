@@ -2919,10 +2919,13 @@ impl<'a> Checker<'a> {
                 deferred.push((i, &arg.value, arg_is_mut));
                 continue;
             }
-            // A list written out whose element type is not settled yet.
-            if let (Some(i), Expr::List { .. }, Want::Ty(t)) = (param, &arg.value, &wanted)
-                && *t != Ty::Unknown
-                && t.unknown()
+            // A list written out whose element type is not settled yet, or on
+            // either side of a comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) so
+            // the other operand's `List[T]` / `Slice[T]` / `[N]T` type propagates
+            // bidirectionally (e.g. `[3, 4, 3] == list_fn()` or `[] == list_fn()`).
+            if let (Some(i), Expr::List { .. }) = (param, &arg.value)
+                && (matches!(&wanted, Want::Ty(t) if *t != Ty::Unknown && t.unknown())
+                    || (comparing && matches!(wanted, Want::Any)))
             {
                 deferred.push((i, &arg.value, arg_is_mut));
                 continue;
@@ -3093,19 +3096,29 @@ impl<'a> Checker<'a> {
             let pattern = &signature.params[i].1;
             let wanted = match pattern.partial(&sol) {
                 // A list written out for a parameter that nothing else settles
-                // has no type to be taken as.
+                // has no type to be taken as, except in a comparison where both
+                // sides are list literals (e.g. `[1, 2] == [1, 2]`), which fall
+                // back to fixed-size array inference.
                 t if t.unknown() && matches!(value, Expr::List { .. }) => {
-                    if !reported {
-                        reported = true;
-                        self.errors.push(
-                            Error::new(
-                                value.pos(),
-                                "a list is written where a list of a known type is needed",
-                            )
-                            .with_fix("write its type, as in `xs: List[Nat] = [1, 2, 3]`"),
-                        );
+                    if comparing {
+                        if self.errors.len() > errors_before {
+                            Want::Ty(Ty::Unknown)
+                        } else {
+                            Want::Any
+                        }
+                    } else {
+                        if !reported {
+                            reported = true;
+                            self.errors.push(
+                                Error::new(
+                                    value.pos(),
+                                    "a list is written where a list of a known type is needed",
+                                )
+                                .with_fix("write its type, as in `xs: List[Nat] = [1, 2, 3]`"),
+                            );
+                        }
+                        Want::Ty(Ty::Unknown)
                     }
-                    Want::Ty(Ty::Unknown)
                 }
                 // A tuple of float literals whose parameter type is still
                 // partially unknown: pass what is known so `tuple_expr` uses
