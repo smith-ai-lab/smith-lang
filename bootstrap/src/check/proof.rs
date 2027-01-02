@@ -370,6 +370,11 @@ impl Facts {
     /// and `!=` / open-interval exclusions) from `formula` and intersects them
     /// with each affected binding's current range.
     pub(super) fn narrow_from_formula(&mut self, body: &Body, formula: &Formula) {
+        if let Formula::Ge(lin) = formula
+            && lin.terms.len() != 1
+        {
+            return;
+        }
         fn collect_conjuncts<'f>(f: &'f Formula, out: &mut Vec<&'f Formula>) {
             match f {
                 Formula::And(items) => {
@@ -440,6 +445,23 @@ impl Facts {
                 _ => {}
             }
         }
+        if by_id.is_empty() {
+            return;
+        }
+        let mut mut_ids: Vec<(usize, usize)> = Vec::new();
+        if !body.vars.is_empty() && !self.held.is_empty() {
+            for var_name in &body.vars {
+                if let Some(at) = body.names.iter().rposition(|(n, _)| n == var_name)
+                    && matches!(body.names[at].1, Ty::Int(_))
+                    && let Some(Some(lin)) = self.holds(at)
+                    && lin.constant == 0
+                    && lin.terms.len() == 1
+                    && let Some((&var_id, &1)) = lin.terms.iter().next()
+                {
+                    mut_ids.push((var_id, at));
+                }
+            }
+        }
         for (
             id,
             VarBounds {
@@ -456,14 +478,8 @@ impl Facts {
             {
                 targets.push(at);
             }
-            for (at, (name, ty)) in body.names.iter().enumerate() {
-                if matches!(ty, Ty::Int(_))
-                    && body.vars.contains(name)
-                    && let Some(Some(lin)) = self.holds(at)
-                    && lin.constant == 0
-                    && lin.terms.len() == 1
-                    && lin.terms.get(&id) == Some(&1)
-                {
+            for &(var_id, at) in &mut_ids {
+                if var_id == id {
                     targets.push(at);
                 }
             }
@@ -523,7 +539,9 @@ impl Facts {
     /// The `mut` at `at` may hold another value: nothing known of its
     /// fields so far is known of what it holds now.
     fn bump(&mut self, at: usize) {
-        self.narrowed.push((at, None));
+        if !self.narrowed.is_empty() && self.narrowed_range(at).is_some() {
+            self.narrowed.push((at, None));
+        }
         if self.solving {
             self.steps.push((at, None));
         }
@@ -2272,6 +2290,9 @@ impl<'a> Checker<'a> {
 
     /// The path-sensitive effective range of `expr`, falling back to `fallback`.
     pub(super) fn effective_range(&self, body: &Body<'a>, expr: &Expr, fallback: Int) -> Int {
+        if body.facts.narrowed.is_empty() {
+            return fallback;
+        }
         match expr {
             Expr::Name { name, .. } => {
                 if let Some(at) = body.names.iter().rposition(|(n, _)| n == name)
@@ -2314,6 +2335,9 @@ impl<'a> Checker<'a> {
     /// Computes the path-sensitive effective range of `expr` even before
     /// `self.types` has an entry for `expr` itself (e.g. inside `would_fit`).
     fn effective_range_of(&self, body: &Body<'a>, expr: &Expr) -> Option<Int> {
+        if body.facts.narrowed.is_empty() {
+            return None;
+        }
         match expr {
             Expr::Arith {
                 op, left, right, ..
@@ -6003,7 +6027,11 @@ impl<'a> Checker<'a> {
                     .value_of(body, value)
                     .or_else(|| body.facts.fresh_int(t));
                 body.facts.held.push((at, sum));
-                body.facts.narrowed.push((at, narrowed));
+                if narrowed.is_some()
+                    || (!body.facts.narrowed.is_empty() && body.facts.narrowed_range(at).is_some())
+                {
+                    body.facts.narrowed.push((at, narrowed));
+                }
             }
             Ty::List(_) | Ty::Slice(_) | Ty::Text => self.give_list(body, at, value),
             _ => body.facts.bump(at),
@@ -6098,7 +6126,11 @@ impl<'a> Checker<'a> {
                 .filter(|&&at| matches!(body.names[at].1, Ty::List(_) | Ty::Slice(_) | Ty::Text))
                 .map(|&at| (at, body.facts.versions.get(&at).copied().unwrap_or(0)))
                 .collect(),
-            narrowed: body.facts.narrowed[mark.narrowed..].to_vec(),
+            narrowed: if body.facts.narrowed.len() == mark.narrowed {
+                Vec::new()
+            } else {
+                body.facts.narrowed[mark.narrowed..].to_vec()
+            },
         }
     }
 
@@ -6124,12 +6156,20 @@ impl<'a> Checker<'a> {
         }
         let mut facts = std::mem::take(&mut body.facts);
         if paths.len() == 1 {
-            for &(at, range) in &paths[0].narrowed {
-                if at < outer && !assigned.contains(&at) {
-                    facts.narrowed.push((at, range));
+            if !paths[0].narrowed.is_empty() {
+                let mut seen = HashSet::new();
+                for &(at, range) in paths[0].narrowed.iter().rev() {
+                    if at < outer
+                        && !assigned.contains(&at)
+                        && seen.insert(at)
+                        && (range.is_some()
+                            || (!facts.narrowed.is_empty() && facts.narrowed_range(at).is_some()))
+                    {
+                        facts.narrowed.push((at, range));
+                    }
                 }
             }
-        } else {
+        } else if !paths[0].narrowed.is_empty() {
             let mut seen = HashSet::new();
             for &(at, _) in paths[0].narrowed.iter().rev() {
                 if at >= outer || assigned.contains(&at) || !seen.insert(at) {
