@@ -109,8 +109,8 @@ pub fn render_periphery_with_reticle(
   gy = safe_clamp(gaze_y, -1.0, 1.0, 0.0)
   cx: f32 = ((gx + 1.0) * 0.5) * 63.0
   cy: f32 = ((1.0 - gy) * 0.5) * 47.0
-  half_w: f32 = 9.0
-  half_h: f32 = 7.0
+  half_w: f32 = 4.5
+  half_h: f32 = 3.5
   for r, c, ch {
     fr: f32 = float(r)
     fc: f32 = float(c)
@@ -239,6 +239,8 @@ fn glyph_mask(ch: Byte) -> u32 {
     '-' { pack_glyph(0, 0, 7, 0, 0) }
     '.' { pack_glyph(0, 0, 0, 0, 2) }
     '%' { pack_glyph(5, 1, 2, 4, 5) }
+    '[' { pack_glyph(6, 4, 4, 4, 6) }
+    ']' { pack_glyph(3, 1, 1, 1, 3) }
     _ { 0 }
   }
 }

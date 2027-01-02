@@ -1,3 +1,0 @@
-use std.project (Package)
-
-package = Package(name: "embodied_pc_agent")
