@@ -173,26 +173,16 @@ fn command(args: &[OsString]) -> Result<ExitCode, String> {
                     request.target.name()
                 ));
             }
-            let is_wasm = request.entry.extension().is_some_and(|e| e == "wasm");
-            let temp_bin = if is_wasm {
-                let stem = request
-                    .entry
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("module");
-                let unique = format!("smith_aot_{}_{}", std::process::id(), stem);
-                let path = std::env::temp_dir().join(request.target.executable_name(&unique));
-                request.output = Some(path.clone());
-                Some(path)
-            } else {
-                None
-            };
+            let temp_dir = TempDirGuard(create_temp_run_dir()?);
+            let stem = request
+                .entry
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("smith_run");
+            request.output = Some(temp_dir.0.join(request.target.executable_name(stem)));
             let (executable, uses_gpu, uses_window) = build_with_runtime(&request)?;
-            let outcome = run_to_the_end(&executable, &request.words, uses_gpu, uses_window);
-            if let Some(tmp) = temp_bin {
-                let _ = std::fs::remove_file(tmp);
-            }
-            outcome
+            run_to_the_end(&executable, &request.words, uses_gpu, uses_window)
         }
         "check" => check(rest, timings),
         "hole" => hole(rest, timings),
@@ -202,6 +192,38 @@ fn command(args: &[OsString]) -> Result<ExitCode, String> {
         "vendor" | "find" | "deps" | "cost" => Err(format!("smith {name} is not supported yet")),
         task => run_task(task, rest, timings),
     }
+}
+
+/// Removes an ephemeral `smith run` temporary directory when dropped, even if
+/// building or running fails or exits non-zero.
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Creates a unique temporary directory under `std::env::temp_dir()` for an
+/// ephemeral `smith run` executable.
+fn create_temp_run_dir() -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    for attempt in 0..1000u32 {
+        let dir = base.join(format!("smith-run-{pid}-{nanos}-{attempt}"));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        }
+    }
+    Err(format!(
+        "{}: could not create temporary run directory",
+        base.display()
+    ))
 }
 
 fn parse_target(name: &str) -> Result<Target, String> {

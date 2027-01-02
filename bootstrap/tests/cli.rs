@@ -130,6 +130,10 @@ pub const MACHINE: &[Test] = &[
         "run_prints_the_timings_before_the_program_runs",
         run_prints_the_timings_before_the_program_runs,
     ),
+    (
+        "run_leaves_no_executable_in_cwd_or_beside_source",
+        run_leaves_no_executable_in_cwd_or_beside_source,
+    ),
 ];
 
 const HELLO: &str = "use std.console (Console, print)\n\nfn main() <Console> { print(\"hello world\") }\n";
@@ -539,3 +543,71 @@ fn timings_stages_sum_to_total_for_single_and_multi_file_programs() {
         &check_stages,
     );
 }
+
+fn run_leaves_no_executable_in_cwd_or_beside_source() {
+    if targets::fingerprinting() {
+        return targets::record_for_every_target(HELLO.as_bytes());
+    }
+    if !Target::host().is_some_and(|host| targets::runnable().contains(&host)) {
+        return;
+    }
+
+    let src_dir = folder("run_abs_src");
+    let cwd = folder("run_abs_cwd");
+    let abs_hello = src_dir.join("emit_runtime.smith");
+    let abs_fail = src_dir.join("fail_exit.smith");
+    std::fs::write(&abs_hello, HELLO).unwrap();
+    std::fs::write(
+        &abs_fail,
+        "use std.console (Console, print)\n\nfn main() -> Result[(), str] <Console, Alloc> {\n  print(\"before fail\")\n  .err(\"boom\")\n}\n",
+    )
+    .unwrap();
+
+    let entries_of = |dir: &Path| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    // Running an absolute path from a clean empty cwd must leave zero files in
+    // cwd and nothing beside the source file.
+    let ran = smith(&cwd, &["run", abs_hello.to_str().unwrap()]);
+    assert_eq!(ran.status.code(), Some(0), "{}", stderr(&ran));
+    assert_eq!(ran.stdout, b"hello world\n");
+    assert!(
+        entries_of(&cwd).is_empty(),
+        "smith run polluted cwd: {:?}",
+        entries_of(&cwd)
+    );
+    assert_eq!(
+        entries_of(&src_dir),
+        vec!["emit_runtime.smith", "fail_exit.smith"]
+    );
+
+    // Non-zero exit must still propagate exit code and leave zero files behind.
+    let failed = smith(&cwd, &["run", abs_fail.to_str().unwrap()]);
+    assert_eq!(failed.status.code(), Some(1), "{}", stderr(&failed));
+    assert_eq!(failed.stdout, b"before fail\n");
+    assert!(
+        entries_of(&cwd).is_empty(),
+        "smith run (non-zero exit) polluted cwd: {:?}",
+        entries_of(&cwd)
+    );
+    assert_eq!(
+        entries_of(&src_dir),
+        vec!["emit_runtime.smith", "fail_exit.smith"]
+    );
+
+    // Running a relative path in-place also leaves no compiled binary behind.
+    let rel = smith(&src_dir, &["run", "emit_runtime.smith"]);
+    assert_eq!(rel.status.code(), Some(0), "{}", stderr(&rel));
+    assert_eq!(rel.stdout, b"hello world\n");
+    assert_eq!(
+        entries_of(&src_dir),
+        vec!["emit_runtime.smith", "fail_exit.smith"]
+    );
+}
+
