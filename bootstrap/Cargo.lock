@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "smith"
 version = "0.0.0"
+dependencies = [
+ "smith-syntax",
+]
+
+[[package]]
+name = "smith-syntax"
+version = "0.0.0"

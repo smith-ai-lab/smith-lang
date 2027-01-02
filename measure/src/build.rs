@@ -124,14 +124,18 @@ fn build(smith: &Path, work: &Path, name: &str, source: &str) -> Built {
 /// The Smith lexer beside the Rust lexer built alone, as a program that reads
 /// its input and prints the number of tokens.
 fn compare_lexers(smith: &Path, work: &Path, root: &Path, lexer: &str) {
-    let bootstrap = root.join("bootstrap/src").canonicalize().unwrap();
+    let syntax = root
+        .join("bootstrap/crates/smith-syntax/src")
+        .canonicalize()
+        .unwrap();
     let main = work.join("rust_lexer.rs");
     std::fs::write(
         &main,
         format!(
-            "#![allow(dead_code)]\n#[path = {diag:?}]\nmod diag;\n#[path = {lexer:?}]\nmod lexer;\nfn library_text(_: &str) -> &'static str {{ \"\" }}\nfn main() {{\n    use std::io::Read;\n    let mut input = Vec::new();\n    std::io::stdin().read_to_end(&mut input).unwrap();\n    match lexer::lex(&input) {{\n        Ok(tokens) => println!(\"{{}}\", tokens.len()),\n        Err(_) => println!(\"errors\"),\n    }}\n}}\n",
-            diag = bootstrap.join("diag.rs"),
-            lexer = bootstrap.join("lexer.rs"),
+            "#![allow(dead_code)]\n#[path = {comments:?}]\nmod comments;\n#[path = {diag:?}]\nmod diag;\n#[path = {lexer:?}]\nmod lexer;\nfn main() {{\n    use std::io::Read;\n    let mut input = Vec::new();\n    std::io::stdin().read_to_end(&mut input).unwrap();\n    match lexer::lex(&input) {{\n        Ok(tokens) => println!(\"{{}}\", tokens.len()),\n        Err(_) => println!(\"errors\"),\n    }}\n}}\n",
+            comments = syntax.join("comments.rs"),
+            diag = syntax.join("diag.rs"),
+            lexer = syntax.join("lexer.rs"),
         ),
     )
     .unwrap();
