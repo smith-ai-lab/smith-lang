@@ -1,0 +1,48 @@
+use model (
+  infill_span,
+  init_model,
+  init_optimizer,
+  sample_parallel,
+  train_step,
+)
+use std.alloc (arena)
+use std.console (Console, print)
+use std.random (seeded, split)
+use vocab (decode_tokens, encode_text)
+
+pub fn main() <Console, Alloc> {
+  snippet = "fn sq(x: f32) -> f32 \{ x * x \}"
+  clean = encode_text(snippet)
+
+  mut m = init_model(42)
+  mut opt = init_optimizer(m, lr: 0.04, weight_decay: 0.001)
+  mut key = seeded(1001)
+  mut loss0: f32 = 0.0
+  mut loss1: f32 = 0.0
+  mut last_deq: Nat = 0
+
+  loop step in 0..10 {
+    (step_key, next_key) = split(take key)
+    key = next_key
+    t: f32 = 0.25 + 0.06 * float(step % 8)
+    res = train_step(m, opt, clean, t, take step_key)
+    if step == 0 {
+      loss0 = res.loss
+    }
+    loss1 = res.loss
+    last_deq = res.deq_iters
+    m = res.model
+    opt = res.opt
+  }
+
+  (sample_key, infill_key) = split(take key)
+  sampled = sample_parallel(m, 30, 8, take sample_key)
+  repaired = infill_span(m, clean, 24, 29, 8, take infill_key)
+
+  with arena()
+  sample_text = decode_tokens(sampled.tokens)
+  infill_text = decode_tokens(repaired.tokens)
+  print(
+    "code_synth | loss0={loss0} loss1={loss1} deq={last_deq} | sample={sample_text} | infill={infill_text}",
+  )
+}

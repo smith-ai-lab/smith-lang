@@ -1,0 +1,186 @@
+use model (
+  embed_tokens,
+  eval_loss,
+  forward_deq,
+  infill_span,
+  init_model,
+  init_optimizer,
+  project_logits,
+  query_memory,
+  sample_parallel,
+  train_step,
+  update_memory,
+  vec16_l1_diff,
+)
+use std.float (is_finite)
+use std.random (seeded, split)
+use std.test (Failed, expect)
+use vocab (
+  TokenId,
+  bos_token,
+  corrupt_tokens,
+  decode_tokens,
+  encode_text,
+  eos_token,
+  mask_token,
+  pad_token,
+  prepend_continuous_prefix,
+)
+
+fn test_vocab_roundtrip_and_token_seq_prefix() -> Result[(), Failed] <Alloc> {
+  snippet = "fn sq(x: f32) -> f32 \{ x * x \}"
+  tokens = encode_text(snippet)
+  try expect { tokens[0] == bos_token() }
+  try expect { tokens[31] == eos_token() }
+
+  decoded = decode_tokens(tokens)
+  try expect { decoded == snippet }
+
+  short_tokens = encode_text("fn f() \{\}")
+  try expect { short_tokens[0] == bos_token() }
+  try expect { short_tokens[10] == eos_token() }
+  try expect { short_tokens[11] == pad_token() }
+  try expect { decode_tokens(short_tokens) == "fn f() \{\}" }
+
+  // Verify unified `R^16` multimodal slot: prepending 4 continuous patch
+  // vectors ahead of 32 discrete token embeddings yields a 36-token sequence.
+  m = init_model(7)
+  tok_seq = embed_tokens(m.backbone, tokens)
+  patches: [4, 16]f32 = for p, c { float(p + 1) * 0.1 + float(c) * 0.01 }
+  multimodal = prepend_continuous_prefix(patches, tok_seq.vectors)
+  try expect { multimodal.prefix_len == 4 }
+  try expect { multimodal.vectors[0, 0] == patches[0, 0] }
+  expect { multimodal.vectors[4, 0] == tok_seq.vectors[0, 0] }
+}
+
+fn test_threefry_forward_masking_determinism_and_prefix_lock() -> Result[(), Failed] {
+  clean = encode_text("fn sq(x: f32) -> f32 \{ x * x \}")
+
+  // Deterministic: identical Threefry keys produce identical corruption.
+  c1 = corrupt_tokens(clean, 0.5, seeded(123))
+  c2 = corrupt_tokens(clean, 0.5, seeded(123))
+  mut all_same = true
+  loop i in 0..32 {
+    if c1.noisy[i] != c2.noisy[i] or c1.mask[i] != c2.mask[i] {
+      all_same = false
+    }
+  }
+  try expect { all_same }
+  try expect { c1.masked_count > 0 }
+
+  // Special tokens are never masked even at `t = 1.0`.
+  c_full = corrupt_tokens(clean, 1.0, seeded(456))
+  try expect { c_full.noisy[0] == bos_token() }
+  try expect { c_full.noisy[31] == eos_token() }
+  try expect { c_full.masked_count == 30 }
+
+  // `t = 0.0` masks nothing.
+  c_zero = corrupt_tokens(clean, 0.0, seeded(456))
+  try expect { c_zero.masked_count == 0 }
+
+  // Locked prefix and suffix positions are never masked.
+  c_span = corrupt_tokens(
+    clean,
+    1.0,
+    seeded(789),
+    lock_prefix: 10,
+    lock_suffix_from: 20,
+  )
+  mut locks_respected = true
+  loop i in 0..32 {
+    if i < 10 or i >= 20 {
+      if c_span.noisy[i] != clean[i] or c_span.mask[i] != 0.0 {
+        locks_respected = false
+      }
+    } else if c_span.noisy[i] != mask_token() or c_span.mask[i] != 1.0 {
+      locks_respected = false
+    }
+  }
+  try expect { locks_respected }
+  expect { c_span.masked_count == 10 }
+}
+
+fn test_deq_adaptive_depth_and_titans_memory() -> Result[(), Failed] {
+  m = init_model(11)
+  clean = encode_text("fn sq(x: f32) -> f32 \{ x * x \}")
+  deq_out = forward_deq(m, clean, 0.5)
+  zero_mem: [16]f32 = for _ { 0.0 }
+  logits = project_logits(m.head, deq_out.hidden, [1.0, 0.0], zero_mem)
+
+  try expect { deq_out.iters >= 1 and deq_out.iters <= m.max_deq_iters }
+  try expect { is_finite(deq_out.residual) }
+  try expect { is_finite(logits[0, 0]) and is_finite(logits[15, 100]) }
+
+  q: [16]f32 = for c { float(c + 1) * 0.05 }
+  target: [16]f32 = for c { 0.5 - float(c) * 0.02 }
+  before = query_memory(m.memory, q)
+  mem_after = update_memory(m.memory, q, target, 2.0)
+  after = query_memory(mem_after, q)
+  expect { vec16_l1_diff(before, after) > 0.0001 }
+}
+
+fn test_parallel_k_step_unmasking() -> Result[(), Failed] {
+  m = init_model(23)
+  res = sample_parallel(m, 20, 8, seeded(99))
+
+  try expect { res.tokens[0] == bos_token() }
+  try expect { res.tokens[21] == eos_token() }
+  try expect { res.deq_iters >= 1 }
+  mut all_unmasked = true
+  loop i in 1..21 {
+    tok: TokenId = res.tokens[i]
+    if tok == mask_token() or tok < 4 {
+      all_unmasked = false
+    }
+  }
+  expect { all_unmasked }
+}
+
+fn test_infill_span_preserves_surrounding_code() -> Result[(), Failed] {
+  m = init_model(31)
+  clean = encode_text("fn sq(x: f32) -> f32 \{ x * x \}")
+  mask_start: Nat = 22
+  mask_end: Nat = 29
+  res = infill_span(m, clean, mask_start, mask_end, 8, seeded(77))
+
+  mut surrounding_verbatim = true
+  mut span_filled = true
+  loop i in 0..32 {
+    if i < mask_start or i >= mask_end {
+      if res.tokens[i] != clean[i] {
+        surrounding_verbatim = false
+      }
+    } else {
+      if res.tokens[i] == mask_token() or res.tokens[i] < 4 {
+        span_filled = false
+      }
+    }
+  }
+  try expect { surrounding_verbatim }
+  expect { span_filled }
+}
+
+fn test_training_decreases_masked_cross_entropy_loss() -> Result[(), Failed] {
+  clean = encode_text("fn sq(x: f32) -> f32 \{ x * x \}")
+  mut m = init_model(42)
+  mut opt = init_optimizer(m, lr: 0.05, weight_decay: 0.0)
+
+  // Evaluate initial loss on a fixed corruption mask before training.
+  loss_start = eval_loss(m, clean, 0.5, seeded(555))
+
+  // Run 4 real gradient optimization steps via `std.autodiff.grad` + `adam.step`.
+  mut key = seeded(1234)
+  loop _ in 0..4 {
+    (step_key, next_key) = split(take key)
+    key = next_key
+    res = train_step(m, opt, clean, 0.5, take step_key)
+    m = res.model
+    opt = res.opt
+  }
+
+  // Re-evaluate on the exact same corruption mask to measure true improvement.
+  loss_end = eval_loss(m, clean, 0.5, seeded(555))
+
+  try expect { is_finite(loss_start) and is_finite(loss_end) }
+  expect { loss_end < loss_start }
+}

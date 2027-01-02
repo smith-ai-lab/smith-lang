@@ -1,0 +1,195 @@
+use std.bits (shift_right)
+use std.list (freeze, push)
+use std.random (Key, Words, bits, split, threefry)
+use std.text (from_utf8)
+
+// Discrete token vocabulary:
+//   0      = PAD
+//   1      = BOS
+//   2      = EOS
+//   3      = MASK
+//   4..260 = UTF-8 bytes 0..255
+pub type TokenId = 0..260
+
+pub fn pad_token() -> TokenId { 0 }
+pub fn bos_token() -> TokenId { 1 }
+pub fn eos_token() -> TokenId { 2 }
+pub fn mask_token() -> TokenId { 3 }
+
+// Unified continuous sequence in `R^d` shared by discrete code token
+// embeddings and prepended continuous 2D visual/audio patch vectors
+// (for multimodal Code-Synth 3).
+pub struct TokenSeq[n: Nat, d: Nat] {
+  pub vectors: [n, d]f32
+  pub prefix_len: Nat
+}
+
+// Wraps discrete token embeddings `[n, d]f32` into a `TokenSeq` with no
+// continuous modality prefix.
+pub fn token_seq_from_embeddings[n: Nat, d: Nat](
+  vectors: [n, d]f32,
+) -> TokenSeq[n, d] {
+  TokenSeq(vectors: vectors, prefix_len: 0)
+}
+
+// Prepends `p` continuous modality vectors (e.g., 2D visual or audio patch
+// embeddings in `R^d`) ahead of `t` discrete token embeddings in the same `R^d`
+// backbone space.
+pub fn prepend_continuous_prefix[p: Pos, t: Pos, d: Pos](
+  prefix: [p, d]f32,
+  tokens: [t, d]f32,
+) -> TokenSeq[p + t, d] {
+  mut combined: [p + t, d]f32 = for _r, _c { 0.0 }
+  loop i in 0..p {
+    loop c in 0..d {
+      combined[i, c] = prefix[i, c]
+    }
+  }
+  loop j in 0..t {
+    loop c in 0..d {
+      combined[p + j, c] = tokens[j, c]
+    }
+  }
+  TokenSeq(vectors: combined, prefix_len: p)
+}
+
+// Encodes UTF-8 text into a fixed-length 32-token sequence:
+// `[BOS, bytes..., EOS, PAD...]`, truncating content to 30 bytes if longer.
+pub fn encode_text(text: str) -> [32]TokenId {
+  content_len: 0..31 = if text.size < 30 { text.size } else { 30 }
+  mut tokens: [32]TokenId = for _ { pad_token() }
+  tokens[0] = bos_token()
+  loop j in 0..content_len {
+    if j < text.size {
+      b: Byte = text[j]
+      tokens[j + 1] = b + 4
+    }
+  }
+  tokens[content_len + 1] = eos_token()
+  tokens
+}
+
+// Decodes a 32-token sequence back into UTF-8 text, stopping at `EOS`,
+// skipping `PAD`/`BOS`, and rendering `MASK` as `?`. Falls back to printable
+// ASCII bytes if a sampled sequence is not valid UTF-8.
+pub fn decode_tokens(tokens: [32]TokenId) -> str <Alloc> {
+  mut raw: List[Byte] = []
+  loop i in 0..32 {
+    tok = tokens[i]
+    if tok == eos_token() {
+      break
+    } else if tok == mask_token() {
+      push(mut raw, 63)
+    } else if tok >= 4 {
+      b: Byte = tok - 4
+      push(mut raw, b)
+    }
+  }
+  mut fallback: List[Byte] = []
+  loop i in 0..raw.size {
+    b = raw[i]
+    if (b >= 32 and b <= 126) or b == 10 or b == 9 {
+      push(mut fallback, b)
+    } else {
+      push(mut fallback, 46)
+    }
+  }
+  match from_utf8(freeze(take raw)) {
+    .ok(s) { s }
+    .err(_) {
+      match from_utf8(freeze(take fallback)) {
+        .ok(s) { s }
+        .err(_) { "" }
+      }
+    }
+  }
+}
+
+// Result of deterministic Discrete Flow Matching forward corruption.
+pub struct CorruptedBatch {
+  pub noisy: [32]TokenId
+  pub mask: [32]f32
+  pub masked_count: Nat
+}
+
+fn uniform_at(pos: u64, salt: u64, s0: u64, s1: u64) -> f32 {
+  w = threefry(Words(first: pos, second: salt), Words(first: s0, second: s1))
+  float(shift_right(w.first, 40)) / 16777216.0
+}
+
+fn is_maskable_pos(
+  tok: TokenId,
+  pos: Nat,
+  lock_prefix: Nat,
+  lock_suffix_from: Nat,
+) -> bool {
+  (tok != pad_token() and tok != bos_token() and tok != eos_token()) and (pos >= lock_prefix and pos < lock_suffix_from)
+}
+
+// Deterministic `std.random.threefry` forward masking at ratio `t in [0, 1]`.
+// Special tokens (`PAD`, `BOS`, `EOS`) and locked prefix/suffix positions
+// (`pos < lock_prefix` or `pos >= lock_suffix_from`) are never masked.
+pub fn corrupt_tokens(
+  clean: [32]TokenId,
+  t: f32,
+  key: take Key;
+  lock_prefix: Nat = 0,
+  lock_suffix_from: Nat = 32,
+) -> CorruptedBatch {
+  (k0, k1) = split(take key)
+  s0 = bits(take k0)
+  s1 = bits(take k1)
+
+  mut noisy: [32]TokenId = clean
+  mut mask: [32]f32 = for _ { 0.0 }
+  mut masked_count: Nat = 0
+  mut first_eligible: Nat = 32
+
+  loop i in 0..32 {
+    tok = clean[i]
+    if is_maskable_pos(tok, i, lock_prefix, lock_suffix_from) {
+      if first_eligible == 32 {
+        first_eligible = i
+      }
+      u = uniform_at(i, 0, s0, s1)
+      if t > 0.0 and (t >= 1.0 or u < t) {
+        noisy[i] = mask_token()
+        mask[i] = 1.0
+        if masked_count < 32 {
+          masked_count = masked_count + 1
+        }
+      }
+    }
+  }
+
+  // Guarantee at least one masked position whenever `t > 0.0` and an eligible
+  // token exists, so training steps always receive a non-zero gradient signal.
+  if t > 0.0 and masked_count == 0 and first_eligible < 32 {
+    mut eligible_count: Nat = 0
+    loop i in 0..32 {
+      if is_maskable_pos(clean[i], i, lock_prefix, lock_suffix_from) {
+        if eligible_count < 32 {
+          eligible_count = eligible_count + 1
+        }
+      }
+    }
+    if eligible_count > 0 {
+      pick = threefry(Words(first: 99, second: 1), Words(first: s0, second: s1)).first % eligible_count
+      mut seen: Nat = 0
+      loop i in 0..32 {
+        if is_maskable_pos(clean[i], i, lock_prefix, lock_suffix_from) {
+          if seen == pick {
+            noisy[i] = mask_token()
+            mask[i] = 1.0
+            masked_count = 1
+          }
+          if seen < 32 {
+            seen = seen + 1
+          }
+        }
+      }
+    }
+  }
+
+  CorruptedBatch(noisy: noisy, mask: mask, masked_count: masked_count)
+}
