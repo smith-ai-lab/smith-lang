@@ -375,7 +375,7 @@ pub fn verify_candidate(
       }
     }
     qtest_out = shell_quote(test_out)
-    test_cmd = "SMITH_ABS=$(command -v {qsmith} || readlink -f {qsmith}) && cd {qdir} && \"$SMITH_ABS\" test cand_test.smith > {qtest_out} 2>&1"
+    test_cmd = "SMITH_BIN=$(command -v {qsmith}) && SMITH_ABS=$(cd \"$(dirname \"$SMITH_BIN\")\" && pwd)/$(basename \"$SMITH_BIN\") && cd {qdir} && \"$SMITH_ABS\" test cand_test.smith > {qtest_out} 2>&1"
     test_code = match run("/bin/sh", ["-c", test_cmd]) {
       .ok(c) { c }
       .err(_) { 1 }
